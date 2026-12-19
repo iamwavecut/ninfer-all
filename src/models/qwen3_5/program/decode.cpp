@@ -49,6 +49,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         card.set_read_ahead(state.execution.read_ahead);
         card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
+        card.set_proposal_mentions(state.execution.mentions);
         card.set_rope_yarn(state.execution.rope_yarn);
         if (state.mtp_cache != nullptr) {
             card.set_mtp_attention_window(state.execution.mtp_attention_window);
@@ -542,7 +543,7 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
         {device, parameters, work, state_images->linear(0),
          replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
          proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, mtp_attention_window,
-         experts.get(), steering.get()},
+         experts.get(), steering.get(), nullptr, nullptr, mentions.get()},
         *dflash};
     mark_workspace_usage(workspace_plan.dflash_context);
     execution::dflash_append_context(state, features, positions, device_counts,
@@ -724,7 +725,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
              mtp_attention_window, experts.get(), steering.get(), read_ahead.get(),
-             weight_ahead.get()},
+             weight_ahead.get(), mentions.get()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -951,7 +952,8 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get(),
+             mentions.get()},
             decoder->text_kv,
             *decoder->mtp_cache(),
             frame,
@@ -1247,7 +1249,8 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get(),
+             mentions.get()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,

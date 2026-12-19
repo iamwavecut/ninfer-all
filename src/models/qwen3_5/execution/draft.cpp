@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/structured_round.h"
 #include "models/qwen3_5/program/graph_execution.h"
 #include "models/qwen3_5/execution/linear.h"
+#include "models/qwen3_5/execution/proposal_mentions.h"
 #include <cmath>
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/context.h"
@@ -478,11 +479,14 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
                 : nullptr;
         const std::int32_t public_tokens =
             dimension(state.execution.parameters.model.resources().public_token_count);
+        // A shortlist's candidates take the mentioned tokens' rows too (ProposalMentions).
+        const ProposalMentions* mentions = token_ids != nullptr ? state.execution.mentions : nullptr;
         if (fused) {
             const Tensor head_input = rotated_input(hidden, head.hadamard_signs, work, stream);
             if (token_ids != nullptr) {
                 ops::linear_topk(head_input, head.weight, *token_ids, ids_flat, scores, work,
                                  stream);
+                if (mentions != nullptr) { mentions->join(hidden, ids_flat, scores, work, stream); }
             } else {
                 ops::linear_topk(head_input, head.weight, public_tokens, ids_flat, scores, work,
                                  stream);
@@ -490,17 +494,24 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
         } else {
             // A head the fused top-k does not take: dense BF16 logits, their sixteen largest a
             // column, and the shortlist's rows mapped to token ids.
-            auto scope    = work.scope();
-            Tensor logits = work.alloc(DType::BF16, {head.weight.n, mask_columns});
-            project(hidden, head, logits, work, stream);
-            ops::candidate_topk(logits, token_ids != nullptr ? head.weight.n : public_tokens,
-                                ids_flat, scores, work, stream);
+            auto scope              = work.scope();
+            const std::int32_t rows = mentions != nullptr ? mentions->rows() : head.weight.n;
+            Tensor logits           = work.alloc(DType::BF16, {rows, mask_columns});
+            if (mentions != nullptr) {
+                mentions->logits(hidden, head, logits, work, stream);
+            } else {
+                project(hidden, head, logits, work, stream);
+            }
+            ops::candidate_topk(logits, token_ids != nullptr ? rows : public_tokens, ids_flat,
+                                scores, work, stream);
             if (token_ids != nullptr) {
                 Tensor every = ids_flat.view(
                     {dimension(config.dflash2->selector_top_k) * mask_columns});
-                ops::proposal_remap_token_ids(every,
-                                              static_cast<const std::int32_t*>(token_ids->data),
-                                              head.weight.n, stream);
+                ops::proposal_remap_token_ids(
+                    every,
+                    mentions != nullptr ? mentions->ids()
+                                        : static_cast<const std::int32_t*>(token_ids->data),
+                    rows, stream);
             }
         }
         Tensor projected =
@@ -703,20 +714,32 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                 throw std::logic_error("optimized DFlash proposal head is unavailable");
             }
             const auto& proposal = *state.execution.parameters.proposal;
-            Tensor logits        = state.execution.work.alloc(
-                DType::BF16, {dimension(proposal.rows), static_cast<std::int32_t>(k) * batch_size});
-            project(proposal_hidden, proposal.head, logits, state.execution.work,
-                    state.execution.device.stream);
+            const ProposalMentions* mentions =
+                proposal.token_ids ? state.execution.mentions : nullptr;
+            const std::int32_t rows =
+                mentions != nullptr ? mentions->rows() : dimension(proposal.rows);
+            Tensor logits = state.execution.work.alloc(
+                DType::BF16, {rows, static_cast<std::int32_t>(k) * batch_size});
+            if (mentions != nullptr) {
+                mentions->logits(proposal_hidden, proposal.head, logits, state.execution.work,
+                                 state.execution.device.stream);
+            } else {
+                project(proposal_hidden, proposal.head, logits, state.execution.work,
+                        state.execution.device.stream);
+            }
             ops::argmax(
                 logits, flat_drafts,
                 proposal.token_ids
-                    ? dimension(proposal.rows)
+                    ? rows
                     : dimension(state.execution.parameters.model.resources().public_token_count),
                 state.execution.device.stream);
             if (proposal.token_ids)
                 ops::proposal_remap_token_ids(
-                    flat_drafts, static_cast<const std::int32_t*>(proposal.token_ids->data),
-                    dimension(proposal.rows), state.execution.device.stream);
+                    flat_drafts,
+                    mentions != nullptr
+                        ? mentions->ids()
+                        : static_cast<const std::int32_t*>(proposal.token_ids->data),
+                    rows, state.execution.device.stream);
         }
         state.execution.work.reset();
     }
@@ -835,6 +858,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         card.set_expert_runtime(state.execution.experts);
         card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
+        card.set_proposal_mentions(state.execution.mentions);
         card.set_rope_yarn(state.execution.rope_yarn);
         DFlashFeatureSink sink =
             batch_feature_sink_impl(state, active_lanes, valid_columns, width, batch_size);

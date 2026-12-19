@@ -12,6 +12,7 @@
 #include <math_constants.h>
 
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -152,6 +153,23 @@ __global__ void __launch_bounds__(32)
     }
 }
 
+// Lanes 0..15 load the column's own list and lanes 16..31 the other: one warp load, every entry
+// read before any is written back.
+__global__ void __launch_bounds__(32)
+    join_lists(int* ids, float* scores, const int* other_ids, const float* other_scores) {
+    const int column = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x);
+    const auto i     = std::int64_t(column) * kTop + (lane & (kTop - 1));
+    Candidate c      = lane < kTop ? Candidate{scores[i], ids[i]}
+                                   : Candidate{other_scores[i], other_ids[i]};
+    if (c.id == 0 && c.value == -CUDART_INF_F) { c = nothing(); }
+    Candidate top = empty(), worst = empty();
+    offer(top, worst, c, lane);
+    if (lane < kTop) {
+        ids[i]    = top.id == INT_MAX ? 0 : top.id;
+        scores[i] = top.value;
+    }
+}
+
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("candidate_topk: ") + message); }
 }
@@ -234,6 +252,33 @@ void candidate_topk_merge(const Tensor& lists, Tensor& ids, Tensor& scores, cuda
     merge_shards<<<columns, 32, 0, stream>>>(static_cast<const Candidate*>(lists.data), columns,
                                              ranks, static_cast<int*>(ids.data),
                                              static_cast<float*>(scores.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void candidate_topk_join(Tensor& ids, Tensor& scores, const Tensor& other_ids,
+                         const Tensor& other_scores, cudaStream_t stream) {
+    const std::int64_t entries = ids.numel();
+    const auto list = [&](const Tensor& t, DType type) {
+        return t.data && t.is_contiguous() && t.dtype == type && t.ne[0] == kTop &&
+               t.numel() == entries;
+    };
+    require(entries > 0 && entries / kTop <= INT_MAX && list(ids, DType::I32) &&
+                list(scores, DType::FP32) && list(other_ids, DType::I32) &&
+                list(other_scores, DType::FP32),
+            "joined lists must be contiguous I32 and FP32 [16,U]");
+    const auto bytes = std::size_t(entries) * 4;
+    const auto apart = [&](const Tensor& a, const Tensor& b) {
+        const auto* x = static_cast<const std::byte*>(a.data);
+        const auto* y = static_cast<const std::byte*>(b.data);
+        return x + bytes <= y || y + bytes <= x;
+    };
+    require(apart(ids, scores) && apart(ids, other_ids) && apart(ids, other_scores) &&
+                apart(scores, other_ids) && apart(scores, other_scores) &&
+                apart(other_ids, other_scores),
+            "joined lists must not overlap");
+    join_lists<<<static_cast<unsigned>(entries / kTop), 32, 0, stream>>>(
+        static_cast<int*>(ids.data), static_cast<float*>(scores.data),
+        static_cast<const int*>(other_ids.data), static_cast<const float*>(other_scores.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

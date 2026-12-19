@@ -106,4 +106,20 @@ void candidate_topk_shard(const Tensor& logits, std::int32_t first_id, std::int3
 void candidate_topk_merge(const Tensor& lists, Tensor& candidate_ids, Tensor& candidate_scores,
                           cudaStream_t stream);
 
+/**
+ * Op: candidate_topk_join
+ *
+ * Joins a second candidate list into each column's: for each column u, the 16 best of the entries
+ * (ids[k,u], scores[k,u]) and (other_ids[k,u], other_scores[k,u]) in candidate_topk's ordering (the
+ * larger score first, the lower id first on a tie; a NaN score takes no part), written back to ids
+ * and scores in descending order. An entry with id 0 and score -inf is a vacant slot and takes no
+ * part either; a slot that no entry fills holds id 0 and score -inf. Apart from vacant slots the two
+ * lists name distinct ids. All four are contiguous tensors of 16 x U elements with 16 fastest, ids
+ * and other_ids I32, scores and other_scores FP32, pairwise non-overlapping.
+ *
+ * Exact: the scores are the inputs' values. other_ids and other_scores are unchanged. No workspace.
+ */
+void candidate_topk_join(Tensor& ids, Tensor& scores, const Tensor& other_ids,
+                         const Tensor& other_scores, cudaStream_t stream);
+
 } // namespace ninfer::ops

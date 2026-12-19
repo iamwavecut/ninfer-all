@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/text.h"
+#include "models/qwen3_5/execution/proposal_mentions.h"
 #include "models/qwen3_5/execution/expert_read_ahead.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
@@ -1170,27 +1171,33 @@ void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& 
                     ops::kSamplePurposeDecode, work_, ctx_.stream, proposal_key_offset_);
     };
     if (proposal_head_ != nullptr) {
+        // An indexed head's rows, then the mentioned tokens' rows where the Program keeps them.
+        const bool mentioned  = proposal_mentions_ != nullptr && proposal_head_ids_ != nullptr;
+        const int rows        = mentioned ? proposal_mentions_->rows() : proposal_head_n_;
+        const std::int32_t* ids = mentioned ? proposal_mentions_->ids() : proposal_head_ids_;
         Tensor proposal_logits =
             work_.alloc(fp32_proposal_logits(*proposal_head_) ? DType::FP32 : DType::BF16,
-                        {proposal_head_n_, T});
-        project_head(hidden, *proposal_head_, proposal_head_shares_, proposal_logits);
-        if (proposal_head_ids_ == nullptr) {
+                        {rows, T});
+        if (mentioned) {
+            proposal_mentions_->logits(hidden, *proposal_head_, proposal_logits, work_,
+                                       ctx_.stream);
+        } else {
+            project_head(hidden, *proposal_head_, proposal_head_shares_, proposal_logits);
+        }
+        if (ids == nullptr) {
             pick(proposal_logits, vocabulary);
         } else if (proposal_configs_ == nullptr) {
-            ops::argmax(proposal_logits, proposal_tokens, proposal_head_n_, ctx_.stream);
-            ops::proposal_remap_token_ids(proposal_tokens, proposal_head_ids_, proposal_head_n_,
-                                          ctx_.stream);
+            ops::argmax(proposal_logits, proposal_tokens, rows, ctx_.stream);
+            ops::proposal_remap_token_ids(proposal_tokens, ids, rows, ctx_.stream);
         } else {
             // A greedy row keeps the subset's argmax, whose equal maxima select the lowest subset
             // row as without --gumbel-sampling (the vocabulary's would select the lowest id). A
             // sampled row's draw runs over the vocabulary, so each token's noise is the noise the
             // target's draw gives that token.
-            ops::argmax(proposal_logits, proposal_tokens, proposal_head_n_, ctx_.stream);
-            ops::proposal_remap_token_ids(proposal_tokens, proposal_head_ids_, proposal_head_n_,
-                                          ctx_.stream);
+            ops::argmax(proposal_logits, proposal_tokens, rows, ctx_.stream);
+            ops::proposal_remap_token_ids(proposal_tokens, ids, rows, ctx_.stream);
             Tensor expanded = work_.alloc(DType::FP32, {vocabulary, T});
-            ops::proposal_expand_logits(proposal_logits, proposal_head_ids_, proposal_head_n_,
-                                        expanded, ctx_.stream);
+            ops::proposal_expand_logits(proposal_logits, ids, rows, expanded, ctx_.stream);
             Tensor sampled = work_.alloc(DType::I32, {T});
             require_tensor_shape(proposal_key_positions_, DType::I32, {T},
                                  "proposal key positions");

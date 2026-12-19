@@ -18,7 +18,11 @@ PTQ1_0 rows, and on a Qwen3.5-core model `--lm-head-q4`, `--lm-head-q6` or `--te
 converter takes the most frequent tokens of its ranking and 1,024 Russian ones that ranking holds
 too few of (`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds
 99.61% of the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat
-(99.72%). Artifacts converted before this change keep the shortlist without them. `--lm-head-draft`
+(99.72%). Artifacts converted before this change keep the shortlist without them. Drafts that read
+the output head's rows (not under tensor parallelism) also score the last 512 tokens of the running
+requests' texts that the shortlist does not list, each with its row of the whole head in BF16
+(5.5 MiB on the 27B): a text repeats rare tokens, such as names and identifiers, that a list of
+frequent ones never drafts. `--lm-head-draft`
 requires the proposal head and `--full-draft-head` keeps the full output head; both need a selected
 backend.
 Both masked-draft backends may be combined with `--vision`:

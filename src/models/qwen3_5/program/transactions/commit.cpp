@@ -236,6 +236,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> members,
     }
     const auto lane_span = std::span<const std::uint32_t>(lanes.data(), members.size());
     try {
+        publish_mentions(lane_span);
         runtime::BatchedGeneratedRound round = decode_raw(lane_span, budgets, failed_timing);
         if (failed_timing != nullptr) { *failed_timing += round.timing; }
         return wrap_pending(lane_span, std::move(round));
@@ -248,6 +249,20 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> members,
         }
         throw;
     }
+}
+
+void ProgramImpl::publish_mentions(std::span<const std::uint32_t> lanes) {
+    if (!mentions) { return; }
+    for (const std::uint32_t lane : lanes) {
+        SequenceState& sequence           = active_sequence(lane);
+        const std::vector<TokenId>& ledger = sequence.ledger;
+        // A ledger cut back below what was given resumes from its end.
+        const auto seen = std::min<std::size_t>(sequence.mentioned, ledger.size());
+        mentions->table().mention(std::span<const TokenId>(ledger).subspan(seen));
+        sequence.mentioned = static_cast<std::uint32_t>(ledger.size());
+    }
+    RankBinding bind(device, 0);
+    mentions->table().publish(device.stream);
 }
 
 // Begin and ordinary rounds may already have provisional identity through the accepted extent;
@@ -410,7 +425,8 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     {device, parameters, work, state_images->linear(0),
                      replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
                      proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-                     mtp_attention_window, experts.get(), steering.get()},
+                     mtp_attention_window, experts.get(), steering.get(), nullptr, nullptr,
+                     mentions.get()},
                     text_kv_view(sequence),
                     mtp_kv_view(sequence),
                     decoder->text_kv,

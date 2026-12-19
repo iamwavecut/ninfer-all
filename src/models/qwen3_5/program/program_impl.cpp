@@ -584,6 +584,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             }
         }
     }
+    if (execution::ProposalMentions::applies(parameters, proposal_head)) {
+        RankBinding bind(device, 0);
+        mentions = std::make_unique<execution::ProposalMentions>(parameters);
+    }
     if (plan.persistent.dflash) {
         CyclicKVCache* local = state_images->dflash_local();
         if (local == nullptr) {
@@ -620,10 +624,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                                                 : nullptr;
                 const auto valid = static_cast<std::int32_t>(
                     parameters.model.resources().public_token_count);
-                target.head_topk = [ranked, &head, rows, valid](const Tensor& hidden, Tensor& ids,
-                                                                Tensor& scores,
-                                                                WorkspaceArena& arena,
-                                                                cudaStream_t stream) {
+                // A shortlist's candidates take the mentioned tokens' rows too.
+                const execution::ProposalMentions* said = rows != nullptr ? mentions.get() : nullptr;
+                target.head_topk = [ranked, &head, rows, valid, said](
+                                       const Tensor& hidden, Tensor& ids, Tensor& scores,
+                                       WorkspaceArena& arena, cudaStream_t stream) {
                     auto scope = arena.scope();
                     if (ranked != nullptr) {
                         const Tensor input = execution::rotated_input(
@@ -631,21 +636,29 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                         if (rows != nullptr) {
                             ops::linear_topk(input, ranked->weight, *rows, ids, scores, arena,
                                              stream);
+                            if (said != nullptr) { said->join(hidden, ids, scores, arena, stream); }
                         } else {
                             ops::linear_topk(input, ranked->weight, valid, ids, scores, arena,
                                              stream);
                         }
                         return;
                     }
-                    Tensor logits = arena.alloc(DType::BF16, {head.weight.n, hidden.ne[1]});
-                    execution::project(hidden, head, logits, arena, stream);
-                    ops::candidate_topk(logits, rows != nullptr ? head.weight.n : valid, ids,
-                                        scores, arena, stream);
+                    const std::int32_t n = said != nullptr ? said->rows() : head.weight.n;
+                    Tensor logits        = arena.alloc(DType::BF16, {n, hidden.ne[1]});
+                    if (said != nullptr) {
+                        said->logits(hidden, head, logits, arena, stream);
+                    } else {
+                        execution::project(hidden, head, logits, arena, stream);
+                    }
+                    ops::candidate_topk(logits, rows != nullptr ? n : valid, ids, scores, arena,
+                                        stream);
                     if (rows != nullptr) {
                         Tensor every = ids.view({ids.ne[0] * ids.ne[1]});
                         ops::proposal_remap_token_ids(
-                            every, static_cast<const std::int32_t*>(rows->data), head.weight.n,
-                            stream);
+                            every,
+                            said != nullptr ? said->ids()
+                                            : static_cast<const std::int32_t*>(rows->data),
+                            n, stream);
                     }
                 };
             }
@@ -1157,7 +1170,8 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
             execution::PrefillContext schedule_state{
                 {device, parameters, work, state_images->linear(0), nullptr, io, prefill_hidden,
                  prefill_chunk, proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-                 mtp_attention_window, experts.get(), steering.get()},
+                 mtp_attention_window, experts.get(), steering.get(), nullptr, nullptr,
+                 mentions.get()},
                 decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
                 {},
                 decoder->text_kv,
@@ -1268,6 +1282,13 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.weights = ArenaMemorySummary{model_weight_bytes, model_weight_bytes, model_weight_bytes};
     out.sequence =
         ArenaMemorySummary{persistent.capacity(), persistent.used(), persistent.peak_used()};
+    if (mentions) {
+        // The mentioned tokens' table lies beside the arena.
+        const std::size_t table = mentions->bytes();
+        out.sequence.capacity_bytes += table;
+        out.sequence.used_bytes += table;
+        out.sequence.peak_used_bytes += table;
+    }
     std::size_t active_handoff_bytes = 0;
     for (const RequestControl& request : requests) {
         if (request.prefill && request.prefill->vision) {

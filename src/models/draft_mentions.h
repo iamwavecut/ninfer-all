@@ -11,7 +11,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::models::qwen4_exp {
+namespace ninfer::models {
 
 // The tokens a proposal head's drafts may take beside the ones it lists: the last kRows tokens of
 // the running requests' texts that the head does not list, each with its row of the whole head in
@@ -25,6 +25,11 @@ public:
     // Whether `head` (the whole output head) has rows that ops::embedding() reads and `listed` rows
     // leave enough of the `domain` public tokens.
     [[nodiscard]] static bool takes(const Weight& head, std::int32_t listed, std::int32_t domain);
+    // The device memory a table beside `listed` tokens of a head of width `hidden` holds.
+    [[nodiscard]] static std::size_t device_bytes(std::int32_t listed, std::int32_t hidden) noexcept {
+        return (std::size_t(listed) + kRows) * sizeof(std::int32_t) +
+               std::size_t(kRows) * std::size_t(hidden) * 2;
+    }
 
     // `listed`: the proposal head's `count` tokens on the calling thread's device.
     DraftMentions(const Weight& head, const std::int32_t* listed, std::int32_t count,
@@ -59,4 +64,4 @@ private:
     std::int32_t fresh_ = 0;           // the rows before it that publish() has not queued
 };
 
-} // namespace ninfer::models::qwen4_exp
+} // namespace ninfer::models

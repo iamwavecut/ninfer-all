@@ -33,6 +33,7 @@
 #include "models/qwen3_5/program/shared_slot_release.h"
 #include "models/qwen3_5/program/planning/output_budget.h"
 #include "models/qwen3_5/program/planning/resource_projection.h"
+#include "models/qwen3_5/execution/proposal_mentions.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
@@ -560,6 +561,8 @@ struct SequenceState {
     std::vector<std::uint32_t> shared_prefix_references;
     runtime::PrefillWork rebuild_work;
     std::uint32_t rebuild_tail_begin = 0;
+    // The tokens of `ledger` the Program's ProposalMentions has been given.
+    std::uint32_t mentioned = 0;
 };
 
 struct SharedPrefixState {
@@ -1069,6 +1072,9 @@ public:
     std::vector<std::unique_ptr<GdnReplayRecords>> extra_replay_records;
     std::vector<std::unique_ptr<ops::GdnReplayFoldPlan>> extra_replay_fold;
     std::optional<DFlashPersistentState> dflash;
+    // The mentioned tokens an indexed proposal head's drafts also score; null otherwise. Declared
+    // before the drafter whose head reads them.
+    std::unique_ptr<execution::ProposalMentions> mentions;
     // --spec dspine: the standalone drafter over this Program's target, its ring the state
     // images' local cache and its table dflash->dspine_head_write.
     std::optional<dspine::Drafter> dspine_drafter;
@@ -1973,6 +1979,9 @@ private:
                           std::uint32_t processed_prompt_tokens,
                           std::span<const TokenId> initial_drafts, bool drafts_pending,
                           runtime::ExecutionTimingRecorder& timing);
+    // Gives ProposalMentions each lane's ledger tokens it has not seen and queues their rows
+    // before the round's drafts; a no-op without it.
+    void publish_mentions(std::span<const std::uint32_t> lanes);
     // `destinations`: the state slots whose draft context receives the rows, in place of each
     // lane's own (a stop-string hold image, which holds a copy of the lane's context).
     void enqueue_dflash_context_append(std::span<const std::uint32_t> lanes,

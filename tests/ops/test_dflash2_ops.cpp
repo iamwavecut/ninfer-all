@@ -1,7 +1,7 @@
 // The Ops a GGUF DFlash2 drafter adds beside the fused routes (docs/maintainer/dflash.md): the
 // hyper-connection streams' mean, one side of a projected dynamic grouped convolution, the dense
-// logits' top 16 and the candidate selector over Q4_0 codebooks with its confidence output. Each
-// against an FP64 (or exact) oracle from the represented inputs.
+// logits' top 16, the join of two such lists and the candidate selector over Q4_0 codebooks with
+// its confidence output. Each against an FP64 (or exact) oracle from the represented inputs.
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/hyper_connection.h"
@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -23,6 +24,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -240,6 +242,116 @@ int run_topk(int rows, int valid, int columns, bool fp32, std::uint32_t seed, bo
     return failures;
 }
 
+// --- candidate_topk_join -----------------------------------------------------------------------
+
+// Two lists a column of distinct ids, each partly vacant, unsorted, with ties across the lists,
+// NaN, real -inf and +inf entries and both zeros; the oracle keeps the 16 best of their entries.
+int run_join(int columns, std::uint32_t seed) {
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0F, 2.0F);
+    const std::size_t cells = std::size_t(columns) * 16;
+    std::vector<std::int32_t> own_ids(cells, 0), other_ids(cells, 0);
+    std::vector<float> own_scores(cells, -kInf), other_scores(cells, -kInf);
+    for (int u = 0; u < columns; ++u) {
+        // Each list holds 0 to 16 entries (column u's counts vary); ids come from one pool.
+        const int own_count   = (u * 5 + 3) % 17;
+        const int other_count = u == 0 ? 16 : (u * 11 + 7) % 17;
+        std::vector<std::int32_t> pool(64);
+        std::iota(pool.begin(), pool.end(), 1 + u * 1000);
+        std::shuffle(pool.begin(), pool.end(), rng);
+        const float tie = std::round(normal(rng));
+        for (int k = 0; k < own_count + other_count; ++k) {
+            const bool own     = k < own_count;
+            const int slot     = own ? k : k - own_count;
+            const std::size_t i = std::size_t(u) * 16 + slot;
+            float score         = std::round(normal(rng) * 4.0F) / 4.0F;
+            switch ((k + u) % 9) {
+            case 0: score = tie; break;
+            case 1: score = std::numeric_limits<float>::quiet_NaN(); break;
+            case 2: score = -kInf; break;
+            case 3: score = (k & 1) != 0 ? -0.0F : 0.0F; break;
+            case 4: score = u % 3 == 0 ? kInf : score; break;
+            default: break;
+            }
+            (own ? own_ids : other_ids)[i]       = pool[std::size_t(k)];
+            (own ? own_scores : other_scores)[i] = score;
+        }
+        // The lists' order carries no meaning: shuffle each column's filled slots and vacancies.
+        for (auto* ids : {&own_ids, &other_ids}) {
+            auto* scores = ids == &own_ids ? &own_scores : &other_scores;
+            std::vector<int> order(16);
+            std::iota(order.begin(), order.end(), 0);
+            std::shuffle(order.begin(), order.end(), rng);
+            std::vector<std::int32_t> ci(16);
+            std::vector<float> cs(16);
+            for (int k = 0; k < 16; ++k) {
+                ci[std::size_t(k)] = (*ids)[std::size_t(u) * 16 + order[std::size_t(k)]];
+                cs[std::size_t(k)] = (*scores)[std::size_t(u) * 16 + order[std::size_t(k)]];
+            }
+            std::copy(ci.begin(), ci.end(), ids->begin() + std::ptrdiff_t(u) * 16);
+            std::copy(cs.begin(), cs.end(), scores->begin() + std::ptrdiff_t(u) * 16);
+        }
+    }
+    std::vector<std::int32_t> expected_ids;
+    std::vector<float> expected_scores;
+    for (int u = 0; u < columns; ++u) {
+        std::vector<std::pair<float, std::int32_t>> entries;
+        for (int k = 0; k < 16; ++k) {
+            const std::size_t i = std::size_t(u) * 16 + k;
+            for (const auto& [id, score] : {std::pair{own_ids[i], own_scores[i]},
+                                            std::pair{other_ids[i], other_scores[i]}}) {
+                if ((id == 0 && score == -kInf) || std::isnan(score)) { continue; }
+                entries.emplace_back(score, id);
+            }
+        }
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        for (int k = 0; k < 16; ++k) {
+            if (k < int(entries.size())) {
+                expected_scores.push_back(entries[std::size_t(k)].first);
+                expected_ids.push_back(entries[std::size_t(k)].second);
+            } else {
+                expected_scores.push_back(-kInf);
+                expected_ids.push_back(0);
+            }
+        }
+    }
+    GuardedDeviceBuffer ids(cells * 4), scores(cells * 4), oids(cells * 4), oscores(cells * 4);
+    cuda_check(cudaMemcpy(ids.data(), own_ids.data(), cells * 4, cudaMemcpyHostToDevice), "ids");
+    cuda_check(cudaMemcpy(scores.data(), own_scores.data(), cells * 4, cudaMemcpyHostToDevice),
+               "scores");
+    cuda_check(cudaMemcpy(oids.data(), other_ids.data(), cells * 4, cudaMemcpyHostToDevice),
+               "other ids");
+    cuda_check(cudaMemcpy(oscores.data(), other_scores.data(), cells * 4, cudaMemcpyHostToDevice),
+               "other scores");
+    Tensor ti(ids.data(), DType::I32, {16, columns});
+    Tensor ts(scores.data(), DType::FP32, {16, columns});
+    const Tensor oi(oids.data(), DType::I32, {16, columns});
+    const Tensor os(oscores.data(), DType::FP32, {16, columns});
+    ops::candidate_topk_join(ti, ts, oi, os, nullptr);
+    cuda_synchronize();
+    const std::string label = "candidate_topk_join U=" + std::to_string(columns);
+    int failures = verify_exact((label + " ids").c_str(),
+                                from_device<std::int32_t>(ids.data(), cells), expected_ids);
+    const auto actual = from_device<float>(scores.data(), cells);
+    if (std::memcmp(actual.data(), expected_scores.data(), cells * sizeof(float)) != 0) {
+        std::cerr << label << " scores differ from the inputs' best entries\n";
+        ++failures;
+    }
+    if (from_device<std::int32_t>(oids.data(), cells) != other_ids ||
+        std::memcmp(from_device<float>(oscores.data(), cells).data(), other_scores.data(),
+                    cells * sizeof(float)) != 0) {
+        std::cerr << label << " changed the other list\n";
+        ++failures;
+    }
+    failures += ids.verify_guards(label + " ids") + scores.verify_guards(label + " scores") +
+                oids.verify_guards(label + " other ids") +
+                oscores.verify_guards(label + " other scores");
+    return failures;
+}
+
 // --- candidate_selector_path over Q4_0 codebooks -----------------------------------------------
 
 constexpr int kCandidates = 16, kRank = 256, kCodebookRows = 248320, kRowBytes = 144;
@@ -433,6 +545,7 @@ int main() {
         failures += run_topk(248320, 248077, 7, true, 501U, false);
         failures += run_topk(248320, 248077, 56, false, 502U, true);
         failures += run_topk(16, 16, 3, true, 503U, true);
+        for (const int columns : {1, 9, 56}) { failures += run_join(columns, 600U + columns); }
         for (const int steps : {3, 7}) {
             for (const int batch : {1, 2, 8}) {
                 failures += run_selector_q4(steps, batch, 700U + steps * 10 + batch);

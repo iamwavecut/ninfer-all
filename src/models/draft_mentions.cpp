@@ -1,4 +1,4 @@
-#include "models/qwen4_exp/draft_mentions.h"
+#include "models/draft_mentions.h"
 
 #include "core/device.h"
 #include "core/qtype.h"
@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace ninfer::models::qwen4_exp {
+namespace ninfer::models {
 
 bool DraftMentions::takes(const Weight& head, std::int32_t listed, std::int32_t domain) {
     const bool rows = is_gguf(head.qtype)
@@ -79,4 +79,4 @@ void DraftMentions::write(std::int32_t first, std::int32_t count, cudaStream_t s
     ops::embedding(ids, head_, rows, stream);
 }
 
-} // namespace ninfer::models::qwen4_exp
+} // namespace ninfer::models

@@ -27,7 +27,7 @@
 #include "ninfer/ops/target_logprobs.h"
 #include "models/qwen4_exp/dflash2.h"
 #include "models/qwen4_exp/dmtp.h"
-#include "models/qwen4_exp/draft_mentions.h"
+#include "models/draft_mentions.h"
 #include "models/dspine/drafter.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_draft_prefetch.h"

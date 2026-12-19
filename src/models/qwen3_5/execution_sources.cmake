@@ -11,5 +11,6 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/vision_overlay.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/vision_cpu.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/draft.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/proposal_mentions.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/visual_scatter.cpp"
 )

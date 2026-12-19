@@ -5,6 +5,7 @@
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/linear.h"
 #include "models/qwen3_5/execution/mtp.h"
+#include "models/qwen3_5/execution/proposal_mentions.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/planning/startup.h"
@@ -599,6 +600,25 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                             ops::linear_workspace_capacity_bytes(
                                 p.weight.qtype, p.weight.n, p.weight.k, p.policy, first, last)));
     };
+    // An indexed proposal head's drafts also score the mentioned tokens' rows (ProposalMentions):
+    // its logits take those rows after the head's, its ranked candidates a join of both.
+    const bool mentioned = execution::ProposalMentions::applies(parameters, plan.proposal_head);
+    const auto proposal_rows = [&]() {
+        return dimension(parameters.proposal->rows) + (mentioned ? DraftMentions::kRows : 0);
+    };
+    const auto proposal_logits_scratch = [&](WorkspaceLayoutBuilder& layout,
+                                             const execution::LinearParameters& head, DType dtype,
+                                             std::int32_t columns) {
+        if (mentioned) {
+            scratch(layout,
+                    execution::ProposalMentions::logits_workspace(parameters, head, dtype, columns));
+        } else {
+            linear_scratch(layout, head, columns, columns);
+        }
+    };
+    const auto proposal_join_scratch = [&](std::int32_t columns) -> std::size_t {
+        return mentioned ? execution::ProposalMentions::join_workspace(parameters, columns) : 0U;
+    };
     // A divided head (tensor parallelism): every rank but 0 holds the hidden it receives and its
     // rows, rank 0 one buffer of the widest rank's rows, each with its share's scratch. Every rank's
     // scratch has rank 0's size, so one layout holds both.
@@ -864,8 +884,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         if (plan.proposal_head == ProposalHead::Optimized) {
             const auto& head  = parameters.proposal->head;
             const DType dtype = execution::fp32_proposal_logits(head) ? DType::FP32 : DType::BF16;
-            matrix(layout, dtype, dimension(parameters.proposal->rows), columns);
-            linear_scratch(layout, head, columns, columns);
+            matrix(layout, dtype, proposal_rows(), columns);
+            proposal_logits_scratch(layout, head, dtype, columns);
             divided_head_scratch(layout, parameters.proposal->head_shares, dtype, columns, columns);
             if (plan.gumbel_sampling) {
                 if (parameters.proposal->token_ids) {
@@ -1257,14 +1277,16 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     bytes           = std::max(
                         bytes, execution::rotated_workspace_bytes(
                                    ranked->hadamard_signs, static_cast<std::int32_t>(w.k), columns,
-                                   ops::linear_topk_workspace_capacity_bytes(w.qtype, w.n, w.k, 1,
-                                                                             columns)));
+                                   std::max(ops::linear_topk_workspace_capacity_bytes(
+                                                w.qtype, w.n, w.k, 1, columns),
+                                            proposal_join_scratch(columns))));
                 } else if (plan.proposal_head == ProposalHead::Optimized) {
                     // A proposal head of another form: its dense logits, ranked.
                     const auto& proposal = parameters.proposal->head;
                     WorkspaceLayoutBuilder dense;
-                    matrix(dense, DType::BF16, proposal.weight.n, columns);
-                    linear_scratch(dense, proposal, 1, columns);
+                    matrix(dense, DType::BF16, mentioned ? proposal_rows() : proposal.weight.n,
+                           columns);
+                    proposal_logits_scratch(dense, proposal, DType::BF16, columns);
                     scratch(dense, ops::candidate_topk_workspace_capacity_bytes(columns));
                     bytes = std::max(bytes, finish(dense));
                 }
@@ -1403,24 +1425,31 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
                     matrix(layout, DType::FP32, dimension(draft->dflash2->selector_top_k),
                            mask_columns);
-                    const auto& head = plan.proposal_head == ProposalHead::Optimized
-                                           ? parameters.proposal->head
-                                           : parameters.draft->output_head;
+                    const bool shortlisted = plan.proposal_head == ProposalHead::Optimized;
+                    const auto& head = shortlisted ? parameters.proposal->head
+                                                   : parameters.draft->output_head;
                     if (fused) {
                         if (execution::rotated(head.hadamard_signs)) {
                             matrix(layout, DType::BF16, dimension(config.hidden_size),
                                    mask_columns);
                         }
-                        scratch(layout, ops::linear_topk_workspace_capacity_bytes(
-                                            head.weight.qtype, head.weight.n, head.weight.k,
-                                            mask_columns, mask_columns));
+                        scratch(layout, std::max(ops::linear_topk_workspace_capacity_bytes(
+                                                     head.weight.qtype, head.weight.n,
+                                                     head.weight.k, mask_columns, mask_columns),
+                                                 shortlisted ? proposal_join_scratch(mask_columns)
+                                                             : 0U));
                     } else {
                         // The packed mask columns before the final norm, then the dense logits
                         // with the head's scratch or the top-k's.
                         scratch(layout, std::size_t(config.hidden_size) * mask_columns * 2);
                         auto dense = layout.scope();
-                        matrix(layout, DType::BF16, head.weight.n, mask_columns);
-                        linear_scratch(layout, head, mask_columns, mask_columns);
+                        if (shortlisted && mentioned) {
+                            matrix(layout, DType::BF16, proposal_rows(), mask_columns);
+                            proposal_logits_scratch(layout, head, DType::BF16, mask_columns);
+                        } else {
+                            matrix(layout, DType::BF16, head.weight.n, mask_columns);
+                            linear_scratch(layout, head, mask_columns, mask_columns);
+                        }
                         scratch(layout, ops::candidate_topk_workspace_capacity_bytes(mask_columns));
                     }
                     matrix(layout, DType::BF16, dimension(draft->dflash2->selector_rank),
@@ -1468,16 +1497,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 matrix(layout, DType::BF16, dimension(config.hidden_size), proposal_drafts * batch);
                 matrix(layout, DType::BF16, dimension(config.hidden_size), proposal_drafts * batch);
                 if (plan.proposal_head == ProposalHead::Optimized) {
-                    matrix(layout, DType::BF16, dimension(parameters.proposal->rows),
-                           proposal_drafts * batch);
+                    matrix(layout, DType::BF16, proposal_rows(), proposal_drafts * batch);
+                    proposal_logits_scratch(layout, parameters.proposal->head, DType::BF16,
+                                            proposal_drafts * batch);
                 } else {
                     matrix(layout, DType::BF16, dimension(config.vocab_size),
                            proposal_drafts * batch);
+                    linear_scratch(layout, parameters.draft->output_head, proposal_drafts * batch,
+                                   proposal_drafts * batch);
                 }
-                const auto& head = plan.proposal_head == ProposalHead::Optimized
-                                       ? parameters.proposal->head
-                                       : parameters.draft->output_head;
-                linear_scratch(layout, head, proposal_drafts * batch, proposal_drafts * batch);
                 return finish(layout);
             };
 
@@ -1980,6 +2008,13 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->device_reservation_bytes = checked_add(
         checked_add(impl->persistent.bytes, impl->workspace.capacity, "sequence memory plan"),
         impl->graph_allowance_bytes, "sequence graph allowance");
+    // The mentioned tokens' table of an indexed proposal head (ProposalMentions).
+    if (execution::ProposalMentions::applies(*impl->parameters, impl->proposal_head)) {
+        impl->device_reservation_bytes =
+            checked_add(impl->device_reservation_bytes,
+                        execution::ProposalMentions::device_bytes(*impl->parameters),
+                        "proposal mentions");
+    }
     // A further device runs its stage in a workspace of the same general size and holds its own
     // persistent state. Its graph allowance is the primary device's scaled by the share of layers
     // it runs; the primary keeps the whole figure, which only over-reserves it a little.

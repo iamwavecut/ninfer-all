@@ -38,6 +38,7 @@ namespace ninfer::models::qwen3_5::execution {
 
 class NativeExpertRuntime;
 class ExpertReadAhead;
+class ProposalMentions;
 
 using Phase = qwen3_5::TextPhase;
 
@@ -178,6 +179,11 @@ public:
         proposal_head_ids_    = ids;
         proposal_head_n_      = count;
         proposal_head_shares_ = shares;
+    }
+
+    // The rows a proposal head's drafts score past its own (ProposalMentions), or nullptr.
+    void set_proposal_mentions(const ProposalMentions* mentions) noexcept {
+        proposal_mentions_ = mentions;
     }
 
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
@@ -598,6 +604,7 @@ private:
     const HeadShares* proposal_head_shares_     = nullptr;
     const std::int32_t* proposal_head_ids_      = nullptr;
     int proposal_head_n_                        = 0;
+    const ProposalMentions* proposal_mentions_  = nullptr;
     const ops::SamplingConfig* sampling_config_ = nullptr;
     const ops::SamplingConfig* proposal_configs_ = nullptr;
     Tensor proposal_key_positions_;

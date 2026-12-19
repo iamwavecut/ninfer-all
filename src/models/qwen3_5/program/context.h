@@ -52,6 +52,8 @@ struct ExecutionCore {
     ExpertReadAhead* read_ahead = nullptr;
     // Null unless a narrow decode or verification pass reads its weights ahead (WeightReadAhead).
     WeightReadAhead* weight_ahead = nullptr;
+    // Null unless an indexed proposal head's drafts also score the mentioned tokens.
+    const ProposalMentions* mentions = nullptr;
 };
 
 // The round's logprob gather outputs for a [width, batch] round: I32 and FP32 [kLogprobTopK,
