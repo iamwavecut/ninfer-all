@@ -547,7 +547,7 @@ Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence k
 
 `--kv-page-budget N` · **Default** `0` (separate caches)
 
-[Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool) in MiB for the context-sized KV of every sequence: Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 map their caches' pages from it as requests grow, and Flash-Next and Qwen4 size their shared context store with it. One whole sequence of `--max-context` positions must fit; Flash-Next and Qwen4 also need two or more sequences on one GPU. Requests wait for pages in the admission queue, and idle prefixes give theirs back. Qwen3.5-family models size their paged KV with [`--kv-capacity`](#kv-capacity) instead.
+[Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool) in MiB for the context-sized KV of every sequence: Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 map their caches' pages from it as requests grow, and Flash-Next and Qwen4 size their shared context store with it. One whole sequence of `--max-context` positions must fit; Flash-Next and Qwen4 also need two or more sequences on one GPU. Requests wait for pages in the admission queue, and idle prefixes give theirs back. Qwen3.5-family models size their paged KV with [`--kv-capacity`](#--kv-capacity) instead.
 
 ### Loop adapters
 
