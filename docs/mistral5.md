@@ -174,10 +174,10 @@ its default power limit.
 | | | 64,000 | 19.3 s | 3,310 | 76.4 | 97.8 |
 | | Disk | 4,096 | 2.7 s | 1,530 | 44.3 | — |
 | | | 64,000 | 20.1 s | 3,190 | 43.4 | — |
-| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.5 s | 1,650 | 64.6 | 73.0 |
-| | | 64,000 | 37.2 s | 1,720 | 64.3 | 79.2 |
-| | Disk | 4,096 | 2.4 s | 1,690 | 50.7 | — |
-| | | 64,000 | 37.2 s | 1,720 | 49.0 | — |
+| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.5 s | 1,670 | 65.4 | 78.1 |
+| | | 64,000 | 25.6 s | 2,500 | 64.0 | 79.3 |
+| | Disk | 4,096 | 2.4 s | 1,720 | 52.0 | — |
+| | | 64,000 | 25.5 s | 2,510 | 53.6 | — |
 | Quadro RTX 6000, 250 W | RAM | 4,096 | 3.7 s | 1,100 | 43.0 | 53.1 |
 | | | 64,000 | 30.5 s | 2,100 | 44.9 | 53.2 |
 | | Disk | 4,096 | 3.9 s | 1,060 | 32.6 | — |
@@ -187,18 +187,17 @@ its default power limit.
 | | Disk | 4,096 | 8.9 s | 462 | 21.1 | — |
 | | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
-The P40 rows are from release 2026-12-18.8. The cache format changes the prompt rate on the V100
-and the Quadro RTX 6000, whose FP16 tensor cores score E4M3 index keys and attend over E4M3 rows:
-with `--kv-dtype bf16` a 64,000-token prompt reads at 1,860 tok/s on the V100 against 2,500 with
-E4M3, and at 1,420 tok/s on the Quadro RTX 6000 against 2,100; at 4,096 tokens and in decode the
-two formats differ by less than 4%. The V100's rows come from a release before its tensor cores
-scored index keys and attended. The
-time to the first token and the prompt rate are from the request without drafts. With RAM experts
+The V100 rows are from release 2026-12-19.5, the P40 rows from release 2026-12-18.8. The cache
+format changes the prompt rate on the V100 and the Quadro RTX 6000, whose FP16 tensor cores score
+E4M3 index keys and attend over E4M3 rows: with `--kv-dtype bf16` a 64,000-token prompt reads at
+1,860 tok/s on the V100 against 2,500 with E4M3, and at 1,420 tok/s on the Quadro RTX 6000 against
+2,100; at 4,096 tokens and in decode the two formats differ by less than 4%. The time to the first
+token and the prompt rate are from the request without drafts. With RAM experts
 they depend on the bus, with disk experts on the drive and the system's page cache; a file that has
 to come from the drive reads at the drive's speed. Disk rows vary between runs. The 4,096-token disk
 rows are medians of three runs: 1.4 to 1.9 s to the first token and 106.0 to 108.4 tok/s on the RTX
 5090, 2.3 to 2.4 s and 45.3 to 49.3 tok/s on the RTX 4090, 1.1 s and 85.7 to 89.3 tok/s on the A100,
-2.5 to 6.4 s and 42.9 to 45.3 tok/s on the RTX 3090, 2.4 s and 48.1 to 52.9 tok/s on the V100, 3.6
+2.5 to 6.4 s and 42.9 to 45.3 tok/s on the RTX 3090, 2.4 s and 51.3 to 52.6 tok/s on the V100, 3.6
 to 9.5 s and 31.5 to 32.9 tok/s on the Quadro RTX 6000; the PRO 6000's three runs differed by less
 than 2%. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0 tok/s, 59.4%
 accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor cores. The V100
