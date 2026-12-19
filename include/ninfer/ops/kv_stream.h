@@ -32,6 +32,12 @@ namespace ninfer::ops {
  * when it does not, so no slot ever holds bytes older than the host copy. The map's counters
  * record the calls, the blocks looked up and the blocks copied.
  *
+ * A narrow call may instead append its rows into a device view of the host copy's storage and page
+ * size (`appended`, its own page table): the resolve then copies from the host copy only the
+ * blocks it claims, and a claimed block that the call wrote only its rows before `first`; the
+ * copy writes the call's rows into the host copy and into the slots of the blocks that have one.
+ * The host copy holds them once the copy has run.
+ *
  * A wide call (a prompt chunk) reads its layer from a fully resident staging copy instead, and
  * kv_stream_evict then drops the blocks it wrote from the pool.
  *
@@ -98,10 +104,12 @@ void kv_stream_reset_shared(const KvStreamMap& map, cudaStream_t stream);
 
 // See above. `selected` I32 [512, tokens] and `counts` I32 [tokens] are the indexer's blocks,
 // `first_position` a device I32 word; `host` the host copy, `pool` the device
-// pool (its block_table the map's table). Capturable: every size it launches with is fixed.
+// pool (its block_table the map's table), `appended` the call's rows when they are not in the
+// host copy yet. Capturable: every size it launches with is fixed.
 void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
                        const Tensor& selected, const Tensor& counts, const PagedKVLayerView& host,
-                       const PagedKVLayerView& pool, cudaStream_t stream);
+                       const PagedKVLayerView& pool, cudaStream_t stream,
+                       const PagedKVLayerView* appended = nullptr);
 
 // Evicts the resident blocks of the `tokens` positions from the device I32 word
 // `first_position` (first / 4 .. (first + tokens - 1) / 4). Capturable.

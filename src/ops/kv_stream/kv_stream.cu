@@ -2,8 +2,9 @@
 // include/ninfer/ops/kv_stream.h). One CTA of 1,024 threads resolves a call: it looks up every
 // block the queries read, claims the missing ones, picks their slots with a clock sweep and
 // re-points the table; a second launch of a fixed grid copies the claimed and rewritten blocks
-// from the host copy into their slots. Both read the call's position from a device word and the
-// number of copies from the map, so a captured graph replays them at any position.
+// from the host copy into their slots (or, with the call's rows in a device view, moves those
+// rows into the host copy and the pool). Both read the call's position from a device word and
+// the number of copies from the map, so a captured graph replays them at any position.
 #include "ninfer/ops/kv_stream.h"
 
 #include "core/device_launch.h"
@@ -31,6 +32,7 @@ constexpr int kBlocksPerPage  = kHostPage / kKvStreamPageTokens; // 16
 constexpr int kWrittenBlocks = kKvStreamMaxTokens / kKvStreamPageTokens + 1;
 constexpr int kCopyThreads   = 256;
 constexpr int kCopyBlocks    = 64;
+static_assert(kCopyBlocks >= kWrittenBlocks, "a copy block per written block");
 
 // control words: [0] epoch, [1] hand, [2] copies of the last call, [3] overflow, then u64 calls,
 // lookups and copies, then [10] the limit of the slots a resolve takes (0: none).
@@ -39,19 +41,23 @@ constexpr int kLimitWord    = 10;
 
 static_assert(kHostPage % kKvStreamPageTokens == 0);
 
-// One plane of the storage: its row bytes (one position, one head) and its host and pool bases.
+// One plane of the storage: its row bytes (one position, one head), its host and pool bases and,
+// with appended rows, their base.
 struct Plane {
-    const unsigned char* host = nullptr;
-    unsigned char* pool       = nullptr;
-    int words                 = 0; // 8-byte words of one block's rows of one head
-    int row_bytes             = 0;
+    unsigned char* host        = nullptr;
+    unsigned char* pool        = nullptr;
+    const unsigned char* rows  = nullptr;
+    int words                  = 0; // 8-byte words of one block's rows of one head
+    int row_bytes              = 0;
 };
 
 struct Planes {
-    const int* table = nullptr;
+    const int* table      = nullptr;
+    const int* rows_table = nullptr; // the appended rows' page table (identity when absent)
     Plane plane[4];
-    int count = 0;
-    int heads = 0;
+    int count     = 0;
+    int heads     = 0;
+    bool appended = false;
 };
 
 // Block-wide exclusive prefix sum of one int per thread; `total` is the sum over the block.
@@ -95,13 +101,19 @@ __device__ __forceinline__ void drop_previous(const KvStreamMap& m, int named) {
     }
 }
 
+// `appended`: the call's rows are not in the host copy yet. A written block then takes no
+// refresh entry: the copy moves its rows (and a claimed one's other rows from the host copy)
+// through the written list at copy_block/copy_slot[slots + w], w = block - first / 4, whose
+// slot word is the block's slot, -1 for none, or -(slot + 2) for a slot claimed by this call.
 __global__ void __launch_bounds__(kResolveThreads)
     resolve_kernel(KvStreamMap m, const int* __restrict__ first_word,
-                   const int* __restrict__ selected, const int* __restrict__ counts, int tokens) {
+                   const int* __restrict__ selected, const int* __restrict__ counts, int tokens,
+                   bool appended) {
     __shared__ int s_misses, s_lookups, s_refreshes, s_cut;
     __shared__ int warp_sums[32];
     __shared__ int read_written[kWrittenBlocks];
     __shared__ int refresh_block[kWrittenBlocks], refresh_slot[kWrittenBlocks];
+    __shared__ int written_code[kWrittenBlocks];
     const int first = *first_word;
     const int low   = first / kKvStreamPageTokens;
     const int high  = (first + tokens - 1) / kKvStreamPageTokens; // inclusive
@@ -111,7 +123,10 @@ __global__ void __launch_bounds__(kResolveThreads)
         s_lookups   = 0;
         s_refreshes = 0;
     }
-    if (threadIdx.x < kWrittenBlocks) read_written[threadIdx.x] = 0;
+    if (threadIdx.x < kWrittenBlocks) {
+        read_written[threadIdx.x] = 0;
+        written_code[threadIdx.x] = -1;
+    }
     __syncthreads();
 
     // 1. Every block a query reads: a resident one takes this call's stamp and its reference
@@ -142,10 +157,13 @@ __global__ void __launch_bounds__(kResolveThreads)
     }
     if (lookups > 0) atomicAdd(&s_lookups, lookups);
     __syncthreads();
+    // The claims of step 1 come first in the copy list, the written blocks' after them.
+    const int selected_misses = s_misses;
+    __syncthreads();
 
     // 2. The blocks this call wrote: one the call reads is copied again (into its slot when it
     //    has one), one it does not read leaves the pool, so no slot keeps bytes the host copy
-    //    has replaced.
+    //    has replaced. With appended rows a resident one keeps its slot and takes only its rows.
     if (threadIdx.x <= high - low) {
         const int b    = low + threadIdx.x;
         const int slot = m.table[b];
@@ -154,9 +172,13 @@ __global__ void __launch_bounds__(kResolveThreads)
             if (slot >= 0) {
                 m.slot_stamp[slot] = epoch;
                 m.slot_ref[slot]   = 1;
-                const int r        = atomicAdd(&s_refreshes, 1);
-                refresh_block[r]   = b;
-                refresh_slot[r]    = slot;
+                if (appended) {
+                    written_code[threadIdx.x] = slot;
+                } else {
+                    const int r      = atomicAdd(&s_refreshes, 1);
+                    refresh_block[r] = b;
+                    refresh_slot[r]  = slot;
+                }
             } else {
                 m.table[b]                            = -2;
                 m.copy_block[atomicAdd(&s_misses, 1)] = b;
@@ -215,13 +237,25 @@ __global__ void __launch_bounds__(kResolveThreads)
         m.slot_block[slot] = m.owner * m.blocks + b;
         m.slot_ref[slot]   = 1;
         m.table[b]         = slot;
+        if (appended && k >= selected_misses) written_code[b - low] = -(slot + 2);
     }
     if (threadIdx.x < s_refreshes) {
         m.copy_block[placed + threadIdx.x] = refresh_block[threadIdx.x];
         m.copy_slot[placed + threadIdx.x]  = refresh_slot[threadIdx.x];
     }
+    // The blocks the pool takes: with appended rows the claims of step 1 copied whole, then the
+    // written blocks that have a slot.
+    int copies = placed + s_refreshes, written = 0;
+    if (appended) {
+        __syncthreads();
+        if (threadIdx.x <= high - low) {
+            m.copy_block[m.slots + threadIdx.x] = low + threadIdx.x;
+            m.copy_slot[m.slots + threadIdx.x]  = written_code[threadIdx.x];
+        }
+        copies = placed < selected_misses ? placed : selected_misses;
+        for (int w = 0; w <= high - low; ++w) written += written_code[w] != -1 ? 1 : 0;
+    }
     if (threadIdx.x == 0) {
-        const int copies = placed + s_refreshes;
         m.control[0]     = epoch;
         m.control[1]     = hand;
         m.control[2]     = copies;
@@ -229,13 +263,58 @@ __global__ void __launch_bounds__(kResolveThreads)
         unsigned long long* c = counters(m);
         c[0] += 1ull;
         c[1] += static_cast<unsigned long long>(s_lookups);
-        c[2] += static_cast<unsigned long long>(copies);
+        c[2] += static_cast<unsigned long long>(copies + written);
+    }
+}
+
+// The rows of written block w (see resolve_kernel) in one plane, in `Unit` words: the rows the
+// call appended into the host copy and, when the block has a slot, into it; a claimed block's
+// other rows from the host copy into its slot, so the slot holds the host copy's block.
+template <typename Unit>
+__device__ void move_rows(const Planes& planes, const Plane& plane, int block, int slot,
+                          bool claimed, int first, int tokens) {
+    const int begin = block * kKvStreamPageTokens;
+    const int fresh = max(begin, first);
+    const int end   = min(begin + kKvStreamPageTokens, first + tokens);
+    // Positions in the order old (before `fresh`), the call's, then the rest of the block.
+    const int old   = claimed ? fresh - begin : 0;
+    const int own   = end - fresh;
+    const int units = plane.row_bytes / static_cast<int>(sizeof(Unit));
+    const int rows  = (claimed ? kKvStreamPageTokens : own) * planes.heads;
+    for (int i = threadIdx.x; i < rows * units; i += blockDim.x) {
+        const int r = i / units, u = i - (i / units) * units;
+        const int head = r % planes.heads, k = r / planes.heads;
+        const bool copied = k < old || k >= old + own;
+        const int p       = k < old         ? begin + k
+                            : k < old + own ? fresh + (k - old)
+                                            : end + (k - old - own);
+        const int logical = p / kHostPage, within = p % kHostPage;
+        const long long page = planes.table ? planes.table[logical] : logical;
+        auto* host = reinterpret_cast<Unit*>(
+            plane.host + ((page * planes.heads + head) * kHostPage + within) * plane.row_bytes);
+        Unit* pool = nullptr;
+        if (slot >= 0) {
+            pool = reinterpret_cast<Unit*>(
+                plane.pool + ((static_cast<long long>(slot) * planes.heads + head) *
+                                  kKvStreamPageTokens + p % kKvStreamPageTokens) *
+                                 plane.row_bytes);
+        }
+        if (copied) {
+            pool[u] = host[u];
+            continue;
+        }
+        const long long at = planes.rows_table ? planes.rows_table[logical] : logical;
+        const Unit value   = reinterpret_cast<const Unit*>(
+            plane.rows + ((at * planes.heads + head) * kHostPage + within) * plane.row_bytes)[u];
+        host[u] = value;
+        if (pool != nullptr) pool[u] = value;
     }
 }
 
 // Copy k of the last resolve: block b's rows of every head and plane, from its host page into
-// its slot, in 8-byte words.
-__global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Planes planes) {
+// its slot, in 8-byte words. With appended rows, copy block w also moves written block w's rows.
+__global__ void __launch_bounds__(kCopyThreads)
+    copy_kernel(KvStreamMap m, Planes planes, const int* __restrict__ first_word, int tokens) {
     const int copies = m.control[2];
     int per_block    = 0;
     for (int a = 0; a < planes.count; ++a) per_block += planes.plane[a].words * planes.heads;
@@ -260,6 +339,26 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
                 ((slot * planes.heads + head) * kKvStreamPageTokens) * plane.row_bytes;
             reinterpret_cast<uint2*>(plane.pool + target)[word] =
                 reinterpret_cast<const uint2*>(plane.host + source)[word];
+        }
+    }
+    if (!planes.appended) return;
+    const int first = *first_word;
+    const int low   = first / kKvStreamPageTokens;
+    const int w     = static_cast<int>(blockIdx.x);
+    if (w > (first + tokens - 1) / kKvStreamPageTokens - low) return;
+    const int code    = m.copy_slot[m.slots + w];
+    const int slot    = code >= 0 ? code : (code <= -2 ? -code - 2 : -1);
+    const bool claimed = code <= -2;
+    for (int a = 0; a < planes.count; ++a) {
+        const Plane& plane = planes.plane[a];
+        if (plane.row_bytes % 16 == 0) {
+            move_rows<uint4>(planes, plane, low + w, slot, claimed, first, tokens);
+        } else if (plane.row_bytes % 8 == 0) {
+            move_rows<uint2>(planes, plane, low + w, slot, claimed, first, tokens);
+        } else if (plane.row_bytes % 4 == 0) {
+            move_rows<unsigned>(planes, plane, low + w, slot, claimed, first, tokens);
+        } else {
+            move_rows<unsigned short>(planes, plane, low + w, slot, claimed, first, tokens);
         }
     }
 }
@@ -395,8 +494,8 @@ Planes planes_of(const KvStreamMap& map, const PagedKVLayerView& host,
                 "a plane does not match the storage, the host copy or the pool");
         const auto row_bytes = static_cast<int>(leading * static_cast<std::int32_t>(dtype_size(dtype)));
         require(row_bytes * kKvStreamPageTokens % 8 == 0, "a block's rows must be whole words");
-        out.plane[out.count++] = Plane{static_cast<const unsigned char*>(h.data),
-                                       static_cast<unsigned char*>(p.data),
+        out.plane[out.count++] = Plane{static_cast<unsigned char*>(h.data),
+                                       static_cast<unsigned char*>(p.data), nullptr,
                                        row_bytes * kKvStreamPageTokens / 8, row_bytes};
     };
     plane(host.k_pages, pool.k_pages, layout.key.data_leading_extent, layout.key.data_dtype);
@@ -502,9 +601,42 @@ void kv_stream_reset_shared(const KvStreamMap& map, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The appended rows' planes, in the host copy's storage, geometry and page size.
+void rows_of(Planes& planes, const PagedKVLayerView& host, const PagedKVLayerView& rows,
+             std::int32_t blocks) {
+    require(rows.storage == host.storage && rows.head_dim == host.head_dim &&
+                rows.num_kv_heads == host.num_kv_heads,
+            "the appended rows must share the host copy's storage and geometry");
+    const Tensor* from[4]   = {&host.k_pages, &host.v_pages, &host.k_scale_pages,
+                               &host.v_scale_pages};
+    const Tensor* planes_of_rows[4] = {&rows.k_pages, &rows.v_pages, &rows.k_scale_pages,
+                                       &rows.v_scale_pages};
+    int a = 0;
+    for (int i = 0; i < 4 && a < planes.count; ++i) {
+        if (from[i]->data == nullptr || static_cast<const void*>(from[i]->data) !=
+                                            static_cast<const void*>(planes.plane[a].host)) {
+            continue;
+        }
+        const Tensor& r = *planes_of_rows[i];
+        require(r.data != nullptr && r.dtype == from[i]->dtype && r.is_contiguous() &&
+                    r.ne[0] == from[i]->ne[0] && r.ne[1] == kHostPage &&
+                    r.ne[2] == planes.heads && r.ne[3] > 0,
+                "an appended plane does not match the host copy");
+        planes.plane[a++].rows = static_cast<const unsigned char*>(r.data);
+    }
+    require(a == planes.count, "the appended rows lack a plane of the host copy");
+    planes.rows_table = static_cast<const int*>(rows.block_table.data);
+    require(!planes.rows_table ||
+                (rows.block_table.dtype == DType::I32 &&
+                 std::int64_t(rows.block_table.ne[0]) * kBlocksPerPage >= blocks),
+            "the appended rows' page table must cover the stream map");
+    planes.appended = true;
+}
+
 void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
                        const Tensor& selected, const Tensor& counts, const PagedKVLayerView& host,
-                       const PagedKVLayerView& pool, cudaStream_t stream) {
+                       const PagedKVLayerView& pool, cudaStream_t stream,
+                       const PagedKVLayerView* appended) {
     require(map.table != nullptr, "an empty map");
     require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
                 selected.ne[0] == kTopBlocks && selected.ne[1] > 0,
@@ -518,12 +650,14 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
             "counts must be contiguous I32 [tokens]");
     require(first_position.dtype == DType::I32 && first_position.data != nullptr,
             "first_position must be a device I32 word");
-    const Planes planes = planes_of(map, host, pool);
+    Planes planes = planes_of(map, host, pool);
+    if (appended != nullptr) { rows_of(planes, host, *appended, map.blocks); }
     resolve_kernel<<<1, kResolveThreads, 0, stream>>>(
         map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
-        static_cast<const int*>(counts.data), tokens);
+        static_cast<const int*>(counts.data), tokens, planes.appended);
     CUDA_CHECK(cudaGetLastError());
-    copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(
+        map, planes, static_cast<const int*>(first_position.data), tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 

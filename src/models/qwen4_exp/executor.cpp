@@ -1153,6 +1153,11 @@ struct RankState {
     // `kv_staged_end`; the layers of a span's attention phase keep it across the span's chunks.
     std::array<ElasticBuffer, 4> kv_staging;
     std::array<void*, 4> stage_planes{};
+    // A streamed layer's narrow call appends its rows into these two 64-position pages, which
+    // a position's page takes by its parity (rows_table, I32 [pages]); kv_stream_resolve's copy
+    // then moves them into the layer's host copy and its pool.
+    std::array<DeviceBuffer, 4> kv_rows;
+    DeviceBuffer rows_table;
     // When the Vision window shares the text scratch and stage, this arena owns both.
     std::unique_ptr<DeviceArena> media_workspace;
     const LayerState* kv_staged = nullptr;
@@ -4659,7 +4664,30 @@ struct Executor::Impl {
                 rank.stage_planes[i] = rank.kv_staging[i].p;
                 memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
             }
+            // The row pages hold either layout's planes (the MTP layer's may differ).
+            for (std::size_t i = 0; i < planes.size(); ++i) {
+                const std::uint64_t bytes =
+                    std::max(kv_plane_bytes(i, kPagedKVPageSize, 2, heads),
+                             mtp ? kv_plane_bytes(i, kPagedKVPageSize, 2, heads, true) : 0);
+                if (bytes == 0) { continue; }
+                rank.kv_rows[i] = DeviceBuffer(bytes);
+                memory.ranks[rank.rank].workspace_bytes += bytes;
+            }
+            std::vector<std::int32_t> parity(pages);
+            for (std::uint32_t page = 0; page < pages; ++page) {
+                parity[page] = std::int32_t(page % 2);
+            }
+            rank.rows_table = DeviceBuffer(std::size_t(pages) * 4);
+            rank.rows_table.copy_from_host(parity.data(), std::size_t(pages) * 4);
+            memory.ranks[rank.rank].workspace_bytes += std::size_t(pages) * 4;
         }
+    }
+
+    // The rank's row pages as a view of `state`'s storage (RankState::kv_rows).
+    PagedKVLayerView rows_view(const LayerState& state, const RankState& rank,
+                               std::int32_t heads) const {
+        return kv_view([&](std::size_t i) { return rank.kv_rows[i].p; }, kPagedKVPageSize, 2,
+                       rank.rows_table.p, static_cast<std::int32_t>(pages), heads, state.draft);
     }
 
     PagedKVLayerView sequence_kv(const LayerState& state, const RankState& rank,
@@ -7227,6 +7255,11 @@ struct Executor::Impl {
         }
         const bool streamed = state.map.table != nullptr;
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
+        // Such a call that reads the pool appends into the rank's row pages, which the
+        // resolve's copy moves into the host copy and the pool: no block it writes comes back
+        // from the host.
+        const bool rows_appended =
+            pooled_read && !kv_only && !rank.raw_attention && rank.rows_table.p != nullptr;
         if (exact_wide && n > kVectorTokens && !kv_only) {
             PagedKVLayerView read = cache;
             if (streamed) {
@@ -7238,8 +7271,9 @@ struct Executor::Impl {
             qsa_part_wide(a, state, rank, part, t, in, cache, read, streamed, ko, v3, index);
             return;
         }
+        const PagedKVLayerView appended = rows_appended ? rows_view(state, rank, nk) : cache;
         if (!rank.raw_attention) {
-            ops::kv_cache_append(ko, v3, positions, cache, s);
+            ops::kv_cache_append(ko, v3, positions, appended, s);
             if (seal_appends && n <= kSealedKVStoreColumns) {
                 std::vector<ops::SealedKVPage> completed;
                 completed_pages(state, nk, in.first, in.first + std::uint32_t(n), completed);
@@ -7326,7 +7360,8 @@ struct Executor::Impl {
                                     indexing, index_pages(state, rank));
         }
         qsa_attend(a, state, rank, part, t, index, first, in.first, read,
-                   (pooled_read || selective) ? &cache : nullptr, false, selective, rows);
+                   (pooled_read || selective) ? &cache : nullptr, false, selective, rows,
+                   rows_appended ? &appended : nullptr);
         if (streamed && !pooled_read) {
             ops::kv_stream_evict(state.map, first, n, s);
         }
@@ -7405,7 +7440,8 @@ struct Executor::Impl {
     void qsa_attend(const QsaPlan& a, LayerState& state, RankState& rank, const Part& part,
                     std::int32_t t, const Tensor& index, const Tensor& first, std::uint32_t begin,
                     const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr,
-                    bool gated = false, bool selective = false, GroupedCaches* rows = nullptr) {
+                    bool gated = false, bool selective = false, GroupedCaches* rows = nullptr,
+                    const PagedKVLayerView* appended = nullptr) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
@@ -7458,7 +7494,8 @@ struct Executor::Impl {
                 rank.kv_staged = nullptr;
                 rank.kv_staged_end = 0;
             } else {
-                ops::kv_stream_resolve(state.map, first, selected, counts, *host, read, s);
+                ops::kv_stream_resolve(state.map, first, selected, counts, *host, read, s,
+                                       appended);
             }
         }
         Tensor attention(columns(p.attention, d * nq, part.column, 2), DType::BF16, {d, nq, n});

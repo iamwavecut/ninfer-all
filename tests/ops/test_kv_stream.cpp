@@ -10,7 +10,9 @@
 // The calls cover single decode steps against a pool of one query's minimum (every step evicts),
 // verification widths up to 16 with rejected positions rewritten by the next call, wide prompt
 // calls followed by kv_stream_evict, and single steps and KV-only calls replayed from captured
-// graphs whose position, inputs and selections change between replays.
+// graphs whose position, inputs and selections change between replays. Every plan runs again
+// with its narrow calls' rows appended into two device pages, which the resolve's copy moves into
+// the host copy and the pool.
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
@@ -83,16 +85,19 @@ struct Layer {
     int pages = 0, slots = 0, blocks = 0;
     std::vector<PlaneSpec> specs;
     std::vector<std::unique_ptr<GuardedDeviceBuffer>> resident, pool;
+    // Two 64-position pages that a call's rows take by their page's parity, as a decode call
+    // appends them before kv_stream_resolve moves them (`appended`).
+    std::vector<std::unique_ptr<GuardedDeviceBuffer>> rows;
     std::vector<std::unique_ptr<PinnedHostBuffer>> host;
     // The host copy goes through a page table that reverses its pages after an unused first one
     // (`host_pages`), as a shared context store's would scatter them.
-    DeviceBuffer identity, host_table_memory, map_memory, table_memory;
+    DeviceBuffer identity, host_table_memory, map_memory, table_memory, rows_table_memory;
     // The pool's planes: this layer's own, or with a shared pool the first owner's.
     std::vector<void*> pool_data;
     std::vector<std::int32_t> host_table;
     int host_pages = 0;
     ops::KvStreamMap map;
-    PagedKVLayerView resident_view{}, host_view{}, pool_view{};
+    PagedKVLayerView resident_view{}, host_view{}, pool_view{}, rows_view{};
 
     // With `owners` > 1 the layers share one pool: the first (`first` null) holds it and every
     // other names it as `first`, with its own owner index.
@@ -107,6 +112,8 @@ struct Layer {
             resident.back()->fill(0);
             host.push_back(std::make_unique<PinnedHostBuffer>(page_bytes * (pages + 1)));
             std::memset(host.back()->data(), 0, page_bytes * (pages + 1));
+            rows.push_back(std::make_unique<GuardedDeviceBuffer>(page_bytes * 2));
+            rows.back()->fill(0);
             if (first == nullptr) {
                 pool.push_back(std::make_unique<GuardedDeviceBuffer>(row_bytes(plane) * kBlock *
                                                                      heads * slots));
@@ -119,6 +126,8 @@ struct Layer {
         std::vector<std::int32_t> table(static_cast<std::size_t>(pages));
         std::iota(table.begin(), table.end(), 0);
         identity   = to_device(table);
+        for (int page = 0; page < pages; ++page) { table[std::size_t(page)] = page % 2; }
+        rows_table_memory = to_device(table);
         host_pages = pages + 1;
         host_table.resize(static_cast<std::size_t>(pages));
         for (int page = 0; page < pages; ++page) { host_table[std::size_t(page)] = pages - page; }
@@ -167,6 +176,8 @@ struct Layer {
                          Tensor(host_table_memory.p, DType::I32, {pages}));
         pool_view     = view([&](std::size_t i) { return pool_data[i]; }, kBlock, slots,
                          Tensor(map.table, DType::I32, {blocks}));
+        rows_view     = view([&](std::size_t i) { return rows[i]->data(); }, kPage, 2,
+                         Tensor(rows_table_memory.p, DType::I32, {pages}));
     }
 
     // Every resident block's bytes against the host copy, and the map's consistency.
@@ -218,6 +229,7 @@ struct Layer {
         int failures = 0;
         for (auto& buffer : pool) failures += buffer->verify_guards(label);
         for (auto& buffer : resident) failures += buffer->verify_guards(label);
+        for (auto& buffer : rows) failures += buffer->verify_guards(label);
         return failures;
     }
 };
@@ -309,16 +321,19 @@ public:
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-    // The streamed call: append into the host copy, resolve, attend over the pool.
+    // The streamed call: append into the host copy (or the rows' pages, which the resolve's copy
+    // moves into the host copy and the pool), resolve, attend over the pool.
     void streamed(int t, cudaStream_t stream) {
-        append_kernels(t, layer_.host_view, stream);
+        append_kernels(t, appended ? layer_.rows_view : layer_.host_view, stream);
         const Tensor first(in_.first.p, DType::I32, {1});
         const Tensor selected(in_.selected.p, DType::I32, {kTop, t});
         const Tensor counts(in_.counts.p, DType::I32, {t});
         ops::kv_stream_resolve(layer_.map, first, selected, counts, layer_.host_view,
-                               layer_.pool_view, stream);
+                               layer_.pool_view, stream, appended ? &layer_.rows_view : nullptr);
         attend(t, layer_.pool_view, out_stream_.p, stream);
     }
+
+    bool appended = false;
 
     void attend(int t, const PagedKVLayerView& cache, void* out, cudaStream_t stream) {
         const Tensor q(in_.q.p, DType::BF16, {kDim, layer_.query_heads, t});
@@ -373,18 +388,21 @@ struct Plan {
     std::vector<int> widths;
     bool rewrites = false, wide_calls = false, graph = false;
     bool kv_graph = false; // every 13th call appends 4 positions only, replayed from a graph
+    bool appended = false; // the narrow calls append into the rows' pages
 };
 
 int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed, int heads = 2,
         int group = 12) {
     Layer layer(storage, plan.length, plan.slots, heads, group);
     Sequence sequence(layer, seed, 64);
+    sequence.appended = plan.appended;
     std::mt19937 random(seed ^ 0x5bd1e995u);
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     int failures = 0;
     const std::string base = std::string("kv_stream ") + storage_name(storage) + " " +
-                             plan.name + " heads=" + std::to_string(heads) +
+                             plan.name + (plan.appended ? " appended" : "") +
+                             " heads=" + std::to_string(heads) +
                              " group=" + std::to_string(group);
     for (int done = 0; done < plan.prompt;) {
         const int t = std::min(64, plan.prompt - done);
@@ -711,6 +729,12 @@ int main() {
         {"graph-kv", 20000, ops::kv_stream_minimum_slots(4), 9000, 120, {1}, false, false, true,
          true},
     };
+    // The same calls with their rows appended into the rows' pages.
+    std::vector<Plan> appended_plans;
+    for (const Plan& plan : plans) {
+        appended_plans.push_back(plan);
+        appended_plans.back().appended = true;
+    }
     int failures = 0;
     std::uint32_t seed = 7300;
     for (const KvCacheStorage storage :
@@ -721,6 +745,7 @@ int main() {
             failures += run_selective_stage(storage, seed, tokens);
         }
         for (const Plan& plan : plans) { failures += run(storage, plan, seed++); }
+        for (const Plan& plan : appended_plans) { failures += run(storage, plan, seed++); }
         failures += run_limited(storage, seed++);
     }
     // TP2's target attention has one KV head on either rank, while the
