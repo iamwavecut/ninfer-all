@@ -323,12 +323,17 @@ drafting decodes at 205.6 against 204.8 tok/s. On an RTX 3090 (350 W): 1,400 aga
 54.5 against 54.2 tok/s, 1,280 against 1,290 and 49.0 tok/s with either table, and 84.1 against
 83.8 tok/s.
 
-One-token steps and drafted verifications of up to 8 rows at Muse Glimmer's K (4,096, 6,656 and
-19,968) run schedules built for that K: a GEMV for one token, a two-token SIMT kernel for two, and
-the sliced-K MMA with K known for 3 to 8. Against the sliced-K MMA with K read at run time, which
-they replaced, the RTX 3090 decodes at 55.9 against 31.5 tok/s without drafts and 83.3 against
-62.7 with the default drafting; the RTX 5090 at 117.1 against 112.8 and 208.6 against 203.0, the
-prompt rate unchanged on both (4,097 tokens).
+One-token steps and drafted verifications of up to 16 rows at Muse Glimmer's K (4,096, 6,656 and
+19,968) run schedules built for that K: a GEMV for one token, a two-token SIMT kernel for two, the
+sliced-K MMA with K known for 3 to 8, and its 16-token tile with K known for 9 to 16. Against the
+sliced-K MMA with K read at run time, which they replaced, the RTX 3090 decodes at 55.9 against
+31.5 tok/s without drafts and 83.3 against 62.7 with the default drafting; the RTX 5090 at 117.1
+against 112.8 and 208.6 against 203.0, the prompt rate unchanged on both (4,097 tokens). With 8 and
+15 DFlash2 drafts a round (`--spec dflash2 --draft-tokens 8` or `15`, 512 greedy tokens after the
+4,097-token document), the 16-token tile with K known decodes at 94.6 against 93.7 and 86.3 against
+86.2 tok/s on an RTX 3090, 181.5 against 179.9 and 178.5 against 176.5 on an RTX 4090, and 303.7
+against 302.2 and 274.7 against 274.4 on an RTX 5090, the text unchanged; eight K-warps a CTA or
+one CTA an SM were slower on all three cards, by up to 60% in a microbenchmark.
 
 ### Fast prefill
 
