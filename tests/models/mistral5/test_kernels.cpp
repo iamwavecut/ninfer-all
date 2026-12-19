@@ -596,6 +596,22 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     }
 }
 
+double e4m3_value(unsigned char code);
+
+// The code of the E4M3 value nearest z, ties to even, at most 448 in magnitude (the vendor's
+// saturating conversion).
+unsigned char e4m3_rounded(double z) {
+    const unsigned char sign = std::signbit(z) ? 0x80 : 0;
+    const double a           = std::min(448., std::abs(z));
+    int e;
+    std::frexp(a, &e); // a in [2^(e - 1), 2^e)
+    const double step = std::exp2(std::max(-9, e - 4));
+    const double v    = std::nearbyint(a / step) * step;
+    if (v < 0x1p-6) { return sign | static_cast<unsigned char>(v * 512); }
+    const int x = int(std::floor(std::log2(v)));
+    return sign | static_cast<unsigned char>((x + 7) << 3 | int((v / std::exp2(x) - 1) * 8));
+}
+
 // The routed experts of n tokens over the first `used` experts, `routes` of them a token (the
 // trained ten, or --experts-per-token's), from one bank or (`tabled`) through a table of expert
 // pointers, as host and disk placements reach them (on Volta, the GGUF matrix kernel's FP16
@@ -718,6 +734,60 @@ void products(int n, int used, bool tabled = false, int routes = selected) {
             std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / latent + 1e-5);
         for (int i = 0; i < latent; ++i) {
             close(out[t * latent + i], sum[i] / rms * float(norm[i]), .002, "latent RMS", .01);
+        }
+    }
+    if (pairs < k::grouped_pairs || !ops::current_device_fp8_mma()) { return; }
+    // --fast-prefill's grouped call on a card with E4M3 tensor cores: each token's inputs as the
+    // nearest E4M3 values times its largest magnitude over 448, the up sums' activated BF16 values
+    // as the nearest E4M3 ones, and the down sums of those, from the same banks. The tensor cores'
+    // sums of E4M3 products may keep fewer bits than FP32: within 1e-3 of the magnitudes' sum.
+    Array<B> fast_mid(pairs * width), fast_y(pairs * latent), fast_out(n * latent);
+    k::moe<G>(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), fast_mid.p(), fast_y.p(),
+              fast_out.p(), workspace.p, n, routes, nullptr, true);
+    fast_mid.load();
+    fast_y.load();
+    const auto* middle = reinterpret_cast<const unsigned char*>(fast_mid.host.data());
+    std::vector<double> inputs(std::size_t(n) * latent);
+    for (int t = 0; t < n; ++t) {
+        float most = 0;
+        for (int i = 0; i < latent; ++i) { most = std::max(most, std::abs(float(x[t * latent + i]))); }
+        const float scale = most > 0 ? most / 448.f : 1.f, inverse = 1.f / scale;
+        for (int i = 0; i < latent; ++i) {
+            inputs[t * latent + i] =
+                e4m3_value(e4m3_rounded(float(x[t * latent + i]) * inverse)) * scale;
+        }
+    }
+    auto sum = [&](Array<unsigned char>& a, int expert, int row, int cols, auto value,
+                   double* size) {
+        double z = 0;
+        for (int i = 0; i < cols; ++i) {
+            auto* q  = a.host.data() + std::size_t(expert) * bytes + 17 * ((row * cols + i) / 32);
+            int code = (q[1 + i % 16] >> (i % 32 >= 16 ? 4 : 0)) & 15;
+            const double term = std::ldexp(mag[code % 8], int(q[0]) - 127) * value(i);
+            z += code >= 8 ? -term : term;
+            *size += std::abs(term);
+        }
+        return z;
+    };
+    for (int p = 0; p < pairs; ++p) {
+        const double* in = &inputs[std::size_t(p / routes) * latent];
+        for (int i = p % stride; i < width; i += stride) {
+            double size    = 0;
+            const double s = sum(up, ids[p], i, latent, [&](int c) { return in[c]; }, &size);
+            const int got  = middle[std::size_t(p) * width + i];
+            const int low  = e4m3_rounded(activated(s, 1e-3 * size, -1));
+            const int high = e4m3_rounded(activated(s, 1e-3 * size, 1));
+            if (!(got >= low && got <= high)) {
+                close(e4m3_value(got), e4m3_value(e4m3_rounded(activated(s, 0, 0))), 0,
+                      "E4M3 expert up");
+            }
+        }
+        for (int i = p % stride; i < latent; i += stride) {
+            double size    = 0;
+            const double s = sum(down, ids[p], i, width, [&](int c) {
+                return e4m3_value(middle[std::size_t(p) * width + c]);
+            }, &size);
+            close(fast_y[p * latent + i], rounded(s), 1e-3 * size, "E4M3 expert down", .008);
         }
     }
 }

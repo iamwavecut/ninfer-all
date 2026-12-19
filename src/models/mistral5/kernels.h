@@ -92,7 +92,7 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, in
 template <class G>
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         int routes, cudaStream_t stream);
+         int routes, cudaStream_t stream, bool fast = false);
 template <class G>
 std::size_t expert_workspace_bytes(int n, int routes);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
@@ -102,11 +102,12 @@ template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
                     cudaStream_t stream);
-// The products of a call, narrow or grouped by its pairs.
+// The products of a call, narrow or grouped by its pairs. `fast` (--fast-prefill's prompt calls):
+// on a card with E4M3 tensor cores, a grouped call's products in E4M3, lossy (experts_e4m3.cu).
 template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream);
+                     int routes, cudaStream_t stream, bool fast = false);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
@@ -125,7 +126,14 @@ void combine(const Layer& layer, const B* products, const float* weights, B* res
 template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream);
+                     int routes, cudaStream_t stream, bool fast = false);
+// grouped_experts' route for `fast` on a card with E4M3 tensor cores (experts_e4m3.cu): the pairs
+// grouped by expert as moe_sort_routes leaves them, `slots` blocks of active experts.
+template <class G>
+void e4m3_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                  const int* sorted, const int* active, const int* active_count, int slots,
+                  const B* input, B* intermediate, B* products, int n, int routes,
+                  cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;
