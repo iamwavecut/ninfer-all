@@ -132,8 +132,15 @@ struct SpeculativeOptions {
     // newer and with disk experts on those with at least kAutomaticNanoDiskDraftMemory bytes,
     // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
     // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
-    // tokens beside them unless lookup_ngram is set; others run without drafts. options()
-    // report the backend.
+    // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact at max_concurrency 1
+    // on one Volta or newer device, the dense model on Ampere and newer with its DFlash2 drafter
+    // where the artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round),
+    // else with its MTP block (kAutomaticDraftTokens a round), with copy proposals of
+    // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 at max_concurrency 1 on Volta and
+    // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
+    // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
+    // (draft_confidence), unless lookup_ngram is set; others run without drafts. options() report
+    // the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
@@ -144,9 +151,13 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticNanoTuringDraftMinP       = 0.8F;
     static constexpr std::size_t kAutomaticNanoDiskDraftMemory = std::size_t{30} << 30;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
+    static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens = 5;
+    // The copy proposals' width beside a Qwen3.5-core drafter (ngram_draft_tokens).
+    static constexpr std::uint32_t kDefaultNgramDraftTokens = 15;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
     static constexpr float kAutomaticDSparkMinP                = 0.5F;
+    static constexpr float kAutomaticDSparkHostConfidence      = 0.7F;
     static constexpr std::uint32_t kAutomaticLookupDraftTokens = 7;
     static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
     static constexpr std::uint32_t kAutomaticLookupNgram       = 8;

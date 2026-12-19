@@ -388,6 +388,41 @@ from 1.2K to 104K prompt tokens against llama.cpp, RTX 4090s serving long Qwen C
 sessions with DFlash2 and MTP, and Qwen3.8-27B NVFP4 with tensor parallelism over two and four
 RTX 5060 Ti.
 
+### Drafter choice
+
+Without `--spec`, one request on one Ampere or newer card drafts with DFlash2 5 beside the copy
+proposals `--spec dflash2` gives; Volta and Turing draft with MTP 3, which decoded faster there
+([above](#server), [engine rates](#engine-and-cli-rates-1)). One RTX 3090 at its stock 350 W,
+`ninfer-serve`, a 16,384-token window, 512 tokens each of code, prose, arithmetic and a file edit
+with thinking off, December 18, 2026; tok/s, greedy and at the model's sampling (seed 7):
+
+| `--spec` | greedy: code / prose / math / edit | sampled: code / prose / math / edit |
+|---|---|---|
+| `none` | 59.8 / 59.8 / 59.8 / 59.6 | 60.2 / 60.2 / 60.1 / 60.0 |
+| `mtp --draft-tokens 3` | 128.3 / 103.0 / 138.8 / 162.2 | 124.4 / 104.5 / 139.0 / 160.7 |
+| `mtp --draft-tokens 4` | 130.5 / 101.1 / 144.7 / 176.1 | 124.0 / 95.6 / 146.8 / 172.3 |
+| `dflash2 --draft-tokens 4` | 136.8 / 104.4 / 159.1 / 141.0 | 141.5 / 107.1 / 159.7 / 135.5 |
+| `dflash2 --draft-tokens 5` | 139.0 / 134.8 / 165.7 / 171.4 | 137.8 / 101.8 / 158.9 / 128.9 |
+| `dflash2 --draft-tokens 6` | 133.1 / 123.5 / 169.8 / 140.2 | 143.5 / 93.9 / 167.9 / 126.5 |
+| `dflash2 --draft-tokens 7` | 122.4 / 79.7 / 161.7 / 125.6 | 123.6 / 79.4 / 181.1 / 162.6 |
+| `dflash2 --draft-tokens 7 --ngram-draft-tokens 0` | 122.6 / 79.9 / 170.6 / 145.3 | 123.6 / 79.4 / 170.5 / 114.9 |
+| `dflash2 --draft-tokens 4 --adaptive-mtp` | 135.6 / 103.6 / 158.1 / 168.0 | 140.3 / 99.5 / 157.2 / 137.1 |
+| `dflash2 --draft-tokens 7 --adaptive-mtp` | 121.8 / 103.4 / 158.4 / 140.3 | 136.7 / 100.9 / 179.4 / 160.5 |
+
+Repeated runs gave every greedy row and every fixed-width sampled row within 0.5%.
+A sampled text changes with the drafts a round keeps, so its rows compare different texts: summed
+over the four prompts, the seeds 7, 11 and 23 gave 530.0, 543.3 and 515.5 tok/s with five drafts,
+541.9, 569.2 and 562.7 with `--draft-tokens 6 --adaptive-mtp` (greedy 585.1 against 609.5) and
+521.7, 534.8 and 509.4 with `--draft-tokens 5 --adaptive-mtp` (greedy 599.7). An adaptive round's
+width follows its timing, so its sampled text also changes from run to run: the seed 7 summed
+577.5, 511.7 and 505.8 in three runs of `--draft-tokens 7 --adaptive-mtp` (513.7 and 521.3 with
+the seeds 11 and 23).
+
+DFlash2's 2.5 GiB of weights leave the KV less memory: on this card the artifact kept 124,928
+tokens of BF16 KV beside DFlash2, 149,120 beside the MTP block and 178,368 without drafts. A
+`--max-context` window that does not fit beside DFlash2 loads with MTP 3, and one that does not
+fit beside the block loads without drafts.
+
 ### Engine and CLI rates
 
 Prompt and decode in tok/s:
@@ -444,6 +479,27 @@ two cards, the RTX PRO 6000 and AIME 2025 are in [the guide's measurements](http
 - **NVFP4 on an RTX 5090**: the
   [NVFP4 artifact](https://huggingface.co/WaveCut/Qwen3.6-35B-A3B-NVFP4-NInfer-all) starts in 17 s
   and leaves 7.4 GiB of the card free.
+
+### MTP on one RTX 3090
+
+Without `--spec`, one request on one Volta or newer card drafts with MTP 3. One RTX 3090 at its
+stock 350 W, the official
+[`groupwise-int` artifact](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) (with MTP and DFlash), `ninfer-serve`, a
+16,384-token window, 512 tokens each of code, prose, arithmetic and a file edit with thinking off,
+December 18, 2026; tok/s, greedy and at the model's sampling (seed 7):
+
+| experts | `--spec` | greedy: code / prose / math / edit | sampled: code / prose / math / edit |
+|---|---|---|---|
+| device | `none` | 220.3 / 219.5 / 219.5 / 219.1 | 219.5 / 219.0 / 218.6 / 219.3 |
+| | `mtp --draft-tokens 2` | 368.0 / 386.8 / 390.6 / 453.6 | 355.8 / 408.8 / 384.9 / 452.2 |
+| | `mtp --draft-tokens 3` | 377.2 / 363.3 / 398.0 / 473.6 | 380.7 / 378.8 / 413.5 / 452.5 |
+| | `dflash --draft-tokens 7` | 327.4 / 265.4 / 443.4 / 439.3 | 342.2 / 281.1 / 404.5 / 439.7 |
+| host | `none` | 192.7 / 192.5 / 192.6 / 192.5 | 192.0 / 191.7 / 191.6 / 191.9 |
+| | `mtp --draft-tokens 3` | 265.4 / 313.0 / 345.5 / 418.1 | 266.9 / 327.2 / 358.6 / 399.1 |
+| disk, file in the page cache | `none` | 190.7 / 190.1 / 190.4 / 190.4 | 192.0 / 191.5 / 191.2 / 191.4 |
+| | `mtp --draft-tokens 3` | 184.2 / 294.1 / 334.6 / 401.7 | 182.2 / 305.2 / 346.0 / 386.4 |
+
+With disk experts the first prompt, code, decoded 3-5% slower with drafts than without them.
 
 ### Host experts on one RTX 4090
 

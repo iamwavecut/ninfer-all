@@ -1060,10 +1060,10 @@ namespace {
         (void)cudaGetLastError();
         throw;
     }
-    throw ArtifactError("the weights need " + std::to_string(needed >> 20) + " MiB on device " +
-                        std::to_string(device) + ", which has " + std::to_string(free >> 20) +
-                        " MiB free (" + error.what() + ")" +
-                        (hint.empty() ? std::string() : "; " + hint));
+    throw DeviceWeightShortage("the weights need " + std::to_string(needed >> 20) +
+                               " MiB on device " + std::to_string(device) + ", which has " +
+                               std::to_string(free >> 20) + " MiB free (" + error.what() + ")" +
+                               (hint.empty() ? std::string() : "; " + hint));
 }
 
 } // namespace

@@ -174,7 +174,7 @@ KvCapacityResolution resolve_on_curve(const KvCapacityPolicy& policy,
         break;
     case KvCapacityMode::Automatic:
         if (available_runtime_bytes < policy.automatic_headroom_bytes) {
-            throw std::invalid_argument(
+            throw KvCapacityShortage(
                 "automatic KV headroom requires " +
                 std::to_string(policy.automatic_headroom_bytes) + " bytes, but only " +
                 std::to_string(available_runtime_bytes) + " bytes are available after weights" +
@@ -182,7 +182,7 @@ KvCapacityResolution resolve_on_curve(const KvCapacityPolicy& policy,
         }
         capacity_budget -= policy.automatic_headroom_bytes;
         if (capacity_budget < curve.minimum_device_reservation_bytes) {
-            throw std::invalid_argument(
+            throw KvCapacityShortage(
                 "minimum Engine runtime reservation requires " +
                 std::to_string(curve.minimum_device_reservation_bytes) + " bytes in addition to " +
                 std::to_string(policy.automatic_headroom_bytes) +
@@ -203,7 +203,7 @@ KvCapacityResolution resolve_on_curve(const KvCapacityPolicy& policy,
                 if (available < policy.automatic_headroom_bytes ||
                     available - policy.automatic_headroom_bytes <
                         rank.minimum_device_reservation_bytes) {
-                    throw std::invalid_argument(
+                    throw KvCapacityShortage(
                         "minimum Engine runtime reservation requires " +
                         std::to_string(rank.minimum_device_reservation_bytes) +
                         " bytes in addition to " +
@@ -234,7 +234,7 @@ KvCapacityResolution resolve_on_curve(const KvCapacityPolicy& policy,
 
     const std::size_t reservation = curve.reservation_bytes(pages);
     if (reservation > capacity_budget) {
-        throw std::invalid_argument("requested Engine runtime reservation requires " +
+        throw KvCapacityShortage("requested Engine runtime reservation requires " +
                                     std::to_string(reservation) + " bytes, but only " +
                                     std::to_string(capacity_budget) +
                                     " bytes are available for runtime capacity" +
@@ -251,7 +251,7 @@ KvCapacityResolution resolve_on_curve(const KvCapacityPolicy& policy,
                 ? extra_rank_available_bytes[index] - policy.automatic_headroom_bytes
                 : extra_rank_available_bytes[index];
         if (need > budget) {
-            throw std::invalid_argument("requested Engine runtime reservation requires " +
+            throw KvCapacityShortage("requested Engine runtime reservation requires " +
                                         std::to_string(need) + " bytes, but only " +
                                         std::to_string(budget) +
                                         " bytes are available for runtime capacity on " +

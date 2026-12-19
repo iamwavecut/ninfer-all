@@ -18,12 +18,6 @@ using artifact::ArtifactError;
 using artifact::Json;
 using artifact::require_members;
 
-// The official Qwen3.5/3.8 vocabulary's rows. A condensed one (a GGUF pruned to fewer tokens and
-// numbered anew) has fewer: its drafts come from MTP or context lookup, because the DFlash, DFlash2
-// and DSpine drafters predict the official ids (DFlash2's candidate codebooks and DSpine's sender
-// table have these rows, and their sparse acceptance takes the official 248077 tokens).
-constexpr std::uint32_t kOfficialVocabularyRows = 248320;
-
 std::uint32_t integer(const Json& value, std::string_view label, bool positive = true) {
     const auto n = artifact::require_u64(value, label, positive);
     if (n > std::numeric_limits<std::uint32_t>::max()) {

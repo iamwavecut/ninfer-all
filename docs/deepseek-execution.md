@@ -165,6 +165,27 @@ that comparison's RTX 4090 host, with and without [the CPU share](https://iamwav
 
 One run per row; no spread is measured.
 
+Without `--spec` the drafter drafts while one request decodes (`--max-concurrency 1`) on a Volta
+or newer card, with device experts or with host experts that the CPU shares; with host experts a
+round keeps its drafts up to the first scored below 0.7 (`--draft-confidence 0.7`). Disk experts,
+`--expert-dma-share 1` and `--lookup-ngram` decode without it. On December 18, 2026 one RTX 3090
+at its stock 350 W served the 1017 Coder GSQ-RCO IQ2_XXS artifact without its Engram table
+(`--no-ngram-table`), one request, 512 tokens each of four prompts with thinking off, greedy and at
+the release's sampling (seed 7); tok/s:
+
+| experts | drafts | greedy: code / prose / math / edit | sampled: code / prose / math / edit |
+|---|---|---|---|
+| host | none | 36.2 / 36.1 / 44.6 / 35.9 | 34.8 / 37.1 / 39.0 / 35.6 |
+| | `--spec dspark` | 42.3 / 38.0 / 51.8 / 47.9 | 32.2 / 35.6 / 43.4 / 43.7 |
+| | `--spec dspark --draft-tokens 3` | 42.1 / 39.1 / 54.2 / 46.4 | 31.4 / 35.1 / 42.4 / 42.6 |
+| | `--spec dspark --draft-confidence 0.7` | 42.7 / 37.3 / 53.2 / 47.3 | 34.1 / 35.4 / 47.5 / 46.3 |
+| | `--lookup-ngram 8` | 35.6 / 43.3 / 52.8 / 41.8 | 34.7 / 37.1 / 40.0 / 41.5 |
+| disk | none | 17.0 / 19.8 / 29.9 / 20.5 | 19.6 / 22.1 / 24.5 / 20.8 |
+| | `--spec dspark` | 18.5 / 16.7 / 24.5 / 19.6 | 15.1 / 17.5 / 19.6 / 18.4 |
+
+The confidence 0.7 was not measured on a card whose cache holds most experts, nor with device
+experts, which keep the drafter's 0.5.
+
 A [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained for this model can draft instead:
 `--spec dspine --draft-model PATH --draft-tokens N` (1 to 7) loads it beside a model without
 `--spec dspark`, and `--draft-min-p P` verifies through the first draft whose confidence is at or

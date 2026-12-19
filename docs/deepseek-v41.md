@@ -91,7 +91,9 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   GGUF, [below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)) drafts with `--spec dspark`: up to 5 tokens a round
   (`--draft-tokens`, 1 to 5), kept while the drafter's confidence is at least `--draft-confidence`
   (0.5 by default), verified by the target in one pass of decode rows. Its tokens and log
-  probabilities are plain decoding's.
+  probabilities are plain decoding's. Without `--spec` such an artifact drafts with it while one
+  request decodes, with device experts or host experts
+  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)).
 - **Speculative decoding by context lookup.** Without `--spec`, `--lookup-ngram N` proposes what
   followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, 3
   by default, at most 7): the occurrence the sequence was already copying while it still matches,
