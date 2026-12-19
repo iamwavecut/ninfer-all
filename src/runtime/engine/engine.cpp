@@ -239,9 +239,11 @@ EngineOptions with_family_attention(EngineOptions options) {
                                        runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
     }
-    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2 && !mistral5) {
-        throw std::invalid_argument(
-            "--kv-dtype mxfp8 applies to Inkling2ForCausalLM and Mistral 5 Nano artifacts");
+    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2 && !mistral5 &&
+        !runtime::is_flint_artifact(options.artifact_path) &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--kv-dtype mxfp8 applies to Inkling 2, Mistral 5 Nano, Flint "
+                                    "and Muse Glimmer artifacts");
     }
     // Only Inkling 2 runs layers more than once a token.
     if (options.loop_kv != LoopKvCache::PerPass && !inkling2) {
