@@ -33,9 +33,14 @@ static_assert(kNvfp4ShareUnits.columns % Sliced8::kBlockK == 0 &&
 // T = 2 the two-token SIMT kernel, each reading a code once for every token instead of padding
 // the sliced-K MMA's 8-token tile; T = 3..8 the sliced-K MMA with K known, and T = 9..16 its
 // 16-token tile with K known (2 to 15% faster than with K read at run time on an RTX 3090, 0 to
-// 7% on an RTX 4090 and RTX 5090; eight K-warps or one CTA an SM were slower on all three). Each
-// K's GEMV is the fastest of ten schedules in a microbenchmark on an RTX 3090: a 128-row tile
-// split over fewer rows a CTA where K is long and the rows few.
+// 7% on an RTX 4090 and RTX 5090; eight K-warps or one CTA an SM were slower on all three). Both
+// sliced-K routes stage two 16-row tiles a CTA, at two CTAs an SM, and reuse each k-step's
+// activation fragments for both: the per-row sums keep their order, and DFlash2 decoding with 4, 8
+// and 15 drafts gained 11 to 20% on an RTX 3090, 2 to 6% on an RTX 5090 and -1 to 5% on an RTX
+// 4090. Three stages were slower in eight of nine runs, four row tiles slower on the RTX 3090 and
+// RTX 4090 (up to 9% faster on the RTX 5090 at T = 16), other K-warp counts changed the sums'
+// order. Each K's GEMV is the fastest of ten schedules in a microbenchmark on an RTX 3090: a
+// 128-row tile split over fewer rows a CTA where K is long and the rows few.
 template <int K, class Gemv>
 struct StaticK {
     static constexpr int kK = K;
@@ -45,8 +50,8 @@ struct StaticK {
                                     Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Streaming, 1,
                                     Nvfp4SimtBlockOrder::RowsContiguous, 1>,
                K, 2, true>;
-    using SlicedRoute   = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2>, K>;
-    using Sliced16Route = Nvfp4ScheduleInstance<Sliced16, K>;
+    using SlicedRoute   = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2, 2, 2>, K>;
+    using Sliced16Route = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 4, 2, 2, 2>, K>;
 };
 using K4096  = StaticK<4096, Nvfp4A16GemvSchedule<4, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw,
                                                   Nvfp4CodeCache::Streaming, 4>>;
