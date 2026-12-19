@@ -14,6 +14,7 @@
 #include "core/weight_view.h"
 #include "models/gemma4/cpu_experts.h"
 #include "models/gemma4/kernels.h"
+#include "models/kv_page_pool.h"
 #include "models/gemma4/vision.h"
 #include "models/gemma4/vision_kernels.h"
 #include "models/divided_head.h"
@@ -108,10 +109,14 @@ struct KvArea {
 
     KvArea() = default;
     KvArea(std::size_t owners, int rows_per_owner, std::size_t row, std::size_t position,
-           bool growing, int device)
+           bool growing, int device, const KvPagePool* pool = nullptr)
         : bytes(owners * std::size_t(rows_per_owner) * row), row_bytes(row), position_bytes(position),
           rows(rows_per_owner), backed(owners, 0) {
-        if (growing) {
+        if (pool != nullptr) {
+            // The shared KV page pool's granules, as far as each owner's grant reaches.
+            region = GrowableRegion(bytes, pool->region_options());
+            p      = region.data();
+        } else if (growing) {
             region = GrowableRegion(bytes, {.device = device});
             p      = region.data();
         } else {
@@ -222,6 +227,10 @@ struct Executor::Impl {
     std::uint64_t kv_fixed = 0; // the caches' bytes that do not grow
     static constexpr int kKvRows = ops::kMaximumDecodeRows;
     float eps = 1e-6f;
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes) behind the full blocks' value
+    // planes, which give their granules back to it before it goes. It takes the place of growing
+    // caches: an expert cache beside it keeps its size.
+    std::unique_ptr<KvPagePool> pages;
     std::vector<LayerPlan> layers;
     // The CPU's share of missing experts; it outlives the delivery that calls it.
     std::unique_ptr<CpuExperts> cpu_experts;
@@ -367,7 +376,7 @@ struct Executor::Impl {
         // their sequences and the cache is elastic (ExpertDeliveryOptions::elastic).
         const int device_id = device.rank(0).device;
         growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
-                  vmm::granularity(device_id) != 0;
+                  !options.kv_page_budget_bytes && vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
         query_heads = int(config.num_attention_heads);
         vocab       = int(config.vocab_size);
@@ -455,6 +464,11 @@ struct Executor::Impl {
             // without that room falls back to (gemma4_core.cpp) keep less, and their planned
             // workspace is checked against what is left once it is known (below).
             std::size_t needed = 0, staging = 0, chunk_bytes = 0;
+            const bool pooled         = options.kv_page_budget_bytes != 0;
+            const std::size_t granule = pooled ? vmm::granularity(device_id) : 0;
+            if (pooled && granule != 0) {
+                needed += options.kv_page_budget_bytes / granule * granule;
+            }
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
                 const bool full         = config.full_attention[i];
                 const std::size_t slots = full ? global_slots : ring;
@@ -462,7 +476,9 @@ struct Executor::Impl {
                 const std::size_t heads = config.layer_kv_heads(i);
                 // Sliding rings also hold a checkpoint each; a full block stores V only.
                 if (full) {
-                    needed += slots * heads * plane_row_bytes(kv.full, d) * std::size_t(sequences);
+                    needed += pooled ? 0
+                                     : slots * heads * plane_row_bytes(kv.full, d) *
+                                           std::size_t(sequences);
                     // A prompt chunk's derived keys, and with a quantized cache its values, in F16.
                     chunk_bytes = std::max(chunk_bytes, (kv.quantized() ? 2 : 1) * slots * heads * d * 2);
                 } else {
@@ -494,7 +510,12 @@ struct Executor::Impl {
                     std::to_string(needed >> 20) + " MiB beside " + std::to_string(reserve >> 20) +
                     " MiB for the workspace and CUDA graphs, and " +
                     std::to_string(free_bytes >> 20) +
-                    " MiB are free after the weights; lower --max-concurrency or --max-context");
+                    " MiB are free after the weights; lower --max-concurrency, --max-context or "
+                    "--kv-page-budget");
+            }
+            if (pooled) {
+                pages = std::make_unique<KvPagePool>(options.kv_page_budget_bytes, device_id,
+                                                     options.sequences, 256);
             }
         }
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
@@ -632,7 +653,8 @@ struct Executor::Impl {
                     kv_bytes += bytes;
                 }
                 p.v = KvArea(std::size_t(sequences), p.kv_heads, std::size_t(p.head_stride) * sizeof(__half),
-                             std::size_t(p.head_dim) * sizeof(__half), growing && p.full, device_id);
+                             std::size_t(p.head_dim) * sizeof(__half), growing && p.full, device_id,
+                             p.full ? pages.get() : nullptr);
                 kv_bytes += bytes;
             } else {
                 const auto plane = [&](KvPlane format, auto& codes, auto& scales) {
@@ -648,10 +670,11 @@ struct Executor::Impl {
                     view.scale_seq  = view.scale_head * p.kv_heads;
                     if constexpr (std::is_same_v<std::decay_t<decltype(codes)>, KvArea>) {
                         const bool grows = growing && p.full;
+                        const KvPagePool* pooled = p.full ? pages.get() : nullptr;
                         codes  = KvArea(std::size_t(sequences), p.kv_heads, std::size_t(view.code_head),
-                                        std::size_t(view.code_row), grows, device_id);
+                                        std::size_t(view.code_row), grows, device_id, pooled);
                         scales = KvArea(std::size_t(sequences), p.kv_heads, std::size_t(view.scale_head),
-                                        std::size_t(view.scale_row), grows, device_id);
+                                        std::size_t(view.scale_row), grows, device_id, pooled);
                     } else {
                         codes  = DeviceBuffer(std::size_t(view.code_seq) * sequences);
                         scales = DeviceBuffer(std::size_t(view.scale_seq) * sequences);
@@ -790,6 +813,21 @@ struct Executor::Impl {
         if (growing) {
             for (KvArea* area : sequence_areas) { kv_fixed -= area->bytes; }
             kv_fixed -= derived_keys.bytes + full_values.bytes;
+        }
+        if (pages) {
+            // Each sequence's rows of every full block's value planes, now that they hold their
+            // places.
+            for (KvArea* area : sequence_areas) {
+                kv_fixed -= area->bytes;
+                for (std::uint32_t o = 0; o < options.sequences; ++o) {
+                    pages->add(o, area->region, std::size_t(o) * area->rows * area->row_bytes,
+                               std::uint32_t(area->rows), area->row_bytes, area->position_bytes,
+                               std::uint32_t(area->row_bytes / area->position_bytes));
+                }
+            }
+            pages->require_sequence("Gemma 4");
+            kv_fixed += std::uint64_t(pages->pages()) * pages->page_bytes();
+            kv_bytes = kv_fixed;
         }
         kv_backed = kv_fixed;
         span_tokens     = plan_span();
@@ -979,6 +1017,14 @@ struct Executor::Impl {
     // holds `end`, the expert cache giving memory back when the device keeps less than
     // launch_reserve() beside them. Outside capture.
     void back(std::uint32_t sequence, std::uint32_t end, bool chunk) {
+        if (pages) {
+            if (!pages->reserve(sequence, end, stream)) {
+                throw InsufficientMemory("Gemma 4: the KV page pool has no pages left for " +
+                                         std::to_string(end) + " positions of sequence " +
+                                         std::to_string(sequence) + "; raise --kv-page-budget");
+            }
+            return;
+        }
         if (!growing) { return; }
         const auto positions = std::uint32_t(round_up(end, 256));
         std::size_t need = 0;
@@ -1016,6 +1062,10 @@ struct Executor::Impl {
     // A reset sequence's rows go back to the device, the prompt scratch to what the longest
     // remaining sequence reaches, and the expert cache takes what is free beyond its headroom.
     void release(std::uint32_t sequence) {
+        if (pages) {
+            trim_pages(sequence, 0);
+            return;
+        }
         if (!growing || sequence_areas.empty() || sequence_areas.front()->backed[sequence] == 0) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         for (KvArea* area : sequence_areas) { trim(*area, sequence, 0); }
@@ -1024,6 +1074,14 @@ struct Executor::Impl {
         for (KvArea* area : chunk_areas) { trim(*area, 0, longest); }
         count_backed();
         delivery->grow_cache();
+    }
+
+    // The pages of `sequence` past `tokens` (never past its own position) go back to the pool
+    // once the stream has finished with them.
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
+        if (!pages) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        pages->trim(sequence, std::max(tokens, positions.at(sequence)));
     }
 
     // One whole-layer bank of host or disk experts: each expert's blobs at their largest sizes.
@@ -3731,6 +3789,9 @@ struct Executor::Impl {
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> tokens;
         for (std::uint32_t b = 1; b <= std::min<std::uint32_t>(options.sequences, 8); ++b) {
+            // With the KV page pool, only the batches whose sequences it holds at once; the others
+            // capture while serving.
+            if (pages && !pages->reserve(b - 1, 1, stream)) { break; }
             sequences.push_back(b - 1);
             tokens.push_back(2);
             for (int pass = 0; pass < 2; ++pass) { // eagerly, then captured
@@ -3740,6 +3801,9 @@ struct Executor::Impl {
         }
         std::fill(anchored.begin(), anchored.end(), 0);
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        if (pages) {
+            for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
+        }
         if (delivery) {
             // Drained, so warm-up deliveries and their asynchronous prefetches stay out of the
             // request counters, and the cache starts from the routing profile rather than the
@@ -3999,6 +4063,9 @@ ExecutorMemory Executor::memory() const noexcept {
     return ExecutorMemory{.kv_bytes            = impl_->kv_bytes,
                           .kv_backed_bytes     = impl_->kv_backed.load(std::memory_order_relaxed),
                           .kv_grows            = impl_->growing,
+                          .kv_pages          = impl_->pages ? impl_->pages->pages() : 0,
+                          .kv_page_bytes     = impl_->pages ? impl_->pages->page_bytes() : 0,
+                          .kv_page_positions = impl_->pages ? impl_->pages->positions(0) : 0,
                           .workspace_bytes     = impl_->workspace_bytes + impl_->mask_full.bytes,
                           .vision_encode_bytes = tower ? tower->workspace_bytes() : 0,
                           .vision_owned_bytes  = tower ? tower->owned_bytes() : 0,
@@ -4044,14 +4111,37 @@ void Executor::hold(std::uint32_t sequence) { impl_->hold(sequence); }
 
 void Executor::release_hold(std::uint32_t sequence) { impl_->release_hold(sequence); }
 
-void Executor::reset(std::uint32_t sequence) {
+void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->positions.at(sequence)  = 0;
     impl_->image_floors.lower(sequence, 0);
     impl_->ring_floor.at(sequence) = 0;
     impl_->hold_base.at(sequence)  = Impl::kNoHold;
     if (impl_->drafting()) { impl_->anchored.at(sequence) = 0; }
-    impl_->release(sequence);
+    if (!keep_pages) { impl_->release(sequence); }
 }
+
+bool Executor::paged_kv() const noexcept { return impl_->pages != nullptr; }
+
+std::uint32_t Executor::kv_pool_pages() const noexcept {
+    return impl_->pages ? impl_->pages->pages() : 0;
+}
+
+std::uint32_t Executor::pages_for(std::uint32_t sequence, std::uint32_t tokens) const {
+    return impl_->pages->pages_for(sequence, tokens);
+}
+
+std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
+    return impl_->pages ? impl_->pages->held(sequence) : 0;
+}
+
+bool Executor::reserve_pages(std::uint32_t sequence, std::uint32_t tokens) {
+    return impl_->pages->reserve(sequence, tokens, impl_->stream);
+}
+
+void Executor::trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
+    impl_->trim_pages(sequence, tokens);
+}
+
 
 std::uint32_t Executor::position(std::uint32_t sequence) const {
     return impl_->positions.at(sequence);

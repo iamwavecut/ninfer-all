@@ -33,6 +33,7 @@
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
 #include "core/snapshot_file.h"
+#include "core/sealed_kv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -939,8 +940,15 @@ public:
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
         }
-        if (options.kv_page_budget_mib && !runtime::is_inkling2_artifact(options.artifact_path)) {
-            throw std::invalid_argument("--kv-page-budget requires Inkling 2");
+        if (options.kv_page_budget_mib && !own_family_artifact(options.artifact_path)) {
+            throw std::invalid_argument(
+                "--kv-page-budget pools the KV of the families with a core of their own; "
+                "Qwen3.5-family models size their paged KV with --kv-capacity");
+        }
+        if (options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
+            !runtime::is_inkling2_artifact(options.artifact_path)) {
+            throw std::invalid_argument(
+                "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
         }
         if (options.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {

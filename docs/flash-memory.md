@@ -261,7 +261,8 @@ as `snapshots N MiB`; a `--max-concurrency` whose snapshots and holds a device l
 stops at startup and says about how many sequences fit. Qwen4-35B-A3B's take 62 MiB each: on an
 RTX 3090, GSQ-RCO IQ3_S at 64 sequences of 2,048 positions would need 7,897 MiB of them beside
 871 MiB free and stops with `about 33 sequences fit`; 33 start and decode a burst of 33 requests
-together, and 34 stop. Requests are admitted
+together, and 34 stop. `ninfer-serve --kv-page-budget N` instead gives the sequences one shared
+context store of the pages N MiB hold ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)). Requests are admitted
 in arrival order. Prompts prefill a step at a time, each step from the prompt with the fewest tokens
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is

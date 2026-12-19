@@ -1,6 +1,7 @@
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
+#include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
@@ -800,6 +801,7 @@ struct SequenceCore<Instance>::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
             forget(slot);
         }
         complete(request, std::move(error));
@@ -1018,8 +1020,12 @@ struct SequenceCore<Instance>::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
+        auto& executor = *instance.executor;
         hold_context(s, static_cast<std::uint32_t>(tokens.size()));
         if (!restore_stored(s, tokens, media)) { return false; }
+        if (executor.paged_kv()) {
+            executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         Slot& slot  = slots[s];
         slot.fed    = tokens;
         slot.media  = media;
@@ -1035,6 +1041,12 @@ struct SequenceCore<Instance>::Impl {
         forget(slots[s]);
     }
 
+    // Idle sequence `s` gives its KV pages back, what it holds going to the store first.
+    void release(std::uint32_t s) {
+        if (reuse_prefixes) { retire(s); }
+        clear_session(s);
+    }
+
     static void forget(Slot& slot) {
         slot.fed.clear();
         slot.anchor.clear();
@@ -1042,10 +1054,11 @@ struct SequenceCore<Instance>::Impl {
         slot.anchor_media.clear();
     }
 
-    // Mistral 5's sequences may share the room of their growing attention caches
-    // (Executor::shared_bytes), as Qwen3.8-Flash-Next's share their sparse-attention KV: a request
-    // holds the rows of its prompt and output while it runs, and an idle sequence keeps its rows
-    // until a request needs them.
+    // The sequences may share their attention caches' room: the pages of a KV page pool
+    // (--kv-page-budget, runtime/engine/kv_page_pool.h), or Mistral 5's growing caches beside an
+    // elastic expert cache (Executor::shared_bytes), as Qwen3.8-Flash-Next's share their
+    // sparse-attention KV. A request holds the rows of its prompt and output while it runs, and an
+    // idle sequence keeps its rows until a request needs them.
     static constexpr bool kSharesContext = requires(const Instance& i) {
         i.executor->shared_bytes();
         i.executor->context_bytes(0U);
@@ -1087,6 +1100,9 @@ struct SequenceCore<Instance>::Impl {
     // Whether sequence `s` can hold request `r`'s rows beside those of the running requests, the
     // idle sequences giving theirs back (hold_context). Always true where nothing is shared.
     [[nodiscard]] bool context_fits(const Request& r, std::uint32_t s) const {
+        if (instance.executor->paged_kv()) {
+            return runtime::kv_pages_fit(*instance.executor, slots, s, context_grant(r));
+        }
         const std::uint64_t room = shared_bytes();
         if (room == 0) { return true; }
         std::uint64_t held = held_bytes(s, context_grant(r));
@@ -1100,6 +1116,15 @@ struct SequenceCore<Instance>::Impl {
     // sequences, the least recently used first: what each holds goes to the prefix store before
     // its rows do.
     void hold_context(std::uint32_t s, std::uint32_t positions) {
+        if (auto& executor = *instance.executor; executor.paged_kv()) {
+            if (!runtime::kv_pages_fit(executor, slots, s, positions)) {
+                throw RequestError(RequestErrorKind::Overloaded,
+                                   "the KV page pool has no room left beside the running requests");
+            }
+            runtime::grant_kv_pages(executor, slots, s, positions,
+                                    [&](std::uint32_t i) { release(i); });
+            return;
+        }
         const std::uint64_t room = shared_bytes();
         if (room == 0) { return; }
         for (;;) {
@@ -1117,8 +1142,7 @@ struct SequenceCore<Instance>::Impl {
                 throw RequestError(RequestErrorKind::Overloaded,
                                    "the sequences' shared attention caches have no room left");
             }
-            if (reuse_prefixes) { retire(*victim); }
-            clear_session(*victim);
+            release(*victim);
         }
     }
 
@@ -1244,9 +1268,12 @@ struct SequenceCore<Instance>::Impl {
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
-            executor.reset(s);
+            executor.reset(s, /*keep_pages=*/executor.paged_kv());
             forget(slot);
         }
+        // retire() and restore_stored() have read the former prefix: what the grant does not
+        // cover goes back.
+        if (executor.paged_kv()) { executor.trim_pages(s, context_grant(r)); }
         if constexpr (requires { executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt)); }) {
             executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
         }
@@ -1608,6 +1635,10 @@ struct SequenceCore<Instance>::Impl {
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held = slots.at(r.slot);
         if (reuse_prefixes && !r.reusable) { forget(held); }
+        if (instance.executor->paged_kv()) {
+            instance.executor->trim_pages(
+                r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
+        }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -2979,6 +3010,7 @@ struct SequenceCore<Instance>::Impl {
         const std::uint32_t first_target   = window_target;
         executor.reset(0);
         forget(slots[0]);
+        hold_context(0, static_cast<std::uint32_t>(tokens.size()));
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);
@@ -3383,6 +3415,11 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
+    if (memory.kv_pages != 0) {
+        out.kv_capacity = std::min(out.kv_capacity, memory.kv_page_positions);
+        out.kv_capacity_page_groups     = memory.kv_pages;
+        out.kv_capacity_max_page_groups = memory.kv_pages;
+    }
     out.kv_cache    = impl_->kv_cache;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;

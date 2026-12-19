@@ -4858,6 +4858,13 @@ std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
     return static_cast<std::uint32_t>(impl_->owned_leases.at(sequence).size());
 }
 
+std::uint32_t Executor::kv_pool_pages() const noexcept { return memory().kv_pages; }
+
+std::uint32_t Executor::pages_for(std::uint32_t, std::uint32_t tokens) const {
+    return static_cast<std::uint32_t>((std::uint64_t(tokens) + kPagedKVPageSize - 1) /
+                                      kPagedKVPageSize);
+}
+
 std::uint32_t Executor::vocab() const noexcept { return std::uint32_t(impl_->vocab); }
 
 std::uint64_t Executor::image_bytes(std::uint32_t position) const {

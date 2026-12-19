@@ -33,6 +33,7 @@
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -333,6 +334,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.cuda_graphs        = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens       = drafts;
     executor.lookup_tokens      = lookup_drafts;
+    executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
     executor.expert_cache_bytes = options.expert_cache_bytes;
@@ -1391,6 +1393,7 @@ struct DeepSeekV41Core::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
@@ -1614,7 +1617,19 @@ struct DeepSeekV41Core::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
+        auto& executor = *instance.executor;
+        if (executor.paged_kv()) {
+            const auto n = static_cast<std::uint32_t>(tokens.size());
+            if (!runtime::kv_pages_fit(executor, slots, s, n)) {
+                throw std::invalid_argument("the KV page pool has no room for the session beside "
+                                            "the running requests");
+            }
+            runtime::grant_kv_pages(executor, slots, s, n, [&](std::uint32_t i) { release(i); });
+        }
         if (!restore_stored(s, tokens, media)) { return false; }
+        if (executor.paged_kv()) {
+            executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         Slot& slot = slots[s];
         slot.fed   = tokens;
         slot.media = media;
@@ -1628,6 +1643,20 @@ struct DeepSeekV41Core::Impl {
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
         forget(slots[s]);
+    }
+
+    // Idle sequence `s` gives its KV pages back, what it holds going to the store first.
+    void release(std::uint32_t s) {
+        if (reuse_prefixes) { retire(s); }
+        clear_session(s);
+    }
+
+    // The positions request `r` can write (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t grant(const Request& r) const {
+        const auto& options = instance.executor->options();
+        return runtime::kv_page_grant(static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                      r.options.execution.requested_output_tokens, max_context,
+                                      std::max(options.draft_tokens, options.lookup_tokens));
     }
 
     static void forget(Slot& slot) {
@@ -1690,6 +1719,11 @@ struct DeepSeekV41Core::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                if (instance.executor->paged_kv() && Clock::now() <= pending.front()->deadline &&
+                    !runtime::kv_pages_fit(*instance.executor, slots, *best,
+                                           grant(*pending.front()))) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1716,6 +1750,10 @@ struct DeepSeekV41Core::Impl {
         if (prompt_n > max_context) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
+        }
+        if (executor.paged_kv()) {
+            runtime::grant_kv_pages(executor, slots, s, grant(r),
+                                    [&](std::uint32_t i) { release(i); });
         }
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
@@ -1760,12 +1798,15 @@ struct DeepSeekV41Core::Impl {
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
-            executor.reset(s);
+            executor.reset(s, /*keep_pages=*/executor.paged_kv());
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
             slot.anchor_media.clear();
         }
+        // retire() and restore_stored() have read the former prefix: what the grant does not
+        // cover goes back.
+        if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
         // The sequence runs LoopCD-Hidden as the prompt does from here on.
         executor.set_loop_cd(s, !r.loop_cd_off);
         slot.request     = request;
@@ -2131,6 +2172,10 @@ struct DeepSeekV41Core::Impl {
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held = slots.at(r.slot);
         if (reuse_prefixes && !r.reusable) { forget(held); }
+        if (instance.executor->paged_kv()) {
+            instance.executor->trim_pages(
+                r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
+        }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -3608,6 +3653,14 @@ struct DeepSeekV41Core::Impl {
         slots[0].anchor.clear();
         slots[0].media.clear();
         slots[0].anchor_media.clear();
+        if (executor.paged_kv()) {
+            const auto n = static_cast<std::uint32_t>(tokens.size());
+            if (!runtime::kv_pages_fit(executor, slots, 0, n)) {
+                throw std::invalid_argument("score: the KV page pool cannot hold the window beside "
+                                            "the running requests");
+            }
+            runtime::grant_kv_pages(executor, slots, 0, n, [&](std::uint32_t i) { release(i); });
+        }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);
@@ -3980,6 +4033,11 @@ MemorySummary DeepSeekV41Core::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
+    if (const auto memory = impl_->instance.executor->memory(); memory.kv_pages != 0) {
+        out.kv_capacity = std::min(out.kv_capacity, memory.kv_page_positions);
+        out.kv_capacity_page_groups     = memory.kv_pages;
+        out.kv_capacity_max_page_groups = memory.kv_pages;
+    }
     out.kv_cache    = KvCacheStorage::BFloat16;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;

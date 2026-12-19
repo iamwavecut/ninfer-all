@@ -203,6 +203,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.max_context   = options.max_context;
     run.kv_form       = form;
     run.sealed_kv     = options.kv_cache;
+    run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
@@ -239,7 +240,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // Where the sequences' growing caches do not all reach max_context even at the narrowest
     // chunk, they share the room there is (Options::share_context), as Qwen3.8-Flash-Next's
     // sequences share their sparse-attention KV: a request waits for the rows of its prompt and
-    // output. Drafts the Engine chose go first (Engine::construct).
+    // output. Drafts the Engine chose go first (Engine::construct). A KV page pool
+    // (--kv-page-budget) takes the place of the growing caches, and its budget is the room.
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     std::string unshared;
@@ -252,7 +254,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
             } catch (const DeviceMemoryExhausted& error) {
                 if (chunk > 256) { continue; }
                 if (run.share_context || chosen_drafts || run.sequences < 2 ||
-                    model->banks.empty() || options.expert_cache_bytes) {
+                    model->banks.empty() || options.expert_cache_bytes ||
+                    options.kv_page_budget_mib) {
                     throw;
                 }
                 unshared = error.what();

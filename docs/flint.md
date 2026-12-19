@@ -201,7 +201,9 @@ matrix, and the attention turns its queries by H / 16, which leaves every score 
 2.954204 over 61,623 tokens (from 2.990424 to 2.965850 over 8,798) and raised `rk8v4`'s from
 2.959716 to 2.962335 over 61,623 tokens (it lowered it from 2.967644 to 2.964361 over 8,798), so
 `rk8v4` stores its int8 keys as they are. Values are never rotated. The sliding blocks' rings of 768
-positions and a DSpine drafter's caches stay F16: a ring does not grow with the context.
+positions and a DSpine drafter's caches stay F16: a ring does not grow with the context. With
+`ninfer-serve --kv-page-budget N` the full blocks' caches of every sequence share one pool of N MiB
+instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
 Decode reads the planes in its key-tile loader, which holds the next tile in registers as its stored
 codes and scales and decodes it as it enters shared memory, so the loads overlap the current tile's
