@@ -223,8 +223,25 @@ ByteLevelPipeline validate_pipeline(const Json& root, const Json& model) {
                 "pre_tokenizer.ByteLevel");
     }
     if (root.contains("decoder")) { require(type(root["decoder"], "ByteLevel"), "decoder"); }
+    // A template of special tokens before the text (Muse Glimmer's begin-of-text) applies only
+    // where a caller asks for special tokens. This encoder never does: the chat templates write
+    // their own.
+    const auto prefix_template = [&](const Json& post) {
+        if (!type(post, "TemplateProcessing") || !post.contains("single") ||
+            !post["single"].is_array() || post["single"].empty()) {
+            return false;
+        }
+        const Json& single = post["single"];
+        for (std::size_t i = 0; i + 1 < single.size(); ++i) {
+            if (!single[i].is_object() || !single[i].contains("SpecialToken")) { return false; }
+        }
+        const Json& last = single.back();
+        return last.is_object() && last.contains("Sequence") && last["Sequence"].is_object() &&
+               last["Sequence"].value("id", std::string{}) == "A";
+    };
     if (root.contains("post_processor") && !root["post_processor"].is_null()) {
-        require(type(root["post_processor"], "ByteLevel"), "post_processor");
+        const Json& post = root["post_processor"];
+        require(type(post, "ByteLevel") || prefix_template(post), "post_processor");
     }
     if (model.contains("dropout") && !model["dropout"].is_null()) {
         require(model["dropout"].is_number() && model["dropout"] == 0, "model.dropout");
@@ -471,6 +488,9 @@ std::vector<AddedToken> load_added_tokens(const Json& root, std::string_view lab
 
 void merge_added_tokens_decoder(const Json& root, std::string_view label, VocabMetadata& vocab,
                                 std::vector<AddedToken>& tokens, bool normalizing) {
+    // transformers 5 writes no decoder (`TokenizersBackend`, Muse Glimmer's): tokenizer.json's
+    // added tokens are then the only ones.
+    if (!root.contains("added_tokens_decoder")) { return; }
     auto& id_to_token   = vocab.id_to_token;
     const Json& decoder = require_object_field(root, "added_tokens_decoder", label);
     std::unordered_map<int, std::size_t> token_by_id;

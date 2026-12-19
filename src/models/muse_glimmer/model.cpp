@@ -1,0 +1,321 @@
+#include "models/muse_glimmer/model.h"
+
+#include "artifact/binder.h"
+#include "artifact/reader.h"
+#include "core/qtype.h"
+#include "core/weight_view.h"
+#include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/qwen3_5/load/bindings.h"
+#include "ops/common/device_tier.h"
+
+#include <array>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace ninfer::models::muse_glimmer {
+namespace {
+
+using qwen3_5::loading::Bindings;
+
+FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& config, bool vision) {
+    const auto resource = [&](std::string_view role, std::string_view component = "text") {
+        const auto bytes = binder.host_object(binder.resource(component, role));
+        return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    FrontendResources out;
+    out.tokenizer_json         = resource("tokenizer.json");
+    out.tokenizer_config_json  = resource("tokenizer_config.json");
+    out.chat_template_jinja    = resource("chat_template.jinja");
+    out.generation_config_json = resource("generation_config.json");
+    if (vision) { out.processor_config_json = resource("processor_config.json", "vision"); }
+    out.tokenizer =
+        std::make_shared<const qwen3_5::frontend::Tokenizer>(qwen3_5::frontend::TokenizerResources{
+            out.tokenizer_json, out.tokenizer_config_json, out.generation_config_json});
+    const auto count = out.tokenizer->vocab_size();
+    if (!count || count > config.vocab_size || !out.tokenizer->has_exact_token_domain(count)) {
+        throw artifact::ArtifactError(
+            "tokenizer must expose a contiguous public domain within the head's scored rows");
+    }
+    out.public_token_count = static_cast<std::uint32_t>(count);
+    return out;
+}
+
+bool component_is(const artifact::Reader& reader, std::string_view component,
+                  std::string_view architecture) {
+    const auto& components = reader.directory().components;
+    const auto found       = components.find(std::string(component));
+    if (found == components.end()) { return false; }
+    const auto& config = found->second.config;
+    return config.is_object() && config.contains("architectures") &&
+           config.at("architectures").is_array() && config.at("architectures").size() == 1 &&
+           config.at("architectures")[0].is_string() &&
+           config.at("architectures")[0].get_ref<const std::string&>() == architecture;
+}
+
+} // namespace
+
+Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bound,
+             FrontendResources resources, InstanceInfo info, artifact::MaterializedArtifact backing)
+    : backing_(std::move(backing)), config_(std::move(config)), weights_(std::move(weights)),
+      bound_(std::move(bound)), resources_(std::move(resources)), info_(std::move(info)) {}
+
+Model::~Model() = default;
+
+ops::WeightInput Model::input(WeightId id) const {
+    const auto& parameter = weight(id);
+    if (parameter.uses.size() != 1) {
+        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
+    }
+    const auto& use = parameter.uses.front();
+    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+}
+
+bool is_muse_glimmer(const artifact::Reader& reader) {
+    return component_is(reader, "text", "MuseGlimmerForCausalLM");
+}
+
+bool has_vision(const artifact::Reader& reader) {
+    return is_muse_glimmer(reader) && component_is(reader, "vision", "MuseGlimmerVisionModel");
+}
+
+bool has_dflash2(const artifact::Reader& reader) {
+    return is_muse_glimmer(reader) && component_is(reader, "dflash2", "MuseGlimmerDFlash2");
+}
+
+bool has_ablation(const artifact::Reader& reader) {
+    return is_muse_glimmer(reader) && component_is(reader, "ablation", "MuseGlimmerAblation");
+}
+
+std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
+                                  DeviceContext& device, const StartupObserver* observer) {
+    if (!is_muse_glimmer(reader)) {
+        throw artifact::ArtifactError("the artifact's text component is not MuseGlimmerForCausalLM");
+    }
+    if (device.size() != 1) {
+        throw std::invalid_argument("Muse Glimmer runs on one device");
+    }
+    if (options.vision && !has_vision(reader)) {
+        throw artifact::ArtifactError("the artifact has no Muse Glimmer vision tower (convert "
+                                      "with --components text,vision)");
+    }
+    if (options.dflash2 && !has_dflash2(reader)) {
+        throw artifact::ArtifactError("the artifact has no Muse Glimmer DFlash2 drafter (convert "
+                                      "with --components text,dflash2 and --source dflash2=...)");
+    }
+    TextConfig config = parse_text_config(reader.directory().component("text").config);
+    artifact::Binder binder(reader);
+    FrontendResources resources = bind_resources(binder, config, options.vision);
+    Bindings b(binder);
+    const std::uint64_t h = config.hidden_size, d = config.head_dim;
+    const std::uint64_t q = config.query_width(), kv = config.key_width();
+    const std::uint64_t width = config.intermediate_size, rows = config.padded_vocab_size;
+    TextWeights weights;
+    weights.token_embedding = b.parameter("text/token_embedding", {rows, h});
+    weights.output_head     = b.parameter("text/output_head", {rows, h}, {"text/final_hidden"});
+    weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
+    for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+        const std::string p = "text/layers/" + std::to_string(i) + "/";
+        const std::string a = p + "attention/";
+        LayerWeights layer;
+        layer.input_norm          = b.direct(p + "input_norm", {h}, QType::FP32);
+        layer.post_attention_norm = b.direct(p + "post_attention_norm", {h}, QType::FP32);
+        layer.ffn_norm            = b.direct(p + "ffn_norm", {h}, QType::FP32);
+        layer.post_ffn_norm       = b.direct(p + "post_ffn_norm", {h}, QType::FP32);
+        layer.query    = b.parameter(a + "query", {q, h}, {p + "attention_input"});
+        layer.key      = b.parameter(a + "key", {kv, h}, {p + "attention_input"});
+        layer.value    = b.parameter(a + "value", {kv, h}, {p + "attention_input"});
+        layer.gate     = b.parameter(a + "gate", {q, h}, {p + "attention_input"});
+        layer.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"});
+        layer.mlp_gate = b.parameter(p + "mlp/gate", {width, h}, {p + "mlp_input"});
+        layer.mlp_up   = b.parameter(p + "mlp/up", {width, h}, {p + "mlp_input"});
+        layer.mlp_down = b.parameter(p + "mlp/down", {h, width}, {p + "mlp_product"});
+        weights.layers.push_back(layer);
+    }
+    std::optional<VisionConfig> vision_config;
+    std::optional<VisionWeights> vision;
+    if (options.vision) {
+        const VisionConfig& vc = vision_config.emplace(
+            parse_vision_config(reader.directory().component("vision").config, config));
+        const std::uint64_t vh = vc.hidden_size, inner = vc.intermediate_size;
+        const std::uint64_t patch =
+            3ull * vc.patch_temporal * vc.patch_size * vc.patch_size;
+        const std::uint64_t cells  = std::uint64_t(vc.pos_emb_height) * vc.pos_emb_width;
+        const std::uint64_t merged = vc.out_hidden_size, adapter = vc.projector_hidden_size;
+        const std::string v = "vision/";
+        VisionWeights& vw  = vision.emplace();
+        const auto fp32    = [&](const std::string& name, std::uint64_t n) {
+            return b.direct(name, {n}, QType::FP32);
+        };
+        vw.patch_embedding = b.parameter(v + "patch_embedding", {vh, patch}, {v + "patches"});
+        vw.position_table  = b.direct(v + "position_table", {cells, vh}, QType::BF16);
+        vw.ln_pre_weight   = fp32(v + "ln_pre/weight", vh);
+        vw.ln_pre_bias     = fp32(v + "ln_pre/bias", vh);
+        vw.ln_post_weight  = fp32(v + "ln_post/weight", vh);
+        vw.ln_post_bias    = fp32(v + "ln_post/bias", vh);
+        for (std::uint32_t i = 0; i < vc.num_hidden_layers; ++i) {
+            const std::string p = v + "layers/" + std::to_string(i) + "/";
+            const std::string a = p + "attention/";
+            VisionLayerWeights l;
+            l.norm1_weight = fp32(p + "norm1/weight", vh);
+            l.norm1_bias   = fp32(p + "norm1/bias", vh);
+            l.norm2_weight = fp32(p + "norm2/weight", vh);
+            l.norm2_bias   = fp32(p + "norm2/bias", vh);
+            l.query        = b.parameter(a + "query", {vh, vh}, {p + "attention_input"});
+            l.key          = b.parameter(a + "key", {vh, vh}, {p + "attention_input"});
+            l.value        = b.parameter(a + "value", {vh, vh}, {p + "attention_input"});
+            l.output       = b.parameter(a + "output", {vh, vh}, {a + "output_input"});
+            l.query_bias   = fp32(a + "query_bias", vh);
+            l.key_bias     = fp32(a + "key_bias", vh);
+            l.value_bias   = fp32(a + "value_bias", vh);
+            l.output_bias  = fp32(a + "output_bias", vh);
+            l.fc1          = b.parameter(p + "mlp/fc1", {inner, vh}, {p + "mlp_input"});
+            l.fc1_bias     = fp32(p + "mlp/fc1_bias", inner);
+            l.fc2          = b.parameter(p + "mlp/fc2", {vh, inner}, {p + "mlp_product"});
+            l.fc2_bias     = fp32(p + "mlp/fc2_bias", vh);
+            vw.layers.push_back(l);
+        }
+        vw.adapter_fc1 = b.parameter(v + "adapter/fc1", {adapter, merged}, {v + "merged"});
+        vw.adapter_fc2 = b.parameter(v + "adapter/fc2", {adapter, adapter}, {v + "adapter/hidden"});
+        vw.projection  = b.parameter(v + "projection", {h, adapter}, {v + "adapter/output"});
+    }
+    // The DFlash2 drafter: its projections NVFP4 as the release stores them, its norms,
+    // convolution bases and the selector's codebooks BF16.
+    std::optional<dflash2::Config> dflash2_config;
+    struct DFlash2LayerIds {
+        WeightId input_norm, post_attention_norm, query_norm, key_norm, attention_base, mlp_base;
+        WeightId query, key, value, output, gate, up, down, attention_projection, mlp_projection;
+    };
+    struct DFlash2Ids {
+        WeightId context_norm, final_norm, feature_projection, selector_projection, predecessor,
+            successor;
+        std::vector<DFlash2LayerIds> layers;
+    };
+    std::optional<DFlash2Ids> dflash2_ids;
+    if (options.dflash2) {
+        const dflash2::Config& fc = dflash2_config.emplace(
+            parse_dflash2_config(reader.directory().component("dflash2").config, config));
+        const std::uint64_t dq = fc.query_width(), dkv = fc.key_width();
+        const std::uint64_t inner = fc.intermediate_size, rank = fc.selector_rank;
+        const std::uint64_t coefficients = 4 * std::uint64_t(fc.conv_groups());
+        const auto bf16 = [&](const std::string& name, artifact::Shape shape) {
+            return b.direct(name, std::move(shape), QType::BF16);
+        };
+        DFlash2Ids& ids = dflash2_ids.emplace();
+        const std::string n = "dflash2/";
+        ids.context_norm = bf16(n + "context_norm", {h});
+        ids.final_norm   = bf16(n + "final_norm", {h});
+        ids.feature_projection =
+            b.parameter(n + "feature_projection", {h, std::uint64_t(fc.taps()) * h},
+                        {n + "target_features"});
+        ids.selector_projection = b.parameter(n + "candidate_selector/hidden_projection",
+                                              {rank, h}, {n + "final_hidden"});
+        ids.predecessor =
+            bf16(n + "candidate_selector/predecessor_codebook", {fc.vocab_size, rank});
+        ids.successor = bf16(n + "candidate_selector/successor_codebook", {fc.vocab_size, rank});
+        for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
+            const std::string p = n + "layers/" + std::to_string(i) + "/";
+            const std::string a = p + "attention/";
+            DFlash2LayerIds layer;
+            layer.input_norm          = bf16(p + "input_norm", {h});
+            layer.post_attention_norm = bf16(p + "post_attention_norm", {h});
+            layer.query_norm          = bf16(a + "query_norm", {fc.head_dim});
+            layer.key_norm            = bf16(a + "key_norm", {fc.head_dim});
+            layer.attention_base      = bf16(p + "attention_conv/base_kernel", {2, 2, h});
+            layer.mlp_base            = bf16(p + "mlp_conv/base_kernel", {2, 2, h});
+            layer.query  = b.parameter(a + "query", {dq, h}, {p + "attention_input"});
+            layer.key    = b.parameter(a + "key", {dkv, h}, {p + "attention_input"});
+            layer.value  = b.parameter(a + "value", {dkv, h}, {p + "attention_input"});
+            layer.output = b.parameter(a + "output", {h, dq}, {a + "output_input"});
+            layer.gate   = b.parameter(p + "mlp/gate", {inner, h}, {p + "mlp_input"});
+            layer.up     = b.parameter(p + "mlp/up", {inner, h}, {p + "mlp_input"});
+            layer.down   = b.parameter(p + "mlp/down", {h, inner}, {p + "mlp_product"});
+            layer.attention_projection = b.parameter(
+                p + "attention_conv/kernel_projection", {coefficients, h}, {p + "attention_norm"});
+            layer.mlp_projection = b.parameter(p + "mlp_conv/kernel_projection",
+                                               {coefficients, h}, {p + "mlp_norm"});
+            ids.layers.push_back(layer);
+        }
+    }
+    std::optional<AblationConfig> ablation_config;
+    std::optional<AblationWeights> ablation;
+    if (options.ablation && has_ablation(reader)) {
+        ablation_config =
+            parse_ablation_config(reader.directory().component("ablation").config, config);
+        AblationWeights& aw = ablation.emplace();
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            const std::string p = "ablation/layers/" + std::to_string(i) + "/";
+            aw.attention.push_back(b.direct(p + "attention", {h}, QType::FP32));
+            aw.mlp.push_back(b.direct(p + "mlp", {h}, QType::FP32));
+        }
+    }
+    InstanceInfo info;
+    info.name = reader.directory().metadata.value("name", std::string("Muse-Glimmer-1.5"));
+    info.metadata_json   = reader.directory().metadata.dump();
+    info.provenance_json = reader.directory().provenance.dump();
+    info.artifact_id     = reader.artifact_id();
+    // The stored NVFP4 A4 permissions hold only where the device runs the 120a code; elsewhere the
+    // projections run their A16 routes, which decode the stored codes before the product. Muse has
+    // no --ada-fp8 knob: it stores no A8 permission.
+    const std::array tiers{ops::device_tier(device.rank(0).device)};
+    const std::array ccs{ops::device_compute_capability(device.rank(0).device)};
+    qwen3_5::loading::apply_rank_policies(b, tiers, ccs, false);
+    auto pending         = std::move(b.weights);
+    auto materialization = std::move(binder).finish();
+    auto backing         = artifact::materialize(reader, std::move(materialization), device,
+                                                 observer, nullptr, {});
+    auto bound = qwen3_5::loading::resolve_weights(std::move(pending), backing);
+    auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
+                                                  std::move(bound), std::move(resources),
+                                                  std::move(info), std::move(backing)));
+    model->vision_config_   = std::move(vision_config);
+    model->vision_          = std::move(vision);
+    model->ablation_config_ = std::move(ablation_config);
+    model->ablation_        = std::move(ablation);
+    if (dflash2_ids) {
+        const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents) {
+            const Tensor t = weight_tensor(model->weight(id).view, extents);
+            if (t.dtype != DType::BF16) {
+                throw artifact::ArtifactError(model->weight(id).name + ": must be BF16");
+            }
+            return t;
+        };
+        const auto linear = [&](WeightId id) {
+            return ops::prepare_linear_weight(model->input(id));
+        };
+        const dflash2::Config& fc = *dflash2_config;
+        const auto hh = std::int32_t(h), dd = std::int32_t(fc.head_dim);
+        const auto rank = std::int32_t(fc.selector_rank), vocab = std::int32_t(fc.vocab_size);
+        dflash2::Operands p;
+        p.context_norm         = tensor(dflash2_ids->context_norm, {hh});
+        p.final_norm           = tensor(dflash2_ids->final_norm, {hh});
+        p.feature_projection   = linear(dflash2_ids->feature_projection);
+        p.selector_projection  = linear(dflash2_ids->selector_projection);
+        p.predecessor_codebook = tensor(dflash2_ids->predecessor, {rank, vocab});
+        p.successor_codebook   = tensor(dflash2_ids->successor, {rank, vocab});
+        for (const auto& lw : dflash2_ids->layers) {
+            dflash2::LayerOperands l;
+            l.input_norm           = tensor(lw.input_norm, {hh});
+            l.post_attention_norm  = tensor(lw.post_attention_norm, {hh});
+            l.query_norm           = tensor(lw.query_norm, {dd});
+            l.key_norm             = tensor(lw.key_norm, {dd});
+            l.attention_base       = tensor(lw.attention_base, {hh, 2, 2});
+            l.mlp_base             = tensor(lw.mlp_base, {hh, 2, 2});
+            l.query                = linear(lw.query);
+            l.key                  = linear(lw.key);
+            l.value                = linear(lw.value);
+            l.output               = linear(lw.output);
+            l.gate                 = linear(lw.gate);
+            l.up                   = linear(lw.up);
+            l.down                 = linear(lw.down);
+            l.attention_projection = linear(lw.attention_projection);
+            l.mlp_projection       = linear(lw.mlp_projection);
+            p.layers.push_back(std::move(l));
+        }
+        model->dflash2_config_ = std::move(dflash2_config);
+        model->dflash2_        = std::move(p);
+    }
+    return model;
+}
+
+} // namespace ninfer::models::muse_glimmer

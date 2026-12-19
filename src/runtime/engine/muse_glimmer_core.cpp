@@ -1,0 +1,294 @@
+#include "runtime/engine/muse_glimmer_core.h"
+
+#include "artifact/formats.h"
+#include "artifact/reader.h"
+#include "core/startup.h"
+#include "models/kv_storage_name.h"
+#include "models/muse_glimmer/kv_format.h"
+#include "runtime/contract/lookup_draft.h"
+#include "runtime/engine/cuda_graph_mode.h"
+#include "runtime/engine/diagnostics.h"
+#include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
+
+#include <algorithm>
+#include <chrono>
+#include <set>
+#include <stdexcept>
+#include <variant>
+
+namespace ninfer::runtime {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+} // namespace
+
+bool is_muse_glimmer_artifact(const std::filesystem::path& path) {
+    if (path.extension() != ".ninfer") { return false; }
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error)) { return false; }
+    try {
+        const artifact::Reader reader(path);
+        return models::muse_glimmer::is_muse_glimmer(reader);
+    } catch (const std::exception&) { return false; }
+}
+
+ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, DeviceContext& device) {
+    namespace mg     = models::muse_glimmer;
+    const auto start = Clock::now();
+    if (options.max_context == 0) {
+        throw std::invalid_argument("Engine max_context must be nonzero");
+    }
+    if (options.prefill_stall_budget_ms != 0) {
+        throw std::invalid_argument("Muse Glimmer sizes its own prefill steps; "
+                                    "--prefill-stall-budget-ms applies to Qwen3.5-family models");
+    }
+    if (device.size() != 1 || options.tensor_parallel) {
+        throw std::invalid_argument("Muse Glimmer runs on one GPU");
+    }
+    const auto& hybrid = options.hybrid_experts;
+    if (options.expert_residency != ExpertResidency::Device ||
+        options.expert_placement != ExpertPlacement::Contiguous || hybrid.dma_share ||
+        hybrid.cpu_threads != 0 || !hybrid.routing_profile.empty() ||
+        !hybrid.record_profile.empty() || hybrid.mapped_misses || hybrid.tail_skip_rank != 0 ||
+        hybrid.prefill_buffers != 0 || hybrid.adaptive_cache || hybrid.experts_per_token ||
+        hybrid.route_bias != 0 || options.expert_cache_bytes.has_value()) {
+        throw std::invalid_argument("Muse Glimmer is dense: it takes no expert options");
+    }
+    // The release's drafter is the artifact's `dflash2` component; a context lookup verifies beside
+    // it or alone.
+    const SpeculativeOptions& speculative = options.speculative;
+    const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
+    if (speculative.backend != SpeculativeBackend::None && !dflash2) {
+        throw std::invalid_argument("Muse Glimmer drafts with its DFlash2 drafter (--spec dflash2) "
+                                    "or by context lookup (--lookup-ngram)");
+    }
+    const std::uint32_t lookup_drafts =
+        runtime::lookup_round_width(speculative, mg::Executor::kMaxDrafts,
+                                    SpeculativeOptions::kAutomaticLookupDraftTokens, "Muse Glimmer");
+    if (!dflash2 && speculative.draft_tokens != 0) {
+        throw std::invalid_argument("Muse Glimmer: --draft-tokens sizes the DFlash2 drafter's "
+                                    "rounds; a context lookup's take --lookup-draft-tokens");
+    }
+    if ((speculative.draft_min_p.value_or(0.0F) != 0 && !dflash2) ||
+        speculative.mtp_attention_window.value_or(0) != 0 ||
+        (speculative.ngram_draft_tokens != 0 && !dflash2) ||
+        speculative.ngram_archive_bytes != 0 || speculative.draft_experts ||
+        !speculative.draft_model.empty() ||
+        speculative.proposal_head == ProposalHead::Optimized ||
+        (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !dflash2)) {
+        throw std::invalid_argument("Muse Glimmer has no MTP block, n-gram copy proposals or "
+                                    "archive, draft model or proposal head; --draft-min-p and "
+                                    "--adaptive-mtp apply with --spec dflash2");
+    }
+    const float floor = speculative.draft_min_p.value_or(0.0F);
+    if (!(floor >= 0.0F && floor <= 1.0F)) {
+        throw std::invalid_argument("Muse Glimmer: --draft-min-p must lie in [0,1]");
+    }
+    // The full-attention blocks carry no rotation and the sliding ones never rotate a distance past
+    // their window, so no position takes scaling.
+    if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {
+        throw std::invalid_argument("Muse Glimmer takes no rotation scaling: its full-attention "
+                                    "blocks have no rotary positions");
+    }
+    // The tower's weights stay on the device: no CPU encoder, no streaming from pinned memory.
+    if (options.enable_vision && options.vision_residency != VisionResidency::Resident) {
+        throw std::invalid_argument("Muse Glimmer's vision tower stays on the GPU: "
+                                    "--vision-residency resident");
+    }
+    const mg::KvFormat kv = mg::kv_format(options.kv_cache);
+    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
+    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    inspect.complete();
+    if (dflash2 && !mg::has_dflash2(reader)) {
+        throw std::invalid_argument("--spec dflash2: the artifact carries no DFlash2 drafter");
+    }
+    if (options.enable_vision && !mg::has_vision(reader)) {
+        throw std::invalid_argument("--vision: the artifact carries no vision tower");
+    }
+    install_device_route_profile_for(options, device);
+    StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
+    mg::LoadOptions load{
+        .artifact = options.artifact_path, .vision = options.enable_vision, .dflash2 = dflash2};
+    auto model = mg::load_model(reader, load, device, &options.startup_observer);
+    device.synchronize();
+    materialize.complete();
+    // A round's drafts: the drafter's whole block less its anchor (at most kMaxDrafts) unless
+    // --draft-tokens asks for fewer.
+    const std::uint32_t most_drafts =
+        dflash2 ? std::min<std::uint32_t>(mg::Executor::kMaxDrafts,
+                                          model->dflash2_config()->block_size - 1)
+                : 0;
+    const std::uint32_t draft_tokens =
+        speculative.draft_tokens != 0 ? speculative.draft_tokens : most_drafts;
+    if (dflash2 && draft_tokens > most_drafts) {
+        throw std::invalid_argument("Muse Glimmer verifies 1 to " + std::to_string(most_drafts) +
+                                    " DFlash2 drafts a round (--draft-tokens)");
+    }
+    const auto free_bytes = [] {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        return free;
+    };
+    const std::size_t free_after_weights = free_bytes();
+    std::uint64_t drafter_bytes          = 0;
+    for (const auto& weight : model->weight_data()) {
+        if (!weight.name.starts_with("dflash2/")) { continue; }
+        for (const auto& part : weight.view.parts) { drafter_bytes += part.end - part.begin; }
+    }
+
+    // The rows of the largest image and of a video's largest pair of frames: the release's cell
+    // budgets (processor_config.json), within the context and --vision-max-merged-tokens, which
+    // the frontend applies alike.
+    const std::uint32_t media_bound =
+        options.vision_max_merged_tokens
+            ? std::min(options.vision_max_merged_tokens, options.max_context)
+            : options.max_context;
+    const models::qwen3_5::MuseMediaCells cells =
+        options.enable_vision ? models::qwen3_5::muse_media_cells(model->resources(), media_bound)
+                              : models::qwen3_5::MuseMediaCells{};
+    const std::uint32_t image_cells = cells.image, frame_cells = cells.frame;
+    StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
+    auto instance = std::make_unique<MuseGlimmerInstance>(MuseGlimmerInstance{
+        .model    = nullptr,
+        .frontend = models::qwen3_5::make_frontend(
+            model->resources(), {.chat_template_path       = options.chat_template_path,
+                                 .architecture             = models::Architecture::MuseGlimmer,
+                                 .vision_enabled           = options.enable_vision,
+                                 .max_context              = options.max_context,
+                                 .media_cache_bytes        = options.media_cache_bytes,
+                                 .media_live_bytes         = options.media_live_bytes,
+                                 .media_preprocess_threads = options.media_preprocess_threads,
+                                 .vision_max_merged_tokens = media_bound}),
+        .executor             = nullptr,
+        .capacity             = options.max_context,
+        .drafter_weight_bytes = drafter_bytes});
+    frontend_phase.complete();
+    StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+    mg::ExecutorOptions executor;
+    executor.image_blocks  = options.context_cache.host_cache_sharing.value();
+    executor.max_context   = options.max_context;
+    executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
+    executor.cuda_graphs   = resolve_cuda_graphs(options, false);
+    executor.draft_tokens  = draft_tokens;
+    executor.lookup_tokens = lookup_drafts;
+    executor.dflash2       = dflash2;
+    executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
+    executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
+    executor.kv_cache      = options.kv_cache;
+    executor.image_cells   = image_cells;
+    executor.frame_cells   = frame_cells;
+    executor.embeddings =
+        models::qwen3_5::VisionEmbeddings(instance->frontend.vision_embedding_cache(), options);
+    // Causal scoring keeps no context between requests.
+    executor.checkpoints =
+        options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
+    // Prompt chunks of 2048 tokens unless --prefill-chunk asks for fewer (at most 4096): a device
+    // without room for the chunk's workspace takes the widest of 1024 and 512 that fits.
+    const std::uint32_t widest =
+        options.prefill_chunk != 0 ? std::clamp<std::uint32_t>(options.prefill_chunk, 512, 4096)
+                                   : 2048U;
+    for (std::uint32_t chunk = widest;; chunk = std::max(512U, chunk / 2)) {
+        executor.prefill_chunk = chunk;
+        try {
+            instance->executor = std::make_unique<mg::Executor>(*model, device, executor);
+            break;
+        } catch (const mg::InsufficientMemory&) {
+            if (chunk <= 512) { throw; }
+        }
+    }
+    device.synchronize();
+    program.complete();
+    {
+        StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
+        instance->executor->warm_up();
+        warm.complete();
+    }
+    instance->free_after_weights = free_after_weights;
+    instance->free_after_startup = free_bytes();
+    const auto memory            = instance->executor->memory();
+    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                       "Muse Glimmer: %u sequence(s), prompt chunks of %u tokens, %s KV %.0f MiB, "
+                       "workspace %.0f MiB%s",
+                       executor.sequences, executor.prefill_chunk,
+                       kv.quantized() || kv.sealed() ? models::kv_storage_name(options.kv_cache)
+                                                     : "F16",
+                       double(memory.kv_bytes) / 1048576.0,
+                       double(memory.workspace_bytes) / 1048576.0,
+                       model->ablation() ? ", the artifact's ablation applied" : "");
+    if (memory.vision_encode_bytes != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: vision tower resident, images up to %u rows and video "
+                           "frame pairs up to %u; encode workspace %.0f MiB",
+                           image_cells, frame_cells, double(memory.vision_encode_bytes) / 1048576.0);
+    }
+    if (lookup_drafts != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: context-lookup speculative decoding, %u-token match, up "
+                           "to %u drafts a round",
+                           speculative.lookup_ngram, lookup_drafts);
+    }
+    if (dflash2) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: DFlash2 drafter, up to %u drafts a round%s; weights "
+                           "%.0f MiB, ring, features and workspace %.0f MiB",
+                           draft_tokens,
+                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           double(drafter_bytes) / 1048576.0,
+                           double(memory.drafter_bytes) / 1048576.0);
+    }
+    if (dflash2 && speculative.ngram_draft_tokens != 0) {
+        // --spec dflash2 turns n-gram copy proposals on by default (the Qwen3.5-core models');
+        // Muse Glimmer drafts with the drafter and context lookup only, as Inkling 2 does.
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer drafts with its drafter and context lookup "
+                           "(--lookup-ngram); n-gram copy proposals (--ngram-draft-tokens) are "
+                           "not available for it");
+    }
+    ConstructedMuseGlimmer out;
+    const auto& stats         = model->storage_stats();
+    out.load.architecture     = std::string(models::architecture_name(models::Architecture::MuseGlimmer));
+    out.load.model_name       = model->info().name;
+    out.load.prefill_signature = "muse_glimmer";
+    std::set<std::string> formats;
+    for (const auto& weight : model->weight_data()) {
+        for (const auto& part : weight.view.parts) {
+            formats.emplace(artifact::format_name(part.parent->geometry.format));
+        }
+    }
+    out.load.weight_formats.assign(formats.begin(), formats.end());
+    out.load.load_seconds         = std::chrono::duration<double>(Clock::now() - start).count();
+    out.load.upload_seconds       = stats.upload_seconds;
+    out.load.artifact_bytes_read  = stats.read_bytes;
+    out.load.host_to_device_bytes = stats.h2d_bytes;
+    out.load.peak_staging_bytes   = stats.peak_staging_bytes;
+    out.load.pinned_weight_bytes  = stats.pinned_bytes;
+    out.load.device_object_count  = stats.device_object_count;
+    out.load.host_object_count    = stats.host_object_count;
+    out.load.rope.native_context  = model->config().max_position_embeddings;
+    const auto& config                = model->config();
+    out.model_metadata.model_id       = out.load.model_name;
+    out.model_metadata.vocab_size     = config.vocab_size;
+    out.model_metadata.embedding_size = config.hidden_size;
+    out.model_metadata.native_context = config.max_position_embeddings;
+    std::set<std::string> tensor_formats;
+    for (const auto& object : reader.directory().objects) {
+        const auto* tensor = std::get_if<artifact::TensorObject>(&object);
+        if (tensor == nullptr) { continue; }
+        std::uint64_t elements = 1;
+        for (const auto dimension : tensor->shape) { elements *= dimension; }
+        out.model_metadata.parameters += elements;
+        out.model_metadata.weight_bytes += tensor->bytes;
+        tensor_formats.emplace(tensor->format);
+    }
+    for (const auto& format : tensor_formats) {
+        if (!out.model_metadata.weights_id.empty()) { out.model_metadata.weights_id += "+"; }
+        out.model_metadata.weights_id += format;
+    }
+    instance->model = std::move(model);
+    out.instance    = std::move(instance);
+    return out;
+}
+
+} // namespace ninfer::runtime

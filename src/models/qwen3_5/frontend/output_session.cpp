@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
+#include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/reasoning_loop.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
@@ -222,6 +223,11 @@ struct DecoderState {
     std::string gemma_header_text;
     // Inkling: the kind of block being read.
     fi::InklingBlock inkling_block = fi::InklingBlock::None;
+    // Muse: the kind of message being read, its header's bytes so far, and whether a content
+    // message opened before (a later one is set apart from it).
+    fi::MuseBlock muse_block = fi::MuseBlock::None;
+    std::string muse_header;
+    bool muse_content_seen = false;
     std::array<std::string, 2> stop_pending;
     bool in_reasoning              = false;
     // A grammar constrains the output: the first close marker ends the reasoning.
@@ -700,6 +706,46 @@ std::string_view inkling_bytes(const fi::InklingMarkers& markers, DecoderState& 
     return decoder.inkling_block == fi::InklingBlock::Header ? std::string_view{} : bytes;
 }
 
+// What a Muse Glimmer token puts into the channels, by the message it opens, continues or ends:
+// <|start|> and the header after it (`assistant to=RECIPIENT`) nothing; <|message|> nothing, its
+// recipient deciding the body: `self` opens reasoning, `user`, `commentary` or none content (a
+// paragraph break from an earlier content message), any other a call whose ATEM body goes to the
+// content for the call decoder; <|eom|> and <|eot|> the close of a reasoning message and nothing
+// otherwise. A message that opens while reasoning is still open closes the reasoning first.
+// `raw` is the token's text whether or not it is special, `bytes` what the output shows of it.
+std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decoder, TokenId token,
+                            std::string_view raw, std::string_view bytes) {
+    static constexpr std::string_view kContentBreak = "\n\n";
+    if (token == markers.start) {
+        decoder.muse_block = fi::MuseBlock::Header;
+        decoder.muse_header.clear();
+        return decoder.in_reasoning ? kReasoningClose : std::string_view{};
+    }
+    if (token == markers.message && decoder.muse_block == fi::MuseBlock::Header) {
+        decoder.muse_block = fi::muse_block_for(fi::muse_recipient(decoder.muse_header));
+        decoder.muse_header.clear();
+        if (decoder.muse_block == fi::MuseBlock::Reasoning) {
+            decoder.in_reasoning = true;
+            return {};
+        }
+        if (decoder.muse_block == fi::MuseBlock::Content) {
+            const bool again          = decoder.muse_content_seen;
+            decoder.muse_content_seen = true;
+            return again ? kContentBreak : std::string_view{};
+        }
+        return {};
+    }
+    if (token == markers.eom || token == markers.eot) {
+        decoder.muse_block = fi::MuseBlock::None;
+        return decoder.in_reasoning ? kReasoningClose : std::string_view{};
+    }
+    if (decoder.muse_block == fi::MuseBlock::Header) {
+        decoder.muse_header.append(raw);
+        return {};
+    }
+    return bytes;
+}
+
 } // namespace
 
 class OutputSession::Impl {
@@ -713,22 +759,26 @@ public:
          std::shared_ptr<const fi::DeepSeekMarkers> deepseek_,
          std::shared_ptr<const fi::InklingMarkers> inkling_, std::optional<TokenId> compact_close,
          std::shared_ptr<const fi::Hy4Markers> hy4_,
-         std::shared_ptr<const fi::Mistral5Markers> mistral5_)
+         std::shared_ptr<const fi::Mistral5Markers> mistral5_,
+         std::shared_ptr<const fi::MuseMarkers> muse_, std::optional<fi::MuseBlock> muse_start)
         : gemma(output.raw ? nullptr : std::move(gemma_)),
           flint(output.raw ? nullptr : std::move(flint_)),
           deepseek(output.raw ? nullptr : std::move(deepseek_)),
           inkling(output.raw ? nullptr : std::move(inkling_)),
           hy4(output.raw ? nullptr : std::move(hy4_)),
-          mistral5(output.raw ? nullptr : std::move(mistral5_)), tokenizer(std::move(tokenizer_)),
+          mistral5(output.raw ? nullptr : std::move(mistral5_)),
+          muse(output.raw ? nullptr : std::move(muse_)), tokenizer(std::move(tokenizer_)),
           policy(std::move(policy_)), thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
           split_reasoning(starts_in_reasoning && !output.raw),
           // Copied, not moved: the body still asks whether the request declared tools. Gemma's,
-          // Flint's, DeepSeek's, Inkling's and Hy4's calls go through their own decoders; the Qwen
-          // decoder would seed its own opener for a forced call.
-          tool_call_output(output.raw || gemma || flint || deepseek || inkling || hy4 ? nullptr
-                                                                                      : tool_call_output_,
+          // Flint's, DeepSeek's, Inkling's, Hy4's and Muse's calls go through their own decoders;
+          // the Qwen decoder would seed its own opener for a forced call.
+          tool_call_output(output.raw || gemma || flint || deepseek || inkling || hy4 || muse
+                               ? nullptr
+                               : tool_call_output_,
                            output.tool_name_max_length) {
+        if (muse) { state.muse_block = muse_start.value_or(fi::MuseBlock::Header); }
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
@@ -794,6 +844,12 @@ public:
             tool_guard = ToolCallGuard{.open_tag              = fi::kHy4CallsOpen,
                                        .close_tag             = fi::kHy4CallsClose,
                                        .respect_markdown_code = false};
+        } else if (muse && tool_call_output_ != nullptr) {
+            // A call message's ATEM body; a forced call's prompt ends inside its invoke.
+            muse_tools.emplace(tool_call_output_);
+            tool_guard = ToolCallGuard{.open_tag              = fi::kMuseCallsOpen,
+                                       .close_tag             = fi::kMuseCallsClose,
+                                       .respect_markdown_code = false};
         } else if (!output.raw && tool_call_output_ != nullptr) {
             qwen_tools_active = true;
             tool_guard        = ToolCallGuard{.open_tag              = fi::kToolOpen,
@@ -847,15 +903,23 @@ public:
     std::optional<fi::InklingToolCallDecoder> inkling_tools;
     std::shared_ptr<const fi::Hy4Markers> hy4;
     std::optional<fi::Hy4ToolCallDecoder> hy4_tools;
+    // Muse Glimmer's dialect: the model writes every message's header itself, its `to=self`
+    // messages are reasoning, `to=user` and `to=commentary` ones content, and a call message's
+    // ATEM body goes into the content for muse_tools (present when the request declared tools).
+    std::shared_ptr<const fi::MuseMarkers> muse;
+    std::optional<fi::MuseToolCallDecoder> muse_tools;
 
     // Whether the model opens its reasoning itself (Gemma's thought channel, Flint's <think>,
-    // Inkling's thinking blocks), so the decoder's channel, not the prompt-opened semantic state,
-    // says when it reasons.
-    [[nodiscard]] bool model_opens_reasoning() const noexcept { return gemma || flint || inkling; }
+    // Inkling's thinking blocks, Muse's `to=self` messages), so the decoder's channel, not the
+    // prompt-opened semantic state, says when it reasons.
+    [[nodiscard]] bool model_opens_reasoning() const noexcept {
+        return gemma || flint || inkling || muse;
+    }
 
     // Whether a token the model writes while its reasoning is open is part of the reasoning's body
     // (what a thinking budget counts), not a marker that ends or frames it.
     [[nodiscard]] bool thinking_body(TokenId token) const noexcept {
+        if (muse) { return !muse->markup(token); }
         if (inkling) {
             return token != inkling->end && token != inkling->header && !inkling->content(token);
         }
@@ -1189,12 +1253,13 @@ OutputSession::OutputSession(
     std::shared_ptr<const frontend::InklingMarkers> inkling,
     std::shared_ptr<const text::BadWordsFilter> bad_words, std::optional<TokenId> compact_close,
     std::shared_ptr<const frontend::Hy4Markers> hy4, std::string_view reasoning_call,
-    std::shared_ptr<const frontend::Mistral5Markers> mistral5)
+    std::shared_ptr<const frontend::Mistral5Markers> mistral5,
+    std::shared_ptr<const frontend::MuseMarkers> muse, std::optional<frontend::MuseBlock> muse_start)
     : impl_(std::make_unique<Impl>(
           std::move(tokenizer), std::move(policy), output, starts_in_reasoning, thinking,
           std::move(thinking_control_tokens), std::move(tool_call_output), std::move(gemma),
           std::move(flint), std::move(deepseek), std::move(inkling), compact_close, std::move(hy4),
-          std::move(mistral5))) {
+          std::move(mistral5), std::move(muse), muse_start)) {
     impl_->grammar = std::move(grammar);
     // Banned words alone leave the output's structure as it is without them.
     const bool grammar_constrains = impl_->grammar && impl_->grammar->has_grammar();
@@ -1436,6 +1501,14 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
                 append_words(bytes, thinking.loop_partial, thinking.loop_round);
                 append_tail(bytes, thinking.loop_tail);
             }
+        } else if (impl_->muse) {
+            const bool reasoning = impl_->preview_state.in_reasoning;
+            bytes = muse_bytes(*impl_->muse, impl_->preview_state, token, decoded.bytes, bytes);
+            if (thinking.loop != ReasoningLoopAction::Off && !thinking.loop_detected &&
+                reasoning && impl_->thinking_body(token)) {
+                append_words(bytes, thinking.loop_partial, thinking.loop_round);
+                append_tail(bytes, thinking.loop_tail);
+            }
         }
         const std::uint64_t fed_before = impl_->preview_state.content_fed;
         feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->tool_guard,
@@ -1517,7 +1590,7 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
     // and Flint count the tokens of the reasoning they opened. A held close marker defers the check
     // to the next round, which resolves it.
     SemanticThinkingState& semantic     = impl_->preview_semantic;
-    const std::uint32_t thinking_tokens = impl_->inkling
+    const std::uint32_t thinking_tokens = impl_->inkling || impl_->muse
                                               ? semantic.model_thinking_tokens
                                               : impl_->model_opens_reasoning()
                                                     ? impl_->preview_state.reasoning_tokens
@@ -1910,6 +1983,18 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
             count_fed_token(impl_->preview_state);
             continue;
         }
+        if (impl_->muse) {
+            // The guidance is reasoning, <|eom|> ends it, and the next message's header opens.
+            const std::string_view shown =
+                !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+            const std::string_view presentation_bytes =
+                muse_bytes(*impl_->muse, impl_->preview_state, token, decoded.bytes, shown);
+            feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
+                             impl_->tool_guard, impl_->preview_output,
+                             static_cast<std::uint32_t>(index + 1), nullptr);
+            count_fed_token(impl_->preview_state);
+            continue;
+        }
         if (impl_->flint || impl_->gemma) {
             // The guidance is reasoning; the close marker followed by a line break closes the
             // channel, as the model's own close does.
@@ -2123,6 +2208,7 @@ PublishedOutput OutputSession::commit_tokens() {
                          : impl_->deepseek_tools ? impl_->deepseek_tools->feed(delta.text)
                          : impl_->inkling_tools  ? impl_->inkling_tools->feed(delta.text)
                          : impl_->hy4_tools      ? impl_->hy4_tools->feed(delta.text)
+                         : impl_->muse_tools     ? impl_->muse_tools->feed(delta.text)
                                                  : impl_->tool_call_output.feed(delta.text);
         } else if (delta.channel == OutputChannel::Reasoning && impl_->collect_open_reasoning) {
             impl_->open_reasoning.append(delta.text);
@@ -2164,6 +2250,11 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.content     = std::move(hy4.content);
             terminal.tool_calls  = std::move(hy4.tool_calls);
             terminal.diagnostics = hy4.diagnostics;
+        } else if (impl_->muse_tools) {
+            auto muse            = impl_->muse_tools->finish();
+            terminal.content     = std::move(muse.content);
+            terminal.tool_calls  = std::move(muse.tool_calls);
+            terminal.diagnostics = muse.diagnostics;
         } else {
             // The collected thinking survives only when the turn ended without closing it.
             terminal =
@@ -2225,6 +2316,8 @@ std::optional<TokenId> OutputSession::banned_token() const noexcept {
     // speculation disabled) for the remainder of an early-closed response so a multi-token
     // speculative span cannot close a block, traverse a header, and re-open thinking unmasked.
     if (impl_->inkling) { return impl_->inkling->thinking; }
+    // Muse's reasoning opens at a header naming `self`: the token that names it.
+    if (impl_->muse && impl_->muse->self_recipient >= 0) { return impl_->muse->self_recipient; }
     if (impl_->flint) { return impl_->flint->think_open; }
     if (impl_->gemma) { return impl_->gemma->channel_open; }
     return std::nullopt;

@@ -46,6 +46,9 @@ from .deepseek_v41 import build_model as build_deepseek_v41
 from .inkling2 import ARCHITECTURES as INKLING2_ARCHITECTURES
 from .inkling2 import RECIPES as INKLING2_RECIPES
 from .inkling2 import build_model as build_inkling2
+from .muse_glimmer import ARCHITECTURES as MUSE_GLIMMER_ARCHITECTURES
+from .muse_glimmer import RECIPES as MUSE_GLIMMER_RECIPES
+from .muse_glimmer import build_model as build_muse_glimmer
 from .hy4_flash import ARCHITECTURES as HY4_FLASH_ARCHITECTURES
 from .hy4_flash import RECIPES as HY4_FLASH_RECIPES
 from .hy4_flash import Hy4GGUFShards
@@ -164,7 +167,8 @@ def _layers(value: str):
 def _function(value: str):
     recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES, **DEXTER_RECIPES}
+               **INKLING2_RECIPES, **MUSE_GLIMMER_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES,
+               **DEXTER_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -232,7 +236,9 @@ def main(argv=None):
         "loop alone for a loop adapter overlay from --source loop=DIR (kforge's sushi export); "
         "for Inkling 2 vision, dspark and dflash2 (incoai's drafter, from --source dflash2=DIR) "
         "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
-        "from --source dflash=DIR and --source dspark=DIR) beside text",
+        "from --source dflash=DIR and --source dspark=DIR) beside text; for Muse Glimmer vision, "
+        "dflash2 (from --source dflash2=DIR, the -assistant directory) and ablation (from --source "
+        "ablation=EDIT.safetensors) beside text",
     )
     parser.add_argument(
         "--resource",
@@ -559,6 +565,46 @@ def main(argv=None):
             source_paths = {"base": {"path": str(args.model)},
                             "gguf": {"path": str(paths["gguf"])}}
             for name in ("vision", "dspark", "dflash2"):
+                if name in paths:
+                    source_paths[name] = {"path": str(paths[name])}
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
+                            "sources": source_paths},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(describe(report), flush=True)
+            return
+        if architectures[0] in MUSE_GLIMMER_ARCHITECTURES:
+            wanted = (args.components or "text").split(",")
+            if (args.layers or wanted[0] != "text" or len(set(wanted)) != len(wanted)
+                    or not set(wanted) <= {"text", "vision", "dflash2", "ablation"}
+                    or set(paths) != set(wanted) - {"text", "vision"}):
+                raise ValueError("Muse Glimmer converts its text component from --model, Meta's "
+                                 "NVFP4 directory; --components text,vision adds its vision tower "
+                                 "from the same directory, text,dflash2 its DFlash2 drafter from "
+                                 "--source dflash2=DIR (the -assistant directory) and "
+                                 "text,ablation a directional ablation from --source "
+                                 "ablation=EDIT.safetensors")
+            dflash2 = (stack.enter_context(SafetensorsSource(paths["dflash2"]))
+                       if "dflash2" in paths else None)
+            ablation = (stack.enter_context(SafetensorsSource(paths["ablation"]))
+                        if "ablation" in paths else None)
+            model = build_muse_glimmer(base, vision="vision" in wanted, dflash2=dflash2,
+                                       ablation=ablation, resource_overrides=overrides)
+            recipe = Recipe(model)
+            muse_sources = ({"base": base} | ({"dflash2": dflash2} if dflash2 else {})
+                            | ({"ablation": ablation} if ablation else {}))
+            _function(args.recipe)(model, recipe, muse_sources)
+            if args.override:
+                _function(args.override)(model, recipe, muse_sources)
+            source_paths = {"base": {"path": str(args.model)}}
+            for name in ("dflash2", "ablation"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(

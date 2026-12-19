@@ -140,8 +140,11 @@ struct SpeculativeOptions {
     // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 at max_concurrency 1 on Volta and
     // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
-    // (draft_confidence), unless lookup_ngram is set; others run without drafts. options() report
-    // the backend.
+    // (draft_confidence), unless lookup_ngram is set; Muse Glimmer at max_concurrency 1 with its
+    // DFlash2 drafter, kAutomaticDFlash2Tokens a round verified through the first draft at or below
+    // kAutomaticDFlash2MinP, beside a context lookup of kAutomaticLookupNgram tokens unless
+    // lookup_ngram is set, or without the drafter by that lookup alone; others run without drafts.
+    // options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;

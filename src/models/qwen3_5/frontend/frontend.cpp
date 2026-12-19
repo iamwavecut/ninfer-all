@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/gemma_output.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
+#include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/processor.h"
@@ -309,6 +310,65 @@ fi::ImageGridOptions inkling_media_options(const FrontendResources& resources) {
         throw std::invalid_argument("processor_config.json max_image_tokens is out of range");
     }
     out.max_tokens = static_cast<std::uint32_t>(tokens);
+    return out;
+}
+
+// Muse Glimmer 1.5's processor_config.json (the release's, kept as stored): patches of 14 in pairs
+// of frames merged 2 x 2, values (x / 255 - 0.5) / 0.5, an image's cell budget; a video's frames a
+// second, its most frames, its cell budget a pair and its compression ratio, the square of the
+// tower's pooling.
+fi::MuseMediaOptions muse_media_options(const FrontendResources& resources) {
+    constexpr std::string_view kResource = "processor_config.json";
+    const Json config = parse_resource_json(resources.processor_config_json, kResource);
+    const Json& image = require_object(config, "image_processor", kResource);
+    const Json& video = require_object(config, "video_processor", kResource);
+    fi::MuseMediaOptions out;
+    const auto values = [](const Json& processor, const char* field, double expected) {
+        const Json& v = processor.contains(field) ? processor.at(field) : Json();
+        return v.is_array() && v.size() == 3 &&
+               std::all_of(v.begin(), v.end(), [&](const Json& x) {
+                   return x.is_number() && x.get<double>() == expected;
+               });
+    };
+    for (const Json* processor : {&image, &video}) {
+        if (require_integer(*processor, "patch_size", kResource) != out.patch ||
+            require_integer(*processor, "merge_size", kResource) != out.merge ||
+            require_integer(*processor, "temporal_patch_size", kResource) != 2 ||
+            number_or_default(*processor, "rescale_factor", kResource, 1.0 / 255.0) !=
+                1.0 / 255.0 ||
+            !values(*processor, "image_mean", 0.5) || !values(*processor, "image_std", 0.5)) {
+            throw std::invalid_argument(
+                "processor_config.json does not match the compiled Muse Glimmer media processing");
+        }
+    }
+    // torchvision resizes Lanczos (1) as it does bicubic (3).
+    if (const std::int64_t resample = integer_or_default(image, "resample", kResource, 1);
+        resample != 1 && resample != 3) {
+        throw std::invalid_argument(
+            "processor_config.json resample must select Lanczos or bicubic interpolation");
+    }
+    const auto bounded = [&](const Json& processor, const char* field) {
+        const std::uint64_t value =
+            positive_u64(require_integer(processor, field, kResource), field);
+        if (value > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("processor_config.json " + std::string(field) +
+                                        " is out of range");
+        }
+        return static_cast<std::uint32_t>(value);
+    };
+    out.image_tokens = bounded(image, "max_image_tokens");
+    out.frame_tokens = bounded(video, "max_video_frame_tokens");
+    out.frames       = static_cast<int>(std::min<std::uint64_t>(
+        bounded(video, "num_frames"), std::uint64_t(std::numeric_limits<int>::max())));
+    out.fps          = number_or_default(video, "fps", kResource, 2.0);
+    const std::uint32_t ratio = bounded(video, "video_compression_ratio");
+    out.pool                  = 1;
+    while (std::uint64_t(out.pool + 1) * std::uint64_t(out.pool + 1) <= ratio) { ++out.pool; }
+    if (std::uint32_t(out.pool * out.pool) != ratio || !(out.fps > 0.0) || out.frames < 2) {
+        throw std::invalid_argument(
+            "processor_config.json video_compression_ratio must be a square and fps and "
+            "num_frames positive");
+    }
     return out;
 }
 
@@ -1086,6 +1146,18 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
         sampling.non_thinking = sampling.thinking;
         return with_post_thinking(sampling);
     }
+    if (architecture == Architecture::MuseGlimmer) {
+        // Muse Glimmer 1.5's generation_config.json (temperature 1.0, top_p 0.95, top_k 64),
+        // whether or not it reasons (it decides that itself).
+        sampling.thinking      = {.temperature       = 1.0F,
+                                  .top_k             = 64,
+                                  .top_p             = 0.95F,
+                                  .min_p             = 0.0F,
+                                  .presence_penalty  = 0.0F,
+                                  .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::Gemma4) {
         // generation_config.json of the Gemma 4 releases, thinking or not.
         sampling.thinking      = {.temperature       = 1.0F,
@@ -1122,7 +1194,8 @@ public:
                                         options.architecture != Architecture::Flint &&
                                         options.architecture != Architecture::DeepSeekV41 &&
                                         options.architecture != Architecture::Inkling2 &&
-                                        options.architecture != Architecture::Hy4Flash)),
+                                        options.architecture != Architecture::Hy4Flash &&
+                                        options.architecture != Architecture::MuseGlimmer)),
           tokenizer(resources.tokenizer),
           processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
@@ -1130,6 +1203,7 @@ public:
                     : options.architecture == Architecture::Mistral5    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           automatic_long_anchors(options.automatic_long_anchors),
@@ -1146,7 +1220,16 @@ public:
             options.architecture == Architecture::DeepSeekV41 && vision_enabled;
         const bool pixtral = options.architecture == Architecture::Mistral5;
         const bool grid_media = (options.architecture == Architecture::Inkling2 || pixtral) && vision_enabled;
-        if (grid_media) {
+        const bool muse_media = options.architecture == Architecture::MuseGlimmer && vision_enabled;
+        if (muse_media) {
+            fi::MuseMediaOptions& m = processor.muse.emplace(muse_media_options(resources));
+            if (options.vision_max_merged_tokens != 0) {
+                m.image_tokens = std::min(m.image_tokens, options.vision_max_merged_tokens);
+                m.frame_tokens = std::min(m.frame_tokens, options.vision_max_merged_tokens);
+            }
+            // Each sampled frame is resized as it is decoded; bound the source work apart.
+            processor.max_decoded_video_pixels = 8ULL << 30;
+        } else if (grid_media) {
             fi::ImageGridOptions& k = processor.image_grid.emplace(pixtral ? fi::ImageGridOptions{14,2,3025,true} : inkling_media_options(resources));
             if (options.vision_max_merged_tokens != 0) {
                 k.max_tokens = std::min(k.max_tokens, options.vision_max_merged_tokens);
@@ -1188,18 +1271,25 @@ public:
         // Raw patches per soft token and values per patch: Gemma 4 pools 3 x 3 patches of
         // 3 x 16 x 16, DeepSeek-V4.1 merges 3 x 3 of 3 x 14 x 14, Inkling 2 2 x 2 of 3 x 20 x 20,
         // Qwen 2 x 2 of 2 x 3 x 16 x 16.
+        // Muse Glimmer: an image's 2 x 2 patches of 2 x 3 x 14 x 14 (a video pair's 4 x 4 take
+        // the raw-patch bound).
+        const std::uint64_t muse_video_side =
+            muse_media ? std::uint64_t(processor.muse->merge) * processor.muse->pool : 0;
         const std::uint64_t patches_per_token =
-            grid_media       ? std::uint64_t(processor.image_grid->merge) * processor.image_grid->merge
+            muse_media ? std::uint64_t(processor.muse->merge) * processor.muse->merge
+            : grid_media       ? std::uint64_t(processor.image_grid->merge) * processor.image_grid->merge
             : deepseek_media ? std::uint64_t(processor.deepseek->merge) * processor.deepseek->merge
             : gemma_media  ? std::uint64_t(processor.gemma->pooling) * processor.gemma->pooling
                            : kRawPatchesPerVisionToken;
         const std::uint64_t patch_features =
-            grid_media       ? std::uint64_t(3) * processor.image_grid->patch * processor.image_grid->patch
+            muse_media ? std::uint64_t(6) * processor.muse->patch * processor.muse->patch
+            : grid_media       ? std::uint64_t(3) * processor.image_grid->patch * processor.image_grid->patch
             : deepseek_media ? std::uint64_t(3) * processor.deepseek->patch * processor.deepseek->patch
             : gemma_media  ? std::uint64_t(3) * processor.gemma->patch * processor.gemma->patch
                            : kPreparedVisionPatchFeatures;
         processor.max_vision_tokens = vision_tokens;
-        processor.max_raw_patches   = vision_tokens * patches_per_token;
+        processor.max_raw_patches =
+            vision_tokens * std::max(patches_per_token, muse_video_side * muse_video_side);
         if (vision_enabled) {
             processor.max_patch_bytes = options.media_live_bytes;
             const std::uint64_t token_bytes =
@@ -1309,6 +1399,25 @@ public:
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
             return;
         }
+        if (options.architecture == Architecture::MuseGlimmer) {
+            // Muse Glimmer names each message's recipient itself: `to=self` opens its reasoning
+            // and <|eom|> ends it. A reached thinking budget (or --reasoning-loop conclude) ends it
+            // with the guidance (or --thinking-budget-message) and <|eom|>, then opens the next
+            // message's header, `<|start|>assistant`; the model names that message's recipient.
+            muse = std::make_shared<const fi::MuseMarkers>(fi::MuseMarkers::from(*tokenizer));
+            if (!muse->complete()) {
+                throw std::invalid_argument("Muse Glimmer's tokenizer lacks its message markers");
+            }
+            muse_header_open.push_back(muse->start);
+            for (const TokenId token : tokenizer->encode(fi::kMuseAssistant)) {
+                muse_header_open.push_back(token);
+            }
+            std::vector<TokenId> control =
+                *model_close_control(options, *tokenizer, defaults, fi::kMuseEom, muse->eom);
+            control.insert(control.end(), muse_header_open.begin(), muse_header_open.end());
+            thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(control));
+            return;
+        }
         if (options.architecture == Architecture::Hy4Flash) {
             hy4 = std::make_shared<const fi::Hy4Markers>(fi::Hy4Markers::from(*tokenizer));
             if (hy4->think_close < 0) {
@@ -1406,6 +1515,7 @@ public:
                : deepseek ? fi::ToolCallSyntax::DeepSeek
                : inkling  ? fi::ToolCallSyntax::Inkling
                : hy4      ? fi::ToolCallSyntax::Hy4
+               : muse     ? fi::ToolCallSyntax::Muse
                           : fi::ToolCallSyntax::Qwen;
     }
 
@@ -1447,6 +1557,9 @@ public:
     // that writes Qwen3.5's spaced close and for the other dialects.
     std::optional<TokenId> compact_close;
     std::shared_ptr<const fi::Hy4Markers> hy4; // the Hy4-Flash dialect, null for Qwen
+    std::shared_ptr<const fi::MuseMarkers> muse; // the Muse Glimmer dialect, null for Qwen
+    // `<|start|>assistant`, the tokens a Muse generation prompt ends with.
+    std::vector<TokenId> muse_header_open;
     bool ngram_sources_enabled = false;
     bool ngram_archive_enabled = false;
     std::vector<TokenId> ngram_think_open, ngram_think_close;
@@ -2172,8 +2285,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
     const bool flint_syntax = impl_->flint && !impl_->mistral5;
     if (strict_tools && (impl_->gemma || flint_syntax || impl_->hy4)) {
-        throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's, Inkling's or "
-                                    "Mistral 5's tool-call syntax, which " +
+        throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's, Inkling's, "
+                                    "Mistral 5's or Muse Glimmer's tool-call syntax, which " +
                                     std::string(impl_->gemma   ? "Gemma 4"
                                                 : flint_syntax ? "Flint"
                                                                : "Hy4-Flash") +
@@ -2181,8 +2294,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     }
     if (structured.kind != StructuredOutputKind::None && tools && flint_syntax) {
         throw std::invalid_argument("structured output beside tool calls needs Qwen's, "
-                                    "DeepSeek's, Inkling's or Mistral 5's tool-call syntax, which "
-                                    "Flint does not use");
+                                    "DeepSeek's, Inkling's, Mistral 5's or Muse Glimmer's "
+                                    "tool-call syntax, which Flint does not use");
     }
     if (structured.kind != StructuredOutputKind::None || strict_tools) {
         if (structured.kind != StructuredOutputKind::None &&
@@ -2209,6 +2322,19 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                 envelope.reasoning_format =
                     Json{{"type", "any_text"},
                          {"excludes", Json::array({fi::kInklingText, fi::kInklingCallOpen})}}
+                        .dump();
+            }
+        } else if (impl_->muse) {
+            // Muse names each message's recipient itself: any reasoning, commentary and, beside
+            // tools, call messages, then the response's `to=user` message; beside tools, a turn of
+            // messages with calls and without it instead.
+            envelope.reasoning_close = std::string(fi::kMuseResponseHeader);
+            if (tools) {
+                envelope.reasoning_format = fi::muse_messages_before_response_format(*tools);
+                envelope.response_alternative_format = fi::muse_calls_turn_format(*tools);
+            } else {
+                envelope.reasoning_format =
+                    Json{{"type", "any_text"}, {"excludes", Json::array({envelope.reasoning_close})}}
                         .dump();
             }
         } else if (structured.kind != StructuredOutputKind::None && tools) {
@@ -2259,6 +2385,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             std::vector<std::string> vocab(impl_->tokenizer->vocab_size());
             const auto markup = [&](std::size_t id) {
                 const auto token = static_cast<std::int32_t>(id);
+                if (impl_->muse) { return impl_->muse->markup(token); }
                 return impl_->inkling && (token == impl_->inkling->header ||
                                           token == impl_->inkling->thinking ||
                                           token == impl_->inkling->text ||
@@ -2282,7 +2409,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         }
         auto& compiler = *compiler_for_request();
         if (structured.kind != StructuredOutputKind::None && tools && !impl_->inkling &&
-            !tools->forced_tool_name.empty()) {
+            !impl_->muse && !tools->forced_tool_name.empty()) {
             // The turn is the call the prompt opened and any further calls, with no final response
             // for the format to constrain.
             grammar = compiler.compile_format(envelope.alternative_format);
@@ -2294,6 +2421,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         } else if (impl_->mistral5) {
             // The model opens its reasoning itself: the format holds it, and no envelope does.
             grammar = compiler.compile_format(fi::mistral5_tool_call_text_format(*tools));
+        } else if (impl_->muse) {
+            // Muse's messages name their recipients: the format holds every message of the turn.
+            grammar = compiler.compile_format(fi::muse_tool_call_text_format(*tools));
         } else {
             const auto format = impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
                                                 : fi::tool_call_text_format(*tools);
@@ -2340,11 +2470,23 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
     }
     if (output.raw) { policy.publish_stop_token = true; }
+    // The Muse message the prompt leaves open: a forced call's body, the header of a new turn's
+    // first message (`<|start|>assistant`), or else a continued content body.
+    std::optional<fi::MuseBlock> muse_start;
+    if (impl_->muse) {
+        const std::vector<TokenId>& ids    = prompt.data_->token_ids;
+        const std::vector<TokenId>& opener = impl_->muse_header_open;
+        const bool header = ids.size() >= opener.size() &&
+                            std::equal(opener.begin(), opener.end(), ids.end() - opener.size());
+        muse_start = tools && !tools->forced_tool_name.empty() ? fi::MuseBlock::Call
+                     : header                                  ? fi::MuseBlock::Header
+                                                               : fi::MuseBlock::Content;
+    }
     return OutputSession(
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
         impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
-        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5);
+        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
@@ -2355,6 +2497,14 @@ std::uint32_t Frontend::thinking_control_token_count() const noexcept {
     // Zero when the template has no early-close control; the caller then plans for a bare close.
     if (!impl_->thinking_control_tokens) { return 0U; }
     return static_cast<std::uint32_t>(impl_->thinking_control_tokens->size());
+}
+
+MuseMediaCells muse_media_cells(const FrontendResources& resources, std::uint32_t bound) {
+    const fi::MuseMediaOptions m = muse_media_options(resources);
+    const auto within = [bound](std::uint32_t cells) {
+        return bound != 0 ? std::min(cells, bound) : cells;
+    };
+    return {.image = within(m.image_tokens), .frame = within(m.frame_tokens)};
 }
 
 } // namespace ninfer::models::qwen3_5
