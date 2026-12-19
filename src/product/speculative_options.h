@@ -118,7 +118,12 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
          options.ngram_min_match > 64)) {
         throw std::invalid_argument("ngram drafting takes drafts 1..63 and match 4..64");
     }
-    if (options.ngram_draft_tokens != 0 && options.backend != SpeculativeBackend::DFlash2 &&
+    // Copy drafting rides along with the drafter the Engine chooses: without --spec the Engine
+    // resolves its own backend (apply_automatic_speculation), and a width the command line set is
+    // that drafter's own setting -- the same escape --draft-min-p takes above. The Engine still
+    // requires --max-concurrency 1 for widths above 15 (model_instance.cpp).
+    if (options.ngram_draft_tokens != 0 && !options.automatic &&
+        options.backend != SpeculativeBackend::DFlash2 &&
         options.backend != SpeculativeBackend::DFlash && options.backend != SpeculativeBackend::Mtp &&
         options.backend != SpeculativeBackend::DSpine) {
         throw OptionConflict({"ngram-draft-tokens", "spec"},
