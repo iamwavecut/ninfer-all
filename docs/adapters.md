@@ -147,5 +147,7 @@ the cache identity of the scales they were computed with, in host memory, the di
 prefix cache file and session files, and a request resumes only from a state of its own identity.
 A request whose scales are all 0 computes what the model without adapters computes, bit for bit,
 and shares its cache. On an RTX 3090 and an RTX 3060 (host experts, MTP 2), Mistral 5 Nano with a
-rank-3 refusal adapter on 50 sites decoded 400 greedy tokens at 150.6 to 155.5 tok/s at scale 1
-and 153.7 to 158.6 tok/s at scale 0, within the runs' spread.
+rank-3 refusal adapter on 50 sites decoded 400 greedy tokens of a counting prompt (the numbers
+from 1 to 2000, on which MTP keeps 87% of its drafts) at 150.6 to 155.5 tok/s at scale 1 and
+153.7 to 158.6 tok/s at scale 0, within the runs' spread. A chat request for a short essay at
+reasoning effort max on the same setup keeps 46% of the drafts and decodes at 98 tok/s at scale 1.
