@@ -58,8 +58,8 @@ void refuse_unsupported_modes(const Json& object, const std::string& scope) {
     for (const char* field : {"max_cot_share", "cot_window"}) {
         if (present(object, field)) {
             bad_request(scope + field +
-                            " is not supported on /v1/decide yet (server-wide escalation caps are "
-                            "tracked separately)",
+                            " is a server setting. Use --decision-max-cot-share and "
+                            "--decision-cot-window at startup.",
                         scope + field);
         }
     }

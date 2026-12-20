@@ -131,6 +131,18 @@ Five settings change how the questions are asked, in both endpoints:
   the answer as it was. Each such question costs a generation and a read; a lane's worth
   (`--max-concurrency`) of the generations run at once.
 
+Start the server with `--decision-max-cot-share 0.25 --decision-cot-window 4` to allow at most
+one reasoning pass in each four consecutive questions. The limit is off by default. It applies
+across `/v1/systemone`, `/v1/decisions` and `/v1/decide`, including concurrent clients and all
+models. After the first pass and any recheck, the server processes questions in execution order
+(within each AnyJev group in input order). Confident answers also advance the window. The server
+rounds the allowed count up, using the number of questions seen while the window fills. A window
+of zero counts all questions since startup.
+
+The server reserves slots before generation. A question without a slot keeps its first-pass
+answer. A cancelled or incomplete generation still consumes its reservation. The AnyJev counters
+measure completed answers with reasoning, so their share can differ from the admission limit.
+
 The response holds `answers` by question id: a `choice` with the most likely option, its
 `probabilities` by option (summing to 1) and `confidence`; a `noul` with `noul` (the probability of
 yes) and the same `probabilities` and `confidence`; a `score` with `score` (the expected level index,
@@ -205,7 +217,7 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   - Cyclic-shift L0 debiasing (`level: "L0"`, `debias: "l0"` / `"cyclic_shift"`) and L0/prior
     parameters (`prior`, `prior_strength`, `canonical_order`, `max_permutations`, `combine`,
     `adaptive_shifts`, `adaptive_wave`, `adaptive_min_shifts`, `adaptive_margin`).
-  - Server-wide sliding-window escalation caps (`max_cot_share`, `cot_window`) and `thinking_mode`.
+  - Request overrides `max_cot_share` and `cot_window` (use the server settings above), and `thinking_mode`.
   - `audio` and `videos` fields return HTTP 501 (matching `/v1/systemone`).
 
 Every read of a request starts with the same system turn, context and state, and its prompt carries

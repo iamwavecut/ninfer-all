@@ -251,6 +251,10 @@ struct ServeOptions {
     bool structured_output = false; // accept JSON/JSON Schema constrained requests
     // ninfer::EngineOptions::prompt_logprobs: score the prompt of /v1/completions echo + logprobs.
     bool prompt_logprobs = false;
+    // --decision-max-cot-share (0..1, unset = uncapped) and --decision-cot-window (0 = all-time,
+    // default 1000): sliding-window escalation cap shared across decision requests.
+    std::optional<double> decision_max_cot_share;
+    std::size_t decision_cot_window = 1000;
     // --banned-script (repeatable): the scripts whose letters the reply to a request that names
     // none (banned_scripts) never contains, normalized; needs structured_output. Empty bans none.
     std::vector<std::string> banned_scripts;

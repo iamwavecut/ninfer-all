@@ -365,6 +365,7 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                                       : (answers[q].margin < request.reasoning_margin);
             if (escalate) { uncertain.push_back(q); }
         }
+        decision_budget_.reserve(answers.size(), uncertain);
         if (!uncertain.empty()) {
             std::vector<GenerationRequest> reasoning;
             reasoning.reserve(uncertain.size());
