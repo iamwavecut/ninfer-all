@@ -2,9 +2,13 @@
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/common/device_multiprocessors.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_launch_unified.cuh"
+#include "ops/linear/sm60/sm60_small.h"
+#include "ops/linear/sm70/sm70_small.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <type_traits>
 
@@ -196,13 +200,31 @@ void nvfp4_decode_rows(const Tensor& x, const Weight& w, Tensor& out, cudaStream
         out.ne[2] != 1 || out.ne[3] != 1 || out.data == nullptr) {
         throw std::invalid_argument("NVFP4 decode requires BF16 [K,T] and FP32 [N,T]");
     }
+    if (w.k != 4096 && w.k != 6656 && w.k != 19968) {
+        throw std::invalid_argument("NVFP4 decode requires K of 4096, 6656 or 19968");
+    }
+    // Pascal and Volta use the small-column products even for a single token.
+    // Keep Volta's one-tile warp count and direct BF16 input path. On Pascal
+    // this also avoids the large accumulator array of the 16-column kernel.
+    if (current_device_pre_turing()) {
+        detail::sm70::Destination dst{nullptr, w.n, 0, 0, w.n, false, static_cast<float*>(out.data)};
+        const auto project = current_device_pascal() ? detail::sm60::small_project
+                                                     : detail::sm70::small_project;
+        for (int first = 0; first < x.ne[1]; first += detail::sm70::kSmallDirectTokens) {
+            const int count = std::min(detail::sm70::kSmallDirectTokens, x.ne[1] - first);
+            Tensor tile(static_cast<__nv_bfloat16*>(x.data) + std::size_t(first) * w.k,
+                        DType::BF16, {w.k, count});
+            project(detail::sm70::small_direct(tile), w, {&dst, 1}, stream);
+            dst.fp32 += std::size_t(count) * w.n;
+        }
+        return;
+    }
     const auto p = detail::unified::nvfp4_a16_operands(x, w);
     const detail::LinearFp32Output dst{static_cast<float*>(out.data), w.n};
     switch (w.k) {
     case 4096: return decode_columns<4096>(p, dst, stream);
     case 6656: return decode_columns<6656>(p, dst, stream);
     case 19968: return decode_columns<19968>(p, dst, stream);
-    default: throw std::invalid_argument("NVFP4 decode requires K of 4096, 6656 or 19968");
     }
 }
 } // namespace ninfer::ops

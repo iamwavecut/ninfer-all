@@ -847,9 +847,11 @@ W4A16 decode. It does not support INT4 targets, integer W4A8 decode or
 adaptive MTP. Only the target's verification projections change. Prompt
 processing and the drafter retain their configured routes. The verifier
 keeps BF16 activations even where Blackwell would quantize them to FP4.
-Each warp reuses weights across token rows while keeping the single-token
-kernel's four FP32 sums per lane and its reduction order. Longer copies run
-in groups of 16 with a separate tail. The option costs throughput against
+On Turing and newer GPUs, each warp reuses weights across token rows while
+keeping the single-token kernel's four FP32 sums per lane and its reduction
+order. Longer copies run in groups of 16 with a separate tail. On Pascal and
+Volta, the verifier uses the same small-column projection as one-token decode
+in groups of up to eight. The option costs throughput against
 normal batched verification. It does not promise identical text across
 devices, sampling policies or prompt configurations.
 
@@ -904,7 +906,7 @@ to plain on two prompts, by up to 9%. Ordered tree 15 lost on four, by up
 to 42%. The larger tree was slower than ordered tree 7 on all six requests
 on both cards.
 
-For a partial group of 16, the ordered verifier launches only the blocks
+On Turing and newer GPUs, for a partial group of 16 the ordered verifier launches only the blocks
 needed for the remaining rows. A block reads a weight once for up to
 eight rows. Full groups of eight and sixteen keep their own kernels.
 In an isolated test across the five projection shapes, widths 2–5, 7,
@@ -938,6 +940,33 @@ previous verifier and plain decode up to the same limit. The 256-token
 runs stayed in reasoning. Both cards accepted 243 and 239 copies on
 the two document prompts. These rates measure generation, including repeated
 text. They do not measure finished summaries.
+
+#### Ordered verification on Pascal and Volta
+
+The earlier verifier used a different projection kernel from one-token
+decode on both architectures. With synthetic packed weights and BF16 inputs,
+21,493,637 of 24,879,872 FP32 words differed on a Tesla P40 and 23,704,281
+on a V100. Using the device's one-token product eliminated the differences
+on both cards. The maximum relative L2 error against sampled FP64 dots was
+2.78 × 10⁻⁷ on the P40 and 8.12 × 10⁻⁷ on the V100.
+
+These are isolated projection rates relative to the earlier ordered
+verifier. The Linux tests used CUDA 12.9 at the default power limits.
+Each case used the median of eight or nine CUDA event samples, three
+products per sample. The five matrices were QKVG, attention output,
+gate/up, down and the padded vocabulary head. Width 128 used QKVG only.
+
+| GPU | Widths | Faster cases | Median rate change | Range |
+|---|---|---:|---:|---:|
+| Tesla P40, 250 W | 2, 5, 8 | 12/15 | +7.6% | −22.0% to +32.5% |
+| Tesla P40, 250 W | 9, 12, 15, 16, 17, 33, 128 | 21/31 | +2.7% | −7.2% to +26.2% |
+| Tesla V100 SXM2, 300 W | 2, 5, 8, 9, 16, 17, 33, 128 | 20/36 | +3.9% | −50.9% to +39.9% |
+
+The largest loss on both cards was the two-column down projection. On
+Pascal, using up to 16 columns also preserved the sums but lost up to
+42.6% against the earlier verifier. Eight columns beat 16 on all 31
+wider cases in the second test. These measurements do not establish
+generation speed or complete response agreement on either card.
 
 #### Shorter proposal vocabulary
 
