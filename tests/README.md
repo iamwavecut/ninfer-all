@@ -319,6 +319,14 @@ The CPU grammar and protocol tests and the GPU sampling/speculative tests qualif
 ctest --test-dir build --output-on-failure -R 'ninfer_(structured_output|sampling|speculative_round|openai_schema|openai_responses|anthropic_schema|cli_options|prompt_input|tool_call_parser|qwen3_5_frontend|qwen3_5_structured_round)_test$'
 ```
 
+For the Mistral 5 [tool replay check](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prefix-reuse),
+start a fresh loopback server with NemoChonk Nano 95B A7B Preview MXFP4,
+`--max-context 8192 --host-cache-mib 2048 --spec mtp --draft-tokens 2`. Run
+`python3.11 tests/test_mistral5_tool_replay_live.py --port 8080`. It changes one argument
+after a long reply and checks how many tokens the next request reuses. Exit 77 means
+the model did not produce the required conversation. Use `--spec none` on the server
+to check ordinary decoding.
+
 `tests/test_structured_output_live.py` runs a temporary loopback server and validates completed
 outputs with the independent Python `jsonschema` validator. Use Python 3.11 with `requests` and
 `jsonschema` installed in a test environment. Supply an explicit v3 artifact containing the

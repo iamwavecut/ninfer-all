@@ -507,8 +507,16 @@ answers (128 new tokens, one run each):
 Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
 splits. A client or template can also change the bytes of a tool call when it serializes JSON.
 If the replay diverges inside a reply, the recurrent state at its end cannot serve that prefix.
-Without a saved state at the divergence the Engine can resume at the previous turn closure,
-which can leave the entire reply to prefill. Use the
+For a reusable reply with at least 1,024 generated tokens already fed to the model when
+the first tool call starts, the Engine tries to keep one more checkpoint. It saves the
+committed state at that boundary, including any tokens already committed in the same
+speculative round. It does this only if the image fits the host cache budget and the
+estimated cost of copying it out and back is below the cost of processing the saved reply
+tokens again. This consumes host cache space and can evict older images.
+
+A continuation can use that checkpoint only if its prefix matches through the saved
+position. An earlier change, a short reply, eviction or a disabled host cache can leave
+the previous turn closure as the best match. Use the
 [continuation trace](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log)
 to locate the first difference.
 
