@@ -98,7 +98,7 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                  const detail::SelectorCodebooks& codebooks, const Tensor& base_positions,
                  const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
                  Tensor* confidence, float edge_softcap, bool coupled,
-                 WorkspaceArena& workspace, cudaStream_t stream) {
+                 WorkspaceArena& workspace, cudaStream_t stream, const Tensor* edges = nullptr) {
     if (!(edge_softcap >= 0.0F) || !std::isfinite(edge_softcap)) {
         throw std::invalid_argument("candidate_selector_path: edge_softcap must be finite and "
                                     "nonnegative");
@@ -115,6 +115,7 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
     require_tensor(projected_hidden, DType::BF16, kRank, kSteps, batch_size, 1, "projected_hidden");
     require_tensor(anchors, DType::I32, batch_size, 1, 1, 1, "anchors");
     require_tensor(base_positions, DType::I32, batch_size, 1, 1, 1, "base_positions");
+    if (edges) { require_tensor(*edges, DType::FP32, 16, 16, kSteps, batch_size, "edges"); }
     require_tensor(drafts, DType::I32, kSteps, batch_size, 1, 1, "drafts");
     require_tensor(proposal_q, DType::FP32, kCandidates, kSteps, batch_size, 1, "proposal_q");
     if (!aligned_to(configs, alignof(SamplingConfig))) {
@@ -137,7 +138,7 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
     detail::candidate_selector_path_dispatch(
         candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions, configs,
         drafts, proposal_q, confidence != nullptr ? static_cast<float*>(confidence->data) : nullptr,
-        edge_softcap, coupled, workspace, stream);
+        edge_softcap, coupled, workspace, stream, edges);
 }
 
 void require_q4_codebook(const Weight& codebook, const char* label) {
@@ -157,7 +158,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence, float edge_softcap,
-                             bool coupled) {
+                             bool coupled, const Tensor* edges) {
     const std::int32_t rows = predecessor_codebook.ne[1];
     if (rows < kCandidates) {
         throw std::invalid_argument("candidate_selector_path: a codebook holds fewer rows than "
@@ -168,7 +169,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
     const detail::SelectorCodebooks codebooks{predecessor_codebook.data, successor_codebook.data,
                                               predecessor_codebook.bytes(), false};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
-                configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream);
+                configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream, edges);
 }
 
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,

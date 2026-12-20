@@ -44,6 +44,8 @@
 #include <stdexcept>
 #include <vector>
 
+namespace ninfer::models::dspine { struct ProposalTree; }
+
 namespace ninfer::models::muse_glimmer {
 
 // The device lacks the memory the options need; the message names the amounts.
@@ -61,6 +63,7 @@ struct ExecutorOptions {
     // Drafts the DFlash2 drafter proposes per sequence a round (0: none), at most its block less
     // one.
     std::uint32_t draft_tokens = 0;
+    std::uint32_t draft_tree = 0;
     // Drafts of a context lookup a verification may carry per sequence (0: no lookup).
     std::uint32_t lookup_tokens = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
@@ -191,6 +194,9 @@ public:
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
     [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
+    void draft_tree(std::int32_t anchor, std::uint32_t depth, dspine::ProposalTree& tree);
+    void verify_tree(std::span<const std::int32_t> tokens, const dspine::ProposalTree& tree);
+    void compact_tree(std::span<const std::int32_t> path);
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);

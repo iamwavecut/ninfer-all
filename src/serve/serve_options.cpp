@@ -605,6 +605,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --draft-tree N                Muse DFlash2: 1..31 nodes (one slot, F16 KV, greedy)\n"
            "  --no-draft-probes             Muse DFlash2 with one slot: skip timed switches\n"
            "                                to plain decode (requires fixed draft width)\n"
            "  --draft-min-joint-p P         Muse DFlash2, one slot: stop after cumulative\n"
@@ -1608,6 +1609,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             draft_width_explicit = true;
             options.speculative.draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
+            continue;
+        }
+        if (arg == "--draft-tree") {
+            options.speculative.draft_tree = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--draft-tree"), "draft-tree"));
+            if (!options.speculative.draft_tree) { throw std::invalid_argument("--draft-tree needs 1..31 nodes"); }
             continue;
         }
         if (product::switch_option(arg, "draft-probes", [&](bool on) {

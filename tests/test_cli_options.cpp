@@ -671,6 +671,8 @@ int run_tests() {
     }
     // Without --draft-tokens Inkling 2's DFlash2 rounds verify the drafter's whole block; the
     // models that need a count refuse its absence in their Engines.
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec",
+                             "dflash2", "--draft-tree", "31"}).speculative.draft_tree == 31, "CLI lost tree");
     const auto no_probes = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec",
                                   "dflash2", "--no-draft-probes", "--draft-min-joint-p", "0.2"});
     failures += check(no_probes.speculative.draft_min_joint_p == 0.2F, "CLI lost joint floor");

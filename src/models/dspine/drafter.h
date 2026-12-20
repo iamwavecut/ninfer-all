@@ -78,6 +78,7 @@ struct ProposalCall {
     // A positive-temperature row whose config draws by Gumbel takes the selector's coupled draw
     // (candidate_selector_path's `coupled`) where the drafter selects through it.
     bool coupled = false;
+    Tensor edges{};
 };
 
 class Drafter {

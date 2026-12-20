@@ -365,6 +365,13 @@ int head_compute_major(const EngineOptions& options) {
 // loads the model again without them.
 EngineOptions with_family_speculation(EngineOptions options) {
     SpeculativeOptions& speculative = options.speculative;
+    if (speculative.draft_tree > 31) { throw std::invalid_argument("--draft-tree needs 1..31 nodes"); }
+    if (speculative.draft_tree) {
+        if (speculative.draft_min_p || speculative.draft_min_joint_p || speculative.lookup_ngram) {
+            throw std::invalid_argument("--draft-tree conflicts with a draft floor or lookup");
+        }
+        speculative.draft_probes = false;
+    }
     if (const auto p = speculative.draft_min_joint_p;
         p && (speculative.draft_min_p || !(*p >= 0.0F && *p <= 1.0F))) {
         throw std::invalid_argument("--draft-min-joint-p requires a value in [0,1] and no --draft-min-p");
@@ -375,7 +382,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
          speculative.mtp_policy != MtpDraftPolicy::Fixed ||
          !runtime::is_muse_glimmer_artifact(options.artifact_path))) {
         throw std::invalid_argument(
-            "--no-draft-probes and --draft-min-joint-p each require Muse Glimmer generation "
+            "--draft-tree, --no-draft-probes and --draft-min-joint-p each require Muse Glimmer generation "
             "with --spec dflash2, one slot and no --adaptive-mtp");
     }
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
