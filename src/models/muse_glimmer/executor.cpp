@@ -984,21 +984,32 @@ struct Executor::Impl {
         add(t * h * 4);                         // residual
         add(t * h * 2);                         // normalized input
         add(t * h * 2);                         // MLP input
-        add(t * h * 4);                         // final-normed FP32 rows (the drafter's tap)
+        // The drafter is constructed after this plan. Only a tap at the
+        // final norm needs an extra FP32 plane. Earlier taps read the residual.
+        if (options.dflash2 && root()) {
+            const auto& taps = model.dflash2_config()->target_layer_ids;
+            if (std::find(taps.begin(), taps.end(), layers.size()) != taps.end()) {
+                add(t * h * 4);
+            }
+        }
         add(t * std::size_t(qkvg_rows) * 4);    // [Q; K; V; gate] FP32
         add(t * q_floats * 4);                  // q
         add(t * q_floats * 4);                  // attention out FP32
         add(t * q_floats * 2);                  // gated attention BF16
-        add(t * h * 4);                         // a sublayer's output
-        add(mlp_rows * 2 * std::size_t(width) * 4); // [gate; up] FP32
-        add(t * std::size_t(width) * 2);        // SwiGLU BF16
+        // block_rest releases the attention output before mlp. The BF16
+        // product survives the gate/up plane, which ends before the down
+        // projection. head_logits runs after the last block scope closes.
+        const auto product = round_up(t * std::size_t(width) * 2, kAlign);
+        const auto gate_up = mlp_rows * 2 * std::size_t(width) * 4;
+        const auto block   = product + std::max(gate_up, t * h * 4);
+        const auto logits  = root() ? std::size_t(kHeadRows) * padded_vocab * 4 : 0;
+        add(std::max(block, logits));
         add(t * std::size_t(prefill_ring) * 2); // sliding-window mask
         add(t * 2 * 4);                         // its attention windows
         add(t * 2 * 4);                         // the full-attention mask's windows
         if (kv_heads > 0) {
             add(gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads, int(t)));
         }
-        if (root()) { add(std::size_t(kHeadRows) * padded_vocab * 4); } // head FP32 plane
         std::size_t linear = 0;
         {
             // A rank past the KV heads runs no attention projections; rank 0 alone the head.
