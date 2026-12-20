@@ -21,6 +21,7 @@
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
+#include "ninfer/ops/nvfp4_decode.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/kv_cache/row128_rotate.h"
 #include "ops/linear/gguf/ggml_fattn.h"
@@ -462,6 +463,16 @@ struct Executor::Impl {
             }
             p.gate_up = projection(model, {lw.mlp_gate, lw.mlp_up}, !options.nvfp4_a4);
             p.down    = projection(model, {lw.mlp_down}, !options.nvfp4_a4);
+            if (options.draft_gemv_order &&
+                (!options.dflash2 || options.sequences != 1 || model.ranks() != 1 ||
+                 options.nvfp4_int8 || kv.quantized() || kv.sealed() ||
+                 head.weight.qtype != QType::NVFP4 || p.qkvg.weight.qtype != QType::NVFP4 ||
+                 p.output.weight.qtype != QType::NVFP4 || p.gate_up.weight.qtype != QType::NVFP4 ||
+                 p.down.weight.qtype != QType::NVFP4)) {
+                throw std::invalid_argument(
+                    "--draft-gemv-order requires Muse DFlash2 with NVFP4 target weights, "
+                    "one GPU, one slot, unsealed F16 KV and W4A16 decode");
+            }
             if (options.nvfp4_int8) {
                 if (kv_heads > 0) {
                     route_nvfp4_int8(p.qkvg);
@@ -1126,9 +1137,13 @@ struct Executor::Impl {
 
     // out FP32 [T][N] = w x for BF16 rows x [T][K].
     // In a prompt pass under fast_prefill a block projection takes prompt_policy's route.
-    void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t) {
+    void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t,
+                 bool gemv_order = false) {
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
         Tensor o(out, DType::FP32, {w.weight.n, t});
+        if (gemv_order && t > 1) {
+            return ops::nvfp4_decode_rows(in, w.weight, o, stream);
+        }
         const ops::LinearPolicy policy =
             prompt_routes && &w != &head ? prompt_policy(w) : w.policy;
         ops::linear(in, w.weight, o, policy, *workspace, stream);
@@ -1157,7 +1172,7 @@ struct Executor::Impl {
     // and with `next_f32` FP32 too): its [gate; up] product in planes of kMlpRows tokens, SwiGLU,
     // the down product over every row, the ablation and the post norm.
     void mlp(const LayerPlan& p, float* h, const __nv_bfloat16* mlp_x, int t,
-             const float* next_norm, __nv_bfloat16* next_out, float* next_f32) {
+             const float* next_norm, __nv_bfloat16* next_out, float* next_f32, bool gemv_order) {
         auto scope = workspace->scope();
         auto* mid  = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(t) * width * 2).data);
@@ -1168,7 +1183,7 @@ struct Executor::Impl {
                 workspace->alloc_bytes(std::size_t(rows) * 2 * width * 4).data);
             for (int at = 0; at < t; at += kMlpRows) {
                 const int n = std::min(kMlpRows, t - at);
-                project(mlp_x + std::int64_t(at) * hidden, p.gate_up, gate_up, n);
+                project(mlp_x + std::int64_t(at) * hidden, p.gate_up, gate_up, n, gemv_order);
                 kernels::swiglu(gate_up, n, width, mid + std::int64_t(at) * width, stream);
             }
         }
@@ -1178,7 +1193,7 @@ struct Executor::Impl {
             project(mid, p.down, team->partial(rank), t);
             team->exchange(rank, y, std::int64_t(t) * hidden, team->ranks());
         } else {
-            project(mid, p.down, y, t);
+            project(mid, p.down, y, t, gemv_order);
         }
         kernels::TailArgs a;
         a.h         = h;
@@ -1201,7 +1216,7 @@ struct Executor::Impl {
     // final_f32 when the drafter reads them). A rank past the KV heads has no rows (`gated` null)
     // and adds nothing to the sum of the attending ranks' partials.
     void block_rest(std::size_t li, float* h, const __nv_bfloat16* gated, int t, __nv_bfloat16* x,
-                    __nv_bfloat16* mlp_x, float* final_f32) {
+                    __nv_bfloat16* mlp_x, float* final_f32, bool gemv_order = false) {
         const LayerPlan& p = layers[li];
         {
             auto scope = workspace->scope();
@@ -1210,25 +1225,25 @@ struct Executor::Impl {
                 if (kv_heads > 0) { project(gated, p.output, team->partial(rank), t); }
                 team->exchange(rank, y, std::int64_t(t) * hidden, attending);
             } else {
-                project(gated, p.output, y, t);
+                project(gated, p.output, y, t, gemv_order);
             }
             attention_tail(p, h, y, t, mlp_x);
         }
         const bool last = li + 1 == layers.size();
         mlp(p, h, mlp_x, t, last ? final_norm : layers[li + 1].input_norm, x,
-            last ? final_f32 : nullptr);
+            last ? final_f32 : nullptr, gemv_order);
     }
 
     // The head of `rows` final-normed rows x into logits_bf16 columns [first, first + rows), on
     // rank 0.
-    void head_logits(const __nv_bfloat16* rows_x, int rows, int first) {
+    void head_logits(const __nv_bfloat16* rows_x, int rows, int first, bool gemv_order = false) {
         if (!root()) { return; }
         for (int at = 0; at < rows; at += kHeadRows) {
             const int n = std::min(kHeadRows, rows - at);
             auto scope  = workspace->scope();
             auto* plane = static_cast<float*>(
                 workspace->alloc_bytes(std::size_t(n) * padded_vocab * 4).data);
-            project(rows_x + std::int64_t(at) * hidden, head, plane, n);
+            project(rows_x + std::int64_t(at) * hidden, head, plane, n, gemv_order);
             kernels::softcap(plane, padded_vocab, vocab, n, multiplier, cap,
                              static_cast<__nv_bfloat16*>(logits_bf16.p) +
                                  std::int64_t(first + at) * vocab,
@@ -1785,6 +1800,7 @@ struct Executor::Impl {
     // keeps them for commit(). With `one` the rows are one sequence's consecutive positions,
     // which a sealed block reads in one call over its pages.
     void decode_body(int b, bool keep, bool one = false, bool pair_rows = false, bool tree = false) {
+        const bool gemv_order = !keep && options.draft_gemv_order;
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
@@ -1808,7 +1824,7 @@ struct Executor::Impl {
             }
             auto* qkvg =
                 static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * qkvg_rows * 4).data);
-            project(x, p.qkvg, qkvg, b);
+            project(x, p.qkvg, qkvg, b, gemv_order);
             auto* q =
                 static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * q_floats * 4).data);
             kernels::QkvArgs qa;
@@ -1878,11 +1894,11 @@ struct Executor::Impl {
             } else {
                 decode_planes(p, q, qkvg, b, gated, pair_rows, tree);
             }
-            block_rest(li, h, gated, b, x, mlp_x, final_f32);
+            block_rest(li, h, gated, b, x, mlp_x, final_f32, gemv_order);
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
         }
         if (final_f32 != nullptr) { store_tap(spine_final_tap, final_f32, 0, b); }
-        head_logits(x, b, 0);
+        head_logits(x, b, 0, gemv_order);
         if (spine && keep) {
             // At most commit_rows rows a call.
             const int step = int(std::min(options.sequences, kSpineRows));

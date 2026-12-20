@@ -102,6 +102,8 @@ struct SpeculativeOptions {
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
     // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
     bool draft_probes = true;
+    // Keep the one-row NVFP4 projection arithmetic for Muse DFlash2 target verification.
+    bool draft_gemv_order = false;
     // Muse DFlash2, one slot: propose 1..31 tree nodes when context lookup supplies no copy.
     std::uint32_t draft_tree = 0;
     // Optional target-verified copy proposals with MTP, DFlash or DFlash2, C1 only.

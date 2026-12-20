@@ -308,6 +308,8 @@ std::string usage_text(const char* argv0) {
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
            "  --draft-tree N                Muse DFlash2: 1..31 nodes (one slot, F16 KV, greedy)\n"
+           "  --draft-gemv-order            Muse DFlash2: keep single-token NVFP4 sums during\n"
+           "                                verification (one GPU and slot, F16 KV, slower)\n"
            "  --no-draft-probes             Muse DFlash2 with one slot: skip timed switches\n"
            "                                to plain decode (requires fixed draft width)\n"
            "  --draft-min-joint-p P         Muse DFlash2, one slot: stop after cumulative\n"
@@ -646,6 +648,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.speculative.draft_experts = parse_u32(value(arg), "draft-experts", true);
         } else if (arg == "--draft-tree") {
             options.speculative.draft_tree = parse_u32(value(arg), "draft-tree");
+        } else if (product::switch_option(arg, "draft-gemv-order", [&](bool on) {
+                       options.speculative.draft_gemv_order = on;
+                   })) {
         } else if (product::switch_option(arg, "draft-probes", [&](bool on) {
                        options.speculative.draft_probes = on;
                    })) {

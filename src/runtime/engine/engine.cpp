@@ -376,13 +376,14 @@ EngineOptions with_family_speculation(EngineOptions options) {
         p && (speculative.draft_min_p || !(*p >= 0.0F && *p <= 1.0F))) {
         throw std::invalid_argument("--draft-min-joint-p requires a value in [0,1] and no --draft-min-p");
     }
-    if ((!speculative.draft_probes || speculative.draft_min_joint_p) &&
+    if ((!speculative.draft_probes || speculative.draft_min_joint_p || speculative.draft_gemv_order) &&
         (options.purpose != EnginePurpose::Generation || options.max_concurrency != 1 ||
          speculative.backend != SpeculativeBackend::DFlash2 ||
          speculative.mtp_policy != MtpDraftPolicy::Fixed ||
          !runtime::is_muse_glimmer_artifact(options.artifact_path))) {
         throw std::invalid_argument(
-            "--draft-tree, --no-draft-probes and --draft-min-joint-p each require Muse Glimmer generation "
+            "--draft-tree, --no-draft-probes, --draft-gemv-order and --draft-min-joint-p "
+            "each require Muse Glimmer generation "
             "with --spec dflash2, one slot and no --adaptive-mtp");
     }
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||

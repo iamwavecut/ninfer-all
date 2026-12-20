@@ -675,9 +675,11 @@ int run_tests() {
                              "dflash2", "--draft-tree", "31", "--lookup-ngram", "8",
                              "--lookup-draft-tokens", "127"}).speculative.draft_tree == 31, "CLI lost tree");
     const auto no_probes = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec",
-                                  "dflash2", "--no-draft-probes", "--draft-min-joint-p", "0.2"});
+                                  "dflash2", "--no-draft-probes", "--draft-gemv-order",
+                                  "--draft-min-joint-p", "0.2"});
     failures += check(no_probes.speculative.draft_min_joint_p == 0.2F, "CLI lost joint floor");
     failures += check(!no_probes.speculative.draft_probes, "CLI lost --no-draft-probes");
+    failures += check(no_probes.speculative.draft_gemv_order, "CLI lost --draft-gemv-order");
     const auto dflash2_block =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2"});
     failures += check(dflash2_block.speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&

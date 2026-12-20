@@ -124,6 +124,11 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
+    if (options.draft_gemv_order && (options.backend != SpeculativeBackend::DFlash2 ||
+                                     options.mtp_policy != MtpDraftPolicy::Fixed)) {
+        throw OptionConflict({"draft-gemv-order", "spec", "adaptive-mtp"},
+                             "--draft-gemv-order requires fixed --spec dflash2");
+    }
     if (options.draft_tree > 31) {
         throw OptionConflict({"draft-tree"}, "--draft-tree needs 1..31 nodes");
     }
