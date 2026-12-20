@@ -110,6 +110,26 @@ Five settings change how the questions are asked, in both endpoints:
 - `layout`: `state_first` (the default) or `schema_first`, which puts the questions with their
   options ahead of the state, so the state comes last before the reply. A conversation keeps
   `state_first`.
+- `debias: "l0"` (also `"cyclic_shift"`) rotates each unordered `choice` in `state_first`.
+  It leaves other question types alone. Use either L0 or Runoff. The default is neither.
+  For K options, L0 reads K cyclic listings, matches each probability to the original option
+  and normalizes their geometric means (floor `1e-300` before taking logs). The first listing
+  counts as one shift. Each listing needs all the reads for its label tree. With 30 choices
+  and four reads per listing, a full cycle costs 120 reads. See `diagnostics.shifts_used`
+  for the listing count on each question. Label mass is the mean across listings.
+  - `canonical_order: true` sorts by option text, description and value before the first read
+    and resolves ties in that order. The response keeps the original indices and values.
+    The default uses the supplied order.
+  - `max_permutations` (1 to 255) caps the number of listings at the smaller of this limit and K.
+    Set it to 1 for a single read of the same ordering.
+  - `adaptive_shifts: true` visits widely separated positions first. After each `adaptive_wave`
+    listings (default 2), starting at `adaptive_min_shifts` (default 2), a question stops if
+    the leading two options differ by at least `adaptive_margin` in mean natural log probability
+    (default 8.5). Both counts accept 1 to 255. The margin must be finite and nonnegative.
+    This can save reads but a partial cycle can retain position bias. By default L0 reads
+    every listing up to the cap.
+  - A recheck applies to the first listing. The combined answer determines whether to reason.
+    Reasoning uses the base ordering once.
 - `runoff: true` answers each `choice` by Runoff, whose answer does not depend on the options'
   order: every option is first judged alone as a yes-or-no read, the options are kept by
   decreasing odds of yes until they hold 99% of the normalized odds and number at least three,
@@ -196,27 +216,29 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
     letter-digit codes as `/v1/systemone`), `"yes_no"` / `"noul"` (answers `"Yes"` or `"No"`, summing
     both capitalizations), and `"score"` (`first_level` `1` by default for 2 to 9 levels numbered
     `1..K`, or `0` for 2 to 10 levels numbered `0..K-1`, reporting expected `score`).
-  - `level`: `"raw"` (default, single forward read) or `"tacit"` (enables `adaptive: true`).
+  - `level`: `"raw"` (default, single forward read), `"tacit"` (enables `adaptive: true`)
+    or `"L0"` (enables cyclic shifts).
   - `adaptive` (boolean) and `tau` (non-negative log-odds threshold, default `0.5`): when `adaptive`
     is true and the Pass-1 log-odds margin `ln(p1 / p2)` falls below `tau`, that item escalates to
     thinking within its own `reasoning_budget` (or alias `cot_max_tokens`, `1..65536`, default
     `1024`) and returns `route: "cot"`, `reasoning_tokens`, and `first_pass` if
     the model reaches its answer. Otherwise the server keeps the first read and reports
     `route: "one_forward"`. Only completed second reads count toward `escalated`.
-  - `debias`: `"none"` (default) or `"runoff"`, plus optional `recheck_margin`, `model`,
+  - `debias` accepts `"none"` (default), `"runoff"`, `"l0"` or `"cyclic_shift"`. L0 accepts the
+    rotation settings above. Set `debias: "none"` to clear inherited rotations. The `adaptive`
+    setting controls reasoning separately from `adaptive_shifts`.
+  - Optional fields include `recheck_margin`, `model`,
     `instructions`, and `images` (image/video data URLs or HTTP(S) URLs with `--media-urls`).
   - Each item inherits the batch defaults independently. For example, `"images": []` removes
     inherited images from that item while keeping its state and instructions.
-  - Batch items sharing identical `(model, state, instructions, media, debias, recheck_margin)` run
-    their Pass-1 reads in one shared-prefix branched pass while preserving each item's own
+  - Batch items sharing identical `(model, state, instructions, media, debias, rotation settings, recheck_margin)` run
+    their Pass-1 reads in shared-prefix passes while preserving each item's own
     `reasoning_budget`, `adaptive`, and `tau`. Mixed-model batches execute one model lease at a time
     so they never hold two leases concurrently on a single-slot server.
   - `GET /v1/stats` returns cumulative AnyJev decision counters (`decisions`, `escalated`,
     `cot_share`), leaving the existing server-metrics `GET /stats` route untouched.
 - **Not yet supported (returns HTTP 400 with an explicit message):**
-  - Cyclic-shift L0 debiasing (`level: "L0"`, `debias: "l0"` / `"cyclic_shift"`) and L0/prior
-    parameters (`prior`, `prior_strength`, `canonical_order`, `max_permutations`, `combine`,
-    `adaptive_shifts`, `adaptive_wave`, `adaptive_min_shifts`, `adaptive_margin`).
+  - Prior correction (`prior`, `prior_strength`) and `combine`.
   - Request overrides `max_cot_share` and `cot_window` (use the server settings above), and `thinking_mode`.
   - `audio` and `videos` fields return HTTP 501 (matching `/v1/systemone`).
 
