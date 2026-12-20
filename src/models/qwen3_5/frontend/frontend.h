@@ -70,6 +70,7 @@ struct FrontendOptions {
 
 struct FrontendResources;
 struct PreparedPromptData;
+struct PreparedMediaPayload;
 class Frontend;
 class FrontendTestAccess;
 class PreparedPromptAccess;
@@ -154,6 +155,9 @@ public:
     void clear_media_cache() const noexcept;
     // Borrowed from the model frontend; the executor does not own it.
     [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
+    // Request-owned temporary BF16 output; no eviction or blocking on the media budget.
+    [[nodiscard]] std::shared_ptr<PreparedMediaPayload>
+    try_allocate_vision_output(std::size_t elements) const;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
                         const OutputOptions& output               = {},

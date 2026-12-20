@@ -429,6 +429,19 @@ IQ1_M with host experts kept 17,403 MiB of experts on the device against 15,785 
 resident. The request log's `overlay=` field counts the items and the bytes they uploaded. `cpu` is
 refused.
 
+### Parallel video items
+
+For the Qwen4 family with a streamed tower, `NINFER_VIDEO_WAVE=1` lets matching physical
+GPUs encode consecutive complete items of one video concurrently. Use tensor parallelism,
+one sequence, device experts and `--no-vision-embedding-cache`. The default remains serial.
+Each GPU needs a free window in its existing workspace. Items must have the same geometry
+and contiguous input slices. No item is split and the text model receives them in order.
+
+Temporary BF16 outputs use up to 64 MiB from the live media budget. A shorter group or serial
+execution takes over if memory is short. Transfers through host memory can outweigh the
+benefit of overlap. `NINFER_VIDEO_WAVE=verify` compares the outputs with serial encoding and
+forwards the serial result. See the [video test](https://github.com/iamwavecut/ninfer-all/blob/master/tests/models.md#parallel-video-items).
+
 ### Concurrent prefix reuse
 
 On an RTX 4090 at 450 W (Linux, CUDA 12.9), eight clients used Qwen4-35B-A3B UD-IQ4_XS
