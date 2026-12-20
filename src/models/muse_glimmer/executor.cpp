@@ -135,6 +135,8 @@ struct LayerPlan {
 // rows of a sealed run's verification of several sequences (each a call of its own).
 constexpr std::uint32_t kVerifyKey       = 1000;
 constexpr std::uint32_t kSealedVerifyKey = 2000;
+// A verification width may occur on both sides of the INT8 pairing threshold.
+constexpr std::uint32_t kPairVerifyKey   = 3000;
 
 // The positions a sequence can take back beyond a round's drafts: its rings hold this many past
 // the window (rewind_slack()).
@@ -235,6 +237,7 @@ struct Executor::Impl {
     std::size_t workspace_bytes = 0;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
+    bool pair_int8 = false;
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
     // The DFlash2 drafter's ring and features (ExecutorOptions::dflash2): every pass stores its
@@ -587,6 +590,10 @@ struct Executor::Impl {
         // a wave of the kernel.
         decode_splits_full    = std::clamp(2 * sms / std::max(1, kv_heads), 1, 128);
         decode_splits_sliding = 16;
+        // RTX 5090, both KV heads on one device. The extra grid costs more than it
+        // saves on short histories and on independent rows.
+        pair_int8 = team == nullptr && device.compute_capability() == 120 && sms == 170 &&
+                    kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64;
         const std::size_t rows = staging_rows();
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
@@ -1734,7 +1741,7 @@ struct Executor::Impl {
 
     // A decode call's gated attention over the F16 caches or the quantized planes.
     void decode_planes(const LayerPlan& p, const float* q, const float* qkvg, int b,
-                       __nv_bfloat16* out) {
+                       __nv_bfloat16* out, bool pair_rows) {
         auto scope       = workspace->scope();
         const int splits = p.full ? decode_splits_full : decode_splits_sliding;
         kernels::DecodeAttentionArgs da;
@@ -1753,6 +1760,7 @@ struct Executor::Impl {
         da.ring        = p.ring;
         da.window      = window;
         da.splits      = splits;
+        da.pair_rows   = p.full && pair_rows;
         da.scale       = 1.0f / std::sqrt(float(head_dim));
         da.gate        = qkvg + (query_heads + 2 * kv_heads) * head_dim;
         da.gate_stride = qkvg_rows;
@@ -1769,7 +1777,7 @@ struct Executor::Impl {
     // `keep` (a decode step) each row's drafter taps go into its sequence's lane; a verification
     // keeps them for commit(). With `one` the rows are one sequence's consecutive positions,
     // which a sealed block reads in one call over its pages.
-    void decode_body(int b, bool keep, bool one = false) {
+    void decode_body(int b, bool keep, bool one = false, bool pair_rows = false) {
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
@@ -1860,7 +1868,7 @@ struct Executor::Impl {
                 g.out         = gated;
                 kernels::gate(g, stream);
             } else {
-                decode_planes(p, q, qkvg, b, gated);
+                decode_planes(p, q, qkvg, b, gated, pair_rows);
             }
             block_rest(li, h, gated, b, x, mlp_x, final_f32);
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
@@ -2007,8 +2015,9 @@ struct Executor::Impl {
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
         stage(tokens, pos, seq);
         const bool one = n == 1;
-        run_graph((one || !kv.sealed() ? kVerifyKey : kSealedVerifyKey) + std::uint32_t(rows),
-                  [&] { decode_body(rows, false, one); });
+        const bool pair = pair_int8 && one && (rows == 8 || rows == 16) && pos[0] >= 16384;
+        const auto key = pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey);
+        run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, pair); });
         verify_widths = std::move(row_widths);
     }
 
