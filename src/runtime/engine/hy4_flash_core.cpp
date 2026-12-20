@@ -1860,6 +1860,7 @@ struct Hy4FlashCore::Impl {
             // Every token of a scored prompt's step leaves its logits; the last one's at the
             // prompt's end draw the first token as an ordinary prompt's single column does.
             executor.forward(r.slot, chunk, n);
+            NINFER_CUDA_STAGE("prefill");
             score_prompt(r, n);
             end_prefill(request, n, n - 1, n);
             return;
@@ -1868,6 +1869,7 @@ struct Hy4FlashCore::Impl {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
             executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U);
+            NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
@@ -2103,6 +2105,7 @@ struct Hy4FlashCore::Impl {
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
         executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0U : 1U);
+        NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
         r.progress = Clock::now();
@@ -2573,6 +2576,7 @@ struct Hy4FlashCore::Impl {
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
             instance.executor->forward(r.slot, r.feed, 1);
+            NINFER_CUDA_STAGE("decode");
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -2666,6 +2670,7 @@ struct Hy4FlashCore::Impl {
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
         executor.decode(sequences, tokens);
+        NINFER_CUDA_STAGE("decode");
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(batch.size()));
@@ -2783,6 +2788,7 @@ struct Hy4FlashCore::Impl {
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
         executor.verify(sequences, tokens, widths);
+        NINFER_CUDA_STAGE("verify.target");
 
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
@@ -2911,6 +2917,7 @@ struct Hy4FlashCore::Impl {
             cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
                                    stream));
+        NINFER_CUDA_STAGE("verify.sample");
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         instance.executor->check_experts();
 
@@ -3003,6 +3010,7 @@ struct Hy4FlashCore::Impl {
             }
         }
         executor.commit(sequences, kept);
+        NINFER_CUDA_STAGE("commit");
         for (std::size_t j = 0; j < b; ++j) {
             Request& r = *batch[j];
             if (failed[j]) { continue; }

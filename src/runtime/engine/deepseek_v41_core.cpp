@@ -2311,6 +2311,7 @@ struct DeepSeekV41Core::Impl {
             // Every token of a scored prompt's step leaves its logits; the last one's at the
             // prompt's end draw the first token as an ordinary prompt's single column does.
             executor.forward(r.slot, chunk, n);
+            NINFER_CUDA_STAGE("prefill");
             score_prompt(r, n);
             end_prefill(request, n, n - 1, n);
             return;
@@ -2330,6 +2331,7 @@ struct DeepSeekV41Core::Impl {
             executor.forward(r.slot, chunk, after == prompt_n ? 1 : 0,
                              chunk_images(r, r.prefilled, after), prefill_extent(r, r.prefilled).until,
                              {next, next_images});
+            NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
@@ -2624,6 +2626,7 @@ struct DeepSeekV41Core::Impl {
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
         executor.forward(r.slot, chunk, 1);
+        NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
         r.progress = Clock::now();
@@ -3072,6 +3075,7 @@ struct DeepSeekV41Core::Impl {
         const ops::SamplingConfig sampler = runtime::draft_sampling(*sample_row(r).params);
         instance.executor->draft(r.slot, r.feed.front(), drafted, confidence, &sampler,
                                  static_cast<std::int32_t>(r.position));
+        NINFER_CUDA_STAGE("draft");
         std::uint32_t kept = 0;
         while (kept < steps && confidence[kept] >= dspark_floor &&
                drafted[kept] >= 0 && std::uint32_t(drafted[kept]) < domain) {
@@ -3094,6 +3098,7 @@ struct DeepSeekV41Core::Impl {
         std::vector<std::int32_t> drafted(rows.size() * steps);
         std::vector<float> confidence(rows.size() * steps);
         instance.executor->draft(sequences, anchors, steps, drafted, confidence);
+        NINFER_CUDA_STAGE("draft");
         std::vector<std::vector<TokenId>> out(rows.size());
         for (std::size_t j = 0; j < rows.size(); ++j) {
             std::uint32_t length = steps;
@@ -3212,6 +3217,7 @@ struct DeepSeekV41Core::Impl {
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (r.constrained && !r.mask) { schedule_mask(r); }
             instance.executor->forward(r.slot, r.feed, 1);
+            NINFER_CUDA_STAGE("decode");
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -3305,6 +3311,7 @@ struct DeepSeekV41Core::Impl {
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
         executor.decode(sequences, tokens);
+        NINFER_CUDA_STAGE("decode");
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(batch.size()));
@@ -3422,6 +3429,7 @@ struct DeepSeekV41Core::Impl {
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
         executor.verify(sequences, tokens, widths);
+        NINFER_CUDA_STAGE("verify.target");
 
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
@@ -3547,6 +3555,7 @@ struct DeepSeekV41Core::Impl {
             cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
                                    stream));
+        NINFER_CUDA_STAGE("verify.sample");
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         instance.executor->check_experts();
 
@@ -3648,6 +3657,7 @@ struct DeepSeekV41Core::Impl {
             holds[j]      = &slots[batch[j]->slot].hold;
         }
         const std::uint32_t held = executor.commit(sequences, kept, hold_after, holds);
+        NINFER_CUDA_STAGE("commit");
         for (std::size_t j = 0; j < b; ++j) {
             Request& r = *batch[j];
             if (failed[j]) { continue; }

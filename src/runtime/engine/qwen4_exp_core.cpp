@@ -3235,6 +3235,7 @@ struct Qwen4ExpCore::Impl {
                 const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
                 executor.forward(r.slot, prompt.subspan(r.prefilled, n), n, next, {},
                                  r.prefilled + n);
+                NINFER_CUDA_STAGE("prefill");
             }
             score_prompt(r, n);
             end_prefill(request, n, n - 1, n, 0);
@@ -3257,6 +3258,7 @@ struct Qwen4ExpCore::Impl {
             const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
             executor.forward(r.slot, prompt.subspan(r.prefilled, n),
                              r.prefilled + n < prompt_n ? 0 : 1, next, cut, state_at);
+            NINFER_CUDA_STAGE("prefill");
         }
         end_prefill(request, n, 0, 1, step.cut);
     }
@@ -3447,6 +3449,7 @@ struct Qwen4ExpCore::Impl {
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
         // Only the branch's last step leaves logits, which its first token reads.
         executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0 : 1);
+        NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
         r.progress = Clock::now();
@@ -4278,10 +4281,12 @@ struct Qwen4ExpCore::Impl {
         if (!single && (!runs_join() || tokens.size() > exact_columns)) {
             // A run alone in its pass leaves its last token's logits only, in column 0.
             executor.forward(sequences.front(), tokens, 1);
+            NINFER_CUDA_STAGE("decode");
             last.front() = 0;
         } else {
             executor.decode(sequences, tokens,
                             single ? std::span<const std::uint32_t>{} : std::span(widths));
+            NINFER_CUDA_STAGE("decode");
         }
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(last.back() + 1));
         std::vector<std::shared_ptr<Request>> now;
@@ -4432,6 +4437,7 @@ struct Qwen4ExpCore::Impl {
             std::vector<std::uint32_t> mtp_extents(mtp_sequences.size(), steps);
             mtp_steps = executor.draft(mtp_sequences, mtp_anchors, mtp_drafts, mtp_extents, steps,
                                        mtp_configs, mtp_lengths);
+            NINFER_CUDA_STAGE("draft");
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j] || !round[j].drafts) { continue; }
                 std::copy_n(mtp_drafts.begin() + std::ptrdiff_t(m * drafts), drafts,
@@ -4526,6 +4532,7 @@ struct Qwen4ExpCore::Impl {
         }
         // A planned width's graphs were timed on the route several sequences' columns take.
         executor.verify(sequences, tokens, widths, !plans);
+        NINFER_CUDA_STAGE("verify.target");
 
         RankBinding bind(device, executor.head_rank());
         const cudaStream_t stream = executor.head_stream();
@@ -4661,6 +4668,7 @@ struct Qwen4ExpCore::Impl {
             cudaMemcpyAsync(host, run_words, b * (w + 2) * 4, cudaMemcpyDeviceToHost, stream));
         // A lone request's next drafts follow on the device, while the host takes the run. After a
         // lookup's round the next one mostly proposes from the context again.
+        NINFER_CUDA_STAGE("verify.sample");
         bool chained = false;
         if (all == 1 && drafting == 1 && !adapts) {
             spec_taken->record(stream);
@@ -4793,6 +4801,7 @@ struct Qwen4ExpCore::Impl {
             committed[j] += leads[j];
         }
         executor.commit(sequences, committed);
+        NINFER_CUDA_STAGE("commit");
         // The controller measures the rounds it picked of MTP drafts only: a lookup changes the
         // round's width. The plan prices the rows verified, whatever proposed them.
         if (plans) { width_planner.observe(b, planned, seconds(round_start, Clock::now())); }

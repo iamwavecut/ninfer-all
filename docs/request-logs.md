@@ -4,6 +4,18 @@ Interpret startup memory, request timing and errors.
 
 [Return to HTTP serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)
 
+## Locate an asynchronous CUDA failure
+
+For one diagnostic run, set `NINFER_CUDA_STAGE_SYNC=1` before you start the process.
+Repeat the failing request. Save the last `[cuda-stage]` lines and the first CUDA error.
+Each line gives the worker's current GPU, the stage, the CUDA status and the source location.
+For example, `verify.target` ends target verification and `verify.sample` covers the work
+through sampling. A successful wait rules out unfinished work on that device up to that point.
+An error can come from any stream on that device. A stage can include a graph or several kernels.
+
+Use a fresh process after a device fault. Unset the variable before timing inference.
+The additional waits serialize work and can change the timing of a race.
+
 ## Structured request log
 
 `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`
