@@ -9,6 +9,7 @@
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/q4/q4_dispatch.h"
+#include "ops/linear/q4/fractional.h"
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/q8/q8_dispatch.h"
@@ -62,7 +63,7 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     if (x.dtype != DType::BF16 ||
         (out.dtype != DType::BF16 && !(out.dtype == DType::FP32 && linear_writes_fp32(w.qtype)))) {
         throw std::invalid_argument("linear: x must be BF16 and out BF16 (or FP32 for BF16, GGUF, "
-                                    "row-split Q4/Q5/Q6/Q8/T2, FP8 and NVFP4 weights)");
+                                    "row-split Q4/Q5/Q6/Q8/T2, FP8, NVFP4 and fractional Q4 weights)");
     }
     (void)checked_numel(x, "x");
     (void)checked_numel(out, "out");
@@ -113,6 +114,10 @@ bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream,
                      const void* vector_input = nullptr) {
+    if (w.qtype == QType::FRACTIONAL_Q4_G256) {
+        detail::fractional_q4(x, w, out, policy, stream);
+        return;
+    }
     if (sm70_route(x, w, policy, workspace)) {
         detail::sm70::Destination all{nullptr, w.n, 0, 0, w.n, false};
         if (out.dtype == DType::FP32) {
@@ -228,6 +233,10 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         throw std::invalid_argument("linear workspace: invalid token interval");
     }
 
+    if (qtype == QType::FRACTIONAL_Q4_G256) {
+        detail::validate_fractional_q4(output_rows, input_rows, policy);
+        return 0;
+    }
     if (is_gguf(qtype)) {
         const detail::GgufShape shape{qtype, output_rows, input_rows};
         return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
@@ -351,6 +360,7 @@ bool linear_writes_fp32(QType format) noexcept {
     case QType::T2_G128_FP16:
     case QType::FP8_E4M3FN_ROW_BF16:
     case QType::NVFP4:
+    case QType::FRACTIONAL_Q4_G256:
         return true;
     default:
         return is_gguf(format);
@@ -374,6 +384,8 @@ LinearShareUnits linear_share_units(QType format) noexcept {
         return {32, detail::kT2RuntimeShapeK};
     case QType::FP8_E4M3FN_ROW_BF16:
         return detail::kFp8ShareUnits;
+    case QType::FRACTIONAL_Q4_G256:
+        return {16, 256};
     case QType::NVFP4:
         return detail::kNvfp4ShareUnits;
     default:

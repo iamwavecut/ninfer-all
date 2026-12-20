@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/kernels.h"
+#include "core/fractional_q4.cuh"
 
 #include "core/pdl_arch.cuh"
 #include "ops/common/rope_angle.cuh"
@@ -122,7 +123,7 @@ __device__ __forceinline__ void store_normed(const float4 (&v)[kRowSteps],
     }
 }
 
-// ---- NVFP4 token rows ---------------------------------------------------------------------------
+// ---- Packed token rows ---------------------------------------------------------------------------
 
 __device__ __forceinline__ float e2m1(unsigned nibble) {
     constexpr float kValues[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -145,8 +146,19 @@ __device__ __forceinline__ std::int64_t scale_byte(int row, int group, int k) {
 }
 
 // Group g of a row: its 16 values, decoded.
-__device__ __forceinline__ void decode_group(const Nvfp4Rows& table, int id, int g,
+__device__ __forceinline__ void decode_group(const TokenRows& table, int id, int g,
                                              float (&out)[16]) {
+    if (table.fractional) {
+        const auto* blocks = reinterpret_cast<const FractionalQ4Block*>(table.codes);
+        const auto& block = blocks[std::int64_t(id) * (table.k / 256) + g / 16];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned byte = block.codes[8 * (g % 16) + j];
+            out[2 * j] = __bfloat162float(block.value(byte & 15));
+            out[2 * j + 1] = __bfloat162float(block.value(byte >> 4));
+        }
+        return;
+    }
     const uint2 word = *reinterpret_cast<const uint2*>(table.codes + std::int64_t(id) * (table.k / 2) +
                                                        8 * g);
     const float sc = e4m3(table.scales[scale_byte(id, g, table.k)]) * table.inverse_divisor;
@@ -160,7 +172,7 @@ __device__ __forceinline__ void decode_group(const Nvfp4Rows& table, int id, int
 
 // Block t: token t's row, thread i its 16-value group i (k / 16 threads), decoded once for the
 // norm's sum and the rows written.
-__global__ void embed_kernel(Nvfp4Rows table, const std::int32_t* __restrict__ ids, float eps,
+__global__ void embed_kernel(TokenRows table, const std::int32_t* __restrict__ ids, float eps,
                              float* __restrict__ h, __nv_bfloat16* __restrict__ raw) {
     ninfer::pdl::arch_enter_glue();
     const int t = blockIdx.x, k = table.k, g = threadIdx.x;
@@ -688,7 +700,7 @@ __global__ void kv_load_kernel(KvLoadArgs a) {
 
 } // namespace
 
-void embed(const Nvfp4Rows& table, const std::int32_t* ids, int tokens, float eps, float* h,
+void embed(const TokenRows& table, const std::int32_t* ids, int tokens, float eps, float* h,
            __nv_bfloat16* raw, cudaStream_t stream) {
     if (tokens <= 0) { return; }
     ninfer::pdl::launch_arch(tokens, row_threads(table.k), 0, stream, embed_kernel, table, ids,

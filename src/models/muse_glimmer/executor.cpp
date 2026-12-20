@@ -215,7 +215,7 @@ struct Executor::Impl {
     // areas, which give their granules back to it before it goes.
     std::unique_ptr<KvPagePool> pages;
     std::vector<LayerPlan> layers;
-    kernels::Nvfp4Rows embedding;
+    kernels::TokenRows embedding;
     ops::SingleProjectionWeight head;
     const float* final_norm = nullptr;
     DeviceBuffer inv_freq;
@@ -348,9 +348,11 @@ struct Executor::Impl {
         {
             // Rows gathered, never multiplied: the stored matrix itself, without an input use.
             const Weight table = native_weight(model.weight(rw.token_embedding).view);
-            if (table.n != padded_vocab || table.k != hidden || table.qtype != QType::NVFP4 ||
-                table.scales == nullptr || !(table.weight_scale_divisor > 0)) {
-                throw std::invalid_argument("muse_glimmer: the token table must be NVFP4 [" +
+            const bool fractional = table.qtype == QType::FRACTIONAL_Q4_G256;
+            const bool nvfp4 = table.qtype == QType::NVFP4 && table.scales != nullptr &&
+                               table.weight_scale_divisor > 0;
+            if (table.n != padded_vocab || table.k != hidden || !(fractional || nvfp4)) {
+                throw std::invalid_argument("muse_glimmer: expected NVFP4 or fractional Q4 table [" +
                                             std::to_string(padded_vocab) + ", " +
                                             std::to_string(hidden) + "]");
             }
@@ -358,7 +360,8 @@ struct Executor::Impl {
             embedding.scales          = static_cast<const std::uint8_t*>(table.scales);
             embedding.rows            = table.n;
             embedding.k               = table.k;
-            embedding.inverse_divisor = 1.0f / table.weight_scale_divisor;
+            embedding.fractional = fractional;
+            if (nvfp4) { embedding.inverse_divisor = 1.0f / table.weight_scale_divisor; }
         }
         final_norm = fp32(model, rw.final_norm, hidden);
         if (root()) {

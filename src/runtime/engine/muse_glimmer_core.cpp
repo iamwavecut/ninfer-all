@@ -166,10 +166,17 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         return free;
     };
     const std::size_t free_after_weights = free_bytes();
-    std::uint64_t drafter_bytes          = 0;
+    // A binding spans logical elements. Count each packed device allocation once,
+    // including the planes and padding shared by bindings of the same parent.
+    std::uint64_t drafter_bytes = 0;
+    std::set<const void*> counted;
     for (const auto& weight : model->weight_data()) {
         if (!weight.name.starts_with("dflash2/")) { continue; }
-        for (const auto& part : weight.view.parts) { drafter_bytes += part.end - part.begin; }
+        for (const auto& part : weight.view.parts) {
+            if (counted.insert(part.parent->data).second) {
+                drafter_bytes += part.parent->geometry.bytes;
+            }
+        }
     }
 
     // The rows of the largest image and of a video's largest pair of frames: the release's cell
@@ -196,8 +203,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                  .media_preprocess_threads = options.media_preprocess_threads,
                                  .vision_max_merged_tokens = media_bound}),
         .executor             = nullptr,
-        .capacity             = options.max_context,
-        .drafter_weight_bytes = drafter_bytes});
+        .capacity             = options.max_context});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     mg::ExecutorOptions executor;
