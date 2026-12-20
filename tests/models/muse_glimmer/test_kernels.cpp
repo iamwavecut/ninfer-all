@@ -1077,6 +1077,11 @@ int main() {
         constexpr auto i8 = KvCoding::Int8G64;
         plane_attention_case("int8", i8, i8, false, {2047, 2048, 2050, 2050, 2051},
                              {0, 0, 0, 1, 1}, 128, rng);
+        // The 3090 has 82 splits. The first pair straddles the change from three
+        // tiles per split to four, while the other pairs can still share full splits.
+        plane_attention_case("int8", i8, i8, false,
+                             {3935, 3936, 3937, 3938, 3939, 3940, 3941, 3942},
+                             std::vector<int>(8), 82, rng);
         std::vector<int> positions(16);
         std::iota(positions.begin(), positions.end(), 4096);
         plane_attention_case("int8", i8, i8, false, positions, std::vector<int>(16), 128, rng);
