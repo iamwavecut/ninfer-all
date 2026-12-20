@@ -1,5 +1,5 @@
 // HTTP handling of the typed decision endpoints: POST /v1/systemone and POST /v1/decisions, one
-// read per question (per label digit for a wide choice) on the served chat model.
+// read per question (per label character for a wide choice) on the served chat model.
 #include "ninfer/request.h"
 #include "serve/http_server.h"
 #include "serve/http_transport.h"
@@ -102,20 +102,12 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
             lease.service().acquire_read_media(media, kMaximumDecisionMediaCopies / copies,
                                                [&req] { return client_disconnected(req); });
         }
+        resolve_decision_labels(request, [&](const std::string& text) {
+            return lease.service().tokenize(text, false);
+        });
         for (const DecisionQuestion& question : request.questions) {
             labels.push_back(decision_labels(question));
             nodes.push_back(decision_read_nodes(labels.back(), token));
-            if (labels.back().width > 1) {
-                // A wide label must read as its digits' tokens one after another.
-                const std::string& sample = labels.back().texts.back();
-                std::vector<ninfer::TokenId> digits;
-                for (const char digit : sample) { digits.push_back(token(std::string(1, digit))); }
-                if (lease.service().tokenize(sample, false) != digits) {
-                    bad_request("the model's tokenizer does not read " + sample +
-                                    " a digit at a time",
-                                "questions");
-                }
-            }
             questions.push_back(make_decision_read(request, question, nodes.back().front().readout,
                                                    conversation ? &*conversation : nullptr));
         }
@@ -315,7 +307,8 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
             DecisionRequest listed_request = request;
             listed_request.layout          = DecisionLayout::StateFirst;
             std::vector<RunoffCandidates> candidates;
-            std::vector<DecisionQuestion> listings;
+            auto& listings = listed_request.questions;
+            listings.clear();
             std::vector<DecisionLabels> listing_labels;
             std::vector<std::vector<DecisionReadNode>> listing_nodes;
             std::size_t listing_count = 0;
@@ -338,17 +331,23 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
                 const DecisionQuestion& question = request.questions[runoff[k]];
                 for (std::size_t shift = 0; shift < candidates[k].ranking.size(); ++shift) {
                     listings.push_back(runoff_listing(question, candidates[k], shift));
-                    listing_labels.push_back(decision_labels(listings.back()));
-                    listing_nodes.push_back(decision_read_nodes(listing_labels.back(), token));
-                    listing_reads.push_back(make_decision_read(listed_request, listings.back(),
-                                                               listing_nodes.back().front().readout,
-                                                               conversation_read));
-                    listing_first.push_back(second.size());
-                    for (const DecisionReadNode& node : listing_nodes.back()) {
-                        second.push_back(BranchRead{.request      = &listing_reads.back(),
-                                                    .continuation = node.continuation,
-                                                    .readout      = node.readout});
-                    }
+                }
+            }
+            // A shortlist can have fewer digits than the original question.
+            resolve_decision_labels(listed_request, [&](const std::string& text) {
+                return lease.service().tokenize(text, false);
+            });
+            for (const auto& listing : listings) {
+                listing_labels.push_back(decision_labels(listing));
+                listing_nodes.push_back(decision_read_nodes(listing_labels.back(), token));
+                listing_reads.push_back(make_decision_read(listed_request, listing,
+                                                           listing_nodes.back().front().readout,
+                                                           conversation_read));
+                listing_first.push_back(second.size());
+                for (const DecisionReadNode& node : listing_nodes.back()) {
+                    second.push_back(BranchRead{.request      = &listing_reads.back(),
+                                                .continuation = node.continuation,
+                                                .readout      = node.readout});
                 }
             }
             const std::vector<ninfer::TokenLogprob> listed = run_reads(second);

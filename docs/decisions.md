@@ -9,13 +9,11 @@ Classify inputs and read probabilities for each available answer.
 `POST /v1/systemone` answers typed questions about a `state` in the shape of TypeSafe's System One
 API, as llama.cpp, vLLM and Ollama serve it, and `POST /v1/decisions` takes the same reads in the
 shape of OpenAI's Decisions API. The served chat model is the decision model: each question becomes
-one prompt -- a fixed system turn asking for one label, then the state, the question and its
-options under one-token labels (`A`.. for a choice, `yes`/`no` for a noul, `0`.. for a score),
-thinking off (on Mistral 5 a closed `[THINK][/THINK]` block, on Flint an empty reasoning block, [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#what-runs); on Inkling 2 an
-opened text block, [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs)) -- and its answer is read from the first
-reply token's exact log probabilities of
-those labels (a noul's `yes` and `Yes`, `no` and `No` added up), without sampling past it. No
-startup option is needed; every model family reads the labels exactly.
+one prompt with a shared system instruction, the state, the question and its labeled options.
+The server reads exact token log probabilities along each label without sampling an answer.
+For yes or no it adds the probabilities of both capitalizations. It reads after an empty
+`[THINK][/THINK]` block on Mistral 5, after empty reasoning on Flint and at the start of
+the answer text on Inkling 2. Every family supports these reads without a startup option.
 
 The System One route (including its `/v1/v1/systemone` alias) accepts plain JSON or a single
 `Content-Encoding` of `gzip`, `x-gzip`, `zstd` or `deflate`. Both the encoded and decoded body
@@ -39,9 +37,13 @@ request order) and optionally `instructions` (context placed ahead of the state)
 `chat_template_kwargs` (accepted for compatibility; thinking stays off). A `choice` lists 2 to 255
 options as `{name: description or null}`, a `score` 1 to 10 level descriptions lowest first, and a
 `noul` takes no criteria or `{"true": ..., "false": ...}` descriptions. A choice of up to 26 options
-is labeled `A`..`Z`; a wider one `00`..`99`, or `000`.. past 100 options, and each label is read a
-digit at a time: one read for the first digit, one for the next digit after each first digit, its
-probability the product along the label. Unknown fields, `joint` reads and a thinking request are
+uses `A` through `Z`. Wider choices use two decimal digits up to 100 options and three digits
+above that. If the tokenizer groups digits, the server tries a letter and a digit, from `A0`
+through `Z4` for 255 options. It checks every code before it renders the prompt. Each code
+must have a distinct token path with one token per character. Each prefix needs one read.
+For example, 40 letter-digit options need five reads, one for the first letter and one for the
+digits after each of `A`, `B`, `C` and `D`. The probability of a code is the product along its path.
+Unknown fields, `joint` reads and a thinking request are
 refused with 400; `audio` and `videos` fields and audio data with 501.
 
 Images and video need a model with a vision tower started with `--vision` (otherwise 501).
@@ -54,7 +56,7 @@ only with [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.ht
 reads. Every read places the media, `files` first, then `images`, then the state's own, ahead of
 the state, inside the part that the state's cache boundary closes; `state` may be left out of a
 request about its media alone. `input_image.file_id` is refused with 400. A label of several
-digits keeps the prepared images, their positions and their cache identity as its digits are
+characters keeps the prepared images, their positions and their cache identity as its tokens are
 appended. Each question's request holds its own copy of the acquired bytes; these copies,
 including Runoff's extra requests, are bounded together at 512 MiB.
 
@@ -76,9 +78,9 @@ A box needs an image in `files`, `images`, the state's image parts or `conversat
 of the whole image, measured downward and rightward from its top-left corner. Each edge is scored
 on a grid covering 0 to 1. The optional `criteria.step` defaults to `0.01` and must divide that
 interval evenly into 2 to 255 values. Like a choice's options, a grid of up to 26 values (a step of
-0.04 or more) is labeled `A`..`Z` and a finer one with digits; Flint, DeepSeek-V4.1, Inkling 2 and
-Muse Glimmer, whose tokenizers group digits, refuse digit labels with 400, so they read a box with a step of 0.04 or
-more. `criteria.aggregate` is `mode` (default), `mean` or `median`;
+0.04 or more) uses letters. Finer grids use the same decimal or letter-digit codes as wide
+choices. The default step gives 101 values, from `000` through `100` or `A0` through `K0`.
+`criteria.aggregate` is `mode` (default), `mean` or `median`;
 the mean is snapped to the nearest grid point, ties to the lower point. Crossed edge pairs are
 sorted. Each entry in `edges` reports `modal`, `mean`, `median`, the modal `probability`, and
 `moved` when sorting changed that edge. Box confidence is the least concentrated edge's confidence:
@@ -89,7 +91,7 @@ The normalized box shape follows [TypeSafe's Box primitive](https://docs.typesaf
 the grid controls and the edge details are NInfer's extensions.
 This route uses the `images` contract above, rather than TypeSafe's hosted asset-upload protocol.
 One box expands into four coordinate questions, which count toward the 200-question read limit.
-Multi-digit grids require a read per trie node, so cost is not simply proportional to grid size.
+Wide grids require a read per trie node, so cost is not simply proportional to grid size.
 Boxes use the existing vision preparation and context cache; no second model is loaded.
 Their coordinates and confidence come from the served chat model, not a calibrated detector.
 For an absent target a box still returns coordinates; pair it with a noul and apply the caller's
@@ -143,13 +145,12 @@ the model put on the labels at all. `diagnostics.<id>.argmax_is_label` says whet
 likely token was one of the labels, and `readout` whether the labels were read exactly (`exact`) or
 from the top alternatives (`top_k`, where a label outside them counts as likely as the least likely
 alternative, its upper bound). `usage.input_tokens` sums the prompts of every read and
-reasoning, and `output_tokens` counts one token per label read (including subsequent digits and
+reasoning, and `output_tokens` counts one token per label read (including subsequent characters and
 optional rechecks) and every token a reasoning generated.
 The probabilities are those of a general chat model
 under this prompt, not calibrated to any data. The Qwen3.5 family reads them from FP32 logits; the
 other families' head logits are BF16, so two options such a model scores within one BF16 step (about
-0.1 nat at these magnitudes) share one probability. A label the tokenizer does not hold as one token
-is refused with 400.
+0.1 nat at these magnitudes) share one probability. The server returns HTTP 400 if the tokenizer cannot represent the labels for a question.
 
 `POST /v1/decisions` takes OpenAI's request -- `input` as a string or user messages with string
 content or `input_text` parts, `questions` as an array of `{type, name, instructions}` with
@@ -187,7 +188,7 @@ alone from a device snapshot of the state, and so does every branch on a Flash-N
 sparse-attention KV streams from host memory (`--kv-resident`). A request with media runs no
 branched read, since a branch's prompt is its tokens alone: its reads go the way described next,
 each preparing the same owned media through the frontend's bounded media cache while later reads
-resume past them, and past the state, from the context cache. Continued digit reads keep the
+resume past them, and past the state, from the context cache. Continued label reads keep the
 image's geometry and mRoPE positions. A Runoff choice adds a second
 branched read for its listings, and `recheck_margin` one read per near tie. A Qwen3.5-core model split over several devices runs no branched reads, and on a
 Qwen3.5-core model a branch holds at most `--prefill-chunk` tokens; there, when a question with
