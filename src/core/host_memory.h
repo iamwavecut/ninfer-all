@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace ninfer {
@@ -39,6 +42,17 @@ struct DeviceContext;
 // the least room left decides. Empty when no adapter gives a budget.
 [[nodiscard]] std::optional<std::uint64_t>
 pinnable_host_memory_bytes(const DeviceContext& device) noexcept;
+
+// A block read before device upload can have less room at registration. Admit only complete
+// parts. The first part, if required, includes padding up to the next registration boundary.
+[[nodiscard]] inline std::size_t
+pinnable_prefix_bytes(std::span<const std::size_t> ends, bool required_first,
+                      std::uint64_t room, std::uint64_t reserve) noexcept {
+    const auto limit = room > reserve ? room - reserve : 0;
+    const auto past  = std::upper_bound(ends.begin(), ends.end(), limit);
+    if (past != ends.begin()) { return *(past - 1); }
+    return required_first && !ends.empty() ? ends.front() : 0;
+}
 
 // Dedicated VRAM usage and OS budget for this process on a WDDM adapter (Windows via DXGI,
 // WSL2 via /dev/dxg). When `usage_bytes > budget_bytes`, the process is above its budget

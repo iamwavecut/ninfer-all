@@ -727,8 +727,11 @@ int admission_boundaries(DeviceContext& device) {
                 rejected = false;
                 try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
                 catch (const std::invalid_argument& error) {
-                    rejected = std::string(error.what()).find("has only 256 bytes left") !=
-                               std::string::npos;
+                    const std::string what = error.what();
+                    rejected = what.find("has only 256 bytes left") != std::string::npos &&
+                               what.find("for layer banks and ") != std::string::npos &&
+                               what.find("for metadata") != std::string::npos &&
+                               what.find("uses 0 bytes for layer banks") == std::string::npos;
                     if (!rejected) { throw std::runtime_error(error.what()); }
                 }
                 if (!rejected) { throw std::runtime_error("VMM cache rounding consumed the reserve"); }
