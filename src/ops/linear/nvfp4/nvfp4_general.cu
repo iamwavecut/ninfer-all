@@ -1,8 +1,10 @@
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_launch_unified.cuh"
 
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -18,6 +20,23 @@ using Sliced32 = Nvfp4SlicedInstance<32, 4, 1>;
 using Sliced64 = Nvfp4SlicedInstance<64, 2, 2>;
 using Mma128   = Nvfp4A16MmaSchedule<32, 64, 128, 32, 16, 2, 2>;
 using MmaWide  = Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
+
+// Keep the wide tile and its FP32 reduction order. One activation stage leaves room for
+// three blocks per SM, and the same packed BF16 pairs as in sliced K widen the weights.
+struct MmaPacked : Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 1, 3> {
+    static constexpr bool kPackedPairs = true;
+};
+
+bool use_packed_mma(const Nvfp4A16Operands& p) {
+    if (p.tokens != 512 && p.tokens != 1024 && p.tokens != 2048 && p.tokens != 4096) return false;
+    if (!((p.k == 6656 && (p.rows == 8704 || p.rows == 39936)) ||
+          (p.rows == 6656 && (p.k == 4096 || p.k == 19968)))) {
+        return false;
+    }
+    const int cc = current_device_compute_capability(0);
+    const int sm = current_device_multiprocessors(0);
+    return (cc == 89 && sm == 128) || (cc == 86 && sm == 82);
+}
 
 static_assert(kNvfp4ShareUnits.rows % Sliced8::kBlockRows == 0 &&
               kNvfp4ShareUnits.rows % Mma128::kBlockRows == 0 &&
@@ -90,6 +109,9 @@ void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream
     if (tokens <= 32) return launch_nvfp4_a16_sliced_k_mma<Sliced32>(p, output, epilogue, stream);
     if (tokens <= 64) return launch_nvfp4_a16_sliced_k_mma<Sliced64>(p, output, epilogue, stream);
     if (tokens <= 128) return launch_nvfp4_a16_mma<Mma128>(p, output, epilogue, stream);
+    if constexpr (std::is_same_v<Output, LinearFp32Output>) {
+        if (use_packed_mma(p)) return launch_nvfp4_a16_mma<MmaPacked>(p, output, epilogue, stream);
+    }
     launch_nvfp4_a16_mma<MmaWide>(p, output, epilogue, stream);
 }
 

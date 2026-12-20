@@ -180,6 +180,7 @@ template <int BlockRows, int BlockTokens, int BlockK, int WarpRows, int WarpToke
           Cache ActivationCache                     = Cache::cg,
           Nvfp4MmaFragmentPipeline FragmentPipeline = Nvfp4MmaFragmentPipeline::PingPong>
 struct Nvfp4A16MmaSchedule {
+    static constexpr bool kPackedPairs      = false;
     static constexpr int kStaticK           = 0;
     static constexpr auto kFragmentPipeline = FragmentPipeline;
     static constexpr int kBlockRows         = BlockRows;

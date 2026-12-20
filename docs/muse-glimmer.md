@@ -809,6 +809,36 @@ The other KV formats use the same arithmetic prompt with default drafting and a 
 The prefill measurements include both gains and slowdowns. These samples do not resolve
 small differences. The kernel change targets decode and verification.
 
+### NVFP4 prompt projections
+
+The A16 route on an RTX 3090 (82 SMs) or RTX 4090 (128 SMs) expands pairs of weights in
+BF16. For the four FP32 projections below, it stages one activation tile at a time at 512,
+1,024, 2,048 and 4,096 tokens. This reduces shared memory per block and keeps the FP32 sum
+order. Other widths keep their previous schedules. Decode and the optional integer route use
+separate kernels.
+
+Reduction in median projection time against the two-stage schedule, in percent. Linux,
+CUDA 13.4.92, stock 350 W and 450 W respectively. Each cell compares eight alternating pairs
+of three calls after warmup, with the same synthetic packed weights and BF16 inputs.
+All FP32 outputs matched bit for bit. These measurements cover individual projections.
+Gate/up runs at most 512 tokens per call in the model.
+
+| GPU | Tokens | QKVG | Attention output | Gate/up | Down |
+|---|---:|---:|---:|---:|---:|
+| RTX 3090 | 512 | 5.3% | 4.9% | 7.6% | 5.9% |
+| RTX 3090 | 1,024 | 6.7% | 7.0% | — | 7.4% |
+| RTX 3090 | 2,048 | 7.6% | 6.9% | — | 7.3% |
+| RTX 3090 | 4,096 | 8.6% | 7.8% | — | 6.6% |
+| RTX 4090 | 512 | 3.7% | 1.0% | 6.1% | 4.7% |
+| RTX 4090 | 1,024 | 6.2% | 5.2% | — | 6.2% |
+| RTX 4090 | 2,048 | 7.4% | 6.5% | — | 6.5% |
+| RTX 4090 | 4,096 | 8.2% | 7.9% | — | 7.0% |
+
+For the controls at 128 and 513 tokens, which retain the original schedule, median time
+changes ranged from −1.9% to +1.6% on the RTX 3090 and −0.3% to +0.4% on the RTX 4090.
+The RTX 3090 reported a thermal slowdown in one of 19 samples during part of the paired run.
+The fast prefill comparison below predates the one-stage schedule.
+
 ### Fast prefill
 
 `--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8

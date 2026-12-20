@@ -70,7 +70,10 @@ int run_nvfp4_a16() {
 // the attention output into BF16 as well.
 int run_nvfp4_a16_static_k() {
     std::vector<Invocation> invocations;
-    for (int t : {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 33, 65, 129}) invocations.push_back({t});
+    // Cover a full gate/up plane and a prompt with one more token in a partial tile.
+    for (int t : {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 33, 65, 129, 512, 513}) {
+        invocations.push_back({t});
+    }
     for (int t : {1, 2, 8, 16}) {
         invocations.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only, true});
     }
