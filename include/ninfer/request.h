@@ -467,9 +467,8 @@ struct PromptOptions {
     // enforces the format.
     StructuredOutputOptions response_format;
     // The generation prompt opens the answer itself, for a read of its first token (a typed
-    // decision, a rerank judgement): Inkling 2, whose model writes each block's header itself,
-    // gets its text block's header and opener. The other families' prompts already end where the
-    // answer starts when thinking is off. A new assistant turn without a forced call.
+    // decision or a rerank judgement). Inkling 2 gets a text block opener and Mistral 5 gets
+    // a closed empty thought. Requires a new assistant turn without a forced call.
     bool open_answer = false;
     // Name of an EngineOptions::grafts entry to place in front of the rendered prompt; empty for
     // none. The rendered prompt should carry no system turn of its own: the graft already holds one.

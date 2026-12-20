@@ -61,7 +61,8 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   ([fast prefill](#fast-prefill)).
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
-  its own, a block per sequence, KV head and key split, with the gate in its merge.
+  its own with the gate in its merge. On an RTX 5090, long INT8 verifications can
+  [share a key split across two query rows](#paired-int8-verification).
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
   ([below](#kv-cache)).
@@ -158,6 +159,18 @@ cards, 13.4 on the third). The 5090 queue baseline is a repeat after a first run
 On the 4090 the summary completed four times with 7 drafts at 153.7–154.7 tok/s. A repeat with
 4 drafts failed with a CUDA memory access error. Separate runs with a 0.7 cutoff at 7, 8 and
 12 drafts also failed on that document. The cause is unresolved. Output text can vary with width.
+
+The [workload measurements](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/workloads.csv) include the other widths, cutoffs and INT8 KV runs.
+The 4090 ran at 450 W with a board default of 480 W. The 8-draft failure produced non-finite
+logits after 345 tokens. The 7- and 12-draft failures were CUDA alignment and memory access errors.
+The CSV includes repeated observations. The `int8` task uses the C++ queue with INT8 KV.
+Across the five F16 tasks, the geometric
+mean gain from 4 to 7 drafts was 7.4% on the 3090, 13.1% on the 4090 and 9.6% on the 5090.
+The largest loss was 7.9% on the 5090 sampled story. With 15 drafts and no cutoff the 3090
+reached 265.1 tok/s on code but fell to 48.9 tok/s on the sampled story (down 29.3% from 4).
+With INT8 KV, 4 → 7 drafts on the queue gave 163.3 → 203.5, 196.1 → 253.4 and 298.2 → 375.6 tok/s,
+respectively. See [document summaries](#document-summaries) for the shorter 128-token output
+and [parallel requests](#parallel-requests) for a server with 64 slots.
 
 Concurrent requests share their prompt passes with the drafter. N clients at once, each asking four questions in turn with
 512 greedy tokens an answer, decoded at 93.0 tok/s in all with 4 drafts a round against 76.0
@@ -342,7 +355,310 @@ twice (the same tokens from the prepared-image cache), a video and the Uncensore
 
 ## Measurements
 
-Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens
+For one request, compare [document summaries](#document-summaries) or [code, arithmetic and stories](#drafting).
+For a longer reply, see [arithmetic on one RTX 3090](#arithmetic-on-one-rtx-3090).
+For a shared server, compare [parallel requests](#parallel-requests). The [matrix formats](#matrix-formats)
+table measures other settings and includes runs without drafting.
+
+### Document summaries
+
+**Decode tokens per second.** One GPU per row, at its factory power limit. Bold marks the
+highest decode rate in each row. A dagger (†) marks output bytes that differ from 7 drafts
+without a cutoff on that GPU and input. The first number is the maximum draft count.
+The optional 0.7 is `--draft-min-p 0.7`. It includes the first proposal at or below the threshold
+in the verification step. The other columns have no cutoff.
+
+| GPU | Input tokens | 7 | 7 / 0.7 | 15 | 15 / 0.7 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 Workstation, 600 W | 4,097 | **283.7** | 254.8 | 283.1† | 268.8 |
+| RTX PRO 6000 Workstation, 600 W | 64,000 | 227.9 | 246.2 | 199.3† | **282.5** |
+| RTX 5090, 575 W | 4,097 | **287.0** | 262.5 | 254.7† | 252.5 |
+| RTX 5090, 575 W | 64,000 | 227.0 | 230.6† | 226.9† | **234.4** |
+| RTX 4090, 450 W | 4,097 | **160.0** | 154.1 | 146.1 | 153.6 |
+| RTX 4090, 450 W | 64,000 | 141.9 | **148.0** | 126.4 | 137.5 |
+| A100 PCIe 40 GB, 250 W | 4,097 | **126.9** | 121.4 | 106.0 | 120.0 |
+| A100 PCIe 40 GB, 250 W | 64,000 | 121.9 | **131.7** | 102.3 | 119.8 |
+| RTX 3090, 350 W | 4,097 | **106.5** | 105.8 | 87.9 | 104.2 |
+| RTX 3090, 350 W | 64,000 | 103.7 | **114.2** | 73.6† | 104.5 |
+| V100 SXM2 32 GB, 300 W | 4,097 | **52.6** | 50.7 | 44.8 | 49.2 |
+| V100 SXM2 32 GB, 300 W | 64,000 | 47.8 | 48.7 | 43.6 | **52.8** |
+| Quadro RTX 6000, 260 W | 4,097 | **21.3** | 20.1 | 18.2 | 20.1 |
+| Quadro RTX 6000, 260 W | 64,000 | 14.9 | 17.9 | 18.7 | **19.2** |
+| Tesla P40, 250 W | 4,097 | 22.0 | **25.1** | 10.5 | 20.4 |
+| Tesla P40, 250 W | 64,000 | 19.6 | **23.8** | 11.5 | 20.2 |
+
+- At 4,097 input tokens, 7 without a cutoff led on seven cards. The P40 gained 14.1% with the cutoff.
+  Relative to 7, the geometric mean changes were −3.1% for 7 / 0.7, −18.6% for 15 and −6.1% for
+  15 / 0.7. Both 15-draft settings lost on every card. The largest loss was 52.3% on the P40.
+- At 64,000 tokens, 7 / 0.7 gained 1.6–21.4% on all eight cards (geometric mean +9.2%).
+  On the 3090 the target accepted 76 proposals in both cases but checked 85 instead of 132.
+  With 15 drafts, only the Quadro gained without a cutoff (mean −13.6%, range −41.3% to +25.5%).
+  With the cutoff, six cards gained (mean +7.6%, range −3.1% to +28.9%). The 4090 and A100 lost.
+- The P40 reached 90 °C. During the 64,000-token tests the driver reported software thermal
+  throttling in 3 of 44 samples. No sample showed hardware thermal throttling.
+
+**Other boards.** These results use different power limits or memory sizes. They do not enter
+the eight-card comparisons.
+
+| GPU | Input tokens | 7 | 7 / 0.7 | 15 | 15 / 0.7 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A100 PCIe 80 GB, 300 W | 4,097 | **136.8** | 129.5 | 112.6 | 127.2 |
+| A100 PCIe 80 GB, 300 W | 64,000 | 131.7 | **141.5** | 110.2 | 129.7 |
+| RTX 3090, 370 W | 4,097 | **106.3** | 105.5 | 87.2 | 104.0 |
+| RTX 3090, 370 W | 64,000 | 96.0 | **109.0** | 68.5† | 98.4 |
+
+**Prompt rate and model time.** The range covers the four settings. Times in seconds include
+prefill and 128 output tokens, exclude weight loading and use the CLI's rounding. A faster
+decode can have little effect on total time. The 3090 at 350 W took 63.1 s with either
+7-draft setting on the longer document.
+
+| GPU | Input tokens | Prompt tok/s | 7 | 7 / 0.7 | 15 | 15 / 0.7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 Workstation, 600 W | 4,097 | 10700–10800 | 0.829 | 0.88 | 0.83 | 0.854 |
+| RTX PRO 6000 Workstation, 600 W | 64,000 | 8750–8880 | 7.8 | 7.8 | 7.8 | 7.8 |
+| RTX 5090, 575 W | 4,097 | 9540–9570 | 0.871 | 0.913 | 0.927 | 0.932 |
+| RTX 5090, 575 W | 64,000 | 7970–8010 | 8.6 | 8.6 | 8.6 | 8.6 |
+| RTX 4090, 450 W | 4,097 | 2240–2270 | 2.6 | 2.6 | 2.7 | 2.7 |
+| RTX 4090, 450 W | 64,000 | 2020–2040 | 32.5 | 32.4 | 32.4 | 32.5 |
+| A100 PCIe 40 GB, 250 W | 4,097 | 1610–1660 | 3.5 | 3.6 | 3.7 | 3.5 |
+| A100 PCIe 40 GB, 250 W | 64,000 | 1520–1540 | 43.0 | 43.1 | 42.8 | 43.2 |
+| RTX 3090, 350 W | 4,097 | 1110 | 4.9 | 4.9 | 5.1 | 4.9 |
+| RTX 3090, 350 W | 64,000 | 1030–1040 | 63.1 | 63.1 | 63.4 | 63.2 |
+| V100 SXM2 32 GB, 300 W | 4,097 | 1060 | 6.3 | 6.4 | 6.7 | 6.4 |
+| V100 SXM2 32 GB, 300 W | 64,000 | 995.7–1000 | 66.8 | 66.9 | 66.7 | 66.6 |
+| Quadro RTX 6000, 260 W | 4,097 | 292.3–305 | 19.4 | 20.3 | 20.6 | 20.2 |
+| Quadro RTX 6000, 260 W | 64,000 | 274.9–276.9 | 241.4 | 239.7 | 237.9 | 238.7 |
+| Tesla P40, 250 W | 4,097 | 119–121.4 | 39.5 | 39.5 | 46.2 | 40.5 |
+| Tesla P40, 250 W | 64,000 | 101.1–101.4 | 639.4 | 637.2 | 642.3 | 637.5 |
+| A100 PCIe 80 GB, 300 W | 4,097 | 1800 | 3.2 | 3.3 | 3.4 | 3.3 |
+| A100 PCIe 80 GB, 300 W | 64,000 | 1660–1670 | 39.5 | 39.4 | 39.4 | 39.5 |
+| RTX 3090, 370 W | 4,097 | 1090–1100 | 4.9 | 5.0 | 5.2 | 5.0 |
+| RTX 3090, 370 W | 64,000 | 928.6–970 | 70.2 | 68.9 | 67.8 | 68.4 |
+
+The [document data](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/documents.csv) give each prompt rate, decode rate, model time, draft
+counts, planned device memory, driver, CUDA compiler version and output digest. Each cell is
+one observation. Small differences can change between runs. The tests measure speed and
+output identity, not answer quality.
+
+**Conditions.** The document and server tests used the base 30B NVFP4 artifact, Linux
+[2026-12-19.10](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-19.10),
+CUDA 13.4 on Blackwell and 12.9 elsewhere, with FP16 KV and no `--fast-prefill`.
+The CLI summarized a prefix of the NInfer documentation in one paragraph with default reasoning.
+The counts include the chat template. Each setting used a fresh process with zero reused tokens.
+For each card and length all four settings used the same host and prompt.
+
+```sh
+ninfer "$MODEL" --messages "$DOCUMENT" --max-context 65536 --temperature 0 --max-new 128 \
+  --spec dflash2 --draft-tokens 7 --lookup-ngram 8
+```
+
+Set `--draft-tokens 15` for the wider window. Add `--draft-min-p 0.7` for either cutoff column.
+These explicit settings also test 7 on the V100, Quadro and P40, where the default is 4.
+On the 4,097-token input, [2026-12-19.11](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-19.11)
+without drafting flags selected 7 on the 4090 (162.0 tok/s) and 4 on the Quadro (20.6 tok/s).
+Both used 8-token lookup and matched the output bytes of the respective explicit 7 runs.
+
+### Paired INT8 verification
+
+On one RTX 5090 with `--kv-dtype int8`, a verification of 8 or 16 rows from one sequence
+shares full-attention keys and values between adjacent queries after at least 16,384
+prefix tokens. Each pair reads and expands its common splits once. Each row keeps its own
+FP32 dot products and softmax in the original order. A second grid handles different
+split boundaries and the causal tails. The sliding window, shorter prompts and batches
+with several sequences keep the single-row path.
+
+Linux, CUDA 13.4, RTX 5090 at 575 W, Muse Glimmer 1.5 30B NVFP4, CUDA Graphs.
+Each cell gives the median time in ms for one target verification, single rows → paired
+rows. The executor verified identical token IDs at fixed positions, with ten alternating
+pairs of six calls after warmup. All BF16 logits matched bit for bit within each width.
+These times exclude drafting and token selection.
+
+| Prefix tokens | 8 rows | 16 rows |
+|---:|---:|---:|
+| 16,384 | 13.025 → 13.000 | 15.225 → 14.864 |
+| 32,767 | 14.557 → 14.485 | 17.943 → 17.208 |
+| 64,000 | 17.276 → 16.159 | 23.475 → 21.233 |
+
+Forcing the extra grid on 512 prefix tokens increased attention time by 29.1%
+at eight rows and forcing it on independent sequences at 4,096 tokens cost 5.3%.
+
+The CLI summarized a 64,000-token document in fresh processes on the same GPU with
+`--max-context 65536 --kv-dtype int8 --temperature 0 --reasoning-effort low --max-new 256`.
+The seven-draft run used the defaults. The wider run used
+`--spec dflash2 --draft-tokens 15 --draft-min-p 0`. One run per cell, with the order
+reversed at 15 drafts. Each pair produced identical token IDs and text. Differences in
+prefill are single observations. Pairing applies only to verification.
+
+| Drafts | Prefill tok/s | Decode tok/s | Model time, s | Rounds | Accepted drafts | Fallback steps |
+|---:|---:|---:|---:|---:|---:|---:|
+| 7 | 7,680 → 7,640 | 150.2 → 156.7 | 10.0 → 10.0 | 83 | 166 | 6 |
+| 15 | 7,590 → 7,620 | 114.3 → 123.9 | 10.7 → 10.5 | 83 | 167 | 5 |
+
+### Separate draft widths on an RTX 5090
+
+For edits that copy most of the input, try a wider context lookup while keeping the model
+drafter at seven tokens. An eight-token match then offers up to 15 tokens from the earlier
+text. Where no match exists, DFlash2 offers up to seven.
+
+```sh
+ninfer-serve "$MODEL" --max-context 65742 --max-concurrency 1 --kv-dtype int8 \
+  --spec dflash2 --draft-tokens 7 --lookup-ngram 8 --lookup-draft-tokens 15
+```
+
+[2026-12-20.1](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-20.1), Linux,
+CUDA 13.4, one 575 W RTX 5090, NVFP4 weights. Each configuration ran in its own process,
+from left to right, with one request per cell, `cache_prompt: false`, zero reported cache
+hits and no draft probability cutoff. Each column gives the maximum DFlash2 and lookup
+proposals. Cells give **generated tokens / decode tok/s** from the server timings.
+The token count includes reasoning. A single sample cannot resolve small differences.
+
+| Request | Input tokens | 7 / 7 (default) | 7 / 15 | 15 / 15 | 15 / off |
+|---|---:|---:|---:|---:|---:|
+| Conversation | 164 | 1,107 / 215.5 | 1,076 / 216.2 | 1,200 / 249.9 | 1,200 / 253.3 |
+| Generate 200 JSON records | 223 | 7,457 / 542.0 | 6,209 / 532.4 | 7,256 / 937.6 | 7,256 / 955.5 |
+| Prose | 148 | 1,120 / 161.6 | 1,120 / 161.3 | 1,178 / 152.4 | 1,178 / 152.2 |
+| Arithmetic | 362 | 1,181 / 459.9 | 1,181 / 459.5 | 1,160 / 543.3 | 1,160 / 545.1 |
+| Edit one of 52 JSON records | 936 | 808 / 633.0 | 808 / 1,056.7 | 797 / 1,155.8 | 797 / 1,004.1 |
+| Summary | 4,097 | 330 / 208.3 | 330 / 208.2 | 304 / 198.5 | 304 / 198.9 |
+
+The first three requests send the [Basalt benchmark token IDs](https://github.com/jesdga95/basalt/tree/a4cfc94f79/data/bench/museglimmer)
+directly to `/completion`. Conversation and prose use temperature 0.6 with a 1,200-token
+cap. JSON generation uses temperature zero and an 8,192-token cap. The other requests use
+`/v1/chat/completions`, low reasoning effort and temperature zero. Their output caps are
+3,500 for [arithmetic](#arithmetic-on-one-rtx-3090), 2,300 for the edit and 512 for the
+[summary](#document-summaries). All use seed 1, top-p 0.95 and top-k 20.
+
+The edit changes one zone in a compact JSON array. Widening only the lookup reduced decode
+rounds from 106 to 60 and request time from 1.40 to 0.89 s. The returned array matched the
+expected edit at all four settings. All four generated the same requested 200 records
+and returned the correct arithmetic result. Reasoning lengths varied even when the visible
+JSON was identical. The sampled replies and the greedy summaries also varied. Wider model
+drafts improved JSON generation but reduced prose throughput. The main workspace rose
+from 964 to 980 MiB with either width at 15.
+
+For the 200-record task, all four replies ended with the same 6,060 JSON token IDs and
+a stop token. The default generated 1,396 preceding tokens, against 148 with the wider
+lookup and 1,195 with 15 model drafts. The wider lookup alone brought decode time from
+13.76 to 11.66 seconds despite a lower token rate. With 15 model drafts, turning off lookup
+reduced the round count from 504 to 482 and decode time from 7.74 to 7.59 seconds.
+
+To reproduce the edit, send this text as a single user message.
+
+```python
+import json
+
+rows = [
+    dict(sku=f"T-{i:03d}", quantity=(37 * i + 9) % 73, zone="alpha" if i % 2 else "bravo")
+    for i in range(52)
+]
+text = (
+    "Replace the zone of T-025 with delta. Return the entire JSON array, in order, "
+    "as compact JSON. No commentary or Markdown.\n" + json.dumps(rows, separators=(",", ":"))
+)
+```
+
+### Parallel requests
+
+**Total output tokens per second**, including prompt processing. Each column gives the number
+of simultaneous HTTP clients on the same 64-slot server. Bold marks the highest observed rate.
+
+| GPU / clients | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 Workstation, 600 W | 107.49 | 211.27 | 388.26 | 714.26 | 1251.44 | 1856.43 | **2395.73** |
+| RTX 5090, 575 W | 109.34 | 208.17 | 395.93 | 713.78 | 1235.5 | 1761.96 | **2259.54** |
+| RTX 4090, 450 W | 61.39 | 108.82 | 202.29 | 345.52 | 528.54 | 597.01 | **631.07** |
+| A100 PCIe 40 GB, 250 W | 51.91 | 84.15 | 160.71 | 274.18 | 380.18 | 443.72 | **463.98** |
+| RTX 3090, 350 W | 48.9 | 79.05 | 132.79 | 221.97 | 298.66 | 308.51 | **324.82** |
+| V100 SXM2 32 GB, 300 W | 18.39 | 37.04 | 67.44 | 123.18 | 178.93 | 229.37 | **231.46** |
+| Quadro RTX 6000, 260 W | 26.95 | 47.98 | 17.33 | 30.31 | 57.41 | **74.01** | 21.85 |
+| Tesla P40, 250 W | 12.15 | 19.69 | 29.16 | **36.05** | 29.43 | 29.73 | 29.76 |
+
+**Time to first token, p95 in seconds.** Each entry uses the nearest rank among the server's
+rounded request times for that group. At low client counts it is the slowest request.
+
+| GPU / clients | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 Workstation, 600 W | 0.039 | 0.058 | 0.116 | 0.184 | 0.344 | 0.685 | 1.3 |
+| RTX 5090, 575 W | 0.044 | 0.089 | 0.129 | 0.208 | 0.395 | 0.763 | 1.5 |
+| RTX 4090, 450 W | 0.133 | 0.257 | 0.499 | 0.942 | 1.8 | 3.4 | 6.3 |
+| A100 PCIe 40 GB, 250 W | 0.173 | 0.355 | 0.628 | 1.2 | 2.2 | 4.2 | 8.5 |
+| RTX 3090, 350 W | 0.276 | 0.536 | 0.98 | 1.6 | 3.1 | 6.0 | 12.0 |
+| V100 SXM2 32 GB, 300 W | 0.457 | 0.52 | 1.1 | 1.8 | 3.3 | 6.0 | 12.1 |
+| Quadro RTX 6000, 260 W | 1.1 | 2.0 | 3.7 | 6.5 | 12.2 | 24.7 | 53.5 |
+| Tesla P40, 250 W | 2.4 | 4.9 | 8.2 | 13.9 | 27.0 | 52.5 | 106.8 |
+
+The 3090 gained 8.8% from 16 to 64 clients while p95 rose from 3.1 to 12 s. The V100 gained
+0.9% from 32 to 64 while p95 doubled. The Quadro lost throughput at 4 and 64 clients.
+Its drop from 74.01 to 21.85 tok/s at 64 remains unexplained. The P40 peaked at 8 clients.
+A separate P40 with application clocks set to 544 MHz instead of 1,303 MHz gave 6.27, 9.17,
+11.57 and 13.68 tok/s at 1, 2, 4 and 8 clients. The table excludes that board.
+
+```sh
+ninfer-serve "$MODEL" --max-context 1024 --max-concurrency 64 --no-prefix-reuse
+```
+
+The server automatically disables drafting above two slots, even for the one-client column.
+With prefix reuse the 3090 lacked memory for 64 slots at both 1,024 and 512 tokens per slot.
+All cards used the same settings. Some server tests used another unit of the same GPU model
+at the same power limit as the document tests.
+
+One group per column sent non-streaming requests to `/v1/chat/completions` on localhost.
+Each asked for a C++20 bounded queue with a different case number and capacity. Each had
+196 input tokens and used temperature 0. All 1,016 requests reached the 200-token cap,
+including reasoning and control tokens. The groups produced 203,200 output tokens in total.
+Each group's rate divides its output count by the interval from first
+send to last response. Clients did not replace finished requests. All groups reached the
+requested number of simultaneous decode slots. These rates apply to short requests only.
+
+The [server data](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/requests.csv) include elapsed seconds, aggregate rate, rate per client,
+median, p95 and maximum first-token latency in seconds, and peak active and decode-ready counts.
+The sum of individual decode rates excludes prefill and uses different time intervals.
+Of 504 requests repeated in larger groups, 350 returned identical message objects.
+
+### Arithmetic on one RTX 3090
+
+The [P2 prompt](https://github.com/alesha-pro/Strata/blob/3ab42c3f42caae9b621348fddaffc254471c1150/engine/src/glimmer15/tests/test_serve_e2e.py#L21-L32)
+asks for a closed form, a sum and a remainder. Each NInfer run read 362 tokens with no
+prefix reuse. All eight stopped naturally with the correct final integer, 258454.
+The test did not grade the derivations.
+
+Linux [2026-12-19.11](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-19.11),
+CUDA 12.9, one 350 W RTX 3090, base NVFP4 weights and FP16 KV. Each case used a fresh process,
+a 12,288-token context, greedy decoding and at most 3,500 new tokens. Reasoning effort was
+`low` except for the last row. Lookup uses eight tokens. All explicit widths omit lookup
+unless marked. The W4A8 INT row uses `--nvfp4-w4a8-int`, which changes the arithmetic.
+
+| Setting | Output tokens | Decode tok/s | Draft rounds | Tokens/round | ms/round | Model time (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| No drafts | 1189 | 46.2 | — | — | — | 26.1 |
+| 7 + lookup (automatic) | 1452 | 168.3 | 246 | 5.90 | 35.05 | 9.0 |
+| 7 | 1452 | 166.4 | 237 | 6.12 | 36.79 | 9.1 |
+| 15 | 1444 | 189.4 | 164 | 8.80 | 46.46 | 8.0 |
+| 15 + lookup | 1444 | 186.5 | 166 | 8.69 | 46.61 | 8.1 |
+| 15 / 0.7 | 1444 | 188.5 | 181 | 7.97 | 42.29 | 8.0 |
+| 15, W4A8 INT | 1120 | 158.5 | 122 | 9.17 | 57.87 | 7.4 |
+| 15, xhigh effort | 2979 | 150.2 | 415 | 7.18 | 47.78 | 20.2 |
+
+The two per-round columns divide the output count after the first token and the decode
+time by the number of draft rounds. They include the cost of five fallback steps per request.
+The model time includes prefill. The fastest decode and shortest request differ because
+output lengths vary. For the 15-draft row, use the P2 text in a single user message.
+
+```sh
+ninfer "$MODEL" --messages "$P2" --max-context 12288 --temperature 0 --max-new 3500 \
+  --reasoning-effort low --spec dflash2 --draft-tokens 15 --draft-min-p 0
+```
+
+A separate Nsight Systems trace of that row produced 1,444 tokens in 164 draft rounds
+at 185.5 tok/s. The verification graph spent 5.750 of 6.436 s of kernel time in
+`nvfp4_a16_sliced_k_mma_kernel`. The draft graph spent 0.769 of 0.995 s there.
+Together that kernel accounted for 87.7% of the summed kernel durations in those two graphs.
+This share excludes CPU work, prefill and other graphs.
+
+### Matrix formats
+
+
+Each row below is one greedy `ninfer` request with a document of the given length and 128 new tokens
 (`--max-context 65536 --temperature 0`), on the base artifact with the build that added the family
 (2026-12-19), except the RTX 4090 and RTX 3090 rows: a later build of the same day with
 `--fast-prefill`. Every card ran at its default power limit. The first token and the prompt rate are
@@ -379,9 +695,7 @@ than the default in both.
 The Tesla V100 (CUDA 12.9) and Quadro RTX 6000 (CUDA 13.4) rows are from a later build of the same
 code in which Volta and Turing widen NVFP4 weights with FP16 arithmetic, bit for bit as before.
 Without it the V100 decoded the 4,097-token document at 7.9 tok/s (14.8 with 4 drafts and lookup)
-and the Quadro reached its first token in 45.4 s, with the same text. A Tesla P40 (`sm_61`, CUDA
-12.9) answers and runs the 4,097-token document with and without drafts; its host held the clocks
-below their defaults, so it has no row.
+and the Quadro reached its first token in 45.4 s, with the same text. For the Tesla P40, see the [document](#document-summaries) and [server](#parallel-requests) tables.
 
 `--embedding-residency host` leaves the token table's 722 MiB to the KV cache and the drafter: the
 GPU holds 13.9 GiB of weights instead of 14.6 GiB and has 0.7 GiB more free after startup. The text
@@ -414,6 +728,65 @@ row tiles in eight of the nine runs, by up to 19%. Four row tiles decoded at abo
 the RTX 3090 and 23 to 35% slower on the RTX 4090; on the RTX 5090 they were 6% slower to 9%
 faster, the fastest at 15 drafts. Other K-warp counts were 4% slower to 4% faster and changed the
 sums' order.
+
+### Packed BF16 verification on RTX 30 and 40
+
+For 3 to 16 rows, the two-tile NVFP4 kernels in the `sm_86` and `sm_89` builds widen each
+E2M1 pair and its E4M3 scale in BF16 registers. Their product is exact in BF16. The kernels
+keep the FP32 reduction order and read the original weight layout. The single-token path,
+two-token path and wider prompt products use their existing conversions.
+
+Rates below compare the scalar expansion in `98f99ac00f` with the packed expansion, in tok/s.
+Both builds used the same Linux host for each pair, the published NVFP4 artifact with DFlash2,
+and CUDA 13.1 on the RTX 3090 (350 W) or 13.0 on the RTX 4090 (450 W). Each run started a fresh
+CLI process with `--temperature 0 --reasoning-effort low --print-token-ids`. One run per arm in the tables below,
+alternating which ran first. All generated IDs and output bytes matched within each of the
+18 pairs on each card (6,964 tokens on the 3090 and 6,709 on the 4090, per arm).
+The comparison is within each card and configuration. It does not measure changes in quality
+between KV formats.
+
+The [arithmetic problem](#arithmetic-on-one-rtx-3090) has a 3,500-token output limit and the
+[document summaries](#document-summaries) have limits of 512 and 128 tokens. The default uses
+7 drafts with lookup. The 15-draft runs use `--spec dflash2 --draft-tokens 15 --draft-min-p 0`.
+KV is F16.
+
+| Input | Drafts | 3090 prompt | 3090 decode | 4090 prompt | 4090 decode |
+|---|---:|---:|---:|---:|---:|
+| Arithmetic, 362 | 7 | 989.4 → 983.4 | 164.0 → 197.2 (+20.2%) | 1,900 → 1,840 | 255.3 → 271.3 (+6.3%) |
+| Arithmetic, 362 | 15 | 988.4 → 985.0 | 183.8 → 219.0 (+19.2%) | 1,950 → 1,950 | 356.7 → 384.8 (+7.9%) |
+| Summary, 4,097 | 7 | 1,030 → 1,020 | 76.7 → 91.6 (+19.4%) | 2,470 → 2,470 | 123.2 → 130.8 (+6.2%) |
+| Summary, 4,097 | 15 | 1,010 → 1,010 | 59.7 → 71.2 (+19.3%) | 2,460 → 2,460 | 115.1 → 123.7 (+7.5%) |
+| Summary, 64,000 | 7 | 852.6 → 814.6 | 46.4 → 45.9 (-1.1%) | 2,320 → 2,310 | 88.9 → 93.1 (+4.7%) |
+| Summary, 64,000 | 15 | 763.1 → 787.7 | 27.5 → 31.0 (+12.7%) | 2,300 → 2,300 | 72.1 → 75.5 (+4.7%) |
+
+The RTX 3090 reported thermal throttling during the 64,000-token workload. For this input,
+a second pass reversed the order of the two builds for each draft count. The output IDs and
+bytes matched the first pass. Both passes are shown because the order affects the comparison.
+
+| Input | Drafts | 3090 prompt, second pass | 3090 decode, second pass |
+|---|---:|---:|---:|
+| Summary, 64,000 | 7 | 708.5 → 765.3 | 33.9 → 39.6 (+16.8%) |
+| Summary, 64,000 | 15 | 703.8 → 738.6 | 26.0 → 28.8 (+10.8%) |
+
+The other KV formats use the same arithmetic prompt with default drafting and a 256-token limit.
+
+| `--kv-dtype` | 3090 prompt | 3090 decode | 4090 prompt | 4090 decode |
+|---|---:|---:|---:|---:|
+| `int8` | 955.4 → 956.1 | 149.6 → 188.7 (+26.1%) | 1,910 → 1,930 | 230.6 → 244.6 (+6.1%) |
+| `fp8` | 958.8 → 955.0 | 155.6 → 183.3 (+17.8%) | 1,850 → 1,910 | 242.5 → 255.9 (+5.5%) |
+| `mxfp8` | 961.5 → 960.7 | 143.4 → 173.0 (+20.6%) | 1,880 → 1,870 | 257.5 → 271.8 (+5.6%) |
+| `rk8v4` | 963.2 → 959.1 | 148.2 → 178.0 (+20.1%) | 1,880 → 1,930 | 246.8 → 261.9 (+6.1%) |
+| `k8v4` | 961.8 → 962.8 | 164.7 → 194.1 (+17.9%) | 1,900 → 1,940 | 241.7 → 255.7 (+5.8%) |
+| `nvfp4` | 960.8 → 962.9 | 160.9 → 190.3 (+18.3%) | 1,930 → 1,870 | 237.7 → 250.4 (+5.3%) |
+| `rk4v4` | 966.0 → 962.8 | 152.3 → 180.4 (+18.5%) | 1,920 → 1,880 | 238.8 → 252.5 (+5.7%) |
+| `rk4v4-e8` | 962.2 → 954.1 | 161.0 → 190.7 (+18.4%) | 1,850 → 1,910 | 254.4 → 268.1 (+5.4%) |
+| `rk2v4-e8` | 966.8 → 957.0 | 151.2 → 181.1 (+19.8%) | 1,850 → 1,940 | 217.6 → 229.9 (+5.7%) |
+| `sk4v4` | 961.5 → 949.8 | 155.6 → 185.5 (+19.2%) | 1,830 → 1,840 | 259.2 → 273.3 (+5.4%) |
+| `sk4v2` | 962.5 → 957.9 | 170.0 → 200.0 (+17.6%) | 1,910 → 1,900 | 273.0 → 287.4 (+5.3%) |
+| `sk2v2` | 957.8 → 958.8 | 156.2 → 185.4 (+18.7%) | 1,880 → 1,830 | 247.7 → 261.7 (+5.7%) |
+
+The prefill measurements include both gains and slowdowns. These samples do not resolve
+small differences. The kernel change targets decode and verification.
 
 ### Fast prefill
 

@@ -178,7 +178,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
             const auto load_pair = [&](int row, int col, std::uint8_t scale) {
                 const int byte   = (warp_k0 + col) / 2;
                 const int offset = ((byte / 16) ^ (row & kCodeSwizzle)) * 16 + (byte & 15);
-                return nvfp4_scaled_pair_bf16(code_shared[stage][row][offset], scale);
+                return nvfp4_scaled_pair_bf16<(kRowTiles > 1)>(code_shared[stage][row][offset],
+                                                              scale);
             };
             if constexpr (kRowTiles == 1) {
                 const auto scale_lo = scale_shared[stage][gid][scale_col];

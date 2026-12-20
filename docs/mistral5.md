@@ -85,6 +85,9 @@ limit. Video is unavailable. `--lora` loads llama.cpp LoRA adapters that remove 
 directions from each decoder layer's mixer output and dense or shared-expert FFN output, which a
 request scales with `lora` ([LoRA adapters on Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5)).
 
+Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
+Ordinary chat at low effort still lets the model open a thought.
+
 Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its

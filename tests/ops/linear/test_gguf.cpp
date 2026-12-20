@@ -1,7 +1,7 @@
 // GGUF block matrices through the public linear, linear_add and linear_swiglu Ops and the embedding
 // gather, against an FP64 product of the exactly dequantized weights. The products quantize the
 // activation to q8_1 as llama.cpp does, so they are held to that arithmetic's error, not to A16's.
-// Q4_K, Q6_K and Q8_0 cover each vector schedule a device profile can name.
+// Q4_K, Q6_K, PTQ1_0 and Q8_0 cover each vector schedule a device profile can name.
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -985,6 +985,49 @@ int run_branched_project(std::uint32_t seed) {
     return failures;
 }
 
+// A single 127 in each column has unit q8 scale. The matrix product then exposes every
+// decoded trit and its scale exactly, including both halves of a 256-value weight step.
+int ptq1_matrix_digits() {
+    constexpr int rows = 256, k = 512;
+    constexpr auto type = QType::GGUF_PTQ1_0;
+    std::vector<std::uint8_t> bytes(rows * (k / 128) * 28);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < k / 128; ++b) {
+            auto* block = bytes.data() + (r * (k / 128) + b) * 28;
+            for (int i = 0; i < 26; ++i) {
+                block[i] = static_cast<std::uint8_t>(r + 37 * i + 71 * b);
+            }
+            const __half scale = __float2half(float(1 + b + 4 * (r % 31)) / 128.0f);
+            std::memcpy(block + 26, &scale, sizeof(scale));
+        }
+    }
+    const auto decoded = host_decode(type, bytes);
+    std::vector<__nv_bfloat16> input(k * k, __float2bfloat16(0.0f));
+    for (int i = 0; i < k; ++i) { input[i * k + i] = __float2bfloat16(127.0f); }
+    DeviceBuffer weights(bytes.size()), x(input.size() * sizeof(input[0]));
+    weights.copy_from_host(bytes.data(), bytes.size());
+    x.copy_from_host(input.data(), x.bytes);
+    std::vector<float> output(rows * k);
+    DeviceBuffer y(output.size() * sizeof(float));
+    const Weight w = gguf_weight(type, weights.p, rows, k);
+    Tensor in(x.p, DType::BF16, {k, k});
+    Tensor out(y.p, DType::FP32, {rows, k});
+    WorkspaceArena workspace(ops::linear_workspace_capacity_bytes(
+        type, rows, k, ops::LinearPolicy::A16Only, 1, k));
+    ops::linear(in, w, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+    check(cudaDeviceSynchronize(), "PTQ1_0 matrix digits");
+    y.copy_to_host(output.data(), y.bytes);
+    for (int c = 0; c < k; ++c) {
+        for (int r = 0; r < rows; ++r) {
+            if (output[c * rows + r] != 127.0f * decoded[r * k + c]) {
+                std::cerr << "FAIL PTQ1_0 matrix digit at row " << r << " column " << c << '\n';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 // Column j of a PTQ1_0 vector product is the same at every width one kernel takes: a column's
 // arithmetic does not depend on the other columns. K = 5120 and 17408 at 96 rows, every width from
 // the kernel's first (2 where the tensor cores take 2 to 20 columns and one column the lane kernel,
@@ -1029,6 +1072,21 @@ int run_column_widths(const TypeCase& c, std::uint32_t seed) {
                 std::cerr << "FAIL " << c.name << " K=" << kK << " T=" << t
                           << " columns differ from the same columns at T=" << most << '\n';
                 ++failures;
+            }
+        }
+        int device = 0;
+        cudaDeviceProp properties{};
+        check(cudaGetDevice(&device), "PTQ1_0 device");
+        check(cudaGetDeviceProperties(&properties, device), "PTQ1_0 device properties");
+        if (properties.major == 8 && properties.minor == 6) {
+            for (int t = 1; t <= most; ++t) {
+                const auto reference = run(t);
+                const ops::DeviceRouteForce force("gguf_vector/ptq1_0", "staged");
+                const auto staged = run(t);
+                if (std::memcmp(reference.data(), staged.data(), staged.size() * sizeof(float))) {
+                    std::cerr << "FAIL PTQ1_0 staged K=" << kK << " T=" << t << '\n';
+                    ++failures;
+                }
             }
         }
     }
@@ -1372,6 +1430,7 @@ int main() {
         // asynchronous tile loops.
         for (const std::string_view schedule : {"", "async"}) {
             ops::DeviceRouteForce force("gguf_matrix/ptq1_0", std::string(schedule));
+            failures += ptq1_matrix_digits();
             for (const auto& c : cases()) {
                 if (c.qtype != QType::GGUF_PTQ1_0) { continue; }
                 for (const std::int32_t k : {5120, 6144, 4096}) {

@@ -402,6 +402,20 @@ void test_prompt() {
                }),
                "chat_template_kwargs cannot set response_format");
     }
+    for (const bool read : {false, true}) {
+        ninfer::PromptInput input;
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.enable_thinking = false;
+        input.options.open_answer     = read;
+        const auto prompt             = frontend.prepare(std::move(input));
+        const auto ids                = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                   tokens_of("<s>" + kLow + "[INST]a[/INST]" + (read ? "[THINK][/THINK]" : "")),
+               "low effort chat and answer read: " + decoded(ids));
+        expect(prompt.summary().model_opens_reasoning == !read,
+               "only ordinary low effort chat can open reasoning");
+    }
     {
         // chat-v15-prefixed-final: a final assistant message the model continues has no </s>.
         ninfer::PromptInput input;
