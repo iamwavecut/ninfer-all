@@ -70,13 +70,17 @@ void use_geometry(int hidden) {
 
 // Independent stored Q2_0 decoder: binary16 multiplier and four adjacent 2-bit codes per byte.
 // Do not use the production GPU decoder to construct this format's mathematical oracle.
-float exact_q2_0(const std::uint8_t* block, int element) {
+double exact_multiplier(const std::uint8_t* block) {
     const std::uint16_t scale = std::uint16_t(block[0]) | (std::uint16_t(block[1]) << 8U);
     const int exponent = (scale >> 10U) & 31, fraction = scale & 1023;
-    if (exponent == 31) { throw std::runtime_error("nonfinite Q2_0 scale in fixture"); }
+    if (exponent == 31) { throw std::runtime_error("nonfinite GGUF scale in fixture"); }
     const double magnitude = exponent ? std::ldexp(1024.0 + fraction, exponent - 25)
                                       : std::ldexp(double(fraction), -24);
-    const double multiplier = scale & 0x8000 ? -magnitude : magnitude;
+    return scale & 0x8000 ? -magnitude : magnitude;
+}
+
+float exact_q2_0(const std::uint8_t* block, int element) {
+    const double multiplier = exact_multiplier(block);
     const int code = (block[2 + element / 4] >> (2 * (element % 4))) & 3;
     return float(multiplier * (code - 1));
 }
@@ -206,7 +210,16 @@ struct Bank {
             matrices.back().copy_from_host(bytes.data(), bytes.size());
             host.push_back(bytes);
             exact.emplace_back(std::size_t(rows) * k);
-            if (q == QType::GGUF_Q2_0 || q == QType::GGUF_NVFP4) {
+            if (q == QType::GGUF_Q8_0) {
+                for (std::size_t i = 0; i < exact.back().size(); i += 32) {
+                    const auto* packed = bytes.data() + (i / 32) * 34;
+                    const double scale = exact_multiplier(packed);
+                    for (int j = 0; j < 32; ++j) {
+                        const int code = packed[j + 2];
+                        exact.back()[i + j] = float(scale * (code < 128 ? code : code - 256));
+                    }
+                }
+            } else if (q == QType::GGUF_Q2_0 || q == QType::GGUF_NVFP4) {
                 for (std::size_t element = 0; element < exact.back().size(); ++element) {
                     const auto* packed    = bytes.data() + (element / 64) * block.bytes;
                     exact.back()[element] = q == QType::GGUF_Q2_0
@@ -305,6 +318,8 @@ struct Case {
     std::vector<int> tokens;
     int expert_pool; // routes draw from experts [0, expert_pool)
     bool scaled = false;
+    // For the Q8_0 width comparison, route one slot to expert 0 then expert 1.
+    int first_routes = 0;
 };
 
 int run_case(const Case& c, std::uint32_t seed) {
@@ -356,6 +371,16 @@ int run_case(const Case& c, std::uint32_t seed) {
             }
             for (int j = 0; j < kTopK; ++j) { weights[t * kTopK + j] /= total; }
             shared[t] = unit(rng);
+            if (c.first_routes > 0) {
+                // Exclude the shared expert, whose own width also changes its schedule.
+                shared[t] = 0;
+                ids[t * kTopK] = t < c.first_routes ? 0 : 1;
+                // The other slots stay distinct within a token and have at most eight
+                // pairs each, so a divided call also exercises the vector tail.
+                for (int j = 1; j < kTopK; ++j) {
+                    ids[t * kTopK + j] = 2 + (t / 8) * (kTopK - 1) + j - 1;
+                }
+            }
         }
         DeviceBuffer d_m(m.size() * 2), d_ids(ids.size() * 4), d_w(weights.size() * 4),
             d_s(shared.size() * 4), d_y(std::size_t(kHidden) * tokens * 4);
@@ -910,6 +935,34 @@ int run_case(const Case& c, std::uint32_t seed) {
             }
         }
         failures += against_oracle(got, "");
+        if (c.first_routes > 0) {
+            // Hold weights, BF16 rows, routes and probabilities fixed. The same full
+            // operator in chunks of eight can only take the vector schedule.
+            for (int first = 0; first < tokens; first += 8) {
+                const int n = std::min(8, tokens - first);
+                Tensor x(static_cast<__nv_bfloat16*>(d_m.p) + first * kHidden,
+                         DType::BF16, {kHidden, n});
+                Tensor indices(static_cast<std::int32_t*>(d_ids.p) + first * kTopK,
+                               DType::I32, {kTopK, n});
+                Tensor probs(static_cast<float*>(d_w.p) + first * kTopK, DType::FP32, {kTopK, n});
+                Tensor mix(static_cast<float*>(d_s.p) + first, DType::FP32, {n});
+                Tensor y(static_cast<float*>(d_y.p) + first * kHidden, DType::FP32, {kHidden, n});
+                ops::moe_experts_gguf(x, indices, probs, &mix, banks, workspace, y, nullptr);
+            }
+            check(cudaDeviceSynchronize(), "Q8_0 vector chunks");
+            std::vector<float> chunks(got.size());
+            d_y.copy_to_host(chunks.data(), chunks.size() * sizeof(float));
+            failures += against_oracle(chunks, ", vector chunks,");
+            std::size_t changed = 0;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                changed += std::memcmp(&got[i], &chunks[i], sizeof(float)) != 0;
+            }
+            std::cout << c.name << " changed FP32 words " << changed << "/" << got.size() << '\n';
+            if (c.first_routes <= 8 && tokens - c.first_routes <= 8 && changed != 0) {
+                std::cerr << "A vector-only divided call must match vector chunks\n";
+                ++failures;
+            }
+        }
     }
     return failures;
 }
@@ -1226,6 +1279,14 @@ int main() {
         // rows also take K-quant blocks; the shared expert's down keeps 32-value blocks, which
         // the tensor-parallel runs of 128 values divide.
         use_geometry(2048);
+        for (const int first : {8, 9, 64}) {
+            const int second = first == 9 ? 8 : first;
+            const Q q = Q::GGUF_Q8_0;
+            const std::string name = "Q8_0 routes " + std::to_string(first) + "+" +
+                                     std::to_string(second);
+            failures += run_case({name.c_str(), q, q, q, q, q, q, 2, {first + second},
+                                  kExperts, false, first}, 812);
+        }
         const std::vector<Case> a3b = {
             {"a3b q4_k/q6_k",
              Q::GGUF_Q4_K,
