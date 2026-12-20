@@ -307,6 +307,7 @@ struct Family {
     // Restores any state a run accumulates into (a residual) before a checked run.
     std::function<void()> reset;
     bool exact_f32 = false;
+    bool exact_bf16 = false;
 };
 
 std::vector<float> checked_output(const Family& family, std::int32_t width) {
@@ -379,9 +380,10 @@ std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
                     continue;
                 }
                 const auto result = checked_output(family, width);
-                if (family.exact_f32 && std::memcmp(reference.data(), result.data(),
-                                                    reference.size() * sizeof(float)) != 0) {
-                    report(options, family.key + " " + candidate + " rejected on FP32 mismatch");
+                if ((family.exact_f32 || family.exact_bf16) &&
+                    std::memcmp(reference.data(), result.data(), reference.size() * sizeof(float)) != 0) {
+                    report(options, family.key + " " + candidate + " rejected on " +
+                                        (family.exact_f32 ? "FP32" : "BF16") + " mismatch");
                     continue;
                 }
                 const double difference = relative_difference(reference, result);
@@ -688,13 +690,22 @@ void calibrate_q8_vector(ops::DeviceRouteProfile& profile, Timer& timer,
 }
 
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
-                           const CalibrationOptions& options) {
-    constexpr std::int32_t max_tokens = 8;
-    const std::vector<std::int32_t> widths = {1, 2, 3, 4, 5, 6, 7, 8};
+                           const CalibrationOptions& options, bool sm86) {
+    using ops::gguf::GgmlType;
     for (const auto& format : {std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
-                               std::pair{QType::GGUF_Q6_K, std::string("q6_k")}}) {
+                               std::pair{QType::GGUF_Q6_K, std::string("q6_k")},
+                               std::pair{QType::GGUF_PTQ1_0, std::string("ptq1_0")}}) {
         const std::string key = "gguf_vector/" + format.second;
-        if (!options.only.empty() && key.rfind(options.only, 0) != 0) { continue; }
+        if (!key.starts_with(options.only)) { continue; }
+        const bool ptq = format.first == QType::GGUF_PTQ1_0;
+        if (ptq && (!sm86 || ops::current_device_tier() != ops::DeviceTier::Ampere)) {
+            continue;
+        }
+        const auto type = ptq ? GgmlType::PTQ1_0
+                              : format.first == QType::GGUF_Q4_K ? GgmlType::Q4_K : GgmlType::Q6_K;
+        const int max_tokens = ptq ? 20 : 8;
+        std::vector<std::int32_t> widths;
+        for (int t = 1; t <= max_tokens; ++t) { widths.push_back(t); }
         SyntheticWeight wide       = gguf_vector_weight(format.first, 17408, 5120);
         SyntheticWeight tall       = gguf_vector_weight(format.first, 5120, 17408);
         DeviceBuffer wide_input    = bf16_buffer(static_cast<std::size_t>(5120) * max_tokens);
@@ -714,7 +725,8 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
             fused_activations.emplace_back(ops::gguf::vector_activation_bytes(5120, tokens));
             ops::gguf::quantize_vector_activation(
                 static_cast<const __nv_bfloat16*>(fused_input.p), 5120, tokens, nullptr,
-                fused_activations.back().p, nullptr);
+                fused_activations.back().p, nullptr,
+                ops::gguf::vector_activation_transposed(type, tokens));
         }
         DeviceBuffer fused_output = bf16_buffer(static_cast<std::size_t>(17408) * max_tokens);
         const std::int64_t row_bytes =
@@ -737,15 +749,13 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                 return std::pair<const void*, std::size_t>{
                     output.p, static_cast<std::size_t>(17408 + 5120) * tokens};
             },
-            {}};
+            {}, false, ptq};
         const Family fused_family{
             key,
             widths,
             [&](std::int32_t tokens, cudaStream_t stream) {
                 ops::gguf::vector_swiglu(
-                    format.first == QType::GGUF_Q4_K ? ops::gguf::GgmlType::Q4_K
-                                                      : ops::gguf::GgmlType::Q6_K,
-                    gate_up.weight.qdata, row_bytes, 17408, 5120,
+                    type, gate_up.weight.qdata, row_bytes, 17408, 5120,
                     fused_activations[static_cast<std::size_t>(tokens - 1)].p, tokens,
                     static_cast<__nv_bfloat16*>(fused_output.p), 17408, stream);
             },
@@ -753,9 +763,10 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                 return std::pair<const void*, std::size_t>{
                     fused_output.p, static_cast<std::size_t>(17408) * tokens};
             },
-            {}};
+            {}, false, ptq};
         auto bands = common_bands(widths, sweep(family, timer, options),
-                                              sweep(fused_family, timer, options));
+                                  sweep(fused_family, timer, options),
+                                  ptq ? "staged" : "cooperative");
         if (!bands.empty()) {
             profile.routes[family.key] = std::move(bands);
             ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
@@ -2673,7 +2684,8 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         if (properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell) {
             calibrate_q8_vector(profile, timer, options);
         }
-        calibrate_gguf_vector(profile, timer, options);
+        calibrate_gguf_vector(profile, timer, options,
+                              properties.major == 8 && properties.minor == 6);
         calibrate_gguf_moe_vector(profile, timer, options);
         calibrate_gguf_moe_up(profile, timer, options);
         for (const MoeColumnsFormat& format : kMoeColumnsFormats) {

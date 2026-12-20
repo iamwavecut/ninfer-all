@@ -37,6 +37,7 @@
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
+#include "runtime/engine/prompt_scores.h"
 
 #include <algorithm>
 #include <string_view>
@@ -238,6 +239,8 @@ struct RequestBasePlanImpl {
     std::shared_ptr<text::GrammarState> grammar;
     // The request asked for each generated token's log probability.
     bool logprobs = false;
+    // ExecutionOptions::prompt_logprobs: each prompt chunk's rows are scored.
+    bool prompt_logprobs = false;
     // With logprobs: the token ids read out exactly on the first generated token.
     std::vector<TokenId> readout_tokens;
     // The prompt's last tokens the penalties count (runtime::ResolvedExecutionOptions).
@@ -314,6 +317,7 @@ struct AdmissionCandidateImpl : ResourceCandidateState {
     ops::SamplingConfig sampling;
     std::shared_ptr<text::GrammarState> grammar;
     bool logprobs                             = false;
+    bool prompt_logprobs                      = false;
     std::vector<TokenId> readout_tokens;
     std::uint32_t penalized_prompt_tokens     = 0;
     std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
@@ -340,6 +344,7 @@ struct HybridQuoteImpl {
     ops::SamplingConfig sampling;
     std::shared_ptr<text::GrammarState> grammar;
     bool logprobs                             = false;
+    bool prompt_logprobs                      = false;
     std::vector<TokenId> readout_tokens;
     std::uint32_t penalized_prompt_tokens     = 0;
     std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
@@ -612,6 +617,11 @@ struct RequestControl {
     std::uint32_t next_mask_frontier = 0;
     std::chrono::steady_clock::time_point next_mask_started;
     bool logprobs = false;
+    // ExecutionOptions::prompt_logprobs: the records of the prompt rows scored since a prefill
+    // step last reported them, and how many records the prompt has had in all.
+    bool prompt_logprobs = false;
+    std::vector<runtime::RawTokenLogprob> prompt_records;
+    std::uint32_t prompt_scored = 0;
     // The typed readout's token ids; read on the sequence's first generated token only.
     std::vector<TokenId> readout_tokens;
     // A branched read: after the prompt, each branch runs as a block over it and its first
@@ -1110,6 +1120,8 @@ public:
 
     std::optional<PinnedHostBuffer> round_host;
     std::optional<PinnedHostBuffer> score_logprobs_host;
+    // EngineOptions::prompt_logprobs: reads a scored prompt's logits a tile at a time.
+    std::optional<runtime::PromptScores> prompt_scores;
     // Present under adaptive MTP: picks each round's verification width.
     std::optional<MtpAdaptiveBatchController> mtp_controller;
     // Present under adaptive MTP with a masked drafter: picks the width of each round without a
@@ -1817,6 +1829,9 @@ private:
                                                 RequestControl::Prefill& staged,
                                                 std::uint32_t frontier);
     [[nodiscard]] PrefillProgress wrap_prefill(std::uint32_t lane, runtime::PrefillStepResult step);
+    // Scores the rows of a scored prompt's chunk that predict prompt tokens.
+    void score_prompt_chunk(RequestControl& request, std::span<const TokenId> tokens,
+                            std::uint32_t chunk_begin, const execution::PrefillChunkResult& result);
     [[nodiscard]] PendingBatch wrap_pending(std::span<const std::uint32_t> lanes,
                                             const runtime::BatchedGeneratedRound& round);
     void invalidate_lane(std::uint32_t lane) noexcept;

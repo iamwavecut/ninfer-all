@@ -10,13 +10,17 @@ The [default drafter](https://iamwavecut.github.io/ninfer-all/docs/options.html#
 Use `--spec none` for a baseline without drafts. For the Qwen3.5 family, select MTP, the 35B-A3B DFlash or the Qwen3.8-27B
 DFlash2 backend with one to fifteen draft positions. Only one backend can be enabled per Engine.
 Drafts go through the artifact's optimized proposal head when it stores one: a vocabulary shortlist
-(131,072 rows of the 27B's 248,320) that is cheaper to project at every draft step, for the memory
-of that matrix (0.3 GiB with the 27B GSQ-RCO IQ3_S artifact). The converter takes the most frequent
-tokens of its ranking and 1,024 Russian ones that ranking holds too few of
-(`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds 99.61% of
-the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat (99.72%).
-Artifacts converted before this change keep the shortlist without them. `--lm-head-draft` requires the
-proposal head and `--full-draft-head` keeps the full output head; both need a selected backend.
+(131,072 rows of the 27B's 248,320) that is cheaper to project at every draft step. Where those rows
+are the output head's own GGUF rows (any block type but PTQ1_0, as in the 27B GSQ-RCO IQ3_S and
+Qwen4-35B-A3B's GGUF conversions), the drafts read them from the output head and the copy stays in
+the file (0.3 GiB of the 27B's); otherwise the copy takes the memory of that matrix (Bonsai 2's
+PTQ1_0 rows, and on a Qwen3.5-core model `--lm-head-q4`, `--lm-head-q6` or `--tensor-parallel`). The
+converter takes the most frequent tokens of its ranking and 1,024 Russian ones that ranking holds
+too few of (`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds
+99.61% of the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat
+(99.72%). Artifacts converted before this change keep the shortlist without them. `--lm-head-draft`
+requires the proposal head and `--full-draft-head` keeps the full output head; both need a selected
+backend.
 Both masked-draft backends may be combined with `--vision`:
 
 ```bash
@@ -45,7 +49,9 @@ the launchers pass. DFlash2 accepts every draft count from 1 through 15. Both `g
 `nvfp4` artifacts use the same Engine route, including CUDA Graph, concurrent requests, sampling
 penalties, and prefix reuse. An artifact without the companion weights reports a missing DFlash2
 component when selected. Vision, MTP and DFlash follow the same rule: their weights are required
-only when that component is enabled at startup.
+only when that component is enabled at startup. In every family, DFlash2's two selector codebooks
+stay in mapped host memory, from which a round reads a few of their rows: with Qwen3.8-27B's
+248,320 tokens they would take 0.24 GiB of device memory in BF16.
 
 A Qwen3.6-35B-A3B artifact converted with
 [incoai's DFlash2 drafter](https://huggingface.co/incoai/Qwen3.6-35B-A3B-DFlash2)
@@ -99,20 +105,23 @@ What can still separate a speculative answer from a plain one with the same seed
 floating-point effect of the verification width, as for greedy decoding. DFlash2 verifies its
 retained proposal distribution by rejection sampling.
 
-`--gumbel-sampling` draws each sampled token by Gumbel-max instead: the token whose logit plus
-keyed Gumbel noise (keyed by the seed, the position and the token) is largest. The tokens follow the
-same distribution, but a seed gives other tokens than the default draw, so the option is off by
-default. Drafts from an MTP block (Qwen3.5-core models, Qwen3.8-Flash-Next), from Gemma 4's
-assistant and from the DSpark drafters of Inkling 2 and DeepSeek-V4.1 then are the drafter's own
-draws under the same noise (Inkling 2's among each draft row's 16,384 candidates), so a draft and
-the target's draw agree wherever the two distributions agree. Whether the target keeps more of these
-drafts than of greedy ones depends on the drafter and the temperature: Qwen3.6-35B-A3B's MTP block
-kept fewer at 0.7 and more at 1.0. Lookup drafts, and DSpine's outside the Qwen3.5 core, stay
-greedy; DFlash2 and DSpine on Qwen3.5-core models keep their rejection sampling for the tokens they
-verify. A greedy request drafts and decodes as without the option (on Qwen3.6-35B-A3B, 3 of 3
-answers with the same bytes and log probabilities). One request, three prompts, seeds 1 to 3, 256
-tokens a response, on an A40 (2026-11-11) and, for
-Qwen3.6-35B-A3B, an RTX 5090 (2026-11-12):
+`--gumbel-sampling` draws each sampled token by Gumbel-max instead: the token whose logit plus keyed
+Gumbel noise (keyed by the seed, the position and the token) is largest. The tokens follow the same
+distribution, but a seed gives other tokens than the default draw, so the option is off by default.
+Drafts from an MTP block (Qwen3.5-core models, Qwen3.8-Flash-Next), from Gemma 4's assistant and
+from the DSpark drafters of Inkling 2 and DeepSeek-V4.1 then are the drafter's own draws under the
+same noise (Inkling 2's among each draft row's 16,384 candidates), so a draft and the target's draw
+agree wherever the two distributions agree. So are the drafts of the DFlash2 drafters of Muse
+Glimmer, Inkling 2 and Qwen3.8-Flash-Next and of the Gemma 4 31B's DSpark drafter: each is drawn
+among its 16 candidates after the request's top-k, min-p and top-p cut them as they cut the target's
+own candidates, since a draw outside the target's cut is never kept. Whether the target keeps more
+of these drafts than of greedy ones depends on the drafter and the temperature: Qwen3.6-35B-A3B's
+MTP block kept fewer at 0.7 and more at 1.0. Lookup drafts, DFlash drafts without a Markov head (the
+Gemma 4 31B's `dflash`) and DSpine's outside the Qwen3.5 core stay greedy; DFlash2 and DSpine on
+Qwen3.5-core models keep their rejection sampling for the tokens they verify. A greedy request
+drafts and decodes as without the option (on Qwen3.6-35B-A3B, 3 of 3 answers with the same bytes and
+log probabilities). One request, three prompts, seeds 1 to 3, 256 tokens a response, on an A40
+(2026-11-11) and, for Qwen3.6-35B-A3B, an RTX 5090 (2026-11-12):
 
 | Model and drafter | Temperature | Acceptance, default | Acceptance, `--gumbel-sampling` | tok/s, default | tok/s, `--gumbel-sampling` |
 |---|---|---|---|---|---|

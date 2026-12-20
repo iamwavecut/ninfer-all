@@ -124,6 +124,7 @@ enum class ToolCallSyntax : std::uint8_t {
     DeepSeek, // \n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="NAME">\n ...
     Inkling,  // <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}
     Hy4,      // <tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource> ...
+    Muse,     // <|start|>assistant to=NAME<|message|><atem:function_calls>\n<atem:invoke name= ...
 };
 
 struct ChatRenderOptions {
@@ -141,7 +142,7 @@ struct ChatRenderOptions {
     std::string response_format_json;
     // Function whose call the generation prompt opens; the opener is written in `tool_call_syntax`.
     std::string forced_tool_name;
-    // PromptOptions::open_answer: Inkling's generation prompt ends with a text block's opener.
+    // PromptOptions::open_answer: place the read at the first answer token.
     bool open_answer                = false;
     ToolCallSyntax tool_call_syntax = ToolCallSyntax::Qwen;
     std::vector<PromptCacheMarker> cache_markers;

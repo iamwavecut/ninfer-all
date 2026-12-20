@@ -755,8 +755,16 @@ void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int 
 
 bool fp16_products() { return ops::detail::sm70::takes_bf16_product(); }
 
-void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
-                 bool fp32, void* space, cudaStream_t stream) {
+void to_half(B* words, std::int64_t values, cudaStream_t stream) {
+    const std::int64_t pairs = values / 2;
+    const int blocks         = int(std::min<std::int64_t>((pairs + 255) / 256, 4096));
+    auto* in_place           = reinterpret_cast<unsigned*>(words);
+    half_kernel<<<blocks, 256, 0, stream>>>(in_place, in_place, pairs);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int stride, int rows,
+                 int cols, int n, bool fp32, void* space, cudaStream_t stream) {
     namespace sm70              = ops::detail::sm70;
     constexpr std::size_t bytes = std::size_t(product_space) * sizeof(float);
     const std::size_t slab      = std::size_t(sm70::slab_rows(rows, cols));
@@ -774,11 +782,15 @@ void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int 
     void* rest = static_cast<std::byte*>(space) + sm70::activation_bytes(cols, tokens);
     const auto* w = static_cast<const unsigned*>(weights);
     const auto half = [&](int row0, int count, __half* to) {
+        if (half_weights) {
+            return reinterpret_cast<const __half*>(w + std::int64_t(row0) * cols / 2);
+        }
         const std::int64_t words = std::int64_t(count) * cols / 2;
         const int blocks         = int(std::min<std::int64_t>((words + 255) / 256, 4096));
         half_kernel<<<blocks, 256, 0, stream>>>(w + std::int64_t(row0) * cols / 2,
                                                 reinterpret_cast<unsigned*>(to), words);
         CUDA_CHECK(cudaGetLastError());
+        return static_cast<const __half*>(to);
     };
     for (int t = 0; t < n; t += tokens) {
         const int m  = std::min(tokens, n - t);
@@ -808,19 +820,19 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, in
 template <class G>
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         int routes, cudaStream_t stream) {
+         int routes, cudaStream_t stream, bool fast) {
     expert_products<G>(l, table, experts, ids, input, intermediate, products, workspace, n, routes,
-                       stream);
+                       stream, fast);
     combine<G>(l, products, weights, result, n, routes, stream);
 }
 
 template <class G>
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream) {
+                     int routes, cudaStream_t stream, bool fast) {
     if (n * routes >= grouped_pairs) {
         grouped_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n,
-                           routes, stream);
+                           routes, stream, fast);
     } else {
         narrow_experts<G>(l, table, count, ids, input, intermediate, products, n, routes, stream);
     }
@@ -1110,9 +1122,9 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,            \
                            const ExpertRouteBias&);                                               \
     template void moe<G>(const Layer&, const void* const*, const int*, const float*, const B*,    \
-                         B*, B*, B*, void*, int, int, cudaStream_t);                              \
+                         B*, B*, B*, void*, int, int, cudaStream_t, bool);                        \
     template void expert_products<G>(const Layer&, const void* const*, int, const int*,           \
-                                     const B*, B*, B*, void*, int, int, cudaStream_t);            \
+                                     const B*, B*, B*, void*, int, int, cudaStream_t, bool);      \
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \

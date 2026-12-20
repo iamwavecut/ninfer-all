@@ -104,8 +104,8 @@ inline std::int32_t nvfp4_int8_padded_tokens(std::int32_t tokens) {
 }
 
 // Width admission of the int8 *family*: every positive width is answered -- the MMA mainloops pad
-// rather than refuse above the crossover, and the MMVQ-shaped row-form kernel takes T <= 8 on top
-// of whichever wide mainloop the table selected (mmvq::applies). This is a family question, not a
+// rather than refuse above the narrow band, and a row-form kernel takes the band on top of whichever
+// wide mainloop the table selected (narrow::row_form). This is a family question, not a
 // mainloop question: the label a plan declares is decided here, so it stays `Int8Grouped` at narrow
 // widths even though the row-form kernel is what runs there. Whether the family is registered at
 // all is the model layer's decision (--nvfp4-w4a8-int), not a property of a width.

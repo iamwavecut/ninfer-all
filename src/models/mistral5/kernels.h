@@ -68,12 +68,16 @@ void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int 
 // Whether wide calls on the current device take linear_fp16(): Volta and Turing, whose tensor cores
 // multiply FP16 and not BF16.
 bool fp16_products();
+// BF16 values to FP16 in place, saturating at +-65504, as linear_fp16() converts its weights: a
+// matrix decoded once for several wide calls. `values` is even.
+void to_half(B* words, std::int64_t values, cudaStream_t stream);
 // linear_fp32() on FP16 tensor cores (ops/linear/sm70/sm70_gemm.h): the inputs and a slab of
-// weight rows converted to FP16 in `space` (product_space floats), multiplied by cuBLAS with FP32
-// sums. Values below FP16's normal range keep its absolute precision (2^-25); inputs beyond its
-// range add back in FP32 what saturation took. Columns are even.
-void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
-                 bool fp32, void* space, cudaStream_t stream);
+// weight rows converted to FP16 in `space` (product_space floats), or the weights as to_half() left
+// them (`half_weights`), multiplied by cuBLAS with FP32 sums. Values below FP16's normal range keep
+// its absolute precision (2^-25); inputs beyond its range add back in FP32 what saturation took.
+// Columns are even.
+void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int stride, int rows,
+                 int cols, int n, bool fp32, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 // The `routes` experts of each token (`selected` as trained, up to most_selected with
 // --experts-per-token) by score (Flash: by logit) and bias, weighted by their scores over the
@@ -88,7 +92,7 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, in
 template <class G>
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         int routes, cudaStream_t stream);
+         int routes, cudaStream_t stream, bool fast = false);
 template <class G>
 std::size_t expert_workspace_bytes(int n, int routes);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
@@ -98,11 +102,12 @@ template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
                     cudaStream_t stream);
-// The products of a call, narrow or grouped by its pairs.
+// The products of a call, narrow or grouped by its pairs. `fast` (--fast-prefill's prompt calls):
+// on a card with E4M3 tensor cores, a grouped call's products in E4M3, lossy (experts_e4m3.cu).
 template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream);
+                     int routes, cudaStream_t stream, bool fast = false);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
@@ -121,7 +126,21 @@ void combine(const Layer& layer, const B* products, const float* weights, B* res
 template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream);
+                     int routes, cudaStream_t stream, bool fast = false);
+// grouped_experts' route for `fast` on a card with E4M3 tensor cores (experts_e4m3.cu): the pairs
+// grouped by expert as moe_sort_routes leaves them, `slots` blocks of active experts.
+template <class G>
+void e4m3_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                  const int* sorted, const int* active, const int* active_count, int slots,
+                  const B* input, B* intermediate, B* products, int n, int routes,
+                  cudaStream_t stream);
+// grouped_experts' route for `fast` on the other cards of the Ampere tier (experts_i8.cu): int8
+// products, the pairs grouped as e4m3_experts takes them.
+template <class G>
+void i8_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                const int* sorted, const int* active, const int* active_count, int slots,
+                const B* input, B* intermediate, B* products, int n, int routes,
+                cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;

@@ -58,6 +58,10 @@ struct VecArgs {
     // Set by a launch of more than 8 columns (vec_rows' wide form, ggml_bridge_vec.cuh): the
     // product's columns.
     int columns = 0;
+    // INT32 [rows] (Weight::output_rows): output row r reads stored row row_map[r]. One unfused
+    // product a launch, on the gathering kernels (ggml_bridge_vec.cuh launch_gathered); PTQ1_0's
+    // refuse it.
+    const std::int32_t* row_map = nullptr;
 };
 
 // The vector kernel's MoE form (ggml_bridge_vec.cuh moe_kernel).

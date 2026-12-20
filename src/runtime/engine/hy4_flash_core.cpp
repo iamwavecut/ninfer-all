@@ -31,10 +31,12 @@
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/prompt_scores.h"
 #include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
@@ -250,6 +252,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens              = lookup_drafts;
+    executor.kv_page_budget_bytes      = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
     executor.expert_dma_share          = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
@@ -421,6 +424,10 @@ struct Hy4FlashCore::Request {
     GenerationResult result;
     std::string content, reasoning;
     std::vector<TokenLogprob> content_logprobs;
+    // ExecutionOptions::prompt_logprobs: the prompt tokens' records, filled step by step as
+    // the prompt runs (score_prompt).
+    bool scores_prompt = false;
+    std::vector<TokenLogprob> prompt_logprobs;
 
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
@@ -605,6 +612,8 @@ struct Hy4FlashCore::Impl {
     DeviceBuffer readout_ids, readout_values;
     std::unique_ptr<PinnedHostBuffer> host_readout;
     std::unique_ptr<PinnedHostBuffer> host_mask, host_sample, host_logprobs;
+    // EngineOptions::prompt_logprobs: a scored prompt's steps, a column per token.
+    std::optional<runtime::PromptScores> prompt_scores;
     std::unique_ptr<WorkspaceArena> sample_workspace;
     // A speculative round's acceptance, a row per verified sequence: its drafts, the verification's
     // greedy targets, the live draft count and the tokens fed before the round, and the licensed
@@ -695,6 +704,11 @@ struct Hy4FlashCore::Impl {
         const std::int32_t enabled = 1;
         CUDA_CHECK(ninfer::copy_and_wait(logprob_flag.p, &enabled, sizeof(enabled),
                                          cudaMemcpyHostToDevice));
+        if (options.prompt_logprobs) {
+            prompt_scores.emplace(std::min(models::hy4_flash::Executor::kMaxLogitRows,
+                                           i.executor->options().prefill_chunk),
+                                  static_cast<std::int32_t>(domain));
+        }
         bf16_neg_mask = DeviceBuffer(sizeof(std::uint16_t));
         const std::uint16_t kBf16NegLarge = 0xC600U;
         CUDA_CHECK(ninfer::copy_and_wait(bf16_neg_mask.p, &kBf16NegLarge, sizeof(kBf16NegLarge),
@@ -1051,6 +1065,7 @@ struct Hy4FlashCore::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
             slot.fed.clear();
             slot.anchor.clear();
         }
@@ -1239,7 +1254,20 @@ struct Hy4FlashCore::Impl {
     // store no longer holds it. Hy4-Flash reads no media.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<ContextMediaMark>& media) {
-        if (!media.empty() || !restore_stored(s, tokens)) { return false; }
+        if (!media.empty()) { return false; }
+        auto& executor = *instance.executor;
+        if (executor.paged_kv()) {
+            const auto n = static_cast<std::uint32_t>(tokens.size());
+            if (!runtime::kv_pages_fit(executor, slots, s, n)) {
+                throw std::invalid_argument("the KV page pool has no room for the session beside "
+                                            "the running requests");
+            }
+            runtime::grant_kv_pages(executor, slots, s, n, [&](std::uint32_t i) { release(i); });
+        }
+        if (!restore_stored(s, tokens)) { return false; }
+        if (executor.paged_kv()) {
+            executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         Slot& slot = slots[s];
         slot.fed   = tokens;
         slot.anchor.clear();
@@ -1251,6 +1279,19 @@ struct Hy4FlashCore::Impl {
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
         forget(slots[s]);
+    }
+
+    // Idle sequence `s` gives its KV pages back, what it holds going to the store first.
+    void release(std::uint32_t s) {
+        if (reuse_prefixes) { retire(s); }
+        clear_session(s);
+    }
+
+    // The positions request `r` can write (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t grant(const Request& r) const {
+        return runtime::kv_page_grant(static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                      r.options.execution.requested_output_tokens, max_context,
+                                      instance.executor->options().draft_tokens);
     }
 
     static void forget(Slot& slot) {
@@ -1294,6 +1335,11 @@ struct Hy4FlashCore::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                if (instance.executor->paged_kv() && Clock::now() <= pending.front()->deadline &&
+                    !runtime::kv_pages_fit(*instance.executor, slots, *best,
+                                           grant(*pending.front()))) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1320,6 +1366,10 @@ struct Hy4FlashCore::Impl {
         if (prompt_n > max_context) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
+        }
+        if (executor.paged_kv()) {
+            runtime::grant_kv_pages(executor, slots, s, grant(r),
+                                    [&](std::uint32_t i) { release(i); });
         }
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
@@ -1369,10 +1419,13 @@ struct Hy4FlashCore::Impl {
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
-            executor.reset(s);
+            executor.reset(s, /*keep_pages=*/executor.paged_kv());
             slot.fed.clear();
             slot.anchor.clear();
         }
+        // retire() and restore_stored() have read the former prefix: what the grant does not
+        // cover goes back.
+        if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
@@ -1450,6 +1503,8 @@ struct Hy4FlashCore::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
+        // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
+        if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
         std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
         for (const std::uint32_t frontier : r.shared_at) {
             if (frontier > r.prefilled) {
@@ -1689,6 +1744,7 @@ struct Hy4FlashCore::Impl {
             result.reasoning        = std::move(r.reasoning);
             result.content_logprobs = std::move(r.content_logprobs);
         }
+        result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
@@ -1715,6 +1771,10 @@ struct Hy4FlashCore::Impl {
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held = slots.at(r.slot);
         if (reuse_prefixes && !r.reusable) { forget(held); }
+        if (instance.executor->paged_kv()) {
+            instance.executor->trim_pages(
+                r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
+        }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -1798,6 +1858,14 @@ struct Hy4FlashCore::Impl {
         if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
+        if (r.scores_prompt) {
+            // Every token of a scored prompt's step leaves its logits; the last one's at the
+            // prompt's end draw the first token as an ordinary prompt's single column does.
+            executor.forward(r.slot, chunk, n);
+            score_prompt(r, n);
+            end_prefill(request, n, n - 1, n);
+            return;
+        }
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
@@ -1808,8 +1876,35 @@ struct Hy4FlashCore::Impl {
         end_prefill(request, n, 0, 1, lengths);
     }
 
-    // A prompt without branches, whose step may share a pass with other prompts'.
-    [[nodiscard]] static bool plain_prompt(const Request& r) { return !r.branches; }
+    // The records of the prompt tokens that the `n` logits columns of a scored prompt's step
+    // predict, before end_prefill() counts the step: column j predicts token r.prefilled + j + 1
+    // (PromptScores). The last column of the prompt's last step predicts the first generated
+    // token, which finish_prompt() draws.
+    void score_prompt(Request& r, std::uint32_t n) {
+        auto& executor             = *instance.executor;
+        const std::size_t prompt_n = r.prompt_tokens.size();
+        std::vector<runtime::RawTokenLogprob> raw;
+        if (r.prefilled == 0) {
+            r.prompt_logprobs.reserve(prompt_n);
+            raw.push_back(runtime::PromptScores::first(r.prompt_tokens.front()));
+        }
+        if (const std::size_t scored = std::min<std::size_t>(n, prompt_n - r.prefilled - 1)) {
+            prompt_scores->read(executor.logits(n),
+                                std::span<const TokenId>(r.prompt_tokens)
+                                    .subspan(r.prefilled + 1, scored),
+                                executor.head_stream(), raw);
+            executor.check_experts();
+        }
+        for (const runtime::RawTokenLogprob& record : raw) {
+            r.prompt_logprobs.push_back(instance.frontend.token_logprob(record));
+        }
+    }
+
+    // A prompt without branches, whose step may share a pass with other prompts'. A scored prompt
+    // runs alone: its steps keep a column per token.
+    [[nodiscard]] static bool plain_prompt(const Request& r) {
+        return !r.branches && !r.scores_prompt;
+    }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
     // in prefills_before order, while they fit one prompt chunk (Executor::forward_pieces): their
@@ -1820,7 +1915,7 @@ struct Hy4FlashCore::Impl {
     // prompt that could start from the prefix a packed prompt is about to store waits for it.
     void shared_prefill_step(const std::shared_ptr<Request>& lead) {
         auto& executor = *instance.executor;
-        if (!executor.shares_prompt_passes() || !plain_prompt(*lead)) {
+        if (!plain_prompt(*lead)) {
             prefill_step(lead);
             return;
         }
@@ -2125,6 +2220,11 @@ struct Hy4FlashCore::Impl {
         r.prefill_end = Clock::now();
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
+        if (exec.requested_output_tokens == 0) {
+            // A scored prompt asked for nothing more (ExecutionOptions::prompt_logprobs).
+            finish(request, FinishReason::OutputLimit);
+            return;
+        }
         const std::uint32_t capacity =
             effective_output_capacity(exec.requested_output_tokens, max_context, prompt_n);
         r.budget.emplace(capacity, exec.requested_output_tokens <= capacity
@@ -2939,6 +3039,14 @@ struct Hy4FlashCore::Impl {
         executor.reset(0);
         slots[0].fed.clear();
         slots[0].anchor.clear();
+        if (executor.paged_kv()) {
+            const auto n = static_cast<std::uint32_t>(tokens.size());
+            if (!runtime::kv_pages_fit(executor, slots, 0, n)) {
+                throw std::invalid_argument("score: the KV page pool cannot hold the window beside "
+                                            "the running requests");
+            }
+            runtime::grant_kv_pages(executor, slots, 0, n, [&](std::uint32_t i) { release(i); });
+        }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);
@@ -3134,7 +3242,13 @@ Hy4FlashCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         const auto& identity = data.identity;
         if (data.has_media()) { throw std::invalid_argument("Hy4-Flash reads text prompts only"); }
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable;
+        request->scores_prompt = options.execution.prompt_logprobs;
+        if (request->scores_prompt && (data.has_media() || options.execution.branches)) {
+            throw std::invalid_argument("prompt_logprobs scores text prompts without branches");
+        }
+        // A scored prompt computes every position and leaves nothing in the context cache.
+        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
+                              !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&
@@ -3306,6 +3420,11 @@ MemorySummary Hy4FlashCore::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
+    if (const auto memory = impl_->instance.executor->memory(); memory.kv_pages != 0) {
+        out.kv_capacity = std::min(out.kv_capacity, memory.kv_page_positions);
+        out.kv_capacity_page_groups     = memory.kv_pages;
+        out.kv_capacity_max_page_groups = memory.kv_pages;
+    }
     out.kv_cache    = impl_->kv_cache;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;

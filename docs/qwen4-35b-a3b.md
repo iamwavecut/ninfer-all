@@ -32,7 +32,8 @@ and the IQ2_S, IQ3_S, Q3_K and Q4_K_S builds of IST Austria DASLab's GSQ-RCO GGU
 ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
 one ggml type per tensor chosen under a size budget) are converted with the Vision tower, the MTP
 block and a proposal head: 131,072 rows of the output head in its own blocks, through which the MTP
-block drafts ([Running](#running)). So is the IQ2_S of QUASAR-QAT's quantization-aware-trained GGUFs
+block drafts ([Running](#running)); the drafts read those rows from the output head, so the copy
+takes no device memory. So is the IQ2_S of QUASAR-QAT's quantization-aware-trained GGUFs
 ([QUASAR-QAT/Qwen4-35B-A3B-GGUF](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF)), with a
 tuned MTP head ([QUASAR IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s)). One repository holds two conversions of NVIDIA's
 ModelOpt checkpoint

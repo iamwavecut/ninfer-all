@@ -14,6 +14,7 @@
 #include "core/paged_kv_page.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "models/proposal_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
@@ -44,6 +45,7 @@
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/prompt_scores.h"
 #include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
@@ -73,6 +75,9 @@ namespace {
 
 // Prompt chunks in one prefill step while other requests decode (see prompt_step).
 constexpr std::uint32_t kPeerSpanChunks = 2;
+// The most prompt tokens one step of a scored prompt (ExecutionOptions::prompt_logprobs) runs,
+// each leaving its logits, as in the other families.
+constexpr std::uint32_t kMaxPromptScoreColumns = 256;
 
 using Clock = std::chrono::steady_clock;
 
@@ -102,6 +107,7 @@ constexpr std::uint64_t kWideChunkMargin = 384ULL << 20;
 // weights leave room for the requests' whole context and for this much beside it at hidden 2048,
 // which the widest prompt step, the recurrent states with their snapshots, the graphs and the
 // margins take (Qwen4-35B-A3B with MTP and Vision: 2,223 MiB on an RTX 4090, and 384 of margin).
+// The shared-slot choice for partly pinned A3B experts keeps the same room beside the weights.
 constexpr std::uint64_t kVisionRoom = 2608ULL << 20;
 
 // Every position's sparse-attention KV and index keys of all the requests, the MTP block's with
@@ -433,11 +439,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.ranks        = device.size();
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
-    // A3B with part of its banks in files and an explicit all-GPU split decodes
-    // faster from shared slots. Keep per-layer staging for CPU products, explicit
-    // profiles and buffer policies. A small explicit cap may not hold a stream call.
+    // A3B with part of its banks in files and an explicit all-GPU split may take the shared slots
+    // (below). Keep per-layer staging for CPU products, explicit profiles and buffer policies. A
+    // small explicit cap may not hold a stream call.
     const auto& experts = options.hybrid_experts;
-    load.stream_partial =
+    const bool stream_candidate =
         load.experts == ExpertResidency::Host && text.hidden_size == 2048 &&
         text.num_experts == 256 && device.size() == 1 && options.max_concurrency == 1 &&
         experts.dma_share == 1.0F && !options.expert_cache_bytes && !experts.mapped_misses &&
@@ -453,6 +459,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                              options.vision_residency == VisionResidency::Overlay;
     load.mtp          = mtp;
     load.proposal     = proposal;
+    // A proposal head that is the head's own rows is read from the head: its copy stays in the file.
+    load.proposal_head_rows =
+        proposal && models::proposal_reads_head(reader,
+                                                dflash2 ? "dflash2/final_hidden" : "mtp/final_hidden",
+                                                models::ProposalRowCheck::Every);
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
     load.ada_fp8      = options.ada_fp8;
@@ -483,6 +494,23 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         load.vision_overlay = needed > free;
         options.vision_residency =
             load.vision_overlay ? VisionResidency::Overlay : VisionResidency::Resident;
+    }
+    // The shared slots copy each call's misses through the stream pool and replay the decode
+    // graphs as disk experts do. They read prompts more slowly than per-layer staging at every
+    // cache size; after answers of a few hundred tokens staging finishes first where the automatic
+    // cache holds half of the routed experts or more (docs/flash-experts.md). The cache's room is
+    // what the device has left beside the other weights, the requests' context and the step's
+    // buffers.
+    if (stream_candidate) {
+        std::uint64_t free = 0;
+        {
+            RankBinding bind(device, 0);
+            free = device.free_bytes();
+        }
+        const std::uint64_t routed = models::qwen4_exp::routed_expert_bytes(reader, load);
+        const std::uint64_t fixed  = models::qwen4_exp::weight_bytes(reader, load) - routed +
+                                    context_bytes(text, options, mtp) + kVisionRoom;
+        load.stream_partial = 2 * (free > fixed ? free - fixed : 0) < routed;
     }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = models::qwen4_exp::load_model(reader, load, device, &options.startup_observer,
@@ -572,7 +600,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.qsa_indexer_dtype = options.qsa_indexer_dtype;
     executor.kv_resident_when_short =
         !options.tensor_parallel && !kv_storage_sealed(options.kv_cache) &&
-        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
+        !options.kv_resident_positions && !options.kv_page_budget_mib &&
+        options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
@@ -606,7 +635,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     const bool may_pool = executor.sequences > 1 && !options.max_concurrency_auto &&
-                          device.size() == 1 && !chosen_drafts;
+                          device.size() == 1 && !chosen_drafts && !options.kv_page_budget_mib;
     const std::uint32_t context_positions =
         (executor.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     std::uint32_t pooled = executor.sequences;
@@ -633,7 +662,41 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             }
         }
     };
+    // --kv-page-budget: the shared context store holds the pages that many bytes keep (on the device,
+    // or a streamed layer's pinned host copies). A store of one sequence's max_context measures a
+    // page; where the budget keeps every sequence's own context, there is no store.
+    const std::uint64_t page_budget = std::uint64_t(options.kv_page_budget_mib) << 20;
+    if (page_budget != 0) {
+        if (executor.sequences < 2 || device.size() != 1) {
+            throw std::invalid_argument("--kv-page-budget: " + family +
+                                        " shares its context store among two or more sequences "
+                                        "on one device");
+        }
+        executor.context_capacity = context_positions;
+    }
     build_executor();
+    if (page_budget != 0) {
+        const auto memory = instance->executor->memory();
+        const std::uint64_t stored = memory.streamed_kv ? memory.host_kv_bytes : memory.kv_bytes;
+        const std::uint64_t page   = stored / std::max<std::uint32_t>(memory.context_pages, 1);
+        const std::uint64_t one    = context_positions / kPagedKVPageSize;
+        const std::uint64_t held   = page != 0 ? page_budget / page : 0;
+        if (held < one) {
+            throw std::invalid_argument(
+                "--kv-page-budget: one " + family + " sequence of --max-context positions needs " +
+                std::to_string(((one * page) + (1ULL << 20) - 1) >> 20) +
+                " MiB of the context store; the budget holds " +
+                std::to_string(held * kPagedKVPageSize) + " positions");
+        }
+        const std::uint32_t capacity =
+            held >= one * executor.sequences ? 0 : std::uint32_t(held * kPagedKVPageSize);
+        if (capacity != executor.context_capacity) {
+            instance->executor.reset();
+            device.synchronize();
+            executor.context_capacity = capacity;
+            build_executor();
+        }
+    }
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
     // workspace, beside the margin requests still allocate.
@@ -1058,6 +1121,10 @@ struct Qwen4ExpCore::Request {
     GenerationResult result;
     std::string content, reasoning;
     std::vector<TokenLogprob> content_logprobs;
+    // ExecutionOptions::prompt_logprobs: the prompt tokens' records, filled step by step as
+    // the prompt runs (score_prompt).
+    bool scores_prompt = false;
+    std::vector<TokenLogprob> prompt_logprobs;
 
     // Where the context cache snapshots the sequence: the prompt's turn closure (the end of the
     // last user turn, which the next turn's prompt repeats although it renders this turn's answer
@@ -1274,6 +1341,8 @@ struct Qwen4ExpCore::Impl {
     DeviceBuffer readout_ids, readout_values;
     std::unique_ptr<PinnedHostBuffer> host_readout;
     std::unique_ptr<PinnedHostBuffer> host_mask, host_sample, host_logprobs;
+    // EngineOptions::prompt_logprobs: a scored prompt's steps, a column per token.
+    std::optional<runtime::PromptScores> prompt_scores;
     std::unique_ptr<WorkspaceArena> sample_workspace;
     // A speculative round's acceptance on the head device, a row per verified sequence: its
     // drafts, the verification's greedy targets, the live draft count and the tokens fed before
@@ -1409,6 +1478,11 @@ struct Qwen4ExpCore::Impl {
         const std::int32_t enabled = 1;
         CUDA_CHECK(ninfer::copy_and_wait(logprob_flag.p, &enabled, sizeof(enabled),
                                          cudaMemcpyHostToDevice));
+        if (options.prompt_logprobs) {
+            prompt_scores.emplace(std::min({kMaxPromptScoreColumns, i.executor->max_logit_rows(),
+                                            i.executor->options().prefill_chunk}),
+                                  static_cast<std::int32_t>(domain));
+        }
         std::size_t workspace = std::max<std::size_t>(
             {ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(domain), 1,
                                                     static_cast<std::int32_t>(rows)),
@@ -2567,6 +2641,8 @@ struct Qwen4ExpCore::Impl {
             return {static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, executor.prompt_step()))};
         }
+        // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
+        if (r.scores_prompt) { return {std::min(prompt_scores->columns(), prompt_n - r.prefilled)}; }
         // Keep the arithmetic width independent of peers, cache hits and marker placement.
         if (stable_chunk && plain_prompt(r)) {
             return {std::min(stable_chunk, prompt_n - r.prefilled)};
@@ -2827,6 +2903,7 @@ struct Qwen4ExpCore::Impl {
             result.reasoning        = std::move(r.reasoning);
             result.content_logprobs = std::move(r.content_logprobs);
         }
+        result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
@@ -3075,6 +3152,18 @@ struct Qwen4ExpCore::Impl {
         // The next step's table rows are read while this one runs.
         const auto next = prompt.subspan(
             r.prefilled + n, std::min(executor.prompt_step(), prompt_n - r.prefilled - n));
+        if (r.scores_prompt) {
+            // Every token of a scored prompt's step leaves its logits; the last one's at the
+            // prompt's end draw the first token as an ordinary prompt's single column does.
+            {
+                const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
+                executor.forward(r.slot, prompt.subspan(r.prefilled, n), n, next, {},
+                                 r.prefilled + n);
+            }
+            score_prompt(r, n);
+            end_prefill(request, n, n - 1, n, 0);
+            return;
+        }
         models::qwen4_exp::PromptCut cut;
         if (step.cut != 0) {
             // The slot's snapshot takes the state at the frontier: the anchor it held goes.
@@ -3096,9 +3185,33 @@ struct Qwen4ExpCore::Impl {
         end_prefill(request, n, 0, 1, step.cut);
     }
 
-    // A prompt without branches or media, whose steps may share a span with other prompts'.
+    // The records of the prompt tokens that the `n` logits columns of a scored prompt's step
+    // predict, before end_prefill() counts the step: column j predicts token r.prefilled + j + 1
+    // (PromptScores). The last column of the prompt's last step predicts the first generated
+    // token, which finish_prompt() draws.
+    void score_prompt(Request& r, std::uint32_t n) {
+        auto& executor             = *instance.executor;
+        const std::size_t prompt_n = r.prompt_tokens.size();
+        std::vector<runtime::RawTokenLogprob> raw;
+        if (r.prefilled == 0) {
+            r.prompt_logprobs.reserve(prompt_n);
+            raw.push_back(runtime::PromptScores::first(r.prompt_tokens.front()));
+        }
+        if (const std::size_t scored = std::min<std::size_t>(n, prompt_n - r.prefilled - 1)) {
+            prompt_scores->read(executor.logits(n),
+                                std::span<const TokenId>(r.prompt_tokens)
+                                    .subspan(r.prefilled + 1, scored),
+                                executor.head_stream(), raw);
+        }
+        for (const runtime::RawTokenLogprob& record : raw) {
+            r.prompt_logprobs.push_back(instance.frontend.token_logprob(record));
+        }
+    }
+
+    // A prompt without branches or media, whose steps may share a span with other prompts'. A
+    // scored prompt runs alone: its steps keep a column per token.
     [[nodiscard]] static bool plain_prompt(const Request& r) {
-        return !r.branches && r.media.empty();
+        return !r.branches && r.media.empty() && !r.scores_prompt;
     }
 
     // A prompt step of `lead` (a plain prompt) that also takes the steps of other plain prompts,
@@ -3472,6 +3585,11 @@ struct Qwen4ExpCore::Impl {
         r.prefill_end = Clock::now();
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
+        if (exec.requested_output_tokens == 0) {
+            // A scored prompt asked for nothing more (ExecutionOptions::prompt_logprobs).
+            finish(request, FinishReason::OutputLimit);
+            return;
+        }
         const std::uint32_t capacity =
             effective_output_capacity(exec.requested_output_tokens, max_context, prompt_n);
         r.budget.emplace(capacity, exec.requested_output_tokens <= capacity
@@ -4857,7 +4975,13 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         }
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
-        request->reusable    = options.execution.allow_prefix_reuse && identity.reusable;
+        request->scores_prompt = options.execution.prompt_logprobs;
+        if (request->scores_prompt && (data.has_media() || options.execution.branches)) {
+            throw std::invalid_argument("prompt_logprobs scores text prompts without branches");
+        }
+        // A scored prompt computes every position and leaves nothing in the context cache.
+        request->reusable    = options.execution.allow_prefix_reuse && identity.reusable &&
+                               !request->scores_prompt;
         request->loop_cd_off = data.loop_cd_off;
         request->anchor_at   = prompt_n;
         if (identity.rewrite_checkpoint &&

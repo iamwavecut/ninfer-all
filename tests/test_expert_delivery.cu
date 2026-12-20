@@ -181,6 +181,7 @@ int resident_preload(DeviceContext& device, bool disk, const std::filesystem::pa
     options.pair_capacity = kPairs;
     options.cache_bytes   = 64ULL << 20;
     options.staging_bytes = 512ULL << 10; // force reuse of both halves inside one layer
+    options.direct_bytes  = 512ULL << 10;
     options.disk          = disk_reads;
     options.suspendable   = !disk && vmm::granularity(device.device) != 0;
     Fixture fixture(disk, path);
@@ -307,6 +308,7 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
     options.pair_capacity = kPairs;
     options.cache_bytes = cache;
     options.staging_bytes = 4096; // exercise repeated DMA half reuse inside one blob
+    options.direct_bytes  = 4096;
     options.suspendable = true;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
@@ -406,6 +408,7 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
     options.pair_capacity = kPairs;
     options.cache_bytes   = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer wide(kPairs * 4), narrow(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -545,6 +548,7 @@ int lent_landing(DeviceContext& device, bool disk, const std::filesystem::path& 
     options.pair_capacity = kPairs;
     options.cache_bytes   = 3 * kLayers * (kGu + kDown + 2 * kTail + 512);
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.tier.every    = 1; // a round at every pass
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     const int slots = int(delivery.memory().cache_slots) / kLayers;
@@ -622,6 +626,7 @@ int failure_control(DeviceContext& device, const std::filesystem::path& path, bo
     options.pair_capacity = kPairs;
     options.cache_bytes = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -670,13 +675,22 @@ int admission_boundaries(DeviceContext& device) {
         // Every miss needs a layer bank: with nothing available it is refused before allocation.
         options.keep_free_bytes = std::numeric_limits<std::uint64_t>::max();
         options.cache_bytes = 0;
+        options.residents   = expert_residents(3ULL << 30, 1ULL << 30);
         bool rejected = false;
         try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
         catch (const DeviceMemoryExhausted& error) {
-            rejected = std::string(error.what()).find("expert delivery: a layer bank needs ") == 0;
+            const std::string what = error.what();
+            // The error names the device it ran short on and what its owner placed there.
+            rejected = what.find("expert delivery: a layer bank") == 0 &&
+                       what.find("CUDA device " + std::to_string(device.device) + " (") !=
+                           std::string::npos &&
+                       what.find(", 3072 MiB of weights, 1024 MiB of attention caches and "
+                                 "states among them") != std::string::npos;
+            if (!rejected) { throw std::runtime_error(what); }
         }
         if (!rejected) { throw std::runtime_error("a layer bank consumed the reserved budget"); }
         // The exact zero-cache boundary remains valid, both explicitly and automatically.
+        options.residents.clear();
         options.keep_free_bytes = 0;
         std::uint64_t mandatory_backing = 0;
         {
@@ -713,7 +727,8 @@ int admission_boundaries(DeviceContext& device) {
                 rejected = false;
                 try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
                 catch (const std::invalid_argument& error) {
-                    rejected = std::string(error.what()).find("but only 256 remain") != std::string::npos;
+                    rejected = std::string(error.what()).find("has only 256 bytes left") !=
+                               std::string::npos;
                     if (!rejected) { throw std::runtime_error(error.what()); }
                 }
                 if (!rejected) { throw std::runtime_error("VMM cache rounding consumed the reserve"); }
@@ -940,6 +955,7 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
     options.pair_capacity = kPairs;
     options.cache_bytes   = 64ULL << 20; // every expert
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.suspendable   = true;
     options.elastic       = true;
     options.lend_banks    = false; // the banks serve every miss the cache's slots do not hold
@@ -1052,6 +1068,7 @@ int lent_banks(DeviceContext& device, bool disk, const std::filesystem::path& pa
     options.pair_capacity = kPairs;
     options.cache_bytes   = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.suspendable   = true;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);

@@ -96,6 +96,9 @@ the GPU and experts copied for this call. The engine includes both sets in each 
 sum. Repeating a nine-token prompt on the full model produced identical BF16 logits with a cold
 or warm expert cache at 0 and 512 MiB.
 
+`ninfer-serve --kv-page-budget N` keeps the sparse layers' latent KV and pooled index keys of every
+sequence in one pool of N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+
 ## Frontend Dialect
 
 Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:

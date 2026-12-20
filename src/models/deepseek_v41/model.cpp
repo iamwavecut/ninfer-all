@@ -325,7 +325,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         drafter.tap_norm         = b.direct("dspark/tap_norm", {h}, QType::FP32);
         drafter.final_norm       = b.direct("dspark/final_norm", {h}, QType::FP32);
-        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank});
+        // A step reads one row of the Markov embedding (the predecessor's) and the whole head:
+        // the embedding stays in mapped host memory, the head on the device.
+        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank},
+                                            QType::BF16, artifact::Residency::Mapped);
         drafter.markov_head      = b.direct("dspark/markov_head", {config.vocab_size, rank});
         drafter.confidence       = b.direct("dspark/confidence", {h + rank}, QType::FP32);
         const std::uint64_t de   = dspark_config->experts;

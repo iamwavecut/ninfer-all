@@ -95,17 +95,23 @@ them on an RTX 3090 are in [performance](https://iamwavecut.github.io/ninfer-all
 Flash-Next and Edge0 also accept [`fp16`](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv) on every build
 target. K/V production stays FP32 until a single FP16 cache store; remaining activations retain
 their existing types. Its cache byte footprint equals BF16's, with finer fraction precision and
-a narrower finite range. BF16 stays the default. Gemma 4, Flint and Inkling 2 keep F16 caches
-under either name. The Qwen3.5 Program's attention reads BF16 keys and values from BF16 projections and refuses
+a narrower finite range. BF16 stays the default. Gemma 4, Flint, Inkling 2 and Muse Glimmer keep
+F16 caches under either name. The Qwen3.5 Program's attention reads BF16 keys and values from BF16 projections and refuses
 `fp16`. Inkling 2 stores its eight full-attention visits in MXFP8 without `--kv-dtype`
 (`mxfp8`, the format its release trained with, 16.5 KiB a token against F16's 32); its `int8`,
 `rk8v4` and `rk4v4` quantize the same visits' planes unrotated (the K and V come out of their
-convolutions clipped and RMS-normed), 16.5, about 12.75 and 8.75 KiB a token; the sliding visits'
-rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); `--loop-kv last-full` halves those visits' bytes
-in any of them, at a perplexity cost ([shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv)). Mistral 5 Nano also takes `mxfp8` (its E4M3 rows); no other family does. Flint keeps F16
+convolutions clipped and RMS-normed), 16.5, about 12.75 and 8.75 KiB a token, and so do its `fp8`,
+`k8v4`, `nvfp4`, `rk4v4-e8` and `rk2v4-e8`, 16.25, 12.6, 9, 8.75 and 6.75 KiB a token; the sliding
+visits' rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); `--loop-kv last-full` halves those visits' bytes
+in any of them, at a perplexity cost ([shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv)). Mistral 5 Nano (its E4M3 rows), Flint and Muse Glimmer also take `mxfp8`. Flint keeps F16
 without `--kv-dtype` and quantizes its 14 full-attention blocks under `int8`, `rk8v4` and `rk4v4`,
-14.4, 11.2 and 7.7 KiB a token against F16's 28, `rk4v4` with its keys Hadamard-rotated; the
-sliding blocks' rings stay F16 ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)).
+14.4, 11.2 and 7.7 KiB a token against F16's 28, and under `fp8`, `mxfp8`, `k8v4`, `nvfp4`,
+`rk4v4-e8` and `rk2v4-e8`, 14.2, 14.4, 11.0, 7.9, 7.7 and 5.9 KiB a token, `rk4v4` and the E8 keys
+Hadamard-rotated; the sliding blocks' rings stay F16 ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)).
+Muse Glimmer quantizes its 13 full-attention blocks the same way, 6.7, 5.2 and 3.6 KiB a token
+against F16's 13, and also under `fp8`, `mxfp8`, `k8v4`, `nvfp4`, `rk4v4-e8` and `rk2v4-e8`, 6.6,
+6.7, 5.1, 3.7, 3.6 and 2.7 KiB a token; its sliding blocks' rings stay F16 too
+([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)).
 Mistral 5 Nano rounds its keys, values and index keys to E4M3 over a power of two a 128 and stores
 them so under `fp8`, its default: 656 bytes a position and layer against `bf16`'s 1,280, with the
 same values; `int8`, `mxfp8` and `bf16p` store these rows, `fp16` the BF16 ones. Its `k8v4`,
@@ -162,6 +168,89 @@ requests, and 353,536 instead of 328,704 with MTP 3; an RTX 5070 Ti now starts M
 requests at `--max-context 40960`. It does not probe allocations or resize the pool at request time.
 The single-request CLI normally leaves the option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
+
+### Shared growing caches
+
+With host or disk experts, the sequences of Mistral 5 Nano, Flint, Gemma 4, DeepSeek-V4.1 and
+Inkling 2 map their attention caches only as far as each position reaches, beside an expert cache
+that gives experts back to make room and takes the room back when a sequence ends. Where the caches
+of all sequences cannot reach `--max-context` even with the narrowest prompt chunk, but one whole
+context fits, the sequences share the room there is. A warning names the positions they share. A
+request holds the rows of its prompt, output limit and drafts while it runs and waits in the queue
+while they do not fit; idle sequences give theirs back, least recently used first and the request's
+own sequence last, after the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html)
+takes their state. No running request is stopped for another. Drafts chosen without `--spec` that
+do not fit give way first. `--expert-cache-mib N` reserves every sequence's whole context instead,
+and `--kv-page-budget N` uses the pool below.
+
+Sequences with host experts on an RTX 4090 that did not start before:
+
+| Model | Sequences | `--max-context` | Caches needed without sharing | Free after the weights | Shared positions |
+|---|---:|---:|---:|---:|---:|
+| Flint UD-Q4_K_XL, F16 KV | 8 | 131,072 | 29,698 MiB | 21,689 MiB | 668,416 |
+| Gemma 4 26B-A4B, BF16 KV | 8 | 262,144 | 24,530 MiB | 22,023 MiB | 1,521,152 |
+| DeepSeek-V4.1-Flash Coder IQ2_XXS, Engram IQ4_NL table | 32 | 1,048,576 | 28,975 MiB | 17,569 MiB | 13,338,112 |
+| DeepSeek-V4.1-Flash Coder IQ2_XXS, Engram IQ4_NL table | 64 | 1,048,576 | 57,950 MiB | 17,569 MiB | 12,390,912 |
+| Inkling 2 Mini UD-IQ1_M, MXFP8 KV | 8 | 262,144 | 37,095 MiB | 22,517 MiB | 1,039,360 |
+
+Eight greedy requests at once gave the same answers as each request alone, on DeepSeek-V4.1 with
+8, 32 and 64 sequences. The pool
+of the same room is slower where the experts live off the device, because it takes its pages from
+the expert cache at startup: Mistral 5 Nano's eight sequences of 1,048,576 positions decoded
+87.6 tok/s after a 4,169-token prompt while sharing, 73.5 with a pool of one context (5,248 MiB)
+and 57.1 with a pool as large as the shared room (their expert caches 12,350, 6,167 and
+1,508 MiB).
+
+### Shared KV page pool
+
+The families with an Engine core of their own give each sequence a KV cache sized for
+`--max-context`, so `--max-concurrency 8` holds eight whole contexts even when most requests use a
+fraction of one. `ninfer-serve --kv-page-budget N` puts those caches in one pool of N MiB of device
+memory instead; the default, zero, keeps separate caches. Qwen3.5-family models already share a
+paged pool, which [`--kv-capacity`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--kv-capacity) sizes.
+
+| Family | KV in the pool |
+|---|---|
+| Gemma 4 | the full-attention layers' values |
+| Flint, Muse Glimmer | the full-attention blocks' keys and values |
+| Mistral 5 Nano | the attention layers' rows |
+| DeepSeek-V4.1 | the compressed rows |
+| Hy4-Flash | the sparse layers' latent KV and pooled index keys |
+| Inkling 2 | the full-attention visits' quantized planes ([details](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool)) |
+| Flash-Next, Qwen4 | the pages of the shared context store |
+
+Window rings, recurrent and convolution states, checkpoints and workspace stay with each sequence.
+The kernels read the pooled rows at the same addresses as separate caches, so the arithmetic and
+the output of a batch do not change.
+
+The pool takes its whole budget from the device at startup, in granules of the CUDA virtual-memory
+granularity (2 MiB), and maps them behind the caches as requests need them. Before a request
+starts, the engine grants it the positions of its prompt, its effective output limit and one
+speculative round's drafts, at most `--max-context`, and keeps them until the request ends; a
+finished request keeps only the positions it wrote, for prefix reuse. When a grant does not fit
+beside the busy requests' grants, idle sequences give their pages back, least recently used first,
+after the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) takes
+their prefix when it is on. If that is not enough, the request waits in arrival order and
+[`--pending-timeout-ms`](https://iamwavecut.github.io/ninfer-all/docs/serving.html) applies. A
+smaller output limit lets more requests run together.
+
+Each cache row a sequence writes holds at least one granule, so a short request takes more than its
+positions: a Muse Glimmer sequence in BF16 holds at least 104 MiB (13 full blocks, four rows each),
+and a whole 65,536-token context takes 884 MiB of pages for its 832 MiB of positions. One whole
+sequence of `--max-context` positions must fit; startup refuses a smaller budget and names the MiB
+it needs. The pool replaces the
+elastic growth of separate caches, and with host or disk experts the expert cache is sized beside
+it. A [sealed](#sealed-kv) KV is refused except on Inkling 2.
+
+```sh
+ninfer-serve Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --max-context 65536 \
+  --max-concurrency 8 --kv-page-budget 2048
+```
+
+Flash-Next and Qwen4 keep their sparse-attention KV in pages of 64 positions already. With a
+budget, their sequences share one context store of the pages N MiB hold (on the device, or for
+streamed layers in pinned host memory) instead of a context each; a budget that holds every
+sequence's whole context keeps the contexts apart. This needs two or more sequences on one GPU.
 
 ### Memory plan
 
@@ -242,8 +331,9 @@ Qwen3.5-core models, Flash-Next, Edge0, Qwen4, Flint and Inkling 2 take the thre
 or many requests, speculation, the context cache, pipeline stages and tensor parallelism by heads. An
 MTP block or drafter beside them keeps its own cache in `rk4v4`. Mistral 5 seals its target layers'
 keys and values, keeps their index keys in E4M3 rows and its MTP block in BF16, and verifies up to 63
-drafts a round. Gemma 4, DeepSeek-V4.1 and Hy4-Flash
-refuse them, and so do `--kv-resident` with a number, `--graft` and `--tensor-attention positions`. The layout and the kernels are in
+drafts a round. Muse Glimmer seals its 13 full-attention blocks with one or many requests, its
+DFlash2 drafter and the context cache, on one GPU; the drafter's caches stay F16. Gemma 4,
+DeepSeek-V4.1 and Hy4-Flash refuse them, and so do `--kv-resident` with a number, `--graft` and `--tensor-attention positions`. The layout and the kernels are in
 [Sealed KV cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/sealed-kv.html).
 
 ### KV host tier

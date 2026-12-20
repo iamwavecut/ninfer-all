@@ -145,7 +145,8 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "sk4v4") { return KvCacheStorage::SealedK4V4; }
     if (value == "sk4v2") { return KvCacheStorage::SealedK4V2; }
     if (value == "sk2v2") { return KvCacheStorage::SealedK2V2; }
-    // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2, its default).
+    // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2's default; Flint, Muse
+    // Glimmer and Mistral 5 Nano take it too).
     if (value == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
 }
@@ -339,8 +340,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                int8 activations)\n"
            "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
            "                                core: --prefill-cublas; Mistral 5: dense products\n"
-           "                                in int8 on the MMQ kernels); decode is unchanged.\n"
-           "                                Off by default\n"
+           "                                in int8 on the MMQ kernels, routed experts in E4M3\n"
+           "                                on RTX 40 and Blackwell and in int8 on RTX 30 and\n"
+           "                                A100; Muse Glimmer on Ada: NVFP4 blocks on the\n"
+           "                                int8 tensor cores); decode is unchanged. Off by\n"
+           "                                default\n"
            "  --mlp-a8-decode               integer-activation MLP gate_up at decode and\n"
            "                                verify widths\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -401,8 +405,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                resuming the model (also per suspend request)\n"
            "\n"
            "KV CACHE\n"
-           "  --kv-page-budget N            Inkling 2: pool full-attention KV in N MiB\n"
-           "                                (quantized KV, default 0: separate caches)\n"
+           "  --kv-page-budget N            pool every sequence's context-sized KV in N MiB\n"
+           "                                (families other than Qwen3.5; default 0:\n"
+           "                                separate caches)\n"
            "  --qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3\n"
            "                                Qwen4/Flash-Next: the indexer's pooled keys'\n"
            "                                format (bf16 halves their device memory, int8\n"
@@ -423,8 +428,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
-           "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
-           "                                Inkling 2 (its default)\n" +
+           "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
+           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,\n"
+           "                                Muse Glimmer and Mistral 5 Nano\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
            "\n"
@@ -577,7 +583,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                experts whose artifact has the drafter, dspark\n"
            "                                with 3 adapting for Inkling 2 serving one\n"
            "                                request at a time whose artifact has its\n"
-           "                                drafter, else none; dspark: the release's\n"
+           "                                drafter, dflash2 for Muse Glimmer with its\n"
+           "                                drafter up to 2 slots (7 drafts for one slot\n"
+           "                                on a single Ampere or newer GPU, 4 otherwise),\n"
+           "                                else none; dspark: the release's\n"
            "                                DSpark drafter\n"
            "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"
            "                                incoai's DFlash2 drafter; dflash and dspark on\n"
@@ -589,6 +598,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
            "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
+           "                                Muse Glimmer with --spec dflash2: up to 15,\n"
+           "                                the block less one by default;\n"
            "                                dspark: up to its block of 5, the default, 7 for\n"
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
@@ -596,7 +607,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
            "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
-           "                                Inkling 2 DSpark, DFlash2 and DSpine; and\n"
+           "                                Inkling 2 DSpark, DFlash2 and DSpine;\n"
+           "                                Muse Glimmer DFlash2 and\n"
            "                                Mistral 5 Nano MTP. Verify through the first\n"
            "                                draft at or below P. Default 0 with --spec, 0.5\n"
            "                                for automatic Flash-Next MTP, Inkling 2 DSpark\n"
@@ -758,12 +770,17 @@ std::string serve_usage_text(const char* argv0) {
            "                                keep a constrained request's messages as sent,\n"
            "                                without the format instruction; the grammar\n"
            "                                alone enforces the format\n"
+           "  --prompt-logprobs             score the prompt of a /v1/completions request\n"
+           "                                with echo and logprobs: each prompt token's\n"
+           "                                log probability and top alternatives; such a\n"
+           "                                prompt runs whole, in steps of 256 tokens\n"
            "  --assistant-prefill           continue a Chat Completions request's trailing\n"
            "                                assistant message in place, as /v1/messages\n"
            "                                does; needs thinking disabled\n"
-           "  --lenient-assistant-history   accept Responses input whose assistant text or\n"
-           "                                reasoning follows function_call Items; it joins\n"
-           "                                that turn, rendered before its calls\n"
+           "  --lenient-assistant-history   accept Responses assistant text or reasoning\n"
+           "                                after calls and render it before the calls.\n"
+           "                                Retain summary or encrypted_content without\n"
+           "                                raw reasoning_text as input metadata only\n"
            "  --lenient-image-detail        read an OpenAI image detail other than auto, low\n"
            "                                or high as auto instead of refusing the request\n"
            "  --usage-chunk-choice          give the streamed usage chunk a zero-delta\n"
@@ -2023,6 +2040,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "structured-output", [&](bool on) { options.structured_output = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "prompt-logprobs", [&](bool on) { options.prompt_logprobs = on; })) {
             continue;
         }
         if (product::switch_option(arg, "unconstrained-response-format", [&](bool on) { options.unconstrained_response_format = on; })) {

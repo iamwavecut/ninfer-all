@@ -11,7 +11,7 @@ API, as llama.cpp, vLLM and Ollama serve it, and `POST /v1/decisions` takes the 
 shape of OpenAI's Decisions API. The served chat model is the decision model: each question becomes
 one prompt -- a fixed system turn asking for one label, then the state, the question and its
 options under one-token labels (`A`.. for a choice, `yes`/`no` for a noul, `0`.. for a score),
-thinking off (on Flint an empty reasoning block, [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#what-runs); on Inkling 2 an
+thinking off (on Mistral 5 a closed `[THINK][/THINK]` block, on Flint an empty reasoning block, [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#what-runs); on Inkling 2 an
 opened text block, [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs)) -- and its answer is read from the first
 reply token's exact log probabilities of
 those labels (a noul's `yes` and `Yes`, `no` and `No` added up), without sampling past it. No
@@ -76,8 +76,8 @@ A box needs an image in `files`, `images`, the state's image parts or `conversat
 of the whole image, measured downward and rightward from its top-left corner. Each edge is scored
 on a grid covering 0 to 1. The optional `criteria.step` defaults to `0.01` and must divide that
 interval evenly into 2 to 255 values. Like a choice's options, a grid of up to 26 values (a step of
-0.04 or more) is labeled `A`..`Z` and a finer one with digits; Flint, DeepSeek-V4.1 and Inkling 2,
-whose tokenizers group digits, refuse digit labels with 400, so they read a box with a step of 0.04 or
+0.04 or more) is labeled `A`..`Z` and a finer one with digits; Flint, DeepSeek-V4.1, Inkling 2 and
+Muse Glimmer, whose tokenizers group digits, refuse digit labels with 400, so they read a box with a step of 0.04 or
 more. `criteria.aggregate` is `mode` (default), `mean` or `median`;
 the mean is snapped to the nearest grid point, ties to the lower point. Crossed edge pairs are
 sorted. Each entry in `edges` reports `modal`, `mean`, `median`, the modal `probability`, and
@@ -169,9 +169,10 @@ state resumes after the system turn. The reads of a request run as one branched 
 (`Engine::submit_branches`): the state runs once, or resumes from the context cache, and each
 question runs as a branch that sees only the state and itself, in shared passes that hold no
 other request's tokens. On a Qwen3.5-core model the branches run as blocks of shared prefill
-passes, up to 64 blocks and `--prefill-chunk` tokens a pass. On Gemma 4, Flint and Inkling 2 a
-pass holds up to 256 branches and 2048 tokens, each branch continuing the state in cache slots of
-its own; on Flint and Inkling 2 the state's last chunk runs in the first of these passes, ahead of
+passes, up to 64 blocks and `--prefill-chunk` tokens a pass. On Gemma 4, Flint, Inkling 2 and Muse
+Glimmer a pass holds up to 256 branches and 2048 tokens, each branch continuing the state in cache
+slots of its own; on Flint, Inkling 2 and Muse Glimmer the state's last chunk runs in the first of
+these passes, ahead of
 the branches, when the first branch fits beside it, so a question about a new short state costs one pass. On
 DeepSeek-V4.1 the branches run one after another, each from a copy of the state, the state's last
 chunk first. On
@@ -198,7 +199,8 @@ keeps the drafter's state for generation requests, and over no question; Flash-N
 block over a read's prompt at all, and its cache images of such prompts serve only requests that
 do not draft. The reads are disposable: a read supersedes nothing it resumed from, keeps no cache
 tap or image past the state, the checkpoint catalog evicts the reads' own continuations first, and
-they start no session lineage under `--derive-session-keys`. Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next keep an image
+they start no session lineage under `--derive-session-keys`. Gemma 4, Flint, Mistral 5 Nano, Muse
+Glimmer, DeepSeek-V4.1, Inkling 2 and Flash-Next keep an image
 of the state at its boundary in their host store when copying it back costs less than computing it
 again, and requests submitted as one group are admitted together, so the first to reach the
 boundary stores the state and the others resume from it.

@@ -41,8 +41,13 @@ experts a decode step misses in the cache while CPU threads compute the others f
 copy, bit for bit as the GPU would. Each sequence's attention and indexer rows then take device
 memory only as far as its position reaches, in 2 MiB pages, beside an expert cache that returns
 experts to make room for them and takes the room back when a sequence ends; the start log reports
-the rows' upper bound. `--expert-cache-mib N` fixes the cache and reserves every sequence's whole
-context instead. The device also keeps 320 MiB free for the CUDA graphs that the run captures
+the rows' upper bound. Where the sequences' rows cannot all reach `--max-context` even with the
+narrowest prompt chunk, but one whole context fits, the sequences share the room there is, as
+Flash-Next's share their sparse-attention KV: a warning names the positions they share, a request
+holds the rows of its prompt and output while it runs and waits in the queue while they do not
+fit, and idle sequences give theirs back, their state going to the context cache first. No running
+request is stopped for another. `--expert-cache-mib N` fixes the cache and reserves every
+sequence's whole context instead. The device also keeps 320 MiB free for the CUDA graphs that the run captures
 (256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
 families with an executor of their own do, and with growing rows another 256 MiB for their next
 pages; a start that cannot keep it reports the memory it lacks. The cache starts with the experts that a recorded
@@ -53,15 +58,23 @@ CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the
 when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)). Pipeline
 stages are unavailable for this model.
-A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
+A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
-streams take 36 KB a token.
+streams take 36 KB a token. Beside the automatic cache, the span's streams and the workspace of a
+chunk wider than 2048 tokens come from the expert cache while the prompt runs, and go back to it
+for decoding. On an RTX 5090 a 64,000-token prompt got its first token after 5.8 s instead of 6.8 s
+in chunks of 2048, and an RTX 3090 after 17.5 instead of 19.6 s.
 
 On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
 for text, text with three MTP drafts, and images with up to 128 cells. The GPU weights
 took 9.31, 9.46 and 12.4 GiB respectively. The server also ran an image request with
 disk experts and a 2048-token context on this card.
+
+`ninfer-serve --kv-page-budget N` keeps the attention layers' rows of every sequence in one pool of
+N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+With host or disk experts the pool takes the place of the growing rows and of the shared room
+above: its budget is fixed at startup, and requests wait for its pages as they wait for that room.
 
 ## Prompts and generation
 
@@ -69,6 +82,9 @@ The chat template accepts text and images. Reasoning effort can be `low`, `high`
 or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
 limit. Video is unavailable.
+
+Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
+Ordinary chat at low effort still lets the model open a thought.
 
 Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
@@ -145,61 +161,68 @@ lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-token
 ## Measurements
 
 Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens, on
-the MXFP4 file with 12-bit dense matrices and release 2026-12-18.5. The context is 65,536 tokens, and 1,048,576 for the
-million-token document. The CLI summary gives both rates. Every card ran at its default power
-limit.
+the MXFP4 file with 12-bit dense matrices. The context is 65,536 tokens, and 1,048,576 for the
+million-token document. The CLI summary gives both rates. Every card ran at
+its default power limit.
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.40 s | 10,300 | 191.9 | 275.4 |
-| | | 64,000 | 4.9 s | 13,100 | 183.8 | 252.9 |
-| | | 1,000,000 | 101.3 s | 9,870 | 119.1 | 161.6 |
-| | RAM, 44.6 GiB GPU cache | 4,096 | 0.44 s | 9,390 | 163.8 | 220.3 |
-| | | 64,000 | 6.3 s | 10,200 | 159.3 | 236.2 |
-| RTX 5090, 575 W | RAM | 4,096 | 0.64 s | 6,440 | 138.1 | 171.4 |
-| | | 64,000 | 7.3 s | 8,770 | 134.6 | 180.2 |
-| | Disk | 4,096 | 1.9 s | 2,130 | 89.6 | — |
-| | | 64,000 | 7.9 s | 8,110 | 95.7 | — |
-| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,910 | 81.8 | 101.5 |
-| | | 64,000 | 11.0 s | 5,810 | 78.6 | 89.9 |
-| | Disk | 4,096 | 1.7 s | 2,470 | 41.9 | — |
-| | | 64,000 | 11.0 s | 5,810 | 41.6 | — |
-| RTX 3090, 350 W | RAM | 4,096 | 1.6 s | 2,610 | 71.4 | 79.5 |
-| | | 64,000 | 21.9 s | 2,920 | 69.0 | 72.2 |
-| | Disk | 4,096 | 2.6 s | 1,580 | 40.2 | — |
-| | | 64,000 | 22.4 s | 2,860 | 40.6 | — |
-| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.6 s | 1,600 | 57.3 | 64.1 |
-| | | 64,000 | 39.3 s | 1,630 | 54.4 | 55.8 |
-| | Disk | 4,096 | 2.5 s | 1,650 | 46.8 | — |
-| | | 64,000 | 39.3 s | 1,630 | 45.9 | — |
-| Quadro RTX 6000, 250 W | RAM | 4,096 | 3.8 s | 1,070 | 35.0 | 33.4 |
-| | | 64,000 | 94.4 s | 678 | 31.5 | 32.9 |
-| | Disk | 4,096 | 4.9 s | 829 | 25.2 | — |
-| | | 64,000 | 94.6 s | 677 | 25.1 | — |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.39 s | 10,600 | 221.3 | 300.0 |
+| | | 64,000 | 4.4 s | 14,500 | 212.2 | 318.1 |
+| | | 1,000,000 | 91.7 s | 10,900 | 146.6 | 191.6 |
+| | RAM, 44.6 GiB GPU cache | 4,096 | 0.42 s | 9,860 | 184.8 | 245.8 |
+| | | 64,000 | 5.7 s | 11,200 | 174.8 | 272.7 |
+| | Disk | 4,096 | 0.42 s | 9,790 | 182.9 | — |
+| | | 64,000 | 5.7 s | 11,200 | 178.5 | — |
+| RTX 5090, 575 W | RAM | 4,096 | 0.53 s | 7,770 | 175.0 | 225.9 |
+| | | 64,000 | 5.6 s | 11,400 | 169.7 | 214.5 |
+| | Disk | 4,096 | 0.96 s | 4,280 | 127.2 | — |
+| | | 64,000 | 5.6 s | 11,400 | 131.0 | — |
+| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,910 | 101.9 | 119.7 |
+| | | 64,000 | 7.8 s | 8,200 | 100.8 | 114.6 |
+| | Disk | 4,096 | 1.9 s | 2,210 | 70.9 | — |
+| | | 64,000 | 7.9 s | 8,150 | 72.4 | — |
+| A100 PCIe 40 GB, 250 W | RAM | 4,096 | 0.84 s | 4,850 | 103.1 | 126.5 |
+| | | 64,000 | 11.5 s | 5,560 | 99.8 | 142.4 |
+| | Disk | 4,096 | 1.1 s | 3,770 | 86.8 | — |
+| | | 64,000 | 11.6 s | 5,540 | 89.0 | — |
+| RTX 3090, 350 W | RAM | 4,096 | 1.6 s | 2,610 | 81.0 | 95.3 |
+| | | 64,000 | 16.5 s | 3,880 | 79.1 | 95.4 |
+| | Disk | 4,096 | 2.3 s | 1,750 | 48.5 | — |
+| | | 64,000 | 17.0 s | 3,760 | 47.2 | — |
+| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.4 s | 1,690 | 64.8 | 78.7 |
+| | | 64,000 | 24.5 s | 2,610 | 63.7 | 80.4 |
+| | Disk | 4,096 | 2.4 s | 1,740 | 52.6 | — |
+| | | 64,000 | 24.5 s | 2,610 | 51.5 | — |
+| Quadro RTX 6000, 260 W | RAM | 4,096 | 3.2 s | 1,290 | 53.1 | 63.2 |
+| | | 64,000 | 26.6 s | 2,410 | 53.3 | 63.7 |
+| | Disk | 4,096 | 3.2 s | 1,300 | 35.2 | — |
+| | | 64,000 | 26.8 s | 2,390 | 35.4 | — |
 | Tesla P40, 250 W | RAM | 4,096 | 8.9 s | 462 | 22.0 | 21.4 |
 | | | 64,000 | 157.0 s | 408 | 21.7 | — |
 | | Disk | 4,096 | 8.9 s | 462 | 21.1 | — |
 | | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
-The million-token row is from an earlier build, the P40 rows from release 2026-12-18.8, the RTX 3090
-and Tesla V100 rows from release 2026-12-18.12. E4M3 cache
-rows run as fast as BF16 ones on the cards before Ampere (1,480 against 1,490 tok/s for 4,096
-tokens on the V100, 559 against 496 tok/s for 64,000 on the Quadro RTX 6000). The time to the first token and the prompt rate are from the
-request without drafts. With RAM experts they depend on the bus, with disk experts on the drive and
-the system's page cache. In the disk rows the page cache already held the file; a file that has to
-come from the drive reads at the drive's speed. Disk rows vary between runs. The 4,096-token disk
-rows of the RTX 3090, the Tesla V100 and the Quadro RTX 6000 are medians: six runs on the RTX 3090
-took 2.5 to 4.7 s to the first token and decoded at 38.7 to 40.6 tok/s, three on the V100 2.5 to
-3.9 s and 38.9 to 48.0 tok/s, three on the Quadro RTX 6000 4.7 to 5.3 s and 24.4 to 25.7 tok/s.
-Two drafts decode slower than none on the Quadro RTX 6000 (33.4 against 35.6 tok/s after 4,096
-tokens with release 2026-12-18.5, 60.5% of the drafts accepted) and on the Tesla P40 (21.4 against
-22.0 tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16
-tensor cores. The V100 and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts
-on their FP16 tensor cores with FP32 sums; the P40 multiplies them in FP32. The million-token
-context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
-`--kv-dtype bf16`). A longer answer decodes faster with RAM experts, because the GPU cache follows
-its routes: 256 tokens after the 64,000-token prompt on the RTX 3090 run at 67.9 tok/s, and at
-81.2 tok/s with two drafts.
+The RTX 5090, RTX 4090 and RTX 3090 rows are from release 2026-12-19.10, the RTX PRO 6000 and A100
+rows from release 2026-12-19.3, the V100 and Quadro RTX 6000 rows from release 2026-12-19.6 and the
+P40 rows from release 2026-12-18.8. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
+FP16 tensor cores score E4M3 index keys and attend over E4M3 rows: with `--kv-dtype bf16` a
+64,000-token prompt reads at 1,920 tok/s on the V100 against 2,610 with E4M3, and at 1,630 tok/s on
+the Quadro RTX 6000 against 2,410; at 4,096 tokens and in decode the two formats differ by less than
+4%. The time to the first token and the prompt rate are from the request without drafts. With RAM
+experts they depend on the bus, with disk experts on the drive and the system's page cache; a file
+that has to come from the drive reads at the drive's speed. Disk rows vary between runs. The
+4,096-token disk rows are medians of three runs: 0.94 to 1.01 s to the first token and 126.9 to
+128.7 tok/s on the RTX 5090, 1.8 to 2.0 s and 65.5 to 71.0 tok/s on the RTX 4090, 1.1 s and 85.7 to
+89.3 tok/s on the A100, 2.3 to 2.5 s and 47.9 to 49.6 tok/s on the RTX 3090, 2.4 s and 51.7 to 52.7 tok/s
+on the V100, 3.1 to 3.2 s and 34.6 to 36.7 tok/s on the Quadro RTX 6000; the PRO 6000's three runs
+differed by less than 2%. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0
+tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor
+cores. The V100 and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts on
+their FP16 tensor cores with FP32 sums; the P40 multiplies them in FP32. The million-token context
+takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with `--kv-dtype bf16`). With 256
+new tokens after the 64,000-token prompt, the RTX 3090 with RAM experts decodes at 72.1 tok/s, and
+at 94.6 tok/s with two drafts.
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 
@@ -244,10 +267,10 @@ the shares; by default they follow each card's free memory and measured host cop
 split that leaves the first GPU no experts is refused. `--expert-dma-share` and
 `--expert-cpu-threads` are refused with `--tensor-parallel`.
 
-Device experts take a prompt in chunks of 8,192 rows, host and disk experts in chunks of 2,048, and
-rows round with their chunk. A prompt longer than 2,048 tokens can therefore get another greedy
-answer with device experts; with `--prefill-chunk 2048` a 64,000-token prompt got the answer of
-host experts.
+Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round with their chunk,
+so a narrower `--prefill-chunk` can change the answer to a prompt longer than its chunk. With the
+same chunk, a 64,000-token prompt got the same greedy answer from device and host experts (RTX PRO
+6000, chunks of 2048) and from host and disk experts (RTX 5090 and RTX 3090, chunks of 8192).
 
 Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
 answer is the same:
@@ -303,7 +326,7 @@ an image the [vision embedding cache](https://iamwavecut.github.io/ninfer-all/do
 holds is copied in, not encoded again.
 
 A prompt read whole from its start keeps a checkpoint only where one of its prompt steps ends (with
-host or disk experts a step is a span of several 2,048-token chunks), so a short conversation read
+host or disk experts a step is a span of several 8,192-token chunks), so a short conversation read
 whole keeps none. The next request that departs from it keeps one at the departure, rounded down to
 256 tokens, and a later request resumes there. A resumed prompt reads the rest in other chunks than
 a whole read, which round differently, so its greedy reply can differ from the reply to the same
@@ -377,12 +400,13 @@ Answers differ from those of a file with the 112 matrices' BF16 words. With RAM 
 decodes 71.2 tok/s instead of 67.0 after 4,096 tokens and 69.3 instead of 66.4 after 64,000, and
 the perplexity of the quick corpus is 4.3613 instead of 4.3629.
 The router and the experts' latent projections stay BF16, which the GPU reads faster. A call of up
-to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 and
-multiplies it as before, so both calls multiply by the same weights. In a prompt that runs layer by
+to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 (on Volta
+and Turing, whose wide calls multiply FP16 values, on to those) and multiplies it as before, so
+both calls multiply by the same weights. In a prompt that runs layer by
 layer, a layer's matrices are decoded once for the whole span; with the experts on the GPU, encoded
 matrices make a long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
-multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts keep
-chunks of 2048, whose routes size the transfer buffers.
+multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts take
+the same chunks.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
 them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta the GGUF families' FP16 kernel
 multiplies them: every E2M1 value times its block's scale is an FP16 value, and each token's input
@@ -392,8 +416,8 @@ becomes FP16 times the power of two that brings its largest value below 2^15. Th
 token by token in FP32: a block of 16 or 32 rows of a head's state takes eight tokens at a time
 from shared memory, and a token's three updates need the state only through its three keys' dot
 products, whose coupling comes from the keys' inner products computed beforehand. Tensor cores also score a chunk's index queries and run
-its attention; Pascal and Volta use FP32 kernels for both steps, Turing for index keys in `bf16` or
-`fp16` rows and for attention over rows other than `fp8`. Turing's FP16 tensor cores score the
+its attention; Pascal uses FP32 kernels for both steps, Volta and Turing for index keys in `bf16`
+or `fp16` rows and for attention over rows other than `fp8`. Their FP16 tensor cores score the
 queries against the E4M3 index keys of every other format, and run the attention over `fp8` rows:
 E4M3 values are FP16 values, each query row becomes FP16 times a power of two, as an expert's input
 row does, and the probabilities enter in three FP16 parts that keep all their bits. Volta and
@@ -403,7 +427,10 @@ other families' wide calls do there
 multiplies them as FP32 ones in cuBLAS. With
 [`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill), lossy
 and off by default, a prompt's products of the text layers' matrices round the weights to Q8_0 and
-the inputs to Q8_1 and run on the GGUF families' integer kernels, on every card but Volta
+the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
+which keep their FP16 tensor cores, and the A100 class (sm_80), which keeps its BF16 ones; the
+routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
+int8 products on the RTX 30 series and the A100 class (sm_86, sm_80)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card

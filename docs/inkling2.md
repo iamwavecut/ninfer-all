@@ -218,7 +218,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   16,384th), as vLLM's top-k Markov sampling does when a drafter's config asks for it; a draft is
   the best candidate (with `--gumbel-sampling`, a sampled request's draw among the candidates under
   the target's keyed noise, [coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)) and its probability is
-  taken over the candidates. Without `--spec`, an artifact
+  taken over the candidates. The Markov embedding, of which a step reads its predecessor's row,
+  stays in pinned host memory that the GPU reads (98 MiB less device memory); the output table,
+  which a step reads for every candidate, stays on the GPU. Without `--spec`, an artifact
   that carries the drafter drafts with it while the Engine serves one request at a time: 3 drafts a
   round, the round's width adapting from 1 to 3 by how far the drafts survive and how long the
   rounds take (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
@@ -233,8 +235,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   `dflash2` component, `--spec dflash2`, 7 drafts unless `--draft-tokens` sets 1 to 6) drafts
   the same way for one request, with `--adaptive-mtp` and `--draft-min-p` too: five
   sliding-window layers over the anchor and 7 masks, from the same taps, then the target's head
-  and a conditional selector over each row's 16 best tokens. It sees the last 2,048 positions
-  only. Its drafts survive further than DSpark's in greedy answers that draw on those, and it
+  and a conditional selector over each row's 16 best tokens (with `--gumbel-sampling`, a sampled
+  request's draw among those the request's top-k, top-p and min-p keep, under the target's keyed
+  noise). It sees the last 2,048 positions only. Its drafts survive further than DSpark's in greedy answers that draw on those, and it
   loses to DSpark at temperature 1 and on answers that copy older text, so the default stays
   DSpark; the published artifacts carry it ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#dflash2)).
 - **Images.** The release's vision tower (the artifact's `vision` component, `--vision`): a ViT
@@ -255,9 +258,8 @@ tokenization, the chat template, output parsing and the serving protocols.
 Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `--draft-confidence`,
 rotation scaling (the attention has no rotation), video, pipeline stages, and of
 the context cache the shared paged KV pool; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
-`--kv-dtype` formats, MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, F16 (`bf16` or `fp16`) and the
-[sealed](#sealed-pages) `sk4v4`, `sk4v2` and `sk2v2` are built ([KV cache](#kv-cache)); `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`, `rk2v4-e8` and `bf16p` are not,
-for the reasons [Flint's KV cache](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache) lists. DSpark drafts for one request at a
+`--kv-dtype` formats, all but `bf16p` are built ([KV cache](#kv-cache)): its packing keeps BF16
+values, and the cache holds F16 ones. DSpark drafts for one request at a
 time; with several requests decoding, each decodes a token a step.
 
 ## Converting
@@ -423,7 +425,11 @@ quantize MXFP8 with; the stored codes and scales equal that rule bit for bit
 keys, values as packed int4 over one scale per 32) and `rk4v4` (4-bit Lloyd-Max keys over the same
 values) store the same visits unrotated: the K and V come out of their convolutions clipped and
 RMS-normed, and rotating the keys as [Flint's](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache) `rk4v4` does raised the mean NLL
-over 67,977 tokens (`rk8v4` 1.784842 against 1.784735, `rk4v4` 1.785690 against 1.785611). Whatever
+over 67,977 tokens (`rk8v4` 1.784842 against 1.784735, `rk4v4` 1.785690 against 1.785611). So do
+`fp8` (E4M3 keys and values over one FP16 scale a row, 16.25 KiB a token), `k8v4` (those E4M3 keys
+over NVFP4 values: E2M1 codes over an E4M3 scale per 16, 12.6 KiB), `nvfp4` (NVFP4 keys and values,
+9 KiB), `rk4v4-e8` (E8-lattice INT4 keys over the int4 values, 8.75 KiB) and `rk2v4-e8` (E8
+root-code keys, 2 bits a value, over the same values, 6.75 KiB), their keys unrotated too. Whatever
 the format, the windowed visits' rings of 1,024 positions, the convolution histories and a DSpark
 drafter's caches stay F16: rounding the rings to MXFP8 as well raised the mean NLL (+0.029% over
 67,977 tokens and +0.091% over 9,718, against +0.024% and +0.015% for the full visits alone) and
@@ -447,6 +453,24 @@ tok/s in all five. On this text `rk8v4` raised the NLL less than MXFP8 in a smal
 `int8` no more than MXFP8 in the same 16.5 KiB; MXFP8 stays the default because the release
 trained with it.
 
+On an RTX 5090 the formats prefill a 4,971-token prompt at F16's rate and decode it up to 1% faster;
+after 58,668 tokens they decode 7-14% faster than F16 and prefill 2-4% slower. `rk2v4-e8` raises the
+mean NLL by 1.8-2.2%, the others by at most 0.20%:
+
+| `--kv-dtype` | KV at 65,536 | Mean NLL, 9,718 tokens | Mean NLL, 67,977 tokens | 4,971-token prompt: prefill, decode | 58,668-token prompt: first token, prefill, decode |
+|---|---:|---:|---:|---:|---:|
+| `bf16` (F16) | 2,272 MiB | 1.860303 | 1.787104 | 10.9k, 263.3 tok/s | 6.0 s, 9.80k, 197.0 tok/s |
+| `mxfp8` (default) | 1,276 MiB | 1.861375 (+0.06%) | 1.787603 (+0.03%) | 10.8k, 265.7 tok/s | 6.3 s, 9.38k, 210.7 tok/s |
+| `fp8` | 1,260 MiB | 1.860379 (+0.00%) | 1.787428 (+0.02%) | 10.9k, 263.4 tok/s | 6.1 s, 9.58k, 212.5 tok/s |
+| `k8v4` | 1,027 MiB | 1.861363 (+0.06%) | 1.787188 (+0.00%) | 10.9k, 266.0 tok/s | 6.1 s, 9.56k, 218.2 tok/s |
+| `nvfp4` | 794 MiB | 1.860531 (+0.01%) | 1.787995 (+0.05%) | 10.9k, 266.1 tok/s | 6.1 s, 9.54k, 224.2 tok/s |
+| `rk4v4-e8` | 778 MiB | 1.863614 (+0.18%) | 1.790739 (+0.20%) | 10.9k, 266.2 tok/s | 6.2 s, 9.53k, 223.8 tok/s |
+| `rk2v4-e8` | 650 MiB | 1.893942 (+1.81%) | 1.826480 (+2.20%) | 10.9k, 265.1 tok/s | 6.2 s, 9.40k, 220.2 tok/s |
+
+UD-IQ4_XS on an RTX 5090 (575 W), a CUDA 13.4.3 build for `75;80;86;89;120a`, December 19, 2026:
+one greedy `ninfer` request per format with `--max-context 65536 --spec none` and 128 new tokens,
+and the same WikiText scoring as above, compared with the F16 run of the same build.
+
 ### Sealed pages
 
 `--kv-dtype sk4v4`, `sk4v2` and `sk2v2` store the full-attention visits in trellis-coded pages of 64
@@ -460,8 +484,9 @@ and 4.9 KiB, and a sequence state holds 4 MiB of INT8 rows beside them.
 
 `ninfer-serve --kv-page-budget N` reserves up to N MiB of device memory for the full-attention
 keys, values and scales of all Inkling 2 sequences together. The default, zero, keeps separate
-caches. Use the pool with MXFP8 (the default), `int8`, `rk8v4` or `rk4v4`. F16 requires separate
-caches. The pool uses the same quantization and attention arithmetic as the separate caches.
+caches; with host or disk experts they grow with the sequences, and sequences whose whole contexts
+do not all fit share the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)). The other families' pools are in [Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool). Use the pool with a quantized format: MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
+`nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`. F16 requires separate caches. The pool uses the same quantization and attention arithmetic as the separate caches.
 
 ```sh
 ninfer-serve Inkling-2-Mini-UD-IQ4_XS.ninfer --max-context 131072 --max-concurrency 8 \

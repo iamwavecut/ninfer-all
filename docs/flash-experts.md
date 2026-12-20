@@ -96,6 +96,18 @@ decode call after it swaps in every expert those counts call for, past a round's
 profile seeds the counts at that sum, so the experts it placed keep their slots until the
 conversation's own routes beat them.
 
+These caches copy a round's candidates on the side stream after each decode or verification call,
+the oldest first, 4 MiB a call (one expert at least). The copies share the card's copy engine with
+the misses of the next layers, which wait behind them. With eight experts a call, 27 MB of Mistral
+5 Nano's, host experts decoded more slowly. One `ninfer-serve` request, 256 tokens after a
+4,096-token and a 64,000-token prompt, drafts off: Nano at 99.4 and 100.0 tok/s on an RTX 4090
+against 104.8 and 104.3 with 4 MiB, 169.6-169.8 and 168.1 on an RTX 5090 against 173.4 and 169.1,
+79.0-79.1 and 77.7-77.9 on an RTX 3090 against 82.1-82.4 and 80.5-80.8; with MTP 128.1 and 121.1-121.2 on the RTX 4090 against 137.4 and 130.3 (one
+expert a call), 238.4-238.6 and 252.1-252.4 on the RTX 5090 against 245.4-247.1 and 255.4-256.8.
+Gemma 4 26B-A4B with a 4 GiB cache decoded at 201.7-202.1 and 171.5 tok/s on the RTX 5090 against
+201.0-207.1 and 174.1-176.8, Qwen3.6-35B-A3B at 174.9-175.4 and 111.7-118.9 against 174.4-177.0 and
+120.5-120.7. The first token came as soon, and disk experts decoded within the runs' spread.
+
 With host experts and space under the cache limit, the device buffers that prompt chunks copy a layer's
 uncached experts into (`--expert-prefill-buffers`), the stack of a prompt span (40 KiB a span
 token: 0.63 GiB for sixteen 1,024-token chunks) and the workspace that only the span's expert calls
@@ -216,6 +228,22 @@ Every answer was the same. A short prompt right after a long one reads the exper
 displaced again, so with evicted pages it took 2 s longer, where the long prompt before it took 42
 to 61 s less.
 
+On one GPU with GGUF experts, excluding latent experts, prompt chunks can share a call to a
+layer's experts. A span with a call of at least 256 tokens can prefetch the next layer into
+slots outside the current call. The extra workspace returns to the expert cache between spans.
+
+On an RTX 4090, Qwen4-35B-A3B UD-IQ4_XS with its IQ4_NL table, disk experts, a 70,000-token
+context, one request and no drafts, these were the prompt and decode rates in tok/s for 256
+generated tokens. Each pair compares the graph build with separate chunks to the same build
+with grouping and prefetch. A second process held the indicated device memory. The 63,180-token
+request reused 3,584 prompt tokens. One run per case, same output text.
+
+| Memory held | 4,150 prompt | Decode | 63,180 prompt | Decode |
+|---|---:|---:|---:|---:|
+| 14,500 MiB | 2,789 → 4,004 | 92.8 → 86.9 | 5,754 → 9,184 | 74.1 → 76.5 |
+| 9,600 MiB | 2,840 → 4,679 | 179.6 → 147.7 | 6,128 → 8,577 | 146.5 → 151.4 |
+| 0 MiB | 2,960 → 4,348 | 220.7 → 224.1 | 7,234 → 9,076 | 208.9 → 211.1 |
+
 A request that is cancelled during a span ends with it.
 
 ## Host experts that do not all fit
@@ -239,12 +267,33 @@ and the CPU share computes it in place. The startup line names the locked amount
 would not lock.
 
 For Qwen4-35B-A3B GGUF with only some experts pinned, an explicit `--expert-dma-share 1`
-can use the same shared slots as disk residency. The pinned projections still copy from RAM.
+uses the same shared slots as disk residency where the automatic cache would hold less than half
+of the routed experts: the room is what the device has left beside the other weights, the
+requests' context and 2,608 MiB for the step's buffers. The pinned projections still copy from RAM.
 This path requires one GPU, concurrency one, automatic cache size and no forced graph,
 explicit routing profile or recording, mapped misses, tail skip, route bias or prefill buffer
-count. Look for `shared stream slots` at startup. It avoids per-layer staging and CUDA Graphs.
-This can speed up decode and slow down long prompts. To keep per-layer staging for this case,
-set `--expert-prefill-buffers 2`. A numeric cache limit also keeps per-layer staging.
+count. Look for `shared stream slots` at startup. It avoids per-layer staging; its decode steps,
+verifications and draft chains replay CUDA graphs as disk experts' do
+([execution](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution)). To keep
+per-layer staging for this case, set `--expert-prefill-buffers 2`. A numeric cache limit also keeps
+per-layer staging. On an RTX 4090 with 5,824 MiB of the 17,168 MiB of experts pinned and MTP drafts,
+256 tokens after a 4,150- and a 63,180-token prompt (prompt / decode tok/s, one run each; another
+process held device memory to shrink the cache; the cache column is staging's; at the first two
+sizes a lab build forced the shared slots, which the engine does not choose there):
+
+| Expert cache | Shared slots, 4k | Staging, 4k | Shared slots, 64k | Staging, 64k |
+|---|---|---|---|---|
+| 17,204 MiB, every expert | 3,544 / 326.6 | 5,032 / 371.4 | 7,140 / 244.3 | 10,013 / 254.9 |
+| 12,734 MiB | 3,534 / 314.5 | 5,038 / 268.8 | 6,568 / 219.1 | 10,128 / 229.3 |
+| 9,137 MiB | 3,517 / 270.9 | 5,020 / 213.7 | 6,485 / 185.9 | 10,150 / 179.1 |
+| 6,333 MiB | 3,432 / 201.1 | 4,707 / 158.1 | 6,298 / 140.7 | 9,921 / 120.1 |
+| 4,304 MiB | 3,296 / 141.7 | 4,603 / 112.8 | 6,254 / 99.3 | 8,379 / 78.4 |
+
+The shared slots read prompts 25 to 37% more slowly at every size. They decode faster after the
+short prompt where the cache holds three quarters of the experts or less, and after the long one
+where it holds about half or less. The same 4,150-token prompt sent again, read from the context
+cache, decoded 303.8 tok/s from the shared slots against 325.2 from staging with 9,137 MiB, and
+146.5 against 140.9 with 4,304 MiB.
 
 With per-layer staging, experts outside the block remain host experts. The cache, its misses, the CPU share and
 the prompt buffers work as above. One of them is copied from the locked block, or read from the

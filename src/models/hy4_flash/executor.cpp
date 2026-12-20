@@ -10,6 +10,7 @@
 #include "core/weight_view.h"
 #include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
+#include "models/kv_page_pool.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -163,6 +164,25 @@ struct PreparedLayer {
     std::vector<DeviceBuffer> rank_held;
 };
 
+// A sparse layer's context-sized cache of every sequence: owned whole, or the shared KV page pool's
+// granules as far as each sequence's grant reaches.
+struct KvPlane {
+    DeviceBuffer owned;
+    GrowableRegion region;
+    void* p = nullptr;
+
+    KvPlane() = default;
+    KvPlane(std::size_t bytes, const KvPagePool* pool) {
+        if (pool != nullptr) {
+            region = GrowableRegion(bytes, pool->region_options());
+            p      = region.data();
+        } else {
+            owned = DeviceBuffer(bytes);
+            p     = owned.p;
+        }
+    }
+};
+
 } // namespace
 
 struct Executor::Impl {
@@ -188,8 +208,11 @@ struct Executor::Impl {
     int lat_dim    = 0;
     std::vector<DeviceBuffer> swa_caches;       // [swa_layers] of [S][swa_ring][lat_dim] F16
     std::vector<DeviceBuffer> swa_checkpoints;  // [swa_layers] of [S][swa_ring][lat_dim] F16
-    std::vector<DeviceBuffer> sparse_caches;    // [sparse_layers] of [S][max_ctx][lat_dim] F16
-    std::vector<DeviceBuffer> pool_caches;      // [sparse_layers] of [S][max_pools][idx_dim] F16
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes) behind the sparse layers'
+    // caches, which give their granules back to it before it goes.
+    std::unique_ptr<KvPagePool> pages;
+    std::vector<KvPlane> sparse_caches;         // [sparse_layers] of [S][max_ctx][lat_dim] F16
+    std::vector<KvPlane> pool_caches;           // [sparse_layers] of [S][max_pools][idx_dim] F16
     std::vector<DeviceBuffer> tail_iv, tail_ig; // [sparse_layers] of [S][tail_ring][idx_dim] F32
     std::vector<DeviceBuffer> cp_tail_iv, cp_tail_ig;
 
@@ -506,6 +529,10 @@ struct Executor::Impl {
                 kv_bytes_total += bytes;
             }
         }
+        if (options.kv_page_budget_bytes != 0) {
+            pages = std::make_unique<KvPagePool>(options.kv_page_budget_bytes, device.rank(0).device,
+                                                 options.sequences, 256);
+        }
         sparse_caches.resize(std::size_t(sparse_count));
         pool_caches.resize(std::size_t(sparse_count));
         tail_iv.resize(std::size_t(sparse_count));
@@ -518,11 +545,11 @@ struct Executor::Impl {
             const std::size_t kv_b   = S * std::size_t(options.max_context) * lat_dim * sizeof(__half);
             const std::size_t pool_b = S * std::size_t(max_pools) * cfg.index_dim * sizeof(__half);
             const std::size_t tail_b = S * std::size_t(tail_ring) * cfg.index_dim * sizeof(float);
-            sparse_caches[i]         = DeviceBuffer(kv_b);
-            pool_caches[i]           = DeviceBuffer(pool_b);
+            sparse_caches[i]         = KvPlane(kv_b, pages.get());
+            pool_caches[i]           = KvPlane(pool_b, pages.get());
             tail_iv[i]               = DeviceBuffer(tail_b);
             tail_ig[i]               = DeviceBuffer(tail_b);
-            kv_bytes_total += kv_b + pool_b + 2 * tail_b;
+            kv_bytes_total += (pages ? 0 : kv_b + pool_b) + 2 * tail_b;
             if (options.checkpoints) {
                 cp_tail_iv[i] = DeviceBuffer(tail_b);
                 cp_tail_ig[i] = DeviceBuffer(tail_b);
@@ -530,6 +557,23 @@ struct Executor::Impl {
             }
         }
 
+        if (pages) {
+            // Each sequence's latent row and pool row of every sparse layer.
+            const std::size_t row_b  = std::size_t(lat_dim) * sizeof(__half);
+            const std::size_t pool_b = std::size_t(cfg.index_dim) * sizeof(__half);
+            for (int i = 0; i < sparse_count; ++i) {
+                for (std::uint32_t o = 0; o < options.sequences; ++o) {
+                    pages->add(o, sparse_caches[i].region,
+                               std::size_t(o) * options.max_context * row_b, 1, 0, row_b,
+                               options.max_context);
+                    pages->add_compressed(o, pool_caches[i].region,
+                                          std::size_t(o) * std::size_t(max_pools) * pool_b, pool_b,
+                                          cfg.index_kpool, std::size_t(max_pools) * pool_b);
+                }
+            }
+            pages->require_sequence("Hy4-Flash");
+            kv_bytes_total += std::uint64_t(pages->pages()) * pages->page_bytes();
+        }
         positions.assign(S, 0);
         rewind_floors.assign(S, 0);
         image_floors.assign(S);
@@ -726,6 +770,7 @@ struct Executor::Impl {
                 }
                 d_cpu_input_buf = alloc(cpu_experts->input_bytes());
             }
+            dopts.residents = expert_residents(model.storage_stats().device_bytes(0));
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(del_layers), dopts);
         }
@@ -1322,6 +1367,24 @@ struct Executor::Impl {
                    "engram valid H2D");
     }
 
+    // Before a call that writes `sequence`'s positions below `end`: the pool's pages behind them.
+    // Outside capture.
+    void back(std::uint32_t sequence, std::uint32_t end) {
+        if (pages && !pages->reserve(sequence, end, stream)) {
+            throw DeviceMemoryExhausted("Hy4-Flash: the KV page pool has no pages left for " +
+                                        std::to_string(end) + " positions of sequence " +
+                                        std::to_string(sequence) + "; raise --kv-page-budget");
+        }
+    }
+
+    // The pages of `sequence` past `tokens` (never past its own position) go back to the pool
+    // once the stream has finished with them.
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
+        if (!pages) { return; }
+        check_cuda(cudaStreamSynchronize(stream), "trim_pages");
+        pages->trim(sequence, std::max(tokens, positions.at(sequence)));
+    }
+
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, int logit_dst_row) {
         if (tokens.empty()) { return; }
@@ -1334,6 +1397,7 @@ struct Executor::Impl {
         if (pos0 + tokens.size() > options.max_context) {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
         }
+        back(sequence, pos0 + std::uint32_t(tokens.size()));
         const int T = int(tokens.size());
         staged->synchronize();
         auto* h_tok = static_cast<std::int32_t*>(h_meta->data());
@@ -1375,7 +1439,7 @@ struct Executor::Impl {
                     std::span<std::byte* const> pages, std::size_t page_bytes, bool save,
                     bool checkpoint, std::size_t first_page = 0) {
         std::size_t at  = 0;
-        const auto copy = [&](const DeviceBuffer& buffer, std::size_t offset, std::size_t bytes) {
+        const auto copy = [&](const auto& buffer, std::size_t offset, std::size_t bytes) {
             auto* state = static_cast<std::byte*>(buffer.p) + offset;
             while (bytes > 0) {
                 const std::size_t piece = std::min(bytes, page_bytes - at % page_bytes);
@@ -1435,17 +1499,46 @@ ExecutorMemory Executor::memory() const noexcept {
     m.kv_bytes              = impl_->kv_bytes_total;
     m.workspace_bytes       = impl_->workspace_bytes_total;
     m.engram_resident_bytes = impl_->engram_reader ? impl_->engram_reader->resident_bytes() : 0;
+    if (impl_->pages) {
+        m.kv_pages          = impl_->pages->pages();
+        m.kv_page_bytes     = impl_->pages->page_bytes();
+        m.kv_page_positions = impl_->pages->positions(0);
+    }
     if (impl_->delivery) { m.experts = impl_->delivery->memory(); }
     return m;
 }
 
-void Executor::reset(std::uint32_t sequence) {
+void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->positions.at(sequence)     = 0;
     impl_->rewind_floors.at(sequence) = 0;
     impl_->image_floors.lower(sequence, 0);
     impl_->histories.at(sequence)     = {};
     impl_->compressed_ledger.at(sequence).clear();
+    if (!keep_pages) { impl_->trim_pages(sequence, 0); }
 }
+
+bool Executor::paged_kv() const noexcept { return impl_->pages != nullptr; }
+
+std::uint32_t Executor::kv_pool_pages() const noexcept {
+    return impl_->pages ? impl_->pages->pages() : 0;
+}
+
+std::uint32_t Executor::pages_for(std::uint32_t sequence, std::uint32_t tokens) const {
+    return impl_->pages->pages_for(sequence, tokens);
+}
+
+std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
+    return impl_->pages ? impl_->pages->held(sequence) : 0;
+}
+
+bool Executor::reserve_pages(std::uint32_t sequence, std::uint32_t tokens) {
+    return impl_->pages->reserve(sequence, tokens, impl_->stream);
+}
+
+void Executor::trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
+    impl_->trim_pages(sequence, tokens);
+}
+
 
 std::uint32_t Executor::position(std::uint32_t sequence) const {
     return impl_->positions.at(sequence);
@@ -1533,8 +1626,6 @@ void Executor::forward_pieces(std::span<const PromptPiece> pieces) {
     }
 }
 
-bool Executor::shares_prompt_passes() const noexcept { return true; }
-
 void Executor::decode(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens) {
     if (sequences.empty() || sequences.size() != tokens.size()) {
@@ -1553,6 +1644,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
         if (p >= impl_->options.max_context) {
             throw std::invalid_argument("Hy4-Flash decode exceeds max_context");
         }
+        impl_->back(s, p + 1);
         h_pos[i] = int(p);
         h_seq[i] = int(s);
     }
@@ -1626,6 +1718,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     for (std::size_t j = 0; j < sequences.size(); ++j) {
         const std::uint32_t s  = sequences[j];
         const std::uint32_t p0 = impl_->positions.at(s);
+        impl_->back(s, p0 + w[j]);
         for (std::uint32_t k = 0; k < w[j]; ++k) {
             h_pos[row]    = int(p0 + k);
             h_seq[row]    = int(s);
@@ -1824,6 +1917,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
         throw std::invalid_argument("Hy4-Flash load_image: truncated page storage");
     }
     impl_->device.activate_rank(0);
+    impl_->back(sequence, pos);
     impl_->copy_image(sequence, pos, pages, page_bytes, false, false);
     impl_->positions.at(sequence)     = pos;
     impl_->rewind_floors.at(sequence) = pos;

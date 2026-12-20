@@ -203,6 +203,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.max_context   = options.max_context;
     run.kv_form       = form;
     run.sealed_kv     = options.kv_cache;
+    run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
@@ -229,20 +230,39 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
                                              "mistral5", widths, reader.directory().expert_counts);
     }
-    // Experts on the GPU take chunks of up to 8192 tokens: each expert then multiplies four times
-    // the rows a launch. Host and disk experts keep 2048, whose routes size the transfer buffers
-    // that would otherwise come out of the expert cache.
-    const std::uint32_t widest = model->banks.empty() ? 8192U : 2048U;
-    const auto ceiling = std::min({widest, options.prefill_chunk ? options.prefill_chunk : widest,
+    // A prompt takes chunks of up to 8192 tokens, so each expert multiplies four times the rows of a
+    // 2048-token chunk a launch, and every expert placement computes the same bits. Beside an elastic
+    // cache of host or disk experts, a chunk wider than 2048 tokens borrows its workspace from the
+    // cache while it runs. RTX 5090, host experts, no drafts, a 64,000-token prompt: the first token
+    // after 5.79 instead of 6.77 s. --prefill-chunk takes up to 8192.
+    const auto ceiling = std::min({8192U, options.prefill_chunk ? options.prefill_chunk : 8192U,
                                    std::max(256U, options.max_context)});
-    for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
-        run.prefill_chunk = chunk;
-        try {
-            instance->executor = std::make_unique<Executor>(*model, device, run);
-            break;
-        } catch (const DeviceMemoryExhausted&) {
-            if (chunk <= 256) { throw; }
+    // Where the sequences' growing caches do not all reach max_context even at the narrowest
+    // chunk, they share the room there is (Options::share_context), as Qwen3.8-Flash-Next's
+    // sequences share their sparse-attention KV: a request waits for the rows of its prompt and
+    // output. Drafts the Engine chose go first (Engine::construct). A KV page pool
+    // (--kv-page-budget) takes the place of the growing caches, and its budget is the room.
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (run.share_context = false;; run.share_context = true) {
+        for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+            run.prefill_chunk = chunk;
+            try {
+                instance->executor = std::make_unique<Executor>(*model, device, run);
+                break;
+            } catch (const DeviceMemoryExhausted& error) {
+                if (chunk > 256) { continue; }
+                if (run.share_context || chosen_drafts || run.sequences < 2 ||
+                    model->banks.empty() || options.expert_cache_bytes ||
+                    options.kv_page_budget_mib) {
+                    throw;
+                }
+                unshared = error.what();
+                break;
+            }
         }
+        if (instance->executor) { break; }
     }
     program.complete();
     StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
@@ -260,6 +280,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5: %u sequences of %u positions do not fit (%s); they share "
+                           "the attention caches of %u positions, and a request waits for the rows "
+                           "of its prompt and output",
+                           run.sequences, run.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
     if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5: host experts %.0f MiB pinned, %.0f MiB read from the "

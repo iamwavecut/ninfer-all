@@ -22,8 +22,8 @@ FP16 and BF16 both use two bytes per value. With 12 attention layers, two KV hea
 per head, main K/V is 24,576 bytes per token: 6 GiB for one full 262,144-position context, before
 MTP and other state. Streaming changes where those bytes reside. FP16 keeps three more fraction
 bits but has a smaller exponent range: values can underflow or overflow where BF16 would remain
-finite. The option is a precision choice, rather than a compression or speed guarantee. Gemma 4
-and Flint keep their F16 caches under this name too; Qwen3.5-core models and DeepSeek-V4.1 refuse
+finite. The option is a precision choice, rather than a compression or speed guarantee. Gemma 4,
+Flint, Inkling 2 and Muse Glimmer keep their F16 caches under this name too; Qwen3.5-core models and DeepSeek-V4.1 refuse
 it.
 
 FP16 against BF16 on Flash-Next Q2_0 with host experts and the IQ4_NL table, on an RTX 3090
@@ -76,8 +76,10 @@ and its own incomplete block, so most of a long context's KV sits unread at each
 with device experts on one GPU, where every position's KV would leave less than 320 MiB beside the
 sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging
 copy and the prompt span, at least 32,768, or 16,384 under the memory conditions below) a sequence keeps each of the 12 layers' whole KV in pinned host memory, addressed by the
-GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each token of a
-verification window). Before each decode or verification call's attention, a kernel looks up every
+GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each query one call
+reads it with: each token of a verification window, and eight on one GPU with GGUF experts on the
+device and no loop adapter, where passes of more than eight tokens, a run of a control span's tokens
+included, keep a decode step's bits by reading it eight queries a call). Before each decode or verification call's attention, a kernel looks up every
 block the queries read, claims the missing ones, gives each a pool slot by a CLOCK sweep (a slot the
 call uses is never taken), copies them across the bus from the host copy and re-points the table;
 the blocks the call wrote are copied again when it reads them, so no slot holds bytes older than the
@@ -261,7 +263,8 @@ as `snapshots N MiB`; a `--max-concurrency` whose snapshots and holds a device l
 stops at startup and says about how many sequences fit. Qwen4-35B-A3B's take 62 MiB each: on an
 RTX 3090, GSQ-RCO IQ3_S at 64 sequences of 2,048 positions would need 7,897 MiB of them beside
 871 MiB free and stops with `about 33 sequences fit`; 33 start and decode a burst of 33 requests
-together, and 34 stop. Requests are admitted
+together, and 34 stop. `ninfer-serve --kv-page-budget N` instead gives the sequences one shared
+context store of the pages N MiB hold ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)). Requests are admitted
 in arrival order. Prompts prefill a step at a time, each step from the prompt with the fewest tokens
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is

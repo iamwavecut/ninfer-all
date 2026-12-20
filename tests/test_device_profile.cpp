@@ -184,6 +184,9 @@ void test_compiled_table_names_catalog_schedules() {
     expect(calibration_route_catalog_digest(DeviceTier::Ampere, 120) ==
                calibration_route_catalog_digest(DeviceTier::Blackwell, 120),
            "a 12.0 card has one route catalog whichever tier runs it");
+    expect(calibration_route_catalog_digest(DeviceTier::Ampere, 86) !=
+               calibration_route_catalog_digest(DeviceTier::Ampere, 89),
+           "only sm_86 profiles include the staged PTQ1_0 vector schedule");
     expect(calibration_route_catalog_digest(DeviceTier::Ampere, 89) !=
                calibration_route_catalog_digest(DeviceTier::Ampere, 90),
            "only pre-sm_90 profiles include the Q8_0 vector schedules");

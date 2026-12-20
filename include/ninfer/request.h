@@ -229,6 +229,15 @@ struct ExecutionOptions {
     // (TokenLogprob::readout). At most kMaximumReadoutTokens ids, each within the model's public
     // token domain. A core without the readout leaves TokenLogprob::readout empty.
     std::vector<TokenId> readout_tokens;
+    // Teacher-forced prompt scoring: for every prompt token, its log probability given the tokens
+    // before it and the kMaximumTokenLogprobs most likely tokens at its position, under the
+    // softmax of the head's logits over the public token domain at temperature 1, with no
+    // penalties and no mask (GenerationResult::prompt_logprobs). The whole prompt runs, in steps
+    // that keep each token's logits: none of it comes from the context cache, and the request
+    // leaves nothing there. requested_output_tokens may be 0, and the request then generates
+    // nothing. Text prompts only, and no branched read. Needs an Engine started with
+    // EngineOptions::prompt_logprobs (Engine::scores_prompts()).
+    bool prompt_logprobs = false;
     // False keeps the Engine's speculative drafter (--spec) off this request: a one-token request
     // drafts nothing, and the drafter's work over the prompt then stops at the deepest cache entry
     // the request publishes (its last explicit cache boundary), so the entries up to there still
@@ -458,9 +467,8 @@ struct PromptOptions {
     // enforces the format.
     StructuredOutputOptions response_format;
     // The generation prompt opens the answer itself, for a read of its first token (a typed
-    // decision, a rerank judgement): Inkling 2, whose model writes each block's header itself,
-    // gets its text block's header and opener. The other families' prompts already end where the
-    // answer starts when thinking is off. A new assistant turn without a forced call.
+    // decision or a rerank judgement). Inkling 2 gets a text block opener and Mistral 5 gets
+    // a closed empty thought. Requires a new assistant turn without a forced call.
     bool open_answer = false;
     // Name of an EngineOptions::grafts entry to place in front of the rendered prompt; empty for
     // none. The rendered prompt should carry no system turn of its own: the graft already holds one.
@@ -739,6 +747,11 @@ struct GenerationResult {
     std::vector<TokenId> generated_token_ids;
     // One record per content token, in generation order, when the request enabled logprobs.
     std::vector<TokenLogprob> content_logprobs;
+    // One record per prompt token, in prompt order, when the request asked for prompt_logprobs.
+    // No position predicts the first token: its record holds its id and bytes, a NaN logprob and
+    // no alternatives (top ids -1). A token outside the public token domain, which the model
+    // cannot generate, has the logprob kLogprobSentinel.
+    std::vector<TokenLogprob> prompt_logprobs;
     std::string content;
     std::string reasoning;
     std::vector<GeneratedToolCall> tool_calls;

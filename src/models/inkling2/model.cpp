@@ -358,7 +358,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dw.context_norm    = vector("dspark/context_norm", {h});
         dw.final_norm      = vector("dspark/final_norm", {h});
         dw.mask_embedding  = vector("dspark/mask_embedding", {h});
-        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16);
+        // A step reads one row of the Markov embedding, its predecessor's: the embedding stays in
+        // mapped host memory. The output is read for all 16,384 candidates a step and stays on
+        // the device.
+        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16,
+                                      artifact::Residency::Mapped);
         dw.joint           = vector("dspark/joint", {3 * rank, 2 * rank + 2 * h});
         dw.joint_bias      = vector("dspark/joint_bias", {3 * rank});
         dw.markov_out      = b.direct("dspark/markov_out", {vocab, rank}, QType::BF16);
@@ -417,9 +421,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                         {n + "target_features"});
         ids.selector_projection = b.parameter(n + "candidate_selector/hidden_projection",
                                               {rank, h}, {n + "final_hidden"});
-        ids.predecessor =
-            bf16(n + "candidate_selector/predecessor_codebook", {fc.vocab_size, rank});
-        ids.successor = bf16(n + "candidate_selector/successor_codebook", {fc.vocab_size, rank});
+        // The selector reads a few codebook rows a round: they stay in mapped host memory.
+        const auto codebook = [&](const std::string& name) {
+            return b.direct(n + "candidate_selector/" + name, {fc.vocab_size, rank}, QType::BF16,
+                            artifact::Residency::Mapped);
+        };
+        ids.predecessor = codebook("predecessor_codebook");
+        ids.successor   = codebook("successor_codebook");
         for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
             const std::string p = n + "layers/" + std::to_string(i) + "/";
             const std::string a = p + "attention/";

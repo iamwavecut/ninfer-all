@@ -121,12 +121,15 @@ model:
   target's own draw, as context-lookup drafts are kept.
 - **One request.** The drafter drafts while one request decodes; with more, each round decodes one
   token per request.
-- **Memory.** Unsloth's drafter's weights take 7.4 GiB of device memory, almost all of it its 384
-  MXFP4 experts, and the STQ drafter's 3.58 GiB, or 2.0 GiB with the 64 experts a block it keeps on
-  the card by default ([the drafter's experts](#the-drafters-experts)); the rings take 0.39 MiB per sequence (twice that
-  with prefix checkpoints) and the tapped streams 7.5 MiB. The expert cache gives up that memory:
-  on an RTX 4090 with host experts it keeps 73 experts with Unsloth's drafter and 618 with the STQ
-  drafter instead of 1,137, and with Unsloth's drafter prompt spans shorten to 8,192 tokens.
+- **Memory.** Unsloth's drafter's weights take 7.3 GiB of device memory, almost all of it its 384
+  MXFP4 experts, and the STQ drafter's 3.52 GiB, or 1.94 GiB with the 64 experts a block it keeps
+  on the card by default ([the drafter's experts](#the-drafters-experts)); its Markov embedding
+  (63 MiB), of which a step reads one row, stays in pinned host memory. The rings take 0.39 MiB per
+  sequence (twice that with prefix checkpoints) and the tapped streams 7.5 MiB. The expert cache
+  gives up that memory: on an RTX 4090 with host experts it keeps 73 experts with Unsloth's drafter
+  and 618 with the STQ drafter instead of 1,137, and with Unsloth's drafter prompt spans shorten to
+  8,192 tokens. The Markov embedding in host memory leaves the cache 8 more slots: 913 instead of
+  905 on an RTX 3090 with disk experts and the STQ drafter.
 
 On October 26, 2026, two rented hosts ran Unsloth's drafter on the prompts of the
 [Strata comparison](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#against-strata-on-one-host) (one request, greedy, thinking off, host experts):

@@ -75,6 +75,9 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     if (w.n <= 0 || w.k <= 0) {
         throw std::invalid_argument("linear: weight n/k must be positive");
     }
+    if (w.output_rows != nullptr && !is_gguf(w.qtype)) {
+        throw std::invalid_argument("linear: an output-row gather needs a GGUF weight");
+    }
     if (row && (*row < 0 || *row > out.ne[0] || w.n > out.ne[0] - *row)) {
         throw std::invalid_argument("linear_together: rows outside out");
     }
@@ -96,9 +99,11 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 // sm_70's FP16 route is not one of them.
 bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
                 const WorkspaceArena* workspace) {
-    // A GGUF weight under detail::GgufColumnsAlone keeps the vector kernel's bits.
-    if (is_gguf(w.qtype) && w.qtype != QType::GGUF_PTQ1_0 && detail::gguf_columns_alone() &&
-        x.ne[1] <= gguf::kWideVectorColumns) {
+    // A GGUF weight under detail::GgufColumnsAlone keeps the vector kernel's bits; an output-row
+    // gather is read by the vector kernels only.
+    if (w.output_rows != nullptr || (is_gguf(w.qtype) && w.qtype != QType::GGUF_PTQ1_0 &&
+                                     detail::gguf_columns_alone() &&
+                                     x.ne[1] <= gguf::kWideVectorColumns)) {
         return false;
     }
     return policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, x.ne[1]) &&
@@ -274,8 +279,10 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
             q8_rows.push_back({.weight = into.weight, .out = into.out, .row = into.row});
             continue;
         }
-        if (is_gguf(w.qtype) && w.input_columns == nullptr && !sm70_gguf &&
-            !sm70_route(x, w, into.policy, &workspace)) {
+        // An output-row gather takes the vector kernels at any width, which a product sharing its
+        // call would then take too: it runs alone.
+        if (is_gguf(w.qtype) && w.input_columns == nullptr && w.output_rows == nullptr &&
+            !sm70_gguf && !sm70_route(x, w, into.policy, &workspace)) {
             detail::GgufProduct product{.weight = &w, .out = into.out, .row = into.row};
             if (into.out->dtype == DType::FP32) {
                 product.f32      = static_cast<float*>(into.out->data);

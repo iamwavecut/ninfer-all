@@ -298,6 +298,9 @@ struct GenerationRequest {
     // kMaximumTokenLogprobs) of its most likely alternatives in the response.
     bool logprobs    = false;
     int top_logprobs = 0;
+    // ninfer::ExecutionOptions::prompt_logprobs: every prompt token's record as well (OpenAI's
+    // legacy echo with logprobs), on a model that scores prompts.
+    bool prompt_logprobs = false;
     // With logprobs: token ids whose exact log probabilities the first content token's record
     // carries (ninfer::ExecutionOptions::readout_tokens), the typed decisions' label readout.
     std::vector<ninfer::TokenId> readout_tokens;

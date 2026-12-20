@@ -1,6 +1,7 @@
 // Mistral 5 Nano: prompt spans with host or disk experts on a real artifact (skipped without one),
 // as tests/models/prompt_span_check.h checks them, after a history longer than the 2,048
-// positions the attention's index selects:
+// positions the attention's index selects, in chunks of 512 tokens and of 8192 (the default, whose
+// chunks borrow their workspace from an automatic expert cache):
 //   NINFER_MISTRAL5_ARTIFACT  a .ninfer of the family
 //   NINFER_SPAN_EXPERTS       host (the default) or disk
 //   NINFER_SPAN_CACHE_MIB     a fixed expert cache; unset, an automatic cache
@@ -41,16 +42,19 @@ int main() {
                                          : ExpertResidency::Host,
                                      device);
     const std::uint32_t history = models::mistral5::index_top + 100;
-    models::mistral5::Options options;
-    options.prefill_chunk = 512;
-    options.max_context   = history + 8 * options.prefill_chunk;
-    options.sequences     = 1;
-    if (const char* mib = std::getenv("NINFER_SPAN_CACHE_MIB")) {
-        options.expert_cache_bytes = std::stoull(mib) << 20;
+    int failures                = 0;
+    for (const std::uint32_t chunk : {512U, 8192U}) {
+        models::mistral5::Options options;
+        options.prefill_chunk = chunk;
+        options.max_context   = history + 8 * options.prefill_chunk;
+        options.sequences     = 1;
+        if (const char* mib = std::getenv("NINFER_SPAN_CACHE_MIB")) {
+            options.expert_cache_bytes = std::stoull(mib) << 20;
+        }
+        models::mistral5::Executor executor(*model, device, options);
+        executor.warm_up();
+        failures += test::prompt_span_check(executor, history, options.prefill_chunk);
     }
-    models::mistral5::Executor executor(*model, device, options);
-    executor.warm_up();
-    const int failures = test::prompt_span_check(executor, history, options.prefill_chunk);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Mistral 5 prompt spans\n";
     return failures == 0 ? 0 : 1;
 }

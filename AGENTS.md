@@ -138,7 +138,7 @@ release scales per 32 values as MXFP8 and other dense words in 12 bits: gated de
 and eight NoPE sparse-attention layers with an indexer on three residual streams, 512 sigmoid-routed
 experts of width 768, ten a token. It shares the Qwen3.5 frontend in a Mistral dialect (Tekken v15,
 the release's template, `[THINK]` reasoning, v15 tool calls), runs one to 64 sequences in prompt
-chunks of 2048 tokens (spans of up to 65,536 in chunks of 8192 with device experts) with its
+chunks of 8192 tokens (spans of up to 65,536) with its
 attention rows in E4M3 (`fp8`, the default), BF16, six lossy formats or sealed pages, drafts with its
 MTP block (one to three drafts; without `--spec` two while one request runs, beside a context lookup
 of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
@@ -146,6 +146,19 @@ pinned memory), and keeps its routed experts on the GPU, in pinned host memory o
 files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`, on the devices or from host or disk). Flash
 422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
+Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,
+`runtime/engine/muse_glimmer_core`, `docs/muse-glimmer.md`) is an eighth explicit family, Meta's
+dense model converted from Meta's NVFP4 checkpoint with its E2M1 codes, E4M3 scales and FP32
+multipliers kept as stored: 52 blocks, three of each four over a 2048-token sliding window with
+rotary positions and the fourth over the whole context without them, gated attention and capped
+logits. It shares the Qwen3.5 frontend in a Muse dialect (messages that name their recipient,
+reasoning in `self` messages, ATEM tool calls, reasoning efforts), runs one to 64 sequences in
+prompt chunks of 2048 tokens with its full-attention blocks' KV in F16 or `int8`, `rk8v4` or
+`rk4v4` planes or sealed pages, the sliding rings F16, drafts with the release's DFlash2 drafter
+(the `dflash2` component) or by context lookup, encodes images and video with the release's vision
+tower (the `vision` component, resident or streamed from pinned memory), applies OpenUncensored's
+runtime ablation where the artifact carries it (the `ablation` component), and runs without rotation
+scaling on one GPU or with attention heads, KV and MLP rows split over several GPUs.
 Dexter-1 0.8B (`DexterPolicy`; `src/models/dexter`, `docs/dexter.md`) is Steelman Labs'
 vision-language-action model: one forward pass a step answers with cursor rows, and nothing is
 generated. It has an Engine route of its own (`ninfer::ActionEngine`, `include/ninfer/action.h`),

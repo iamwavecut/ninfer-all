@@ -16,6 +16,7 @@
 #include "models/deepseek_v41/cpu_experts.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/deepseek_v41/vision.h"
+#include "models/kv_page_pool.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
 #include "ninfer/ops/batch_rows.h"
@@ -188,9 +189,13 @@ struct KvArea {
 
     KvArea() = default;
     KvArea(std::size_t owners, std::size_t row, std::size_t entry, std::size_t per, bool growing,
-           int device)
+           int device, const KvPagePool* pool = nullptr)
         : bytes(owners * row), row_bytes(row), entry_bytes(entry), ratio(per), backed(owners, 0) {
-        if (growing) {
+        if (pool != nullptr) {
+            // The shared KV page pool's granules, as far as each owner's grant reaches.
+            region = GrowableRegion(bytes, pool->region_options());
+            p      = region.data();
+        } else if (growing) {
             region = GrowableRegion(bytes, {.device = device});
             p      = region.data();
         } else {
@@ -355,7 +360,13 @@ struct Executor::Impl {
     std::vector<KvArea*> sequence_areas;
     std::atomic<std::uint64_t> kv_backed{0};
     std::uint64_t kv_fixed = 0, kv_bytes = 0;
+    // Where the sequences' compressed caches cannot all reach max_context, the device bytes they
+    // share (ExecutorOptions::share_context); 0 otherwise.
+    std::uint64_t shared = 0;
     std::uint64_t drafter_expert_bytes = 0; // see ExecutorMemory
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes) behind the compressed caches,
+    // which give their granules back to it before it goes. It takes the place of growing caches.
+    std::unique_ptr<KvPagePool> pages;
     std::vector<LayerPlan> layers;
     // The CPU's share of missing experts; it outlives the delivery that calls it.
     std::unique_ptr<CpuExperts> cpu_experts;
@@ -554,7 +565,8 @@ struct Executor::Impl {
         const bool rank0_has_experts =
             expert_ranges.empty() || expert_ranges[0].second > expert_ranges[0].first;
         growing = !model.expert_banks().empty() && rank0_has_experts &&
-                  !options.expert_cache_bytes && vmm::granularity(device_id) != 0;
+                  !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
+                  vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
         streams     = int(config.hc_mult);
         heads       = int(config.num_attention_heads);
@@ -620,10 +632,17 @@ struct Executor::Impl {
             // numbers rather than fail inside an allocation. Every visit keeps a window ring.
             std::size_t needed = visits.size() * (options.checkpoints ? 2 : 1) *
                                  std::size_t(sequences) * kRingBytes;
+            const std::size_t granule = vmm::granularity(device_id);
+            if (options.kv_page_budget_bytes != 0 && granule != 0) {
+                needed += options.kv_page_budget_bytes / granule * granule;
+            }
+            // Sequences that share their compressed caches' room need one whole context of them
+            // (ExecutorOptions::share_context).
+            const std::size_t compressed_sequences = sharing() ? 1 : std::size_t(sequences);
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-                if (config.kv_source[i]) {
+                if (config.kv_source[i] && options.kv_page_budget_bytes == 0) {
                     const std::size_t rows = options.max_context / config.compress_ratios[i];
-                    needed += std::size_t(sequences) * rows * kCompressedRowBytes;
+                    needed += compressed_sequences * rows * kCompressedRowBytes;
                 }
             }
             if (model.dspark()) {
@@ -652,7 +671,12 @@ struct Executor::Impl {
                     std::to_string(needed >> 20) + " MiB beside " + std::to_string(reserve >> 20) +
                     " MiB for the workspace and CUDA graphs, and " +
                     std::to_string(free_bytes >> 20) +
-                    " MiB are free after the weights; lower --max-concurrency or --max-context");
+                    " MiB are free after the weights; lower --max-concurrency, --max-context or "
+                    "--kv-page-budget");
+            }
+            if (options.kv_page_budget_bytes != 0) {
+                pages = std::make_unique<KvPagePool>(options.kv_page_budget_bytes, device_id,
+                                                     options.sequences, 256);
             }
         }
         const std::size_t ring_bytes = kRingBytes;
@@ -724,7 +748,7 @@ struct Executor::Impl {
                 p.rows = int(options.max_context / std::uint32_t(p.ratio));
                 const auto area = [&](int entry) {
                     return KvArea(std::size_t(sequences), std::size_t(p.rows) * entry, std::size_t(entry),
-                                  std::size_t(p.ratio), growing, device_id);
+                                  std::size_t(p.ratio), growing, device_id, pages.get());
                 };
                 p.latents    = area(kernels::kLatentRowBytes);
                 p.keys       = area(kernels::kKeyRowBytes);
@@ -776,6 +800,20 @@ struct Executor::Impl {
         if (growing) {
             for (KvArea* area : sequence_areas) { kv_fixed -= area->bytes; }
         }
+        if (pages) {
+            // Each sequence's row of every compressed cache, now that they hold their places.
+            for (KvArea* area : sequence_areas) {
+                kv_fixed -= area->bytes;
+                for (std::uint32_t o = 0; o < options.sequences; ++o) {
+                    pages->add_compressed(o, area->region, std::size_t(o) * area->row_bytes,
+                                          area->entry_bytes, std::uint32_t(area->ratio),
+                                          area->row_bytes);
+                }
+            }
+            pages->require_sequence("DeepSeek-V4.1");
+            kv_fixed += std::uint64_t(pages->pages()) * pages->page_bytes();
+            kv_bytes = kv_fixed;
+        }
         kv_backed = kv_fixed;
         decode_splits = std::clamp(2 * sms / (heads / 16), 1, 40);
         span_tokens = plan_span();
@@ -808,10 +846,10 @@ struct Executor::Impl {
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            if (workspace_bytes + launch_reserve() + unbacked() > free_bytes) {
+            if (workspace_bytes + launch_reserve() + growable() > free_bytes) {
                 throw InsufficientMemory(
                     "DeepSeek-V4.1: the workspace of " + std::to_string(workspace_bytes >> 20) +
-                    " MiB, " + std::to_string(unbacked() >> 20) +
+                    " MiB, " + std::to_string(growable() >> 20) +
                     " MiB for the growing caches and " + std::to_string(launch_reserve() >> 20) +
                     " MiB kept free for CUDA graphs and kernel loading need more than the " +
                     std::to_string(free_bytes >> 20) +
@@ -839,8 +877,9 @@ struct Executor::Impl {
     // ---- A DSpine drafter ----------------------------------------------------------------------
 
     // Its state: a lane per sequence and one per checkpoint; the taps of a prompt step's last
-    // window of rows (a span's when spans may run) or of a decode or verification call's rows; and
-    // proposals for up to eight sequences at once.
+    // window of rows (a span's when spans may run; with several sequences, at least every row of a
+    // shared pass) or of a decode or verification call's rows; and proposals for up to eight
+    // sequences at once.
     [[nodiscard]] dspine::RuntimeOptions spine_options() const {
         const dspine::Config& c    = model.dspine()->config();
         const std::uint32_t window = dspine::ring_capacity(c, options.max_context);
@@ -856,8 +895,10 @@ struct Executor::Impl {
         o.draft_tokens    = options.draft_tokens;
         o.draft_rows      = std::min(options.sequences, kSpineRows);
         o.commit_rows     = std::min(options.sequences, kSpineRows);
-        o.feature_columns = std::max<std::uint32_t>(std::min(step, window),
-                                                    std::uint32_t(decode_rows()));
+        const std::uint32_t kept = std::min(step, window);
+        o.feature_columns        = std::max<std::uint32_t>(
+            options.sequences > 1 ? std::max(kept, options.prefill_chunk) : kept,
+            std::uint32_t(decode_rows()));
         const ops::detail::GgufShape shape{head.qtype, head.n, head.k};
         o.head_bytes = ops::detail::gguf_project_workspace_bytes(
                            {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows)) +
@@ -1529,13 +1570,26 @@ struct Executor::Impl {
             const auto bank                          = bank_bytes(last - first);
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            // Where the sequences' compressed caches cannot all reach max_context, they share the
+            // room there is beside the headroom and a span's borrowed rows, when it holds one
+            // sequence's whole context: the Engine core admits a request when the rows of its
+            // prompt and output fit beside the running requests' (runtime/engine/shared_context.h).
             if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
-                throw InsufficientMemory(
-                    "DeepSeek-V4.1: expert delivery needs " +
-                    std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
-                    std::to_string(unbacked() >> 20) + " MiB for the growing caches and " +
-                    std::to_string(launch_reserve() >> 20) +
-                    " MiB kept free for CUDA graphs and kernel loading after workspace allocation");
+                const std::uint64_t kept = bank + metadata + cache + launch_reserve() +
+                                           kKvHeadroom + span_borrow_bytes;
+                if (sharing() && free > kept &&
+                    context_bytes(options.max_context) <= free - kept) {
+                    shared   = free - kept;
+                    kv_bytes = kv_fixed + shared;
+                } else {
+                    throw InsufficientMemory(
+                        "DeepSeek-V4.1: expert delivery needs " +
+                        std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
+                        std::to_string(growable() >> 20) + " MiB for the growing caches and " +
+                        std::to_string(launch_reserve() >> 20) +
+                        " MiB kept free for CUDA graphs and kernel loading after workspace "
+                        "allocation; lower --max-concurrency or --max-context");
+                }
             }
             std::vector<CpuExpertLayer> cpu_layers;
             bool computes = false;
@@ -1562,6 +1616,7 @@ struct Executor::Impl {
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = options.expert_cpu_threads;
             }
+            transport.residents = expert_residents(model.storage_stats().device_bytes(0));
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(sources), transport);
         }
@@ -1588,6 +1643,7 @@ struct Executor::Impl {
             // The delivery serves the calls on the rank's expert-parallel stream.
             RankContext rank         = device.rank(r);
             rank.stream              = expert_peers[r].stream;
+            peer.residents           = expert_residents(model.storage_stats().device_bytes(r));
             expert_peers[r].delivery = std::make_unique<ExpertDelivery>(
                 rank, model.expert_files(), delivery_sources(begin, end), peer);
         }
@@ -1915,7 +1971,7 @@ struct Executor::Impl {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t fixed =
-            chunk + launch_reserve() + unbacked() + (growing ? kKvHeadroom : 0) +
+            chunk + launch_reserve() + growable() + (growing ? kKvHeadroom : 0) +
             (empty_root ? 0 : delivery_metadata() + options.expert_cache_bytes.value_or(0));
         if (free <= fixed + 2 * bank) { return 0; }
         const std::uint64_t room = free - fixed - 2 * bank;
@@ -2056,9 +2112,52 @@ struct Executor::Impl {
     // ---- Growing caches -------------------------------------------------------------------------
 
     [[nodiscard]] std::size_t unbacked() const {
+        if (pages) { return 0; } // the pool's granules exist from the start
         std::size_t bytes = 0;
         for (const KvArea* area : sequence_areas) {
             if (area->region) { bytes += area->region.bytes() - area->region.mapped_bytes(); }
+        }
+        return bytes;
+    }
+
+    // Beside an elastic expert cache, whether the sequences may share their compressed caches' room
+    // (ExecutorOptions::share_context).
+    [[nodiscard]] bool sharing() const {
+        return growing && options.share_context && options.sequences > 1;
+    }
+
+    // Device bytes the growing caches may still take beside the expert cache: all of them, or where
+    // the sequences share their room, one sequence's whole context.
+    [[nodiscard]] std::size_t growable() const {
+        if (!sharing()) { return unbacked(); }
+        return std::min<std::size_t>(unbacked(), context_bytes(options.max_context));
+    }
+
+    // The device bytes a sequence's compressed caches take backed to `positions`, to the
+    // 256-position tile that holds them as back() maps them: the granules its rows reach, for the
+    // sequence whose rows reach the most.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const {
+        if (!growing || positions == 0) { return 0; }
+        const auto tile =
+            std::min<std::uint32_t>(options.max_context, std::uint32_t(round_up(positions, 256)));
+        std::uint64_t most = 0;
+        for (std::uint32_t o = 0; o < options.sequences; ++o) {
+            std::uint64_t bytes = 0;
+            for (const KvArea* area : sequence_areas) {
+                if (!area->region) { continue; }
+                const std::size_t g = area->region.granule(), lo = o * area->row_bytes;
+                bytes += ((lo + area->extent(tile) + g - 1) / g - lo / g) * g;
+            }
+            most = std::max(most, bytes);
+        }
+        return most;
+    }
+
+    // One position of one sequence in every compressed cache, on average over its ratio.
+    [[nodiscard]] double context_position_bytes() const {
+        double bytes = 0;
+        for (const KvArea* area : sequence_areas) {
+            bytes += double(area->entry_bytes) / double(area->ratio);
         }
         return bytes;
     }
@@ -2109,6 +2208,14 @@ struct Executor::Impl {
     // are backed up to the 256-position tile that holds `end`, the expert cache giving memory back
     // when the device keeps less than launch_reserve() beside them. Outside capture.
     void back(std::uint32_t sequence, std::uint32_t end) {
+        if (pages) {
+            if (!pages->reserve(sequence, end, stream)) {
+                throw InsufficientMemory("DeepSeek-V4.1: the KV page pool has no pages left for " +
+                                         std::to_string(end) + " positions of sequence " +
+                                         std::to_string(sequence) + "; raise --kv-page-budget");
+            }
+            return;
+        }
         if (!growing) { return; }
         const auto upto = std::uint32_t(std::min<std::size_t>(round_up(end, 256), options.max_context));
         std::size_t need = 0;
@@ -2165,11 +2272,23 @@ struct Executor::Impl {
     }
 
     void release(std::uint32_t sequence) {
+        if (pages) {
+            trim_pages(sequence, 0);
+            return;
+        }
         if (!growing || sequence_areas.empty() || sequence_areas.front()->backed[sequence] == 0) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         for (KvArea* area : sequence_areas) { trim(*area, sequence, 0); }
         count_backed();
         delivery->grow_cache();
+    }
+
+    // The pages of `sequence` past `tokens` (never past its own position) go back to the pool
+    // once the stream has finished with them.
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
+        if (!pages) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        pages->trim(sequence, std::max(tokens, positions.at(sequence)));
     }
 
     ~Impl() {
@@ -4049,11 +4168,14 @@ struct Executor::Impl {
     }
 
     // A shared prompt pass over the t staged rows of `parts` (prompt chunks of distinct sequences,
-    // in row order; the drafter's taps of part i from row tap_at[i]): the Engram, mixes, products,
-    // routers and experts of every block over every row, each part's window latents, compressed
-    // rows, index selection and attention over its own sequence (attention()). A part's logit row
-    // goes to its logit column; without any, the last block keeps its window latents alone.
-    void run_pieces(std::span<const Pass> parts, std::span<const int> tap_at, int t, int logit_rows) {
+    // in row order; the drafter's taps of part i from row tap_at[i], a DSpine drafter's of its
+    // kept rows from feature column spine_at[i]): the Engram, mixes, products, routers and experts
+    // of every block over every row, each part's window latents, compressed rows, index selection
+    // and attention over its own sequence (attention()). A part's logit row goes to its logit
+    // column; without any, the last block keeps its window latents alone unless the DSpine drafter
+    // taps it.
+    void run_pieces(std::span<const Pass> parts, std::span<const int> tap_at,
+                    std::span<const int> spine_at, int t, int logit_rows) {
         prompt_pass = true;
         image_mask  = nullptr;
         workspace->reset();
@@ -4084,10 +4206,18 @@ struct Executor::Impl {
         for (const Pass& s : parts) {
             segments.push_back({s.row - parts.front().row, s.t, chunk_lanes(s.sequence, s.t)});
         }
+        const auto spine_taps = [&](std::size_t layer) {
+            for (std::size_t i = 0; spine && i < parts.size(); ++i) {
+                const Pass& s = parts[i];
+                spine_tap(layer, h, s.row + s.spine_row, s.row + s.t,
+                          s.row + s.spine_row - spine_at[i]);
+            }
+        };
         for (std::size_t v = 0; v < visits.size(); ++v) {
             const Visit& visit = visits[v];
             const auto l       = std::size_t(visit.layer);
             const LayerPlan& p = layers[l];
+            if (v > 0 && visits[v - 1].last) { spine_taps(std::size_t(visits[v - 1].layer)); }
             for (std::size_t i = 0; drafter && visit.last && i < parts.size(); ++i) {
                 const Pass& s = parts[i];
                 tap(l, h + std::size_t(s.row + s.tap_row) * streams * hidden, s.t - s.tap_row, tap_at[i]);
@@ -4095,7 +4225,7 @@ struct Executor::Impl {
             const float* entered = loop_enter(visit, h, t, planes, pre);
             if (p.engram >= 0) { engram_block(p, h, t, all); }
             mixes(p.hc_attention, h, t, mix_scratch, attention_site);
-            const bool kv_only = logit_rows == 0 && v + 1 == visits.size();
+            const bool kv_only = logit_rows == 0 && !spine_taps_last() && v + 1 == visits.size();
             attention(p, h, entered, t, parts, topk, candidates, attention_site, kv_only, &visit);
             if (kv_only) { break; }
             mixes(p.hc_ffn, h, t, mix_scratch, ffn_site);
@@ -4103,6 +4233,7 @@ struct Executor::Impl {
             pre = ffn_site.pre;
             loop_exit(visit, h, t, planes, segments);
         }
+        spine_taps(std::size_t(visits.back().layer));
         for (std::size_t i = 0; drafter && i < parts.size(); ++i) {
             const Pass& s = parts[i];
             if (s.tap_row < s.t) {
@@ -4458,10 +4589,6 @@ struct Executor::Impl {
         return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
     }
 
-    // Whether prompt chunks of several sequences may share a pass (forward_pieces): not with a
-    // DSpine drafter, whose taps keep one sequence's rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept { return !spine; }
-
     // Whether a prompt call of `t` tokens at the sequence's next positions (its last row's logits
     // with `logits`, before the kept state at `state_at`) runs every row through the decoder
     // blocks, as decoder_start() finds, with those blocks not behind the call: always without a
@@ -4482,9 +4609,6 @@ struct Executor::Impl {
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
-        if (!shares_prompt_passes()) {
-            throw std::logic_error("deepseek_v41: a shared prompt pass with a DSpine drafter");
-        }
         std::size_t total = 0;
         int logit_rows    = 0;
         for (std::size_t i = 0; i < in.size(); ++i) {
@@ -4519,11 +4643,11 @@ struct Executor::Impl {
         std::vector<std::int32_t> tokens, pos;
         std::vector<std::uint32_t> owners;
         std::vector<Pass> parts;
-        std::vector<int> tap_at;
+        std::vector<int> tap_at, spine_at;
         tokens.reserve(total);
         pos.reserve(total);
         owners.reserve(total);
-        int row = 0, column = 0, tapped = 0;
+        int row = 0, column = 0, tapped = 0, spined = 0;
         for (const PromptPiece& piece : in) {
             const std::uint32_t first = positions[piece.sequence];
             const int n               = int(piece.tokens.size());
@@ -4538,9 +4662,11 @@ struct Executor::Impl {
             s.logit_rows   = piece.logits ? 1 : 0;
             s.logit_column = piece.logits ? column++ : 0;
             s.tap_row      = drafter ? tap_start(first, n, piece.state_at) : n;
-            s.spine_row    = n;
+            s.spine_row    = spine_start(first, n, piece.state_at);
             tap_at.push_back(tapped);
             tapped += n - s.tap_row;
+            spine_at.push_back(spined);
+            spined += n - s.spine_row;
             parts.push_back(s);
             tokens.insert(tokens.end(), piece.tokens.begin(), piece.tokens.end());
             for (int i = 0; i < n; ++i) { pos.push_back(std::int32_t(first) + i); }
@@ -4554,7 +4680,14 @@ struct Executor::Impl {
         // Each piece's rows continue its sequence's Engram history; the read-ahead holds one
         // sequence's next call, which a shared pass does not use.
         read_engram_rows(tokens, owners, true);
-        run_pieces(parts, tap_at, t, logit_rows);
+        run_pieces(parts, tap_at, spine_at, t, logit_rows);
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Pass& s = parts[i];
+            if (s.spine_row < s.t) {
+                spine->commit(spine->lane(s.sequence), s.first + std::uint32_t(s.spine_row),
+                              std::uint32_t(spine_at[i]), std::uint32_t(s.t - s.spine_row), stream);
+            }
+        }
         for (const Pass& s : parts) {
             decoder_ran(s.sequence, s.first + std::uint32_t(s.t), 0, s.t);
             positions[s.sequence] = s.first + std::uint32_t(s.t);
@@ -4875,7 +5008,14 @@ struct Executor::Impl {
             }
         }
         reset_state(0);
-        const std::uint32_t batches = std::min<std::uint32_t>(options.sequences, 8);
+        std::uint32_t batches = std::min<std::uint32_t>(options.sequences, 8);
+        if (pages) {
+            // With the KV page pool, only the batches whose sequences it holds at once; the others
+            // capture while serving.
+            std::uint32_t held = 0;
+            while (held < batches && pages->reserve(held, verify_drafts + 2, stream)) { ++held; }
+            batches = std::max<std::uint32_t>(held, 1);
+        }
         // A verification's graph is keyed by its rows: one (sequences, width) shape for each.
         std::vector<std::pair<std::uint32_t, std::uint32_t>> rounds;
         for (std::uint32_t rows = 1; verify_drafts > 0 && rows <= 8; ++rows) {
@@ -4914,6 +5054,10 @@ struct Executor::Impl {
                 }
                 reset_state(0);
             }
+        }
+        if (pages) {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
         }
         if (delivery || !expert_peers.empty()) {
             if (delivery) {
@@ -5097,6 +5241,9 @@ ExecutorMemory Executor::memory() const noexcept {
     return ExecutorMemory{.kv_bytes        = impl_->kv_bytes,
                           .kv_backed_bytes = impl_->kv_backed.load(std::memory_order_relaxed),
                           .kv_grows        = impl_->growing,
+                          .kv_pages          = impl_->pages ? impl_->pages->pages() : 0,
+                          .kv_page_bytes     = impl_->pages ? impl_->pages->page_bytes() : 0,
+                          .kv_page_positions = impl_->pages ? impl_->pages->positions(0) : 0,
                           .workspace_bytes = impl_->workspace_bytes,
                           .span_borrow_bytes = impl_->span_borrow_bytes,
                           .engram_resident_bytes = impl_->engram ? impl_->engram->resident_bytes() : 0,
@@ -5107,6 +5254,25 @@ ExecutorMemory Executor::memory() const noexcept {
                                                              impl_->spine_stage.bytes
                                                        : 0,
                           .experts = impl_->delivery ? impl_->delivery->memory() : ExpertDeliveryMemory{}};
+}
+
+std::uint64_t Executor::shared_bytes() const noexcept { return impl_->shared; }
+
+std::uint32_t Executor::shared_positions() const noexcept {
+    const Impl& p = *impl_;
+    if (p.shared == 0) { return 0; }
+    const double whole = double(p.options.max_context) * p.options.sequences;
+    const double held  = std::floor(double(p.shared) / p.context_position_bytes() / 256) * 256;
+    return static_cast<std::uint32_t>(std::min(whole, held));
+}
+
+std::uint64_t Executor::context_bytes(std::uint32_t positions) const {
+    return impl_->context_bytes(positions);
+}
+
+std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
+    const auto& areas = impl_->sequence_areas;
+    return areas.empty() ? 0 : areas.front()->backed.at(sequence);
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t position) const { return impl_->image_bytes(position); }
@@ -5130,10 +5296,33 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     impl_->load_image(sequence, image, pages, page_bytes);
 }
 
-void Executor::reset(std::uint32_t sequence) {
+void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->reset_state(sequence);
-    impl_->release(sequence);
+    if (!keep_pages) { impl_->release(sequence); }
 }
+
+bool Executor::paged_kv() const noexcept { return impl_->pages != nullptr; }
+
+std::uint32_t Executor::kv_pool_pages() const noexcept {
+    return impl_->pages ? impl_->pages->pages() : 0;
+}
+
+std::uint32_t Executor::pages_for(std::uint32_t sequence, std::uint32_t tokens) const {
+    return impl_->pages->pages_for(sequence, tokens);
+}
+
+std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
+    return impl_->pages ? impl_->pages->held(sequence) : 0;
+}
+
+bool Executor::reserve_pages(std::uint32_t sequence, std::uint32_t tokens) {
+    return impl_->pages->reserve(sequence, tokens, impl_->stream);
+}
+
+void Executor::trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
+    impl_->trim_pages(sequence, tokens);
+}
+
 
 std::uint32_t Executor::position(std::uint32_t sequence) const { return impl_->positions.at(sequence); }
 
@@ -5213,7 +5402,6 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
 
-bool Executor::shares_prompt_passes() const noexcept { return impl_->shares_prompt_passes(); }
 bool Executor::runs_every_row(std::uint32_t sequence, std::uint32_t tokens, bool logits,
                               std::uint32_t state_at) const {
     return impl_->runs_every_row(sequence, tokens, logits, state_at);

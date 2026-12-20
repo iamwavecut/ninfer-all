@@ -206,7 +206,7 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
 - `occupancy` reports current Main KV pages (and tokens), Device and Host StateImage slots, and Host
   KV bytes in use. Main KV occupancy includes retained reusable prefixes, which the resource planner
   may evict under pressure, so a full pool does not by itself mean new requests will wait. Gemma 4,
-  Flint, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next keep their device KV without pages
+  Flint, Muse Glimmer, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next keep their device KV without pages
   (`kv_capacity_pages` 0): their `device_main_kv_tokens` is the sum of their sequences' cached
   lengths, a retained conversation's included, and their pages and StateImage slots stay 0.
 - `counters` are monotonic since startup; derive rates by differencing two polls.
@@ -243,9 +243,8 @@ allocation the model owns -- weights, KV cache and recurrent state, workspace, o
 Graphs, block tables and Host caches stay as they are. A resume maps fresh memory at the same
 addresses, uploads the weights and copies the retained state back, so conversations retained before
 the suspend reuse their prefixes afterwards exactly as before. It needs CUDA virtual memory
-management on every device and cannot be combined with `--wddm-evictable-budget`. Gemma 4,
-Flint, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next have no suspend and refuse the flag at
-startup.
+management on every device and cannot be combined with `--wddm-evictable-budget`. The other
+families have no suspend and refuse the flag at startup.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/models/qwen3.8-27b/suspend -d '{}'
@@ -330,8 +329,8 @@ prefix cache, and the slot options are refused with `--use-alt-prefix-caching` a
 `--no-prefix-reuse`. They are independent of the disk tier (`--disk-kv-path`), which spills evicted
 conversations on its own, keyed by prompt digest.
 
-On Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next a slot is one of the
-Engine's `--max-concurrency` sequences, and its session what the sequence holds once no request runs
+On every family but the Qwen3.5-core models a slot is one of the Engine's `--max-concurrency`
+sequences, and its session what the sequence holds once no request runs
 on it.
 A save copies the session into the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) and
 writes its images to the file: its checkpoint (where a next turn that renders the last reply again
@@ -435,7 +434,7 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d` |
 | `ninfer:context_transfer_seconds_total` | counter | time admissions waited for context-cache transfers |
 | `ninfer:context_historical_fork_hits_total` | counter | admissions that forked a historical checkpoint instead of the latest endpoint |
-| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next) has only `device_kv_tokens` and `host_kv_bytes` |
+| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (Gemma 4, Flint, Muse Glimmer, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next) has only `device_kv_tokens` and `host_kv_bytes` |
 | `ninfer:gpu_utilization_percent{device}` | gauge | share of NVML's last sample period in which a kernel ran, 0-100 |
 | `ninfer:gpu_memory_utilization_percent{device}` | gauge | share of that period in which device memory was read or written, 0-100 |
 | `ninfer:gpu_memory_used_bytes{device}`, `ninfer:gpu_memory_total_bytes{device}` | gauge | device memory in use by all processes, and the device's total |

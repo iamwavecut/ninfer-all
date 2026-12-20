@@ -69,6 +69,7 @@ export const sidebar = [
     ['Gemma 4', 'gemma4'],
     ['Hy4-Flash', 'hy4-flash'],
     ['Inkling 2 Mini', 'inkling2'],
+    ['Muse Glimmer 1.5', 'muse-glimmer'],
     ['Dexter-1', 'dexter'],
     ['Qwen loop adapters', 'looped-qwen'],
     ['Looped Flash-Next', 'looped-flash'],

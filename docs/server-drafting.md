@@ -72,7 +72,7 @@ single long request can land on text the drafter predicts better or worse. On th
 request at a time, a wide round kept 4.9 drafts against 4.4 at a fixed 15, and wide rounds right
 after narrow ones kept 5.7, so the narrow rounds leave the drafter's context intact.
 
-The Flash-Next, Gemma 4, Flint, Mistral 5, DeepSeek-V4.1 and Inkling 2 Engines verify a round's
+The Flash-Next, Gemma 4, Flint, Mistral 5, Muse Glimmer, DeepSeek-V4.1 and Inkling 2 Engines verify a round's
 rows packed at their own widths: a request verifies its anchor and the drafts it can take (its own
 extent after the draft floor, a lookup's length, and its output budget), not the widest request's.
 A round where a request gathers logprobs keeps every request at the round's width. With
@@ -107,8 +107,8 @@ follow any plain step, and both modes commit the target's own tokens, so the tex
 A new request starts with drafts.
 
 Steps of several requests go through the same gate, one for each count of decoding requests up to
-eight, in the Qwen3.5 Programs' MTP rounds and in the Flash-Next, Gemma 4, Flint, Mistral 5,
-DeepSeek-V4.1, Hy4-Flash and Inkling 2 Engines: a step is timed when every decoding request takes
+eight, in the Qwen3.5 Programs' MTP rounds and in the Flash-Next, Gemma 4, Flint, Mistral 5, Muse
+Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 Engines: a step is timed when every decoding request takes
 it and nothing else runs beside, and the count runs plain steps while those commit tokens faster
 than rounds. How a card's rounds grow with the rows they verify sets the count from which plain
 steps win (on an RTX 3090 Qwen4-35B-A3B's MTP rounds win for one and two requests and lose at four

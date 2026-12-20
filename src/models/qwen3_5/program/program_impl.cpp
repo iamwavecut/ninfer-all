@@ -389,6 +389,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         workspace_plan.vision.has_value() != vision_enabled ||
         causal_scoring != plan.persistent.score_hidden.has_value() ||
         causal_scoring != (workspace_plan.causal_score != 0) ||
+        plan.prompt_scoring != (workspace_plan.prompt_score != 0) ||
         workspace_plan.vision_resident == plan.features.host_staged_vision() ||
         (workspace_plan.vision && workspace_plan.vision_resident &&
          workspace_plan.vision->general_capacity_bytes != workspace_plan.general_capacity)) {
@@ -404,6 +405,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         }
         vision_broker.emplace(device, *pool);
         vision_results.emplace(max_concurrency, workspace_plan.vision->handoff_capacity_bytes);
+    }
+    if (plan.prompt_scoring) {
+        prompt_scores.emplace(kPromptScoreTile,
+                              execution::dimension(parameters.model.resources().public_token_count));
     }
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
     // Every rank's persistent memory, in rank order: rank 0's is `backing`.

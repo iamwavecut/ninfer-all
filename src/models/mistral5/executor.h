@@ -22,6 +22,10 @@ struct Options {
     // layers keep their keys and values in sealed pages of `sealed_kv` (core/sealed_kv.h).
     KvForm kv_form = KvForm::Exact;
     KvCacheStorage sealed_kv = KvCacheStorage::SealedK4V4;
+    // Beside an elastic expert cache, where the sequences' attention caches cannot all reach
+    // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
+    // whole context; otherwise such a run does not start.
+    bool share_context{};
     std::uint32_t image_cells{};
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of the same state share them in the context cache (--host-cache-sharing).
@@ -48,8 +52,12 @@ struct Options {
     float expert_route_bias = 0.0F;
     bool expert_route_bias_prompts{};
     // --fast-prefill (lossy): a prompt's dense products of the text layers' matrices run on the
-    // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
+    // MMQ integer kernels, Q8_0 weights against Q8_1 inputs, and its routed experts in E4M3 or
+    // int8 (grouped_experts).
     bool fast_prefill{};
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // attention rows (0: none; --kv-page-budget). It takes the place of growing caches.
+    std::uint64_t kv_page_budget_bytes{};
 };
 
 struct Memory {
@@ -60,6 +68,11 @@ struct Memory {
     // block slots on the device (in workspace_bytes too) and its blocks in pinned host memory.
     std::uint64_t vision_encode_bytes{}, vision_window_bytes{}, vision_pinned_bytes{};
     bool kv_grows{};
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages{};
+    std::uint64_t kv_page_bytes{};
+    std::uint32_t kv_page_positions{};
     ExpertDeliveryMemory experts;
 };
 
@@ -80,6 +93,7 @@ public:
     ~Executor();
     const Options& options() const;
     Memory memory() const;
+    Memory rank_memory(std::size_t rank) const;
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;
@@ -92,10 +106,32 @@ public:
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;
 
+    // The device bytes the sequences' attention caches share (Options::share_context): a request
+    // holds context_bytes() of its prompt and output in them while it runs. 0 where every sequence
+    // has room for max_context.
+    std::uint64_t shared_bytes() const;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    std::uint32_t shared_positions() const;
+    // The device bytes a sequence's attention caches take backed to `positions`.
+    std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s attention caches are backed to.
+    std::uint32_t backed_positions(std::uint32_t sequence) const;
+
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.
     double vision_seconds(std::uint32_t sequence) const;
-    void reset(std::uint32_t sequence);
+    // Position 0; growing caches give the sequence's rows back, and the shared KV page pool takes
+    // its pages back unless `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
     std::uint32_t position(std::uint32_t sequence) const;
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
                  std::uint32_t state_at = 0);
@@ -106,8 +142,6 @@ public:
     void forward_prompt_branches(std::uint32_t seq, std::span<const std::int32_t> prompt,
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
-
-    bool shares_prompt_passes() const { return true; }
 
     void forward_pieces(std::span<const Piece> pieces);
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);

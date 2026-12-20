@@ -98,6 +98,10 @@ sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sum
   slice's dot is an exact integer in both kernels, and within a kernel a column's sum does not
   depend on the other columns; the two kernels add a row's blocks in different orders, so a
   verification call's sums may differ from a decode call's in their last bits.
+  On sm_86, the device profile can select `gguf_vector/ptq1_0` for one to 20 columns. Its
+  `staged` schedule copies single-column weights into shared memory with `cp.async`. Tensor
+  cores use a register ring for one tile and shared memory for two or three. Both schedules
+  keep the same reduction order. The RTX 3060 profile uses this schedule through 16 columns.
 - **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
   its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
   multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows
@@ -128,7 +132,9 @@ sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sum
 - **More columns** (prompts) take llama.cpp's integer tensor-core kernel (`mul_mat_q`, vendored
   in `third_party/ggml-quants` under its MIT license with the changes its `README.ninfer.md`
   lists) with its Ampere tile table; `PTQ1_0` takes it with a tile loader that expands each
-  block to int8 values -1, 0 and 1 and its scale, as `Q2_0`'s does. `IQ1_M` has no such kernel for
+  block to int8 values -1, 0 and 1 and reads the scale from its last word in the same pass.
+  The four 32-value products share one scale on tensor cores. DP4A keeps four copies.
+  Each product applies the weight scale before the activation scale. `IQ1_M` has no such kernel for
   dense matrices, whose products of up to 64 columns take the vector kernel in groups of eight and
   wider ones dequantize to BF16 and run cuBLAS. A dense matrix of any format whose rows are no whole
   number of the kernel's 128-row tiles (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
@@ -261,3 +267,32 @@ less than plain decode because the i-quants cost more arithmetic per byte than t
 groups, and every extra column adds its own dot products; DFlash2's six-token verification is
 where the two meet.
 
+### PTQ1_0 matrix products
+
+The tile loader reads the scale and expands the ternary digits in one pass. The table compares
+the throughput of the dense matrix kernel with the two-pass loader in `98f99ac00`. It includes
+the [profile choices](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)
+for the RTX 3090 and 4090. Each result uses the timings of the tile loop that each profile selects.
+
+The five matrices have 5120×17408, 10240×5120, 6144×5120, 5120×6144 and 34816×5120 weights
+(rows × inputs) with 24, 32, 64, 256 and 512 columns each. The last matrix holds both gate and up
+weights. The measurements start with packed weights and quantized activations and end with FP32
+products, before the gate activation. Each run takes the median of 19 CUDA event times after
+writing 192 MiB before each product. The ratio uses the sum of the two times per version in
+A, B, B, A order. Each card ran Linux and CUDA 12.9, except the RTX 5090 with CUDA 13.1.
+All output checksums matched on each card. These figures apply to the kernel alone.
+
+| GPU | Limit | Median change | Range | Slower out of 25 |
+|---|---:|---:|---:|---:|
+| Tesla P100 SXM2 | 300 W | +5.24% | +4.47% to +38.69% | 0 |
+| Tesla P40 | 250 W | +5.13% | −2.33% to +16.91% | 1 |
+| Tesla V100 SXM2 | 300 W | +1.09% | −0.85% to +9.49% | 4 |
+| RTX 2080 Ti | 260 W | +16.60% | +3.31% to +53.02% | 0 |
+| A100 PCIe 40 GB | 350 W | +5.32% | +3.30% to +20.45% | 0 |
+| RTX 3060 | 170 W | +2.94% | −0.53% to +13.96% | 8 |
+| RTX 3090 | 280 W | +6.30% | −4.60% to +16.75% | 8 |
+| RTX 4090 | 500 W | +2.68% | −2.42% to +7.89% | 1 |
+| RTX 5090 | 600 W | +14.25% | +4.60% to +36.85% | 0 |
+
+The largest loss was the 5120×17408 product at 512 columns on the RTX 3090. The asynchronous
+loop still beat the single-pass loader's synchronous loop on most shapes at that width.

@@ -21,9 +21,8 @@ decide how much of the drafts' gain is left. For one request on one GPU that hol
   drafters take the run's features into their ring and draft one block (the DSpine form has not
   run). What the host then keeps can be shorter (a stop string, a budget): the drafts are then made
   again from the last kept token. `--adaptive-mtp`, which chooses a width between the rounds,
-  several requests ([DFlash2 drafting](#dflash2-drafting)), host or disk experts, several devices,
-  streamed MTP KV and the rounds of a context lookup wider than the drafter's keep the separate
-  steps.
+  several requests ([DFlash2 drafting](#dflash2-drafting)), host or disk experts, several devices
+  and the rounds of a context lookup wider than the drafter's keep the separate steps.
 - **Text tokens beside the proposal head.** A proposal head lists frequent tokens, so it could never
   draft the rare ones that a text repeats (names, identifiers). The drafts now also score the last
   512 tokens of the running requests' texts that the head does not list, each with its row of the
@@ -181,7 +180,8 @@ python3.11 -m scripts.pods.attach_dflash2 \
 ```
 
 The drafter keeps its BF16 words; `--matrix-format q8_0` stores its projections as Q8_0 blocks,
-251 MB less in the artifact and on the GPU (0.5 GiB of weights instead of 0.8). Without `--spec`
+251 MB less in the artifact and on the GPU. Its two selector codebooks (0.24 GiB in BF16) stay
+in mapped host memory with either format. Without `--spec`
 the engine still drafts with the MTP block; `--spec dflash2 --draft-tokens 4 --draft-min-p 0.7`
 drafts with RadixArk's drafter (up to seven tokens a round), which pays on math and code; on greedy
 prose it ran from 0.89 to 1.09 times as fast as the block, depending on the prompt, the card and the
@@ -304,7 +304,8 @@ drafts at the floor 0.5, 14 prompts of 400 tokens, one greedy and one sampled pa
 | before, automatic MTP | 450.2 | 459.9 | 417.6 | 444.4 | 545.8 | 416.4 | 446.7 |
 | now, automatic MTP | 535.7 | 552.7 | 500.4 | 522.4 | 619.5 | 508.7 | 528.3 |
 
-The proposal head takes 178 MiB more device memory. Under tensor parallelism, which has no rows of
+The proposal head took 178 MiB more device memory; the drafts now read its rows from the output
+head, whose GGUF rows they are, and the copy stays in the file. Under tensor parallelism, which has no rows of
 the text's tokens, the drafts keep the whole head unless `--lm-head-draft` asks for the proposal
 head: without those rows it had been 2.6% slower on code and 1.7-2.2% faster on prose. A drafter
 attached without that Use keeps the whole head and refuses `--lm-head-draft` until it is attached

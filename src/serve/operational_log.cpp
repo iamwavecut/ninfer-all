@@ -670,6 +670,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                            architecture == "DeepseekV41ForCausalLM" ||
                            architecture == "HYV4FlashForCausalLM" ||
                            architecture == "Inkling2ForCausalLM" ||
+                           architecture == "Mistral5ForCausalLM" ||
+                           architecture == "MuseGlimmerForCausalLM" ||
                            architecture == "Qwen4ExpForCausalLM" ||
                            architecture == "Qwen4ForCausalLM";
     if (cache.enabled && own_cache) {
