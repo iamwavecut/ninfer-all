@@ -42,19 +42,6 @@ bool present(const Json& object, const char* key) {
 }
 
 void refuse_unsupported_modes(const Json& object, const std::string& scope) {
-    static constexpr std::initializer_list<const char*> kL0AndPriorFields = {
-        "prior",           "prior_strength",      "canonical_order",
-        "max_permutations", "combine",            "adaptive_shifts",
-        "adaptive_wave",   "adaptive_min_shifts", "adaptive_margin",
-    };
-    for (const char* field : kL0AndPriorFields) {
-        if (present(object, field)) {
-            bad_request(scope + field +
-                            " is not supported on /v1/decide yet (L0 and prior debiasing are "
-                            "tracked separately)",
-                        scope + field);
-        }
-    }
     for (const char* field : {"max_cot_share", "cot_window"}) {
         if (present(object, field)) {
             bad_request(scope + field +
@@ -170,10 +157,11 @@ void parse_shared_settings(const Json& object, DecideItem& target, const std::st
         }
         target.question.first_level = static_cast<int>(val.get<std::int64_t>());
     }
+    bool level_l0 = false;
     if (present(object, "level")) {
         const Json& val = object.at("level");
         if (!val.is_string()) {
-            bad_request(scope + "level must be raw or tacit", scope + "level");
+            bad_request(scope + "level must be raw, tacit or L0", scope + "level");
         }
         const std::string& level = val.get_ref<const std::string&>();
         if (level == "raw") {
@@ -181,34 +169,12 @@ void parse_shared_settings(const Json& object, DecideItem& target, const std::st
         } else if (level == "tacit") {
             target.adaptive = true;
         } else if (level == "L0" || level == "l0") {
-            bad_request(scope +
-                            "level='L0' cyclic-shift debiasing is not supported on /v1/decide "
-                            "yet; use level='raw', level='tacit', or debias='runoff'",
-                        scope + "level");
+            level_l0 = true;
         } else {
-            bad_request(scope + "level must be raw or tacit", scope + "level");
+            bad_request(scope + "level must be raw, tacit or L0", scope + "level");
         }
     }
-    if (present(object, "debias")) {
-        const Json& val = object.at("debias");
-        if (!val.is_string()) {
-            bad_request(scope + "debias must be none or runoff", scope + "debias");
-        }
-        const std::string& d = val.get_ref<const std::string&>();
-        if (d == "none") {
-            target.runoff = false;
-        } else if (d == "runoff") {
-            target.runoff = true;
-        } else if (d == "l0" || d == "L0" || d == "cyclic_shift") {
-            bad_request(scope +
-                            "debias='" + d +
-                            "' cyclic-shift debiasing is not supported on /v1/decide yet; use "
-                            "debias='none' or debias='runoff'",
-                        scope + "debias");
-        } else {
-            bad_request(scope + "debias must be none or runoff", scope + "debias");
-        }
-    }
+    parse_decision_mode(object, scope, target.runoff, target.rotations, level_l0);
     if (present(object, "adaptive")) {
         const Json& val = object.at("adaptive");
         if (!val.is_boolean()) {
@@ -265,7 +231,8 @@ DecideItem parse_single_item(const Json& obj, const DecideItem& defaults,
     refuse_unsupported_modes(obj, scope);
     refuse_unknown(obj,
                    {"model", "state", "question", "options", "kind", "first_level", "level",
-                    "debias", "adaptive", "tau", "recheck_margin", "reasoning_budget",
+                    "debias", "canonical_order", "max_permutations", "adaptive_shifts",
+                    "adaptive_wave", "adaptive_min_shifts", "adaptive_margin", "adaptive", "tau", "recheck_margin", "reasoning_budget",
                     "cot_max_tokens", "images", "instructions", "audio", "videos"},
                    scope);
     DecideItem item = defaults;
@@ -338,7 +305,7 @@ DecideItem parse_single_item(const Json& obj, const DecideItem& defaults,
 
 bool same_prefix(const DecideItem& a, const DecideItem& b) {
     const auto same_text = [](const auto& x, const auto& y) { return x == y || *x == *y; };
-    if (a.runoff != b.runoff || a.recheck_margin != b.recheck_margin ||
+    if (a.runoff != b.runoff || a.rotations != b.rotations || a.recheck_margin != b.recheck_margin ||
         !same_text(a.model, b.model) || !same_text(a.state, b.state) ||
         !same_text(a.instructions, b.instructions)) {
         return false;
@@ -353,10 +320,8 @@ bool same_prefix(const DecideItem& a, const DecideItem& b) {
 
 OutJson serialize_single_pass(const DecideItem& item, std::span<const double> probs,
                               const char* route) {
-    std::size_t best = 0;
-    for (std::size_t i = 1; i < probs.size(); ++i) {
-        if (probs[i] > probs[best]) { best = i; }
-    }
+    const auto best = decision_winner(item.question, probs,
+                                      item.rotations && item.rotations->canonical);
     OutJson prob_map = OutJson::object();
     for (std::size_t i = 0; i < item.question.options.size() && i < probs.size(); ++i) {
         prob_map[item.question.options[i].text] = probs[i];
@@ -391,6 +356,7 @@ OutJson serialize_decide_item(const DecideItem& item, const DecisionAnswer& answ
     OutJson diag        = {{"label_mass", answer.label_mass},
                            {"argmax_is_label", answer.argmax_is_label},
                            {"readout", answer.exact ? "exact" : "top_k"}};
+    if (answer.shifts_used) { diag["shifts_used"] = answer.shifts_used; }
     entry["diagnostics"] = std::move(diag);
     return entry;
 }
@@ -448,7 +414,8 @@ DecideBatchRequest parse_decide_request(const RequestJson& body) {
         refuse_unsupported_modes(body, "");
         refuse_unknown(body,
                        {"items", "model", "state", "instructions", "first_level", "level", "debias",
-                        "adaptive", "tau", "recheck_margin", "reasoning_budget", "cot_max_tokens",
+                        "canonical_order", "max_permutations", "adaptive_shifts", "adaptive_wave",
+                        "adaptive_min_shifts", "adaptive_margin", "adaptive", "tau", "recheck_margin", "reasoning_budget", "cot_max_tokens",
                         "images", "audio", "videos"},
                        "");
         parse_shared_settings(body, defaults, "");
@@ -514,6 +481,7 @@ DecisionRequest build_decide_group_request(const DecideBatchRequest& request,
     dreq.instructions     = *rep.instructions;
     dreq.media            = *rep.media;
     dreq.runoff           = rep.runoff;
+    dreq.rotations        = rep.rotations;
     dreq.recheck_margin   = rep.recheck_margin;
     dreq.reasoning_margin = 0.0;
     dreq.questions.reserve(group.item_indices.size());
