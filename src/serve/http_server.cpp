@@ -373,7 +373,8 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
       operational_log_(logger),
       request_jsonl_(options_.request_log_jsonl, options_.artifact_path, std::move(logger),
                      static_cast<std::uint64_t>(options_.request_log_max_mib) << 20U,
-                     options_.request_log_keep) {
+                     options_.request_log_keep),
+      decision_budget_(options_.decision_max_cot_share, options_.decision_cot_window) {
     if (options_.log_stats_panel && panel != nullptr && panel->enabled()) {
         console_stats_ = std::make_unique<ConsoleStatsPanel>(std::move(panel));
     }

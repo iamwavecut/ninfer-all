@@ -88,6 +88,10 @@ ninfer_add_test(ninfer_systemone_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_decision_budget_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decision_budget.cpp"
+  LIBRARIES ninfer_serve Threads::Threads)
+
 ninfer_add_test(ninfer_decide_http_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decide_http.cpp"
   LIBRARIES ninfer_serve Threads::Threads)
