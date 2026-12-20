@@ -124,6 +124,20 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
+    if (options.draft_min_joint_p) {
+        if (options.draft_min_p) {
+            throw OptionConflict({"draft-min-joint-p", "draft-min-p"},
+                                 "choose either a cumulative or an individual draft floor");
+        }
+        if (options.backend != SpeculativeBackend::DFlash2) {
+            throw OptionConflict({"draft-min-joint-p", "spec"},
+                                 "--draft-min-joint-p requires --spec dflash2");
+        }
+        if (options.mtp_policy != MtpDraftPolicy::Fixed) {
+            throw OptionConflict({"draft-min-joint-p", "adaptive-mtp"},
+                                 "--draft-min-joint-p conflicts with --adaptive-mtp");
+        }
+    }
     if (!options.draft_probes && options.backend != SpeculativeBackend::DFlash2) {
         throw OptionConflict({"draft-probes", "spec"}, "--no-draft-probes requires --spec dflash2");
     }

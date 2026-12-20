@@ -607,6 +607,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                Flint and DeepSeek-V4.1)\n"
            "  --no-draft-probes             Muse DFlash2 with one slot: skip timed switches\n"
            "                                to plain decode (requires fixed draft width)\n"
+           "  --draft-min-joint-p P         Muse DFlash2, one slot: stop after cumulative\n"
+           "                                confidence falls to P or below (0..1)\n"
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
            "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
@@ -1611,6 +1613,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "draft-probes", [&](bool on) {
                 options.speculative.draft_probes = on;
             })) {
+            continue;
+        }
+        if (arg == "--draft-min-joint-p") {
+            options.speculative.draft_min_joint_p =
+                parse_float_in(require_value("--draft-min-joint-p"), "draft-min-joint-p", 0.0F, 1.0F);
             continue;
         }
         if (arg == "--draft-min-p") {

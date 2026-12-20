@@ -557,6 +557,39 @@ and one plain step. Total time at 64,000 with 15 fixed drafts was 73.76 and
 thermal throttling. Treat the rates as specific to these runs. The engine
 keeps seven drafts by default on this card.
 
+### Cumulative confidence
+
+With one slot and `--spec dflash2`, `--draft-min-joint-p 0.2` multiplies the selector's
+conditional probabilities along each proposed prefix, starting at one each round.
+These are probabilities among the 16 candidates at temperature one. The product
+estimates the confidence in the prefix. It does not predict the target's acceptance
+probability exactly. Verification includes the first token that brings the product to
+0.2 or less. The target still checks each proposed token. Use a value in [0, 1].
+Zero disables the cutoff. Omit `--draft-min-p` and `--adaptive-mtp` with this option.
+
+One run per cell, Linux, CUDA 13.4, RTX 3090 at 350 W, NVFP4 weights,
+`--spec dflash2 --draft-tokens 15 --no-draft-probes`, greedy, no lookup, 256 tokens.
+The first four inputs use the [formatted prompts below](#longer-copies), F16 KV,
+4,096 positions and no answer reserve. The document uses INT8 KV, 65,536 positions
+and low effort. The two columns compare an individual floor of 0.5 with a cumulative
+floor of 0.2. Both the rule and the threshold differ.
+
+| Prompt | Individual tok/s | Cumulative tok/s | First different output ID |
+| --- | ---: | ---: | --- |
+| QA | 87.62 | 95.45 | All match |
+| Code | 380.37 | 396.68 | All match |
+| Postmortem | 149.29 | 154.78 | All match |
+| Story | 100.87 | 103.54 | 157 |
+| Document | 83.74 | 83.10 | All match |
+| All five, 1,275 tokens after the first tokens divided by total decode time | 117.39 | 121.50 | |
+
+Total model time fell from 18.88 to 18.51 s. The story diverged from the uncropped
+15-draft run at token 104 with either floor. The document took 7.00 s instead of
+6.98 s. A separate check of the final CLI on the story and document reproduced
+each policy's IDs, draft counts and round counts. On the story it measured
+104.21 and 107.40 tok/s and on the document 84.88 and 83.63, respectively.
+Neither floor is on by default.
+
 ### Longer copies
 
 With one decoding request, `--lookup-draft-tokens` takes 1 to 127 (default 7).

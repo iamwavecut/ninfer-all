@@ -614,6 +614,15 @@ with one slot and explicit `--spec dflash2`, disable timing-based switches to pl
 Use a fixed draft limit. The probability floor and output limits still apply.
 This can slow down requests that accept few drafts or have expensive grammar masks.
 
+#### `--draft-min-joint-p`
+
+`--draft-min-joint-p P` · **Default** off. Range 0 to 1. Zero disables the cutoff.
+
+For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#cumulative-confidence)
+with one slot and explicit `--spec dflash2`, verify through the first token whose
+cumulative confidence is at or below P. Mutually exclusive with `--draft-min-p`
+and `--adaptive-mtp`. Changing the verification width can change the output.
+
 #### `--draft-min-p`
 
 `--draft-min-p P` · **Default** `0` (off) with `--spec`; `0.5` when the engine chooses Flash-Next MTP or Inkling 2's DSpark, `0.9` when it chooses Qwen4-35B-A3B's MTP or the Gemma 4 26B-A4B's with device experts, `0.7` when it chooses Flash-Next's DFlash2 and `0.5` when it chooses Mistral 5 Nano's MTP beside host or disk experts, `0.8` on Turing (no `--spec`), unless set
