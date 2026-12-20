@@ -17,6 +17,7 @@
 #include "core/weight_view.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
+#include "models/expert_matrix_scratch.h"
 #include "models/inkling2/cpu_experts.h"
 #include "models/inkling2/kernels.h"
 #include "models/inkling2/kv_planes.h"
@@ -2277,7 +2278,7 @@ struct Executor::Impl {
     }
 
     std::size_t plan_workspace() const {
-        const std::size_t t = options.prefill_chunk;
+        const std::size_t t = max_moe_tokens();
         const std::size_t h = hidden;
         const std::size_t q_floats = std::size_t(query_heads) * kD;
         const std::size_t width    = config.moe_intermediate_size;
@@ -2353,7 +2354,8 @@ struct Executor::Impl {
         add(3 * t * 2 * 4);
         add(3 * t * rank * 4);
         add(2 * 3 * t * h * 4);
-        add(std::size_t(kHeadRows) * head_tiles.n * 4); // head FP32 plane
+        // The head runs after the final layer has released its expert scratch.
+        const std::size_t plane = round_up(std::size_t(kHeadRows) * head_tiles.n * 4, kAlign);
         add(kHeadRows * h * 2);
         if (cd_logits) { add(ops::loop_cd_logits_workspace_bytes(kHeadRows)); }
         std::size_t moe = 0;
@@ -2362,11 +2364,17 @@ struct Executor::Impl {
             moe += round_up(pairs * 4, kAlign) * 3;                   // ids, weights, pair scales
             moe += round_up(t * config.num_experts * 4, kAlign);      // logits
             moe += round_up(gguf::moe_routing_bytes(int(config.num_experts), int(pairs)), kAlign);
-            moe += round_up(gguf::moe_matrix_activation_bytes(int(h), int(pairs)), kAlign);
-            moe += round_up(pairs * 2 * width * 4, kAlign);
             moe += round_up(pairs * width * 2, kAlign);
-            moe += round_up(gguf::moe_matrix_activation_bytes(int(width), int(pairs)), kAlign);
-            moe += round_up(pairs * h * 4, kAlign);
+            const std::size_t vt = std::min<std::size_t>(t, CpuExperts::kMaxTokens);
+            const std::size_t vp = vt * config.top_k_experts;
+            const std::size_t vector =
+                round_up(gguf::vector_activation_bytes(int(h), int(vt)), kAlign) +
+                round_up(gguf::vector_activation_bytes(int(width), int(vp)), kAlign) +
+                round_up(vt * h * 8, kAlign);
+            const std::size_t matrix =
+                round_up(ExpertMatrixScratch::activation_bytes(int(h), int(width), int(pairs)), kAlign);
+            moe += round_up(ExpertMatrixScratch::product_bytes(h, width, pairs), kAlign);
+            moe += std::max(vector, matrix);
             if (model.expert_parallel()) {
                 moe += round_up(pairs * 4, kAlign) +
                        round_up(gguf::moe_routing_bytes(int(config.num_experts), int(pairs)), kAlign) +
@@ -2375,7 +2383,8 @@ struct Executor::Impl {
         }
         const std::size_t decode = kernels::attention_workspace_floats(
             decode_rows(), query_heads, std::max(decode_splits_full, decode_splits_sliding)) * 4;
-        return bytes + moe + round_up(decode, kAlign) + gguf_scratch + (16u << 20);
+        return bytes + std::max(moe, plane) + round_up(decode, kAlign) + gguf_scratch +
+               (16u << 20);
     }
 
     // ---- Expert parallelism ----------------------------------------------------------------------
@@ -2415,13 +2424,12 @@ struct Executor::Impl {
         std::size_t bytes =
             round_up(pairs * 4, kAlign) +
             round_up(gguf::moe_routing_bytes(int(config.num_experts), int(pairs)), kAlign) +
-            round_up(pairs * w * 2, kAlign) + round_up(pairs * 2 * w * 4, kAlign);
+            round_up(pairs * w * 2, kAlign) +
+            round_up(ExpertMatrixScratch::product_bytes(h, w, pairs), kAlign);
         const std::size_t vector =
             round_up(gguf::vector_activation_bytes(int(w), int(vector_pairs)), kAlign);
         const std::size_t matrix =
-            round_up(gguf::moe_matrix_activation_bytes(int(h), int(pairs)), kAlign) +
-            round_up(gguf::moe_matrix_activation_bytes(int(w), int(pairs)), kAlign) +
-            round_up(pairs * h * 4, kAlign);
+            round_up(ExpertMatrixScratch::activation_bytes(int(h), int(w), int(pairs)), kAlign);
         return bytes + std::max(vector, matrix) + (std::size_t(1) << 20);
     }
 
@@ -2543,10 +2551,10 @@ struct Executor::Impl {
         const int max_active = std::max(1, std::min(pairs, p.expert_held_count[rank]));
         auto* middle =
             static_cast<__nv_bfloat16*>(space.alloc_bytes(std::size_t(pairs) * width * 2).data);
-        auto* gu =
-            static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * 2 * width * 4).data);
+        auto* gu = static_cast<float*>(
+            space.alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
         if (p.bf16 || p.mxfp8) {
-            auto* rows = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * hidden * 4).data);
+            auto* rows = gu;
             dense_experts(p.mxfp8, tables, routing, max_active, x, gu, middle, pair_scale, pairs,
                           rows, on);
             gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
@@ -2570,15 +2578,16 @@ struct Executor::Impl {
                                      chunk, on);
             return;
         }
-        void* rows_act = space.alloc_bytes(gguf::moe_matrix_activation_bytes(hidden, pairs)).data;
+        void* rows_act =
+            space.alloc_bytes(ExpertMatrixScratch::activation_bytes(hidden, width, pairs)).data;
         gguf::quantize_moe_matrix_activation(
             gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), x, routing,
             pairs, k, rows_act, on);
         gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true,
                                  rows_act, gu, on);
-        void* act2 = space.alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
+        void* act2 = rows_act;
         situ_matrix(gu, pairs, pair_scale, p.down_type, routing, act2, on);
-        auto* rows = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * hidden * 4).data);
+        auto* rows = gu;
         gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
                                  on);
         gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
@@ -3810,7 +3819,7 @@ struct Executor::Impl {
                                   options.nvfp4_a4};
         const int max_active = std::min(pairs, e);
         auto* gu = static_cast<float*>(
-            workspace->alloc_bytes(std::size_t(pairs) * 2 * width * 4).data);
+            workspace->alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
         if (vector) {
             const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
             void* act2 = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
@@ -3854,8 +3863,7 @@ struct Executor::Impl {
             workspace->alloc_bytes(std::size_t(pairs) * width * 2).data);
         if (delivery) { delivery->await(stream); }
         if (p.bf16 || p.mxfp8) {
-            auto* rows = static_cast<float*>(
-                workspace->alloc_bytes(std::size_t(pairs) * hidden * 4).data);
+            auto* rows = gu;
             dense_experts(p.mxfp8, tables, routing, max_active, c.ffn_bf16, gu, middle, pair_scale,
                           pairs, rows, stream);
             ra.moe_rows    = rows;
@@ -3864,15 +3872,16 @@ struct Executor::Impl {
             combine_rows(c, rows, ra);
             return;
         }
-        void* rows_act = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(hidden, pairs)).data;
+        void* rows_act =
+            workspace->alloc_bytes(ExpertMatrixScratch::activation_bytes(hidden, width, pairs)).data;
         gguf::quantize_moe_matrix_activation(
             gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), c.ffn_bf16,
             routing, pairs, k, rows_act, stream);
         gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true,
                                  rows_act, gu, stream);
-        void* act2 = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
+        void* act2 = rows_act;
         situ_matrix(gu, pairs, pair_scale, p.down_type, routing, act2, stream);
-        auto* rows = static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * hidden * 4).data);
+        auto* rows = gu;
         gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
                                  stream);
         ra.moe_rows    = rows;
