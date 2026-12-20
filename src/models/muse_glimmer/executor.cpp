@@ -1,3 +1,4 @@
+#include "models/dspine/proposal_tree.h"
 #include "models/muse_glimmer/executor.h"
 
 #include "core/decode_graph.h"
@@ -137,6 +138,7 @@ constexpr std::uint32_t kVerifyKey       = 1000;
 constexpr std::uint32_t kSealedVerifyKey = 2000;
 // A verification width may occur on both sides of the INT8 pairing threshold.
 constexpr std::uint32_t kPairVerifyKey   = 3000;
+constexpr std::uint32_t kTreeVerifyKey   = 4000;
 
 // The positions a sequence can take back beyond a round's drafts: its rings hold this many past
 // the window (rewind_slack()).
@@ -305,7 +307,8 @@ struct Executor::Impl {
         if (!options.dflash2 && options.draft_tokens != 0) {
             throw std::invalid_argument("muse_glimmer executor: drafts need the DFlash2 drafter");
         }
-        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
+        if (options.draft_tree > 31) { throw std::invalid_argument("tree exceeds 31 nodes"); }
+        verify_drafts = std::max({options.draft_tokens, options.lookup_tokens, options.draft_tree});
         stream    = team != nullptr ? device.rank(rank).stream : device.stream;
         device_id = device.rank(rank).device;
         // This rank's KV heads with their query heads, and its run of the MLP rows: every one of
@@ -823,6 +826,7 @@ struct Executor::Impl {
         o.kept_states     = options.checkpoints ? 1 : 0;
         o.max_context     = options.max_context;
         o.draft_tokens    = options.draft_tokens;
+        o.tree            = options.draft_tree;
         o.draft_rows      = std::min(options.sequences, kSpineRows);
         o.commit_rows     = std::min(options.sequences, kSpineRows);
         o.feature_columns = std::max<std::uint32_t>(
@@ -1743,7 +1747,7 @@ struct Executor::Impl {
 
     // A decode call's gated attention over the F16 caches or the quantized planes.
     void decode_planes(const LayerPlan& p, const float* q, const float* qkvg, int b,
-                       __nv_bfloat16* out, bool pair_rows) {
+                       __nv_bfloat16* out, bool pair_rows, bool tree) {
         auto scope       = workspace->scope();
         const int splits = p.full ? decode_splits_full : decode_splits_sliding;
         kernels::DecodeAttentionArgs da;
@@ -1762,6 +1766,7 @@ struct Executor::Impl {
         da.ring        = p.ring;
         da.window      = window;
         da.splits      = splits;
+        da.paths       = tree ? static_cast<const std::int32_t*>(d_starts.p) : nullptr;
         da.pair_rows   = p.full && pair_rows;
         da.scale       = 1.0f / std::sqrt(float(head_dim));
         da.gate        = qkvg + (query_heads + 2 * kv_heads) * head_dim;
@@ -1779,7 +1784,7 @@ struct Executor::Impl {
     // `keep` (a decode step) each row's drafter taps go into its sequence's lane; a verification
     // keeps them for commit(). With `one` the rows are one sequence's consecutive positions,
     // which a sealed block reads in one call over its pages.
-    void decode_body(int b, bool keep, bool one = false, bool pair_rows = false) {
+    void decode_body(int b, bool keep, bool one = false, bool pair_rows = false, bool tree = false) {
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
@@ -1842,6 +1847,7 @@ struct Executor::Impl {
                 qa.seq_stride  = p.seq_stride;
                 qa.head_stride = p.head_stride;
                 qa.ring        = p.ring;
+                qa.slots       = tree ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
             }
             kernels::qkv_post(qa, stream);
             if (quantized) {
@@ -1870,7 +1876,7 @@ struct Executor::Impl {
                 g.out         = gated;
                 kernels::gate(g, stream);
             } else {
-                decode_planes(p, q, qkvg, b, gated, pair_rows);
+                decode_planes(p, q, qkvg, b, gated, pair_rows, tree);
             }
             block_rest(li, h, gated, b, x, mlp_x, final_f32);
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
@@ -1980,8 +1986,13 @@ struct Executor::Impl {
     // ---- Speculative rounds -----------------------------------------------------------------------
 
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {}) {
+                std::span<const std::uint32_t> widths = {}, const dspine::ProposalTree* tree = nullptr) {
         const int n = int(sequences.size());
+        if (tree && (!options.draft_tree || n != 1 || sequences.front() != 0 ||
+                     options.sequences != 1 || tokens.size() > 32 || kv.quantized() ||
+                     kv.sealed() || model.ranks() != 1)) {
+            throw std::invalid_argument("invalid Muse tree verification");
+        }
         if (verify_drafts == 0 || n <= 0 ||
             (widths.empty() && tokens.size() % sequences.size() != 0) ||
             (!widths.empty() && widths.size() != sequences.size())) {
@@ -2015,6 +2026,14 @@ struct Executor::Impl {
             }
         }
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
+        if (tree) {
+            std::array<std::int32_t, 32> logical{};
+            for (int i = 0; i < rows; ++i) { logical[i] = pos.front() + tree->depth[i]; }
+            stage(tokens, {logical.data(), tokens.size()}, seq, pos, {tree->mask.data(), tokens.size()});
+            run_graph(kTreeVerifyKey + std::uint32_t(rows), [&] { decode_body(rows, false, true, false, true); });
+            verify_widths = std::move(row_widths);
+            return;
+        }
         stage(tokens, pos, seq);
         const bool one = n == 1;
         const bool pair = one && (rows == 8 || rows == 16) && rows <= paired_row_limit &&
@@ -2049,7 +2068,7 @@ struct Executor::Impl {
 
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
-               std::span<const ops::SamplingConfig> samplers = {}) {
+               std::span<const ops::SamplingConfig> samplers = {}, dspine::ProposalTree* tree = nullptr) {
         if (!spine) { throw std::logic_error("muse_glimmer: an executor without a drafter"); }
         std::vector<std::uint32_t> lanes, at;
         for (std::size_t j = 0; j < sequences.size(); ++j) {
@@ -2061,7 +2080,7 @@ struct Executor::Impl {
             lanes.push_back(spine->lane(s));
             at.push_back(positions[s]);
         }
-        spine->draft(lanes, anchors, at, k, drafts, confidence, stream, samplers);
+        spine->draft(lanes, anchors, at, k, drafts, confidence, stream, samplers, tree);
     }
 
     // ---- The shared KV page pool -----------------------------------------------------------------
@@ -2634,6 +2653,36 @@ cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
 
 std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
+
+void Executor::draft_tree(std::int32_t anchor, std::uint32_t depth, dspine::ProposalTree& tree) {
+    const std::uint32_t slot = 0;
+    impl_->draft({&slot, 1}, {&anchor, 1}, depth, {}, {}, {}, &tree);
+}
+
+void Executor::verify_tree(std::span<const std::int32_t> tokens, const dspine::ProposalTree& tree) {
+    const std::uint32_t slot = 0;
+    impl_->verify({&slot, 1}, tokens, {}, &tree);
+}
+
+void Executor::compact_tree(std::span<const std::int32_t> path) {
+    kernels::TreeCommit a{};
+    if (!impl_->options.draft_tree || impl_->verify_widths.size() != 1 || path.empty() ||
+        path.front() != 0 || path.size() > std::size(a.path) ||
+        path.back() >= int(impl_->verify_widths.front()) || impl_->layers.size() > std::size(a.layers)) {
+        throw std::invalid_argument("invalid tree path");
+    }
+    impl_->spine->compact_features(path, impl_->stream);
+    if (path.back() + 1 == int(path.size())) { return; }
+    a.base = int(impl_->positions[0]);
+    a.count = int(path.size());
+    a.heads = impl_->kv_heads;
+    std::copy(path.begin(), path.end(), a.path);
+    for (const auto& layer : impl_->layers) {
+        a.layers[a.blocks++] = {static_cast<__half*>(layer.k.p), static_cast<__half*>(layer.v.p),
+                                layer.head_stride, layer.ring};
+    }
+    kernels::compact_tree(a, impl_->stream);
+}
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {

@@ -279,6 +279,8 @@ int main() {
         }
     }
     {
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                 "--draft-tree", "31"}).speculative.draft_tree == 31, "server lost tree");
         const auto fixed = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
                                   "--no-draft-probes", "--draft-min-joint-p", "0.2"}).speculative;
         failures += check(fixed.draft_min_joint_p == 0.2F, "server lost joint floor");
@@ -295,6 +297,8 @@ int main() {
               std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
               std::vector<std::string>{"--spec", "dflash2", "--adaptive-mtp", "--no-draft-probes"},
               std::vector<std::string>{"--spec", "mtp", "--no-draft-probes"},
+              std::vector<std::string>{"--spec", "mtp", "--draft-tree", "15"},
+              std::vector<std::string>{"--spec", "dflash2", "--draft-tree", "15", "--draft-min-p", "0.5"},
               std::vector<std::string>{"--spec", "dflash2", "--draft-min-p", "0.4",
                                        "--draft-min-joint-p", "0.2"},
               std::vector<std::string>{"--spec", "mtp", "--draft-min-joint-p", "0.2"},

@@ -124,6 +124,16 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
+    if (options.draft_tree > 31) {
+        throw OptionConflict({"draft-tree"}, "--draft-tree needs 1..31 nodes");
+    }
+    if (options.draft_tree && (options.backend != SpeculativeBackend::DFlash2 ||
+                               options.mtp_policy != MtpDraftPolicy::Fixed ||
+                               options.draft_min_p || options.draft_min_joint_p || options.lookup_ngram)) {
+        throw OptionConflict({"draft-tree", "spec", "adaptive-mtp", "draft-min-p",
+                              "draft-min-joint-p", "lookup-ngram"},
+                             "--draft-tree requires fixed --spec dflash2 without a floor or lookup");
+    }
     if (options.draft_min_joint_p) {
         if (options.draft_min_p) {
             throw OptionConflict({"draft-min-joint-p", "draft-min-p"},

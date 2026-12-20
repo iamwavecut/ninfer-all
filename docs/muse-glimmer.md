@@ -557,6 +557,65 @@ and one plain step. Total time at 64,000 with 15 fixed drafts was 73.76 and
 thermal throttling. Treat the rates as specific to these runs. The engine
 keeps seven drafts by default on this card.
 
+### Proposal trees
+
+Use `--spec dflash2 --draft-tokens 15 --draft-tree 15` to spend the same verification
+budget on several possible continuations. The second number counts proposals across
+all branches, from 1 to 31. The first limits their depth. The target also processes
+one anchor. The engine considers the selector's top 16 candidates at each step.
+It adds the most probable remaining prefix first, using conditional probabilities
+within that set. A token can only follow its own parent.
+
+The target uses each node's depth for rotary positions and the sliding window.
+Each node attends to the original context and its own ancestors, including itself.
+The target selects the next token at each visited node. Only the selected path
+enters the KV cache and DFlash2 state. The final target token starts the next step.
+
+Use one GPU, one slot and unsealed F16 KV. The tree disables timed probes. Omit
+lookup, probability floors and adaptive drafting. Sampling, token penalties,
+grammar, banned words and logprobs use ordinary chain verification. The target
+still selects every token. A different verification width can change its floating
+point reductions and therefore the generated text.
+
+On one RTX 5090 (575 W, Linux, CUDA 13.4.92), the **7-node tree** matched
+plain greedy decoding on all five requests below. Start with
+`--spec dflash2 --draft-tokens 7 --draft-tree 7` for this workload. At depth 15
+the 15-node tree matched the **15-draft chain** on all five, but both differed
+from plain decoding on three. The first differences were at output tokens 8
+(story), 62 (QA) and 48 (document), counting from one. The defaults are unchanged.
+
+The NVFP4 artifact generated 256 tokens per request. Each entry is decode
+tokens/s after the first token. The first four requests use the
+[Loopy prompts](https://github.com/itsthecsguy/loopy/tree/3aa4200226577c631d4b8bba872f059c1732b044/bench),
+a 4,096-token context and no final answer reserve. The document uses an
+8,192-token context and low reasoning effort. All runs used F16 KV, no lookup
+and no timed probes. The 15-draft chain and 15-node tree ran twice in opposite
+orders. The other cells are single runs. Totals divide 1,275 tokens by the sum
+of decode times.
+
+| Prompt (tokens) | Plain | Chain 7 | Tree 7 | Chain 15 | Tree 15 | Tree 31, depth 15 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Story (178) | 97.1 | 231.8 | 261.8 | 262.0 / 262.3 | 306.2 / 306.2 | 283.0 |
+| QA (166) | 97.0 | 237.8 | 248.2 | 237.1 / 237.9 | 288.0 / 289.5 | 270.9 |
+| Code edit (669) | 95.9 | 564.4 | 573.6 | 1089.2 / 1088.2 | 1062.2 / 1060.2 | 896.2 |
+| Long context (2,870) | 93.4 | 329.1 | 338.0 | 362.8 / 362.6 | 392.6 / 391.8 | 322.7 |
+| Document (4,097) | 93.2 | 203.1 | 219.3 | 187.5 / 187.8 | 216.6 / 216.2 | 185.1 |
+| Total | 95.3 | 273.9 | 292.2 | 293.4 / 293.8 | 336.8 / 336.9 | 296.9 |
+
+The 7-node tree cut total request time from 5.566 to 5.281 seconds. At 15,
+the two totals fell from 5.254 / 5.257 to 4.695 / 4.704 seconds. The code edit
+still needed 16 rounds and accepted 239 drafts. The extra work cost 2.5–2.6%
+of decode throughput there. The 31-node tree lost to 15 on every prompt.
+It cut story rounds from 57 to 53 but each round cost more. The 31-node outputs
+matched the 15-draft chain. A 15-node tree limited to depth 7 reached 292.2,
+279.7 and 217.3 tokens/s on story, QA and document. All three differed from
+the 7-draft chain at the same positions as the deeper tree.
+
+At depth 15 the selector adds 15 KiB of device storage and 15.94 KiB of pinned
+host storage. The verification width also sizes the cache and workspace. On
+the story, KV payload was 140.3 MiB for the chain and the 15-node tree and
+140.9 MiB for 31 nodes. The planned device total rounded to 17.2 GiB for each.
+
 ### Cumulative confidence
 
 With one slot and `--spec dflash2`, `--draft-min-joint-p 0.2` multiplies the selector's

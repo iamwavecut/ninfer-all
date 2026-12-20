@@ -424,7 +424,7 @@ __device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, 
 // grid handles the two causal tails and pairs that straddle a change of split size.
 enum class SplitRows { Single, Pair, Remainder };
 
-template <KvCoding KC, KvCoding VC, SplitRows Mode = SplitRows::Single>
+template <KvCoding KC, KvCoding VC, SplitRows Mode = SplitRows::Single, bool Tree = false>
 __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(DecodeAttentionArgs a) {
     ninfer::pdl::arch_enter();
     constexpr int kRows = Mode == SplitRows::Pair ? 2 : 1;
@@ -489,7 +489,17 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
     const auto fetch = [&](int tile, int count) {
         next = make_uint4(0, 0, 0, 0);
         if (r < count) {
-            const int p    = tile + r;
+            int p = tile + r;
+            if constexpr (Tree) {
+                // Keep the chain's logical positions and split boundaries. Only remap
+                // the new tokens, whose physical rows need not be consecutive.
+                const int start = a.positions[0];
+                if (p > start) {
+                    unsigned bits = a.paths[b];
+                    for (int n = p - start; n > 0; --n) { bits &= bits - 1; }
+                    p = start + __ffs(bits) - 1;
+                }
+            }
             const int slot = a.ring != 0 ? p % a.ring : p;
             if (!values) {
                 if constexpr (KC == KvCoding::F16) {
@@ -776,6 +786,31 @@ std::size_t decode_attention_workspace_floats(int batch, int query_heads, int sp
     return rows * kD + 2 * rows;
 }
 
+// A thread owns one vector of one head in a single plane for the entire path.
+// The source rows increase strictly, so an earlier write cannot overwrite a later read.
+__global__ void compact_tree_kernel(TreeCommit a) {
+    ninfer::pdl::arch_enter();
+    const auto& layer = a.layers[blockIdx.x];
+    const int h = blockIdx.y / 2;
+    auto* plane = (blockIdx.y & 1 ? layer.values : layer.keys) + h * layer.stride;
+    auto* vectors = reinterpret_cast<uint4*>(plane) + threadIdx.x;
+    for (int i = 1; i < a.count; ++i) {
+        if (a.path[i] == i) { continue; }
+        int dst = a.base + i, src = a.base + a.path[i];
+        if (layer.ring) {
+            dst %= layer.ring;
+            src %= layer.ring;
+        }
+        vectors[dst * (kD / 8)] = vectors[src * (kD / 8)];
+    }
+}
+
+void compact_tree(const TreeCommit& args, cudaStream_t stream) {
+    ninfer::pdl::launch_arch(dim3(args.blocks, 2 * args.heads), kD / 8, 0, stream,
+                             compact_tree_kernel, args);
+    check_launch("compact_tree");
+}
+
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     if (args.query_heads != kGroup * args.kv_heads || args.gate == nullptr || args.splits < 1 ||
         args.splits > kCombineThreads) {
@@ -785,7 +820,13 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     if (args.batch <= 0) { return; }
     const dim3 grid(args.batch, args.kv_heads, args.splits);
     const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
-    if (kc == KvCoding::F16 && vc == KvCoding::F16) {
+    if (args.paths) {
+        if (kc != KvCoding::F16 || vc != KvCoding::F16 || args.batch > 32) {
+            throw std::invalid_argument("tree attention needs F16 and at most 32 rows");
+        }
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+            decode_attention_kernel<KvCoding::F16, KvCoding::F16, SplitRows::Single, true>, args);
+    } else if (kc == KvCoding::F16 && vc == KvCoding::F16) {
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
                                  decode_attention_kernel<KvCoding::F16, KvCoding::F16>, args);
     } else if (args.ring != 0) {

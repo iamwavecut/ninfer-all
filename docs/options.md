@@ -399,6 +399,16 @@ with one slot and explicit `--spec dflash2`, disable timing-based switches to pl
 Use a fixed draft limit. The probability floor and output limits still apply.
 This can slow down requests that accept few drafts or have expensive grammar masks.
 
+#### `--draft-tree`
+
+`--draft-tree N` · **Default** off. Range 1 to 31 proposed nodes.
+
+For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#proposal-trees)
+with explicit `--spec dflash2`, verify alternate continuations. Use one slot, one GPU,
+unsealed F16 KV and a fixed draft limit. This disables timed probes and conflicts
+with lookup and probability floors. Greedy requests without penalties, grammar,
+banned words or logprobs use the tree. Other requests use the chain.
+
 #### `--draft-min-joint-p`
 
 `--draft-min-joint-p P` · **Default** off. Range 0 to 1. Zero disables the cutoff.

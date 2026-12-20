@@ -3,6 +3,7 @@
 //   NINFER_MUSE_ARTIFACT  a .ninfer of the family
 //   NINFER_TEST_KV        the full-attention blocks' --kv-dtype (F16 without it)
 #include "core/device.h"
+#include "models/dspine/proposal_tree.h"
 #include "models/muse_glimmer/executor.h"
 #include "../real_test_env.h"
 #include "../wide_decode_check.h"
@@ -22,7 +23,62 @@ int main() {
     DeviceContext device(0);
     device.bind_to_current_thread();
     const artifact::Reader reader(artifact_path);
-    auto model        = test::load_muse(reader, artifact_path, device);
+    const bool assistant = models::muse_glimmer::has_dflash2(reader);
+    auto model = test::load_muse(reader, artifact_path, device, assistant);
+    if (assistant) {
+        models::muse_glimmer::ExecutorOptions opt;
+        opt.max_context = 4096;
+        opt.prefill_chunk = 512;
+        opt.dflash2 = true;
+        opt.draft_tree = 31;
+        opt.draft_tokens = 15;
+        models::muse_glimmer::Executor e(*model, device, opt);
+        const std::uint32_t slot = 0, keep = 4;
+        const std::span<const std::uint32_t> row(&slot, 1);
+        // Select the path through rows 0, 2, 5 and 31 across the sliding ring wrap.
+        const std::int32_t path[] = {0, 2, 5, 31};
+        models::dspine::ProposalTree tree;
+        tree.mask[0] = 1;
+        for (int i = 1; i < 32; ++i) {
+            int parent = i == 5 ? 2 : (i == 31 ? 5 : 0);
+            tree.depth[i] = tree.depth[parent] + 1;
+            tree.mask[i] = tree.mask[parent] | std::int32_t(1U << i);
+        }
+        const auto tokens = test::wide_tokens(32, 302);
+        auto run = [&](bool branch) {
+            e.reset(slot);
+            const auto context = test::wide_tokens(2142, 301);
+            for (std::size_t i = 0; i < context.size(); i += 512) {
+                e.forward(slot, std::span(context).subspan(i, std::min<std::size_t>(512, context.size()-i)), 1);
+            }
+            auto chain = tokens;
+            if (branch) {
+                e.verify_tree(tokens, tree);
+            } else {
+                for (int i = 0; i < 4; ++i) { chain[i] = tokens[path[i]]; }
+                e.verify(row, chain);
+            }
+            auto logits = test::shared_logits(e, 32);
+            if (branch) {
+                for (int i = 0; i < 4; ++i) { logits[i] = logits[path[i]]; }
+                e.compact_tree(path);
+            }
+            logits.resize(4);
+            e.commit(row, std::span(&keep, 1));
+            const std::int32_t anchor = 33;
+            std::vector<std::int32_t> drafts(15);
+            std::vector<float> confidence(15);
+            e.draft(row, {&anchor, 1}, 15, drafts, confidence);
+            e.decode(row, {&anchor, 1});
+            logits.push_back(test::shared_logits(e, 1).front());
+            return std::tuple(logits, drafts, confidence);
+        };
+        if (run(false) != run(true)) {
+            std::cerr << "FAIL tree changed target logits or next DFlash2 proposal\n";
+            return 1;
+        }
+        std::cout << "PASS tree verification and commit\n";
+    }
     const auto domain = std::int32_t(model->resources().public_token_count);
     constexpr std::uint32_t kSequences = 16;
     models::muse_glimmer::ExecutorOptions options;

@@ -1,3 +1,4 @@
+#include "models/dspine/proposal_tree.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
@@ -2562,8 +2563,24 @@ struct SequenceCore<Instance>::Impl {
             window = std::clamp<std::uint32_t>(
                 mtp_controller->select(signals, available, room, cohort), 1, steps);
         }
+        std::optional<models::dspine::ProposalTree> tree;
         if (!drafting.empty()) {
-            auto drafted = drafter_proposals(drafting, window);
+            std::vector<std::vector<TokenId>> drafted;
+            if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+                if (instance.executor->options().draft_tree) {
+                    auto& r = *drafting.front();
+                    const auto row = sample_row(r);
+                    if (row.params->temperature == 0 && !row.counts && !row.logprobs &&
+                        !r.constrained && r.options.execution.bad_words.empty()) {
+                        tree.emplace().budget = int(std::min(instance.executor->options().draft_tree,
+                                                             max_context - r.position - 1));
+                        instance.executor->draft_tree(r.feed.front(), window, *tree);
+                        const auto first = tree->token.begin() + 1;
+                        drafted.emplace_back(first, first + tree->count);
+                    }
+                }
+            }
+            if (!tree) { drafted = drafter_proposals(drafting, window); }
             for (std::size_t j = 0; j < drafting.size(); ++j) {
                 const auto& r = *drafting[j];
                 model_prefix.push_back(static_cast<std::uint32_t>(drafted[j].size()));
@@ -2604,7 +2621,9 @@ struct SequenceCore<Instance>::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, proposals, model_prefix, window); }
+        if (!speculative.empty()) {
+            speculative_round(speculative, proposals, model_prefix, window, tree ? &*tree : nullptr);
+        }
         const double step_seconds = seconds(start, Clock::now());
         // The controller times rounds of the drafter's proposals alone: a step that ran nothing
         // else and looked nothing up.
@@ -2739,7 +2758,8 @@ struct SequenceCore<Instance>::Impl {
     // the last of them. `window`: the drafts the drafter proposed this round.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
                            const std::vector<std::vector<TokenId>>& proposals,
-                           const std::vector<std::uint32_t>& model_prefix, std::uint32_t window) {
+                           const std::vector<std::uint32_t>& model_prefix, std::uint32_t window,
+                           const models::dspine::ProposalTree* tree) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -2802,7 +2822,12 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
-        executor.verify(sequences, tokens, widths);
+        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+            if (tree) { executor.verify_tree(tokens, *tree); }
+            else { executor.verify(sequences, tokens, widths); }
+        } else {
+            executor.verify(sequences, tokens, widths);
+        }
 
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
@@ -2910,28 +2935,42 @@ struct SequenceCore<Instance>::Impl {
         }
         Tensor targets(spec_targets.p, DType::I32, {verified_columns});
         ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
-        Tensor extents(spec_extents.p, DType::I32, {rows_n});
-        Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
-        Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
-        Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
-        Tensor counts(spec_counts.p, DType::I32, {rows_n});
-        Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
-        {
-            auto scope = sample_workspace->scope();
-            const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
-            ops::speculative_accept_coupled_drafts(
-                targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
-                accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
-                stream, &column_starts);
-        }
         auto* host = staged + b * (k + 2);
-        CUDA_CHECK(
-            cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
-                                   stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        std::array<std::int32_t, 16> path{};
+        if (tree) {
+            CUDA_CHECK(cudaMemcpyAsync(host, targets.data, tokens.size() * sizeof(TokenId),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            // Follow only visited targets. Reorder the feed ledger to the same path as KV.
+            std::array<std::int32_t, 32> choices{};
+            std::copy_n(host, tokens.size(), choices.begin());
+            const int count = tree->follow({choices.data(), tokens.size()}, host, path.data());
+            for (int i = 0; i < count; ++i) { tokens[i] = tree->token[path[i]]; }
+            host[w] = count;
+            host[w + 1] = count - 1;
+        } else {
+            Tensor extents(spec_extents.p, DType::I32, {rows_n});
+            Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
+            Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
+            Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
+            Tensor counts(spec_counts.p, DType::I32, {rows_n});
+            Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
+            {
+                auto scope = sample_workspace->scope();
+                const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
+                ops::speculative_accept_coupled_drafts(
+                    targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
+                    accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
+                    stream, &column_starts);
+            }
+            CUDA_CHECK(
+                cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(
+                cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
+                                       stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        }
         instance.executor->check_experts();
 
         // The output policy takes its part of each licensed run; the executor then keeps the tokens
@@ -3026,6 +3065,9 @@ struct SequenceCore<Instance>::Impl {
                     ops::increment_token_counts(ids, row_counts, stream);
                 }
             }
+        }
+        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+            if (tree) { executor.compact_tree({path.data(), kept.front()}); }
         }
         executor.commit(sequences, kept);
         for (std::size_t j = 0; j < b; ++j) {
