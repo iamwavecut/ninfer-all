@@ -433,6 +433,8 @@ int main() {
         failures += run_topk(248320, 248077, 7, true, 501U, false);
         failures += run_topk(248320, 248077, 56, false, 502U, true);
         failures += run_topk(16, 16, 3, true, 503U, true);
+        // Muse Glimmer reads the padded FP32 head directly. The first pad outranks every token.
+        failures += run_topk(202112, 202048, 15, true, 504U, false);
         for (const int steps : {3, 7}) {
             for (const int batch : {1, 2, 8}) {
                 failures += run_selector_q4(steps, batch, 700U + steps * 10 + batch);

@@ -214,6 +214,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.draft_tokens  = draft_tokens;
     executor.lookup_tokens = lookup_drafts;
     executor.dflash2       = dflash2;
+    executor.draft_probes  = speculative.draft_probes;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
     // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the

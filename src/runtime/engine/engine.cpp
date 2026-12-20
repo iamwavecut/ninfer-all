@@ -365,6 +365,14 @@ int head_compute_major(const EngineOptions& options) {
 // loads the model again without them.
 EngineOptions with_family_speculation(EngineOptions options) {
     SpeculativeOptions& speculative = options.speculative;
+    if (!speculative.draft_probes &&
+        (options.purpose != EnginePurpose::Generation || options.max_concurrency != 1 ||
+         speculative.backend != SpeculativeBackend::DFlash2 ||
+         speculative.mtp_policy != MtpDraftPolicy::Fixed ||
+         !runtime::is_muse_glimmer_artifact(options.artifact_path))) {
+        throw std::invalid_argument("--no-draft-probes requires Muse Glimmer generation with "
+                                    "--spec dflash2, one slot and no --adaptive-mtp");
+    }
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
         options.purpose != EnginePurpose::Generation) {
         return options;

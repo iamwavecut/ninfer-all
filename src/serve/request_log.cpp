@@ -870,6 +870,7 @@ std::string format_server_start_json(
                                      : Json("auto")},
         {"lookup_ngram", engine_options.speculative.lookup_ngram},
         {"lookup_draft_window", engine_options.speculative.lookup_draft_tokens},
+        {"draft_probes", engine_options.speculative.draft_probes},
         {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
         {"ngram_min_match", engine_options.speculative.ngram_min_match},
         {"ngram_archive_bytes", engine_options.speculative.ngram_archive_bytes},

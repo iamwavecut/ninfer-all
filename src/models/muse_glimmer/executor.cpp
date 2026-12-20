@@ -603,7 +603,7 @@ struct Executor::Impl {
         // changed the timing gate's choice of plain steps and the generated text.
         if (team == nullptr && kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64) {
             const int cc = device.compute_capability();
-            if (cc == 86 && sms == 82) { paired_row_limit = 8; }
+            if (cc == 86 && sms == 82) { paired_row_limit = options.draft_probes ? 8 : 16; }
             if (cc == 120 && sms == 170) { paired_row_limit = 16; }
         }
         const std::size_t rows = staging_rows();
@@ -830,8 +830,7 @@ struct Executor::Impl {
                                   : std::min(options.prefill_chunk, ring_window),
             std::uint32_t(decode_rows()));
         const auto columns = static_cast<std::int32_t>(o.draft_tokens * o.draft_rows);
-        o.head_bytes       = round_up(std::size_t(columns) * padded_vocab * 4, kAlign) +
-                       linear_bytes(head, std::max(columns, 1)) + kAlign;
+        o.head_bytes       = linear_bytes(head, std::max(columns, 1));
         o.cuda_graphs = options.cuda_graphs;
         return o;
     }
@@ -854,14 +853,8 @@ struct Executor::Impl {
         };
         target.head = [this](const Tensor& x, Tensor& logits, WorkspaceArena& work,
                              cudaStream_t on) {
-            const int n = x.ne[1];
-            auto scope  = work.scope();
-            auto* plane =
-                static_cast<float*>(work.alloc_bytes(std::size_t(n) * padded_vocab * 4).data);
-            Tensor out(plane, DType::FP32, {padded_vocab, n});
-            ops::linear(x, head.weight, out, head.policy, work, on);
-            kernels::scale_logits(plane, padded_vocab, vocab, n, 1.0F,
-                                  static_cast<float*>(logits.data), logits.ne[0], on);
+            // Select directly from the padded head. The public domain excludes every pad row.
+            ops::linear(x, head.weight, logits, head.policy, work, on);
         };
         spine = std::make_unique<dspine::Runtime>(*model.dflash2_config(), *model.dflash2(),
                                                   std::move(target), spine_options());

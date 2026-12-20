@@ -128,7 +128,14 @@ a grouped convolution around each branch, a context ring projected from the targ
 after its layers 1, 13, 25, 37 and 49, the target's head and a candidate selector. The selector
 takes the head's logits as the release's drafter computes them, without the target's
 output_multiplier and soft cap. A round drafts a block of up to 15 tokens in one pass, and the
-target verifies them in one call.
+target verifies them in one call. The selector takes the best 16 tokens directly from the
+202,112-row FP32 plane. Only public token IDs are eligible. This removes a temporary
+copy of 202,048 floats per draft (11.56 MiB per round of 15). Other stages can set
+the workspace peak. In two runs per build on a 350 W RTX 3090, the reported drafter
+ring, features and workspace still took 235 MiB. With fixed rounds of 15, the story
+ran at 79.59 and 79.68 tok/s with the copy and 79.50 and 79.78 without it. The
+4,097-token document ran at 65.98 and 66.07 versus 65.91 and 66.14. Both comparisons
+matched all 256 IDs. These runs show no consistent speed gain.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
 Ampere or newer GPU and 4 on older GPUs or across devices. The target checks every proposal
@@ -515,7 +522,40 @@ the timing policy chose 25 draft rounds and 190 plain steps before the change, t
 The runs decoded at 38.3 and 38.4 versus 41.0 and 41.0 tok/s on different continuations.
 A separate test forced the same sequence of draft rounds and plain steps as the
 original run. With paired reads, all 256 IDs and the text then matched the original.
-The RTX 3090 therefore keeps the original path for 16 rows.
+With the default timing policy the RTX 3090 keeps the original path for 16 rows.
+
+### Fixed draft rounds
+
+Use `--spec dflash2 --draft-tokens 15 --draft-min-p 0 --no-draft-probes` to compare
+implementations at the same draft limit. The engine skips timed plain steps and
+ignores grammar mask latency when it chooses whether to draft. The option requires
+one slot and conflicts with `--adaptive-mtp`. Context limits, output budgets, the
+probability floor and reasoning controls still apply. The model can produce different
+tokens with a different verification width. This option does not guarantee identical
+output across widths, GPUs or sampling settings.
+
+With this option on a single RTX 3090, INT8 verification can read pairs of query rows
+through 16 rows. The default still pairs up to eight rows.
+
+One RTX 3090 at its 350 W default, Linux, CUDA 13.4, NVFP4 weights, INT8 KV,
+65,536 positions, low effort, greedy, 256 output tokens, no confidence cutoff.
+The two timed runs bracketed the fixed runs. Each cell gives **seconds to first
+token / decode tok/s**. The control disables probes but pairs only up to eight
+rows. This comparison preceded the removal of the temporary logits copy.
+
+| Prompt | Timed, 15 | Control, 15 | Fixed, 15 | Fixed, 7 |
+| ---: | --- | --- | --- | --- |
+| 4,097 | 3.82 / 67.4, 3.89 / 66.4 | 3.85 / 67.7 | 3.86 / 67.2, 3.89 / 67.0 | 3.88 / 88.0 |
+| 64,000 | 65.94 / 35.4, 68.31 / 35.5 | 66.86 / 35.6 | 67.25 / 39.2, 67.88 / 38.8 | 67.62 / 57.8 |
+
+All six short runs matched. On the long prompt the same timed executable chose
+88 rounds and 8 plain steps, then 25 rounds and 190 plain steps. The first
+difference was token 198. Both fixed widths matched the control and the second
+timed run. With 15 drafts the fixed runs and the control each took 90 rounds
+and one plain step. Total time at 64,000 with 15 fixed drafts was 73.76 and
+74.45 s against 74.02 s for the control. The GPU reached 89 °C and reported
+thermal throttling. Treat the rates as specific to these runs. The engine
+keeps seven drafts by default on this card.
 
 ### Longer copies
 

@@ -671,10 +671,13 @@ int run_tests() {
     }
     // Without --draft-tokens Inkling 2's DFlash2 rounds verify the drafter's whole block; the
     // models that need a count refuse its absence in their Engines.
+    const auto no_probes = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec",
+                                  "dflash2", "--no-draft-probes"});
+    failures += check(!no_probes.speculative.draft_probes, "CLI lost --no-draft-probes");
     const auto dflash2_block =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2"});
     failures += check(dflash2_block.speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&
-                          dflash2_block.speculative.draft_tokens == 0,
+                          dflash2_block.speculative.draft_tokens == 0 && dflash2_block.speculative.draft_probes,
                       "CLI refused DFlash2 without a draft count");
     failures += check(rejects([&] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",

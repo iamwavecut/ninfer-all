@@ -290,6 +290,7 @@ struct SequenceCore<Instance>::Impl {
     // (--draft-tokens).
     const std::uint32_t lookup_drafts, model_drafts;
     const SpeculativeBackend backend;
+    const bool draft_probes;
     // --draft-min-p: a draft round verifies through its first draft at or below this probability.
     const float draft_floor;
     const DiagnosticObserver diagnostics;
@@ -384,6 +385,7 @@ struct SequenceCore<Instance>::Impl {
           lookup_drafts(i.executor->options().lookup_tokens),
           model_drafts(i.executor->draft_tokens()),
           backend(options.speculative.backend),
+          draft_probes(options.speculative.draft_probes),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
@@ -613,13 +615,18 @@ struct SequenceCore<Instance>::Impl {
                                         at + ahead - from <= executor.rewind_reach(r.slot, from));
     }
 
+    // With probes off, the time to fill a grammar mask cannot switch the decode route.
+    [[nodiscard]] bool draft_masks(const Request& r) const {
+        return !draft_probes || r.mask_cost.speculates();
+    }
+
     // After a structured request's accepted tokens: one that decodes plainly starts its next mask
     // now, a step ahead; one that speculates fills its round's columns during the verification.
     // A request whose token waits for a rewind's draw needs that token's mask.
     void next_mask(const std::shared_ptr<Request>& request) {
         Request& r = *request;
         if (r.constrained && active(request) &&
-            (r.awaiting_sample || !(drafts > 0 && r.mask_cost.speculates()))) {
+            (r.awaiting_sample || !(drafts > 0 && draft_masks(r)))) {
             schedule_mask(r);
         } else {
             r.mask.reset();
@@ -2381,7 +2388,7 @@ struct SequenceCore<Instance>::Impl {
     [[nodiscard]] bool speculates(const Request& r) const {
         // A structured row speculates while its masks are cheap enough for the round to fill its
         // columns during the verification; otherwise it decodes plainly, a mask ahead.
-        return drafts > 0 && (!r.constrained || r.mask_cost.speculates()) && r.feed.size() == 1 &&
+        return drafts > 0 && (!r.constrained || draft_masks(r)) && r.feed.size() == 1 &&
                r.position + 2 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
@@ -2505,8 +2512,8 @@ struct SequenceCore<Instance>::Impl {
         }
         // The decoding requests alone, every one drafting: a step the batch gate times, plain while
         // plain steps of that many requests commit tokens faster than rounds.
-        const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
-                                 speculative.size() + drafting.size() == decoding;
+        const bool batch_gated = draft_probes && deferred.empty() && alone.empty() &&
+                                 batch.empty() && speculative.size() + drafting.size() == decoding;
         if (batch_gated && decoding == 1) { batch_gate.lone((speculative.empty() ? drafting : speculative).front()->id); }
         if (batch_gated && !batch_gate.speculates(decoding)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());

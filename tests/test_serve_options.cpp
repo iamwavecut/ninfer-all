@@ -279,6 +279,9 @@ int main() {
         }
     }
     {
+        const auto fixed = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                  "--no-draft-probes"}).speculative;
+        failures += check(!fixed.draft_probes, "server lost --no-draft-probes");
         // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
         const auto lookup = parse({"ninfer-serve", "model.ninfer", "--lookup-ngram", "4",
                                    "--lookup-draft-tokens", "127"}).speculative;
@@ -289,6 +292,8 @@ int main() {
         for (const std::vector<std::string>& args :
              {std::vector<std::string>{"--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
+              std::vector<std::string>{"--spec", "dflash2", "--adaptive-mtp", "--no-draft-probes"},
+              std::vector<std::string>{"--spec", "mtp", "--no-draft-probes"},
               std::vector<std::string>{"--lookup-draft-tokens", "5"},
               std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "128"}}) {
             std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
