@@ -883,6 +883,62 @@ eight-row MMA tile on **both** plain and tree calls through width eight
 also aligned all six generated sequences with each other, but none with
 the original plain run. The one-of-six result above changed only plain.
 
+#### Ordered verification on Ampere and Ada
+
+The same six prompts, greedy policy, zero answer reserve, 4,096-token
+context and 1,024-token generation limit give the following decode rates.
+Both cards use the Linux CUDA 13.1.1 SM86 build, one F16 slot and the
+NVFP4 model with DFlash2. The tree budget equals the draft count. There
+is no lookup. Each rate counts all generated tokens after the first in
+each request and divides by the sum of decode times.
+
+| GPU | Plain | Standard tree 7 | Ordered tree 7 | Ordered tree 15 |
+|---|---:|---:|---:|---:|
+| RTX 3090, 350 W | 46.64 | 131.60 | 56.23 | 39.25 |
+| RTX 4090, 450 W | 56.03 | 176.92 | 116.04 | 83.91 |
+
+Both ordered trees reproduced all 5,688 IDs on the 3090 and all 5,882 on
+the 4090. Standard tree 7 matched none of the six sequences on either GPU.
+Each setting finished two user answers. On the 3090 ordered tree 7 lost
+to plain on two prompts, by up to 9%. Ordered tree 15 lost on four, by up
+to 42%. The larger tree was slower than ordered tree 7 on all six requests
+on both cards.
+
+For a partial group of 16, the ordered verifier launches only the blocks
+needed for the remaining rows. A block reads a weight once for up to
+eight rows. Full groups of eight and sixteen keep their own kernels.
+In an isolated test across the five projection shapes, widths 2–5, 7,
+9, 12, 13 and 15 were 1.016–5.606× as fast as the previous masked
+16-row kernel on the 3090, 1.003–4.672× on the 4090 and 1.045–4.949×
+on a 600 W RTX PRO 6000 Blackwell Workstation Edition (CUDA 13.4.3,
+SM120a). These are ratios of median CUDA event times over eight samples
+of three calls with warm buffers.
+
+The following comparison uses the same prompts with a 256-token limit
+for trees 4 and 11. Tree 7 is the 1,024-token control. The copy case
+uses two document prompts of 4,086 and 63,989 tokens, a 66,560-token
+context, a 256-token limit and tree 15 with 8-token lookup and up to
+127 drafts. All rows use `--draft-gemv-order`.
+
+| GPU | Tree | Previous tok/s | Current tok/s | Per-request change |
+|---|---|---:|---:|---:|
+| RTX 3090 | 4 | 25.34 | 50.51 | +97.56% to +99.90% |
+| RTX 3090 | 11 | 33.51 | 43.66 | +28.46% to +31.72% |
+| RTX 3090 | 7 | 56.23 | 56.21 | −0.77% to +0.73% |
+| RTX 3090 | 15 with lookup | 102.42 | 105.79 | +2.85% to +3.64% |
+| RTX 4090 | 4 | 54.73 | 100.21 | +81.82% to +84.44% |
+| RTX 4090 | 11 | 71.61 | 91.56 | +26.34% to +28.76% |
+| RTX 4090 | 7 | 116.04 | 116.74 | +0.08% to +1.10% |
+| RTX 4090 | 15 with lookup | 225.85 | 232.58 | +2.96% to +3.01% |
+
+These are single observations per prompt and configuration. The 4090
+reported intermittent thermal slowdown. The comparisons at four and
+eleven drafts ran in opposite orders. All generated IDs matched the
+previous verifier and plain decode up to the same limit. The 256-token
+runs stayed in reasoning. Both cards accepted 243 and 239 copies on
+the two document prompts. These rates measure generation, including repeated
+text. They do not measure finished summaries.
+
 #### Shorter proposal vocabulary
 
 The standard DFlash2 head considers the full vocabulary. Adding recent
