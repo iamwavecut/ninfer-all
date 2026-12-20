@@ -1,7 +1,7 @@
 // GGUF block matrices through the public linear, linear_add and linear_swiglu Ops and the embedding
 // gather, against an FP64 product of the exactly dequantized weights. The products quantize the
 // activation to q8_1 as llama.cpp does, so they are held to that arithmetic's error, not to A16's.
-// Q4_K, Q6_K and Q8_0 cover each vector schedule a device profile can name.
+// Q4_K, Q6_K, PTQ1_0 and Q8_0 cover each vector schedule a device profile can name.
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -1072,6 +1072,21 @@ int run_column_widths(const TypeCase& c, std::uint32_t seed) {
                 std::cerr << "FAIL " << c.name << " K=" << kK << " T=" << t
                           << " columns differ from the same columns at T=" << most << '\n';
                 ++failures;
+            }
+        }
+        int device = 0;
+        cudaDeviceProp properties{};
+        check(cudaGetDevice(&device), "PTQ1_0 device");
+        check(cudaGetDeviceProperties(&properties, device), "PTQ1_0 device properties");
+        if (properties.major == 8 && properties.minor == 6) {
+            for (int t = 1; t <= most; ++t) {
+                const auto reference = run(t);
+                const ops::DeviceRouteForce force("gguf_vector/ptq1_0", "staged");
+                const auto staged = run(t);
+                if (std::memcmp(reference.data(), staged.data(), staged.size() * sizeof(float))) {
+                    std::cerr << "FAIL PTQ1_0 staged K=" << kK << " T=" << t << '\n';
+                    ++failures;
+                }
             }
         }
     }

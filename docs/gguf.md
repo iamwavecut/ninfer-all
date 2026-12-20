@@ -98,6 +98,10 @@ sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sum
   slice's dot is an exact integer in both kernels, and within a kernel a column's sum does not
   depend on the other columns; the two kernels add a row's blocks in different orders, so a
   verification call's sums may differ from a decode call's in their last bits.
+  On sm_86, the device profile can select `gguf_vector/ptq1_0` for one to 20 columns. Its
+  `staged` schedule copies single-column weights into shared memory with `cp.async`. Tensor
+  cores use a register ring for one tile and shared memory for two or three. Both schedules
+  keep the same reduction order. The RTX 3060 profile uses this schedule through 16 columns.
 - **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
   its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
   multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows
