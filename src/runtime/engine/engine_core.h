@@ -21,6 +21,7 @@
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/effective_thinking_budget.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "text/structured_output.h"
@@ -2090,12 +2091,17 @@ private:
                         throw runtime::NumericalFault(
                             "the model produced non-finite logits during a context transaction");
                     }
+                    const auto& begin = request->admitted_begin;
+                    const auto context = begin ? numerical_prompt_context(
+                                                     begin->prompt_tokens, begin->reused_prompt_tokens,
+                                                     begin->prefix_reuse_path)
+                                               : std::string("prompt metrics unavailable");
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                        "lane %u request %llu: non-finite logits or a token outside "
-                                       "the vocabulary after %zu generated tokens - ending the "
+                                       "the vocabulary after %zu generated tokens, %s - ending the "
                                        "request",
                                        lane, static_cast<unsigned long long>(request->id),
-                                       request->generated.size());
+                                       request->generated.size(), context.c_str());
                     row_errors[row] = std::make_exception_ptr(RequestError(
                         RequestErrorKind::NumericalFailure,
                         "the model produced non-finite logits while generating"));
