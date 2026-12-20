@@ -125,7 +125,16 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
 #if defined(NINFER_SM75_DEVICE)
             nvfp4_scaled_quad_f16(codes, scale_shared[row * (BK / 16) + col / 16], widened);
 #else
-            nvfp4_scaled_quad_bf16(codes, scale_shared[row * (BK / 16) + col / 16], widened);
+            const auto scale = scale_shared[row * (BK / 16) + col / 16];
+            if constexpr (Schedule::kPackedPairs) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    widened[i] = nvfp4_scaled_pair_bf16<true>(
+                        static_cast<std::uint8_t>(codes >> (8 * i)), scale);
+                }
+            } else {
+                nvfp4_scaled_quad_bf16(codes, scale, widened);
+            }
 #endif
             store_vec(weight_shared + row * BK + nvfp4_a16_shared_col_64(row, col),
                       uint4{widened[0], widened[1], widened[2], widened[3]});
