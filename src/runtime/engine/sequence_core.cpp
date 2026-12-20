@@ -291,7 +291,8 @@ struct SequenceCore<Instance>::Impl {
     const std::uint32_t lookup_drafts, model_drafts;
     const SpeculativeBackend backend;
     const bool draft_probes;
-    // --draft-min-p: a draft round verifies through its first draft at or below this probability.
+    // Verify through the first edge or prefix at or below the requested probability.
+    const bool joint_floor;
     const float draft_floor;
     const DiagnosticObserver diagnostics;
 
@@ -386,7 +387,9 @@ struct SequenceCore<Instance>::Impl {
           model_drafts(i.executor->draft_tokens()),
           backend(options.speculative.backend),
           draft_probes(options.speculative.draft_probes),
-          draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
+          joint_floor(options.speculative.draft_min_joint_p.has_value()),
+          draft_floor(options.speculative.draft_min_joint_p.value_or(
+              options.speculative.draft_min_p.value_or(0.0F))),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -2442,12 +2445,16 @@ struct SequenceCore<Instance>::Impl {
         std::vector<std::vector<TokenId>> out(rows.size());
         for (std::size_t j = 0; j < rows.size(); ++j) {
             std::uint32_t length = steps;
+            float probability = 1.0F;
             for (std::uint32_t i = 0; i < steps; ++i) {
                 const float p = confidence[j * steps + i];
                 if (!std::isfinite(p)) {
                     throw std::runtime_error("Non-finite draft confidence");
                 }
-                if (draft_floor > 0 && length == steps && p <= draft_floor) { length = i + 1; }
+                probability = joint_floor ? probability * p : p;
+                if (draft_floor > 0 && length == steps && probability <= draft_floor) {
+                    length = i + 1;
+                }
             }
             out[j].assign(drafted.begin() + std::ptrdiff_t(j * steps),
                           drafted.begin() + std::ptrdiff_t(j * steps + length));

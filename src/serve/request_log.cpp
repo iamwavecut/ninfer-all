@@ -871,6 +871,7 @@ std::string format_server_start_json(
         {"lookup_ngram", engine_options.speculative.lookup_ngram},
         {"lookup_draft_window", engine_options.speculative.lookup_draft_tokens},
         {"draft_probes", engine_options.speculative.draft_probes},
+        {"draft_min_joint_p", engine_options.speculative.draft_min_joint_p.value_or(0.0F)},
         {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
         {"ngram_min_match", engine_options.speculative.ngram_min_match},
         {"ngram_archive_bytes", engine_options.speculative.ngram_archive_bytes},
