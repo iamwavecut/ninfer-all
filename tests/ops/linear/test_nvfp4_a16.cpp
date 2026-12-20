@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+int test_nvfp4_pairs();
+
 namespace {
 
 using namespace ninfer;
@@ -103,7 +105,7 @@ int main() {
         return 77;
     }
     try {
-        int failures = run_nvfp4_a16() + run_nvfp4_a16_static_k();
+        int failures = test_nvfp4_pairs() + run_nvfp4_a16() + run_nvfp4_a16_static_k();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " NVFP4_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

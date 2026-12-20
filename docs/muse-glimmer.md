@@ -629,6 +629,65 @@ the RTX 3090 and 23 to 35% slower on the RTX 4090; on the RTX 5090 they were 6% 
 faster, the fastest at 15 drafts. Other K-warp counts were 4% slower to 4% faster and changed the
 sums' order.
 
+### Packed BF16 verification on RTX 30 and 40
+
+For 3 to 16 rows, the two-tile NVFP4 kernels in the `sm_86` and `sm_89` builds widen each
+E2M1 pair and its E4M3 scale in BF16 registers. Their product is exact in BF16. The kernels
+keep the FP32 reduction order and read the original weight layout. The single-token path,
+two-token path and wider prompt products use their existing conversions.
+
+Rates below compare the scalar expansion in `98f99ac00f` with the packed expansion, in tok/s.
+Both builds used the same Linux host for each pair, the published NVFP4 artifact with DFlash2,
+and CUDA 13.1 on the RTX 3090 (350 W) or 13.0 on the RTX 4090 (450 W). Each run started a fresh
+CLI process with `--temperature 0 --reasoning-effort low --print-token-ids`. One run per arm in the tables below,
+alternating which ran first. All generated IDs and output bytes matched within each of the
+18 pairs on each card (6,964 tokens on the 3090 and 6,709 on the 4090, per arm).
+The comparison is within each card and configuration. It does not measure changes in quality
+between KV formats.
+
+The [arithmetic problem](#arithmetic-on-one-rtx-3090) has a 3,500-token output limit and the
+[document summaries](#document-summaries) have limits of 512 and 128 tokens. The default uses
+7 drafts with lookup. The 15-draft runs use `--spec dflash2 --draft-tokens 15 --draft-min-p 0`.
+KV is F16.
+
+| Input | Drafts | 3090 prompt | 3090 decode | 4090 prompt | 4090 decode |
+|---|---:|---:|---:|---:|---:|
+| Arithmetic, 362 | 7 | 989.4 → 983.4 | 164.0 → 197.2 (+20.2%) | 1,900 → 1,840 | 255.3 → 271.3 (+6.3%) |
+| Arithmetic, 362 | 15 | 988.4 → 985.0 | 183.8 → 219.0 (+19.2%) | 1,950 → 1,950 | 356.7 → 384.8 (+7.9%) |
+| Summary, 4,097 | 7 | 1,030 → 1,020 | 76.7 → 91.6 (+19.4%) | 2,470 → 2,470 | 123.2 → 130.8 (+6.2%) |
+| Summary, 4,097 | 15 | 1,010 → 1,010 | 59.7 → 71.2 (+19.3%) | 2,460 → 2,460 | 115.1 → 123.7 (+7.5%) |
+| Summary, 64,000 | 7 | 852.6 → 814.6 | 46.4 → 45.9 (-1.1%) | 2,320 → 2,310 | 88.9 → 93.1 (+4.7%) |
+| Summary, 64,000 | 15 | 763.1 → 787.7 | 27.5 → 31.0 (+12.7%) | 2,300 → 2,300 | 72.1 → 75.5 (+4.7%) |
+
+The RTX 3090 reported thermal throttling during the 64,000-token workload. For this input,
+a second pass reversed the order of the two builds for each draft count. The output IDs and
+bytes matched the first pass. Both passes are shown because the order affects the comparison.
+
+| Input | Drafts | 3090 prompt, second pass | 3090 decode, second pass |
+|---|---:|---:|---:|
+| Summary, 64,000 | 7 | 708.5 → 765.3 | 33.9 → 39.6 (+16.8%) |
+| Summary, 64,000 | 15 | 703.8 → 738.6 | 26.0 → 28.8 (+10.8%) |
+
+The other KV formats use the same arithmetic prompt with default drafting and a 256-token limit.
+
+| `--kv-dtype` | 3090 prompt | 3090 decode | 4090 prompt | 4090 decode |
+|---|---:|---:|---:|---:|
+| `int8` | 955.4 → 956.1 | 149.6 → 188.7 (+26.1%) | 1,910 → 1,930 | 230.6 → 244.6 (+6.1%) |
+| `fp8` | 958.8 → 955.0 | 155.6 → 183.3 (+17.8%) | 1,850 → 1,910 | 242.5 → 255.9 (+5.5%) |
+| `mxfp8` | 961.5 → 960.7 | 143.4 → 173.0 (+20.6%) | 1,880 → 1,870 | 257.5 → 271.8 (+5.6%) |
+| `rk8v4` | 963.2 → 959.1 | 148.2 → 178.0 (+20.1%) | 1,880 → 1,930 | 246.8 → 261.9 (+6.1%) |
+| `k8v4` | 961.8 → 962.8 | 164.7 → 194.1 (+17.9%) | 1,900 → 1,940 | 241.7 → 255.7 (+5.8%) |
+| `nvfp4` | 960.8 → 962.9 | 160.9 → 190.3 (+18.3%) | 1,930 → 1,870 | 237.7 → 250.4 (+5.3%) |
+| `rk4v4` | 966.0 → 962.8 | 152.3 → 180.4 (+18.5%) | 1,920 → 1,880 | 238.8 → 252.5 (+5.7%) |
+| `rk4v4-e8` | 962.2 → 954.1 | 161.0 → 190.7 (+18.4%) | 1,850 → 1,910 | 254.4 → 268.1 (+5.4%) |
+| `rk2v4-e8` | 966.8 → 957.0 | 151.2 → 181.1 (+19.8%) | 1,850 → 1,940 | 217.6 → 229.9 (+5.7%) |
+| `sk4v4` | 961.5 → 949.8 | 155.6 → 185.5 (+19.2%) | 1,830 → 1,840 | 259.2 → 273.3 (+5.4%) |
+| `sk4v2` | 962.5 → 957.9 | 170.0 → 200.0 (+17.6%) | 1,910 → 1,900 | 273.0 → 287.4 (+5.3%) |
+| `sk2v2` | 957.8 → 958.8 | 156.2 → 185.4 (+18.7%) | 1,880 → 1,830 | 247.7 → 261.7 (+5.7%) |
+
+The prefill measurements include both gains and slowdowns. These samples do not resolve
+small differences. The kernel change targets decode and verification.
+
 ### Fast prefill
 
 `--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8
