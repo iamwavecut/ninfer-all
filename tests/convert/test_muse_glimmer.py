@@ -340,3 +340,74 @@ def test_the_drafter_config_refuses_another_target():
     drafter["num_target_layers"] = LAYERS + 1
     with pytest.raises(ValueError, match="num_target_layers"):
         muse_glimmer.dflash2_config(drafter, config)
+
+
+def test_fractional_q4_preserves_group_words_and_pads_rows(tmp_path, monkeypatch):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    def packed(self, prefix, n, k, multiplier=None, input_scale=None):
+        assert k % 256 == 0
+        q = torch.randint(0, 16, (n, k), generator=self.generator, dtype=torch.uint8)
+        scale = torch.rand((n, k // 256), generator=self.generator).half()
+        offset = (-8 + torch.rand(scale.shape, generator=self.generator)).half()
+        self.tensors[prefix + ".weight_packed"] = q[:, ::2] | (q[:, 1::2] << 4)
+        self.tensors[prefix + ".weight_scale"] = scale
+        self.tensors[prefix + ".weight_offset"] = offset
+        self.values[prefix] = ((q.float() + offset.float().repeat_interleave(256, 1))
+                               * scale.float().repeat_interleave(256, 1)).bfloat16()
+
+    for name, value in (("H", 256), ("WIDTH", 512), ("D", 128)):
+        monkeypatch.setitem(globals(), name, value)
+    monkeypatch.setattr(Checkpoint, "nvfp4", packed)
+    release = _write_release(tmp_path / "base")
+    draft = _write_drafter(tmp_path / "draft")
+    for directory in ("base", "draft"):
+        p = tmp_path / directory / "config.json"
+        config = json.loads(p.read_text())
+        config["quantization_config"] = dict(quant_method="fractional_q4", format="packed",
+                                             bits=4, group_size=256)
+        p.write_text(json.dumps(config))
+    out = tmp_path / "int4.ninfer"
+    with (SafetensorsSource(tmp_path / "base") as base,
+          SafetensorsSource(tmp_path / "draft") as assistant):
+        quant = assistant.config["quantization_config"]
+        with monkeypatch.context() as override:
+            override.setitem(quant, "group_size", 128)
+            with pytest.raises(ValueError, match="256 weights"):
+                muse_glimmer.build_model(base, dflash2=assistant)
+        with monkeypatch.context() as override:
+            override.delitem(assistant.config, "quantization_config")
+            with pytest.raises(ValueError, match="same release format"):
+                muse_glimmer.build_model(base, dflash2=assistant)
+        with pytest.raises(ValueError, match="vision tower"):
+            muse_glimmer.build_model(base, vision=True)
+        model = muse_glimmer.build_model(base, dflash2=assistant)
+        with pytest.raises(ValueError, match="nvfp4"):
+            muse_glimmer.muse_glimmer_nvfp4(model, Recipe(model), {})
+        recipe = Recipe(model)
+        muse_glimmer.muse_glimmer_int4(model, recipe, {})
+        convert(model, recipe, out, device="cpu", rows_per_chunk=37)
+        source = model.parameters["text/token_embedding"].source
+        assert torch.equal(source.values(5, 517),
+                           release.values["model.language_model.embed_tokens"].flatten()[5:517])
+    with Artifact(out) as artifact:
+        for name, ref in (
+            ("text/token_embedding", release.values["model.language_model.embed_tokens"]),
+            ("text/output_head", release.values["lm_head"]),
+            ("text/layers/0/attention/key", release.values["model.language_model.layers.0.self_attn.k_proj"]),
+            ("text/layers/1/mlp/down", release.values["model.language_model.layers.1.mlp.down_proj"]),
+            ("dflash2/feature_projection", draft.values["fc"]),
+        ):
+            parent, begin, end = _parts(artifact, name)
+            assert artifact.object(parent).format == "fractional_q4_g256"
+            raw = bytearray(artifact.read_object(parent))
+            blocks = torch.frombuffer(raw, dtype=torch.uint8).view(-1, 132)[begin // 256:end // 256]
+            params = blocks[:, 128:].view(torch.float16).float()
+            columns = torch.arange(256)
+            q = (blocks[:, columns // 2] >> (4 * (columns % 2))) & 15
+            values = ((q + params[:, 1:]) * params[:, :1]).bfloat16().view(-1, ref.size(1))
+            assert torch.equal(values[:len(ref)].view(torch.int16), ref.view(torch.int16))
+            assert not values[len(ref):].count_nonzero()

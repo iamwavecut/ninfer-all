@@ -64,7 +64,16 @@ class GgufFormat:
 
 
 @dataclass(frozen=True, slots=True)
-class CodedBf16Format:
+class RowBlockFormat:
+    """One row consists of complete, independently decodable blocks."""
+
+    name: str
+    block_elements: int
+    block_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class CodedBf16Format(RowBlockFormat):
     """BF16 values in 12 bits each, exactly, in whole blocks per row.
 
     A block of N values is their N low bytes; N / 2 bytes of 4-bit codes, the sign above three bits
@@ -75,13 +84,9 @@ class CodedBf16Format:
     range.
     """
 
-    name: str
-    block_elements: int
-    block_bytes: int
-
 
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | GgufFormat | CodedBf16Format
+    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | GgufFormat | RowBlockFormat
 )
 
 
@@ -197,6 +202,11 @@ GGUF_FORMATS_BY_TYPE = MappingProxyType(
 CODED_BF16_FORMATS = MappingProxyType(
     {item.name: item for item in (BF16_C12_G256, BF16_C12_G320)}
 )
+FRACTIONAL_Q4_G256 = RowBlockFormat("fractional_q4_g256", 256, 132)
+ROW_BLOCK_FORMATS = MappingProxyType({
+    **CODED_BF16_FORMATS,
+    FRACTIONAL_Q4_G256.name: FRACTIONAL_Q4_G256,
+})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -204,7 +214,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **GGUF_FORMATS,
-        **CODED_BF16_FORMATS,
+        **ROW_BLOCK_FORMATS,
     }
 )
 
@@ -297,6 +307,9 @@ __all__ = [
     "FP8_ROW_FORMATS",
     "GGUF_FORMATS",
     "CODED_BF16_FORMATS",
+    "ROW_BLOCK_FORMATS",
+    "RowBlockFormat",
+    "FRACTIONAL_Q4_G256",
     "GGUF_FORMATS_BY_TYPE",
     "NUMERIC_FORMATS",
     "DirectFormat",

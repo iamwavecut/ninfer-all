@@ -23,7 +23,7 @@ enum class QuantLayout : std::uint16_t {
     // Rows of whole ggml blocks, as a GGUF stores them.
     GgufBlocks     = 5,
     RowInterleaved = 6,
-    // Rows of whole blocks of this project's own formats (BF16_C12_*).
+    // Rows of whole blocks of this project's own formats.
     RowBlocks = 7,
 };
 

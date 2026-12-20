@@ -324,7 +324,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         vw.adapter_fc2 = b.parameter(v + "adapter/fc2", {adapter, adapter}, {v + "adapter/hidden"});
         vw.projection  = b.parameter(v + "projection", {h, adapter}, {v + "adapter/output"});
     }
-    // The DFlash2 drafter: its projections NVFP4 as the release stores them, its norms,
+    // The DFlash2 drafter: its projections in the release format, its norms,
     // convolution bases and the selector's codebooks BF16.
     std::optional<dflash2::Config> dflash2_config;
     struct DFlash2LayerIds {
