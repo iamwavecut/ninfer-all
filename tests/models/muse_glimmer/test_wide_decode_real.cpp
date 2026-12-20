@@ -3,6 +3,8 @@
 //   NINFER_MUSE_ARTIFACT  a .ninfer of the family
 //   NINFER_TEST_KV        the full-attention blocks' --kv-dtype (F16 without it)
 #include "core/device.h"
+#include "core/qtype.h"
+#include "core/weight_view.h"
 #include "models/dspine/proposal_tree.h"
 #include "models/muse_glimmer/executor.h"
 #include "../real_test_env.h"
@@ -10,6 +12,7 @@
 #include "../shared_prompt_check.h"
 #include "real_load.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 
@@ -25,6 +28,41 @@ int main() {
     const artifact::Reader reader(artifact_path);
     const bool assistant = models::muse_glimmer::has_dflash2(reader);
     auto model = test::load_muse(reader, artifact_path, device, assistant);
+    if (assistant && native_weight(model->weight(model->weights().output_head).view).qtype ==
+                         QType::NVFP4) {
+        // Use the same token history in both paths. Equal argmax IDs alone would miss drift
+        // in low-ranking logits and later changes in the cached keys and values.
+        models::muse_glimmer::ExecutorOptions opt;
+        opt.max_context      = 512;
+        opt.prefill_chunk    = 512;
+        opt.dflash2          = true;
+        opt.draft_tokens     = 15;
+        opt.lookup_tokens    = 127;
+        opt.draft_gemv_order = true;
+        models::muse_glimmer::Executor e(*model, device, opt);
+        const std::uint32_t slot = 0;
+        const std::span<const std::uint32_t> row(&slot, 1);
+        const auto prefix = test::wide_tokens(127, 301);
+        const auto steps  = test::wide_tokens(33, 302);
+        e.forward(slot, prefix, 1);
+        std::vector<std::vector<float>> reference;
+        for (auto token : steps) {
+            e.decode(row, {&token, 1});
+            reference.push_back(test::shared_logits(e, 1).front());
+        }
+        for (const std::uint32_t width : {2U, 7U, 8U, 16U, 33U}) {
+            e.reset(slot);
+            e.forward(slot, prefix, 1);
+            e.verify(row, std::span(steps).first(width));
+            const auto logits = test::shared_logits(e, width);
+            if (!std::equal(logits.begin(), logits.end(), reference.begin())) {
+                std::cerr << "NVFP4 verification changed logits at width " << width << '\n';
+                return 1;
+            }
+            e.commit(row, std::span(&width, 1));
+        }
+        std::cout << "PASS NVFP4 verification in single-token order\n";
+    }
     if (assistant) {
         models::muse_glimmer::ExecutorOptions opt;
         opt.max_context = 4096;

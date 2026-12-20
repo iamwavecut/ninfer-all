@@ -108,6 +108,12 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                     "(--vision-residency resident|overlay)");
     }
     const mg::KvFormat kv = mg::kv_format(options.kv_cache);
+    if (speculative.draft_gemv_order &&
+        (options.tensor_parallel || kv.quantized() || kv.sealed() ||
+         (options.nvfp4_w4a8_int && !options.nvfp4_w4a16))) {
+        throw std::invalid_argument(
+            "--draft-gemv-order requires one GPU, unsealed F16 KV and W4A16 decode");
+    }
     if (speculative.draft_tree && (options.tensor_parallel || kv.quantized() || kv.sealed())) {
         throw std::invalid_argument("--draft-tree requires one GPU and unsealed F16 KV");
     }
@@ -219,6 +225,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.dflash2       = dflash2;
     executor.draft_probes  = speculative.draft_probes;
     executor.draft_tree    = speculative.draft_tree;
+    executor.draft_gemv_order = speculative.draft_gemv_order;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
     // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the
