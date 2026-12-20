@@ -142,7 +142,11 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         };
         // At decode each selected expert costs the same. Divide all their rows together so
         // a worker can finish one expert and start the next in the same task.
-        if (pairs == routes_ && columns == groups_.size() && (threads == 12 || threads == 16)) {
+        // On AVX-512, Flash's larger expert sets run faster with several tasks per worker.
+        const bool large_flash = backend_ == ops::GgufCpuBackend::Avx512Vnni &&
+                                 latent_ == 1536 && columns >= (threads == 12 ? 6 : 7);
+        if (!large_flash && pairs == routes_ && columns == groups_.size() &&
+            (threads == 12 || threads == 16)) {
             const std::size_t units = columns * (n / kRowQuantum);
             const auto tasks = std::min<std::size_t>(threads, units);
             run(work.pool, tasks, [&](std::size_t i) {

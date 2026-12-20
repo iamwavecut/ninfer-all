@@ -658,6 +658,178 @@ On the story, adding the 127-token lookup to the 15-node tree increased the KV
 payload from 140.3 to 144.6 MiB and the planned device total from 17.1 to
 17.4 GiB. With lookup, the tree and chain both rounded to 17.4 GiB.
 
+On one RTX 3090 (350 W, Linux, CUDA 13.1), the same five inputs and settings
+gave the following decode rates. Each run generated 256 tokens.
+
+| Prompt | Plain | Chain 7 | Tree 7 | Copy 7 | Both 7 | Chain 15 | Tree 15 | Copy 15 | Both 15 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Story | 46.2 | 107.7† | 120.0† | 103.5† | 112.7† | 81.7† | 100.3† | 90.9† | 100.6† |
+| QA | 46.1 | 99.8 | 109.9 | 94.7 | 105.2 | 81.4 | 96.0 | 78.5 | 92.5 |
+| Code edit | 46.4 | 266.7 | 264.6 | 551.6 | 554.6 | 411.3 | 408.5 | 589.1 | 589.6 |
+| Long context | 44.9 | 150.3 | 152.7 | 438.0 | 438.8 | 138.7 | 147.1 | 415.0 | 417.8 |
+| Document | 44.1 | 92.6 | 99.1 | 83.1 | 90.9 | 69.9 | 86.2 | 68.1 | 81.1 |
+| Total | 45.5 | 123.5 | 132.1 | 137.5 | 149.4 | 103.2 | 121.3 | 117.6 | 134.5 |
+
+With lookup, adding the tree increased aggregate throughput by 8.7% at depth 7
+and 14.4% at depth 15. The sum of request times including prefill fell from
+17.044 to 16.302 seconds and from 18.623 to 17.261 seconds. All ten rates
+increased, by 0.08–19.0%. The smallest differences are single observations.
+Without lookup, adding the tree slowed the code edit by 0.81% and 0.66%.
+Adding lookup to Tree 7 slowed the story, QA and document by 4.3–8.3%.
+At depth 15 it slowed QA and document by 3.7% and 5.9%.
+
+All 20 tree outputs matched the same-depth chains with the same lookup
+setting. Only the story differed from plain. Its first different token was
+150 at depth 15 without lookup and 104 in the other configurations. The driver
+reported some software thermal slowdown samples with at most 268 MiB in use.
+It reported none with the model resident. Part of the run overlapped a
+download and CPU compilation.
+
+A separate experiment without lookup drafted 15 levels and chose between 7
+and 15 nodes before verification. It used the sum of path probabilities
+including the root as a token estimate. The tree kept 15 nodes if the ratio
+of the estimates reached the assumed ratio of round times.
+
+| Assumed time ratio | RTX 3090 tok/s | RTX 4090 tok/s |
+| --- | ---: | ---: |
+| Fixed 7 | 132.1 | 183.5 |
+| Fixed 15 | 121.3 | 201.3 |
+| 1.10 | 125.1 | 198.8 |
+| 1.30 | 134.6 | 200.2 |
+| 1.50 | 136.2 | 195.7 |
+
+The 1.30 setting matched all five fixed 7 outputs on the 3090 but slowed
+the document from 99.1 to 92.0 tokens/s. At 1.50 the story changed.
+At 1.10 the story, QA and document changed. On the 4090 all three settings
+changed QA and lost to fixed 15 in aggregate. The adaptive rule remains
+experimental and has no CLI option.
+
+#### Integer activations with lookup on the RTX 3090
+
+The same five prompts on the 350 W RTX 3090 give the following results with
+`--nvfp4-w4a8-int`. Each pair gives W4A16 → W4A8 INT, one observation per
+setting. The last two columns include both lookup and the tree. The first
+five rows and the total give decode tokens/s. The last two rows sum times
+over the five requests and exclude loading.
+
+| Prompt | Plain | Both 7 | Both 15 |
+| --- | ---: | ---: | ---: |
+| Story | 46.2 → 51.0 | 112.7 → 98.6 | 100.6 → 72.3 |
+| QA | 46.1 → 51.0 | 105.2 → 98.9 | 92.5 → 68.8 |
+| Code edit | 46.4 → 50.5 | 554.6 → 784.4 | 589.6 → 824.1 |
+| Long context | 44.9 → 49.3 | 438.8 → 568.2 | 417.8 → 492.3 |
+| Document | 44.1 → 49.2 | 90.9 → 82.4 | 81.1 → 60.5 |
+| Total | 45.5 → 50.2 | 149.4 → 141.1 | 134.5 → 103.8 |
+| Time to first token (s) | 7.684 → 6.276 | 7.768 → 6.342 | 7.781 → 6.347 |
+| Model time (s) | 35.679 → 31.679 | 16.302 → 15.376 | 17.261 → 18.628 |
+
+W4A8 INT accelerated plain decode on all five inputs. With the tree it
+accelerated code and long context but slowed the other three by 6.0–28.1%.
+The shorter prefill still reduced total model time at depth 7. Changing
+precision changed the story, QA and document outputs in all three columns.
+At W4A8 INT both tree settings also differed from plain W4A8 INT on those
+same tasks. Code and long context matched across all six configurations.
+
+#### Comparison with Loopy on 120 prompts
+
+The [Loopy evaluation builder](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/bench/build_glimmer_eval_prompts.py)
+takes 80 first turns from MT-Bench, 20 CanItEdit tasks and 20 CNN/DailyMail
+articles in source order. The NInfer-all run on one RTX 5090 (575 W, Linux,
+CUDA 13.4) used the same text and formatting, including the initial
+`<|begin_of_text|>` token. All 120 prompt lengths matched the
+[Wave 4.5 log](https://github.com/itsthecsguy/loopy/blob/4c97a189c31a3ee24be5e6b6de74e954a97644db/bench/results/glimmer_loopy_5090_v45_eval.json).
+The log omits input token IDs, so the exact input sequences remain unverified. The NInfer-all
+harness used one resident Engine per column, one request at a time, no context
+reuse, 4,096 context, zero answer reserve, greedy sampling and a limit of 1,024
+new tokens. It used the NVFP4 target and assistant with F16 KV. The Blackwell
+target uses FP4 activations for MLP projections from nine rows up and
+BF16 below that threshold. The attention projections and head use BF16.
+Loopy used Q4_K weights with INT8 activations on both models.
+Both 15 matched the Loopy output IDs on 2 of 120 requests. The rates
+compare complete configurations and do not measure answer quality.
+
+The four rate columns divide the number of generated tokens after the
+first by the sum of decode times in seconds. The last two columns count
+generated sequences that matched the plain NInfer-all token IDs. **Tree 7**
+uses seven drafts and seven nodes. **Both 15** uses 15 drafts,
+15 nodes and the 127-token context lookup above. The published Loopy rate
+includes the first token of each request (411.9 tokens/s). The table applies
+the same exclusion to both engines.
+
+| Set | Plain | Tree 7 | Both 15 | Loopy | Tree 7 = plain | Both 15 = plain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MT-Bench | 96.15 | 267.65 | 301.65 | 357.62 | 10/80 | 0/80 |
+| CanItEdit | 95.42 | 335.01 | 414.04 | 507.35 | 3/20 | 0/20 |
+| CNN/DailyMail | 94.79 | 434.81 | 678.82 | 666.06 | 11/20 | 4/20 |
+| All | 95.79 | 297.86 | 352.32 | 411.49 | 24/120 | 4/120 |
+
+Both 15 decoded 114,410 tokens after the first in 324.74 seconds versus
+114,283 in 277.73 seconds for Loopy. Including the first tokens gives
+114,530 and 114,403 respectively. Both 15 trailed Loopy by 14.4% overall.
+NInfer-all was faster on 8 requests (2, 0 and 6 respectively). The largest
+loss was 37.2% on `edit_016`. The largest gain was 647.3% on `sum_017`, where
+NInfer-all accepted 1,000 copied tokens in an output of 1,024. Loopy accepted
+85 in an output of 810. On summaries, 14 requests were slower. NInfer-all
+generated more tokens there (19,780 versus 19,309) and took slightly longer
+to decode them (29.11 versus 28.96 seconds).
+
+Dividing output tokens after the first and total decode time by the reported
+verification count gives 5.37 tokens and 15.24 ms per verification in NInfer-all,
+against 5.60 and 13.61 ms in Loopy. This includes other work in the decode loop.
+On MT-Bench and code, Loopy got more tokens per verification and spent less
+time per verification. On summaries, NInfer-all accepted 10,716 copied tokens
+against 7,084. The published run also used a different tree policy. These logs
+cannot isolate the cost of the weight format, tree policy or individual kernels.
+
+The limit mattered. Both 15 produced at least one token addressed to the
+user in 37 of 120 requests, Tree 7 in 33 and Loopy in 41. Only 29, 21 and 30
+respectively reached the end of the user turn. In 82, 86 and 79 requests
+respectively, all 1,024 tokens went to the first reasoning message including
+its header. The counts use the Muse recipient and end markers in the
+generated token IDs.
+
+In `sum_013`, `sum_015`, `sum_017` and `sum_018`, both NInfer-all modes
+repeated a prefix of the request in the reasoning channel through the
+limit, ignoring whitespace. This includes the two exact output matches
+between Both 15 and Loopy. On those two, Both 15 reached 2,250 and 2,782
+tokens/s against 3,335 and 4,127 for Loopy. On `sum_017`, the largest
+speed gain, Loopy finished an answer and NInfer-all did not.
+
+Both tree configurations decoded faster than plain on every request.
+Compared with Tree 7, Both 15 gained 18.3% in aggregate and won 109 of
+120 comparisons. Per-request changes ranged from −34.9% to +455.8%.
+The width and lookup both changed. For outputs that differed from plain,
+the median first differing token was 416 for Tree 7 and 80.5 for Both 15.
+Only the four repeated prefixes above matched plain in Both 15. The Loopy
+log marks all 120 outputs as matching its own plain route. It does not
+include the plain ID sequences for an independent check.
+
+#### Matching the verification arithmetic
+
+A diagnostic run took input indices 0, 20, 40, 60, 80 and 100 from the same
+list, with no lookup and zero answer reserve. The seven-node tree matched
+the seven-token chain on all six, at 277.1 versus 257.3 tokens/s. Neither
+matched plain on any of the six. Changing the plain linear projections to
+the same eight-row tile improved agreement to one of six.
+
+Forcing the 16-row projection tile for widths up to 16 and keeping MLP
+activations in BF16 over that range gave identical IDs for the 15-node tree
+and **that modified plain run** on all six. It did not recover the original
+plain answers. Only one of the six modified plain answers matched the
+original. The modified tree changed all six answers against the original
+15-node tree. The trade was 322.1 → 289.9 tokens/s for the tree and
+96.0 → 89.4 for plain. This experiment changes both precision and summation
+order and does not establish a general equivalence. It is not a runtime option.
+
+To leave room for a visible answer, keep the default
+`--thinking-answer-reserve`. On every twentieth input starting at the first,
+this reserved up to a third of the 1,024-token limit. With Both 15 the six
+requests then produced visible text in six cases instead of two. Three
+finished the user turn instead of two. They generated 5,378 tokens instead
+of 5,680 and took 15.86 instead of 17.71 seconds including prefill.
+The writing request slowed from 224.6 to 222.4 tokens/s. This check changes
+the generation policy and is separate from the comparison with Loopy.
+
 ### Cumulative confidence
 
 With one slot and `--spec dflash2`, `--draft-min-joint-p 0.2` multiplies the selector's
