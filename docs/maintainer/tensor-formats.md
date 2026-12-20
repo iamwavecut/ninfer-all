@@ -26,6 +26,7 @@ Coded BF16 formats hold the same BF16 words in 12 bits each, in blocks along K (
 |---|---:|---:|
 | `bf16_c12_g256` | 256 | 12.5 |
 | `bf16_c12_g320` | 320 | 12.4 |
+| `fractional_q4_g256` | 256 | 4.125 |
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
@@ -431,6 +432,14 @@ matrices 4% need an exception and none more than six; one matrix of Qwen3.8-Flas
 with ten. [Storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1)
 gives the bytes; [`coded_bf16.py`](../../tools/convert/coded_bf16.py) writes and reads them, and the
 consumer is the hyper-connection Op.
+
+### 3.8 Fractional Q4
+
+`fractional_q4_g256` represents 256 BF16 weights per group. For each unsigned 4-bit code `q`,
+add the group's FP16 offset in FP32, multiply the sum by the FP16 scale in FP32, then round
+once to BF16, nearest with ties to even. The offset can be fractional. Preserve the two finite
+FP16 words and every code on import. The placement is
+[`row_blocks_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1).
 
 ## 4. Grouped signed-integer tensor model
 

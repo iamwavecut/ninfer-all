@@ -4,7 +4,7 @@
 30-billion-parameter model that reads text, images and video (`MuseGlimmerForConditionalGeneration`,
 released on 2026-12-18 under Apache-2.0). NInfer runs it on one CUDA GPU from Meta's
 [NVFP4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), its weights as
-stored, as a family of its own: its executor (`src/models/muse_glimmer`) and Engine core
+stored, or the [packed INT4 text checkpoint](#packed-int4). The family has its executor (`src/models/muse_glimmer`) and Engine core
 (`src/runtime/engine/muse_glimmer_core`), with the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols.
 
@@ -47,7 +47,7 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   attention and the SwiGLU MLP (width 19,968), the residual in FP32. The token rows are RMS-normed
   without a gain before the first block; the untied head's logits are capped,
   20 tanh(0.196 W x / 20), over 202,048 tokens.
-- **The weights stay Meta's NVFP4.** Every text matrix keeps its E2M1 codes, E4M3 scales and FP32
+- **NVFP4.** In the NVFP4 artifacts, every text matrix keeps its E2M1 codes, E4M3 scales and FP32
   multiplier as stored. A card with FP4 tensor cores (the `120a` build on an RTX 50-series or RTX
   PRO 6000 Blackwell card) gives the MLPs NVFP4 activations scaled by their calibrated input scales
   (W4A4) and the attention and the head BF16 activations (W4A16); every other card runs every
@@ -227,6 +227,8 @@ round to the same value. On the RTX 3090 the Uncensored artifact's summary of th
 first answer token, "N" or "The", has a gap of 0 too.
 
 ## Images and video
+
+This section applies to NVFP4 artifacts with the vision component.
 
 The 50-block vision tower runs on the GPU from its stored formats: the attention and fc2
 matrices MXFP8 (decoded to BF16 rows in the workspace), fc1 NVFP4, the rest BF16. It takes 14-pixel
@@ -895,6 +897,64 @@ divisor per matrix and, for the MLPs, the divisor of their calibrated input scal
 tower's MXFP8 matrices keep their codes and E8M0 scales. The token table and the head gain 64 zero
 rows, to 202,112. The centered norms' gains become FP32 (1 + w). The drafter's NVFP4 matrices keep
 their words; its convolution and selector stay BF16.
+
+### Packed INT4
+
+Use Meta's [INT4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4)
+and its [INT4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant).
+The recipe supports text and DFlash2. The INT4 release uses a different set of formats for its
+vision encoder. For images or video, use the NVFP4 recipe above.
+
+```bash
+python3.11 -m tools.convert --model Muse-Glimmer-1.5-30B-INT4 --recipe muse_glimmer_int4 \
+  --source dflash2=Muse-Glimmer-1.5-30B-INT4-assistant --device cpu \
+  --components text,dflash2 --out Muse-Glimmer-1.5-30B-INT4-ninferall-v4.ninfer
+```
+
+For the target alone, omit `--source` and use `--components text`. Do not mix the two releases.
+Both INT4 models keep the trained [fractional Q4](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#38-fractional-q4)
+weights. Each group of 256 weights takes 132 bytes. The engine reads the packed groups directly,
+including the embedding and output head. It expands the codes to BF16 in registers and accumulates
+in FP32. It uses BF16 tensor cores for multiple rows on Ampere and newer GPUs, and a warp per dot
+product for one row or on earlier GPUs. NVFP4 activation options do not change these matrices.
+Different checkpoints can produce different tokens.
+
+#### INT4 qualification
+
+On December 20, 2026 the two INT4 components produced a 16,146,653,440-byte v4 artifact.
+On Linux with CUDA 13.4 and an RTX 4090, the nine matrix cases in
+`ninfer_muse_kernels_test` had a maximum relative RMS error of 5.48 × 10⁻⁶ against FP64
+dots of the independently reconstructed BF16 values. The test covered K of 4,096, 6,656
+and 19,968. The raw embedding rows matched bit for bit. A short question about the length
+of a leap year returned `366` with and without DFlash2.
+
+One greedy CLI request per row used a 4,097-token document, 128 generated tokens, low reasoning
+effort, INT8 KV, an 8,192-token context and no probability cutoff. The first row used an
+experimental single-warp reduction for all matrix widths. The next two used that reduction above
+16 rows and shared code loads across four lanes for verification. All three produced the same
+128 IDs. The NVFP4 checkpoint produced different IDs. Its rates are for context only.
+
+| Checkpoint and route | Drafts | First token (s) | Decode (tok/s) | Model time (s) |
+|---|---:|---:|---:|---:|
+| INT4 single warp | 7 | 3.71 | 38.5 | 7.01 |
+| INT4 | 7 | 3.63 | 77.8 | 5.27 |
+| INT4 | 15 | 3.72 | 57.3 | 5.93 |
+| NVFP4 | 7 | 1.98 | 111.7 | 3.12 |
+| NVFP4 | 15 | 2.04 | 109.0 | 3.20 |
+
+These timings are provisional. The device reported a thermal slowdown during the session.
+Its power limit was 450 W at startup and 440 W at teardown. A version that also split the
+prompt reduction took 6.75 s to first token and 8.38 s overall with seven drafts.
+The engine keeps the single-warp prompt reduction. DFlash2 occupies 1,669 MiB of INT4 weights
+or 1,784 MiB of NVFP4 weights. The device weight arena already includes those allocations.
+
+A separate NVFP4 experiment striped the target attention input weights and scales in 16 × 64
+tiles at conversion. All FP32 outputs matched the ordinary layout at 13 widths from 1 to 129.
+The two layouts produced identical text and token IDs in each pair of 4,097-token CLI runs.
+In control, striped, striped, control order, mean model time rose from 3.204 to 3.280 s with
+seven drafts and from 3.403 to 3.457 s with 15 drafts. Mean decode time fell from 1.140 to
+1.134 s and from 1.229 to 1.208 s respectively. The extra prompt time outweighed those savings
+in this sample. The published layout remains the only NVFP4 recipe.
 
 ## Uncensored
 
