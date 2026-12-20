@@ -61,7 +61,7 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   ([fast prefill](#fast-prefill)).
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
-  its own with the gate in its merge. On an RTX 5090, long INT8 verifications can
+  its own with the gate in its merge. On an RTX 3090 or RTX 5090, long INT8 verifications can
   [share a key split across two query rows](#paired-int8-verification).
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
@@ -460,39 +460,60 @@ Both used 8-token lookup and matched the output bytes of the respective explicit
 
 ### Paired INT8 verification
 
-On one RTX 5090 with `--kv-dtype int8`, a verification of 8 or 16 rows from one sequence
+With `--kv-dtype int8`, verification of a single sequence on one GPU
 shares full-attention keys and values between adjacent queries after at least 16,384
-prefix tokens. Each pair reads and expands its common splits once. Each row keeps its own
+prefix tokens. This applies to 8 rows on the RTX 3090 and to 8 or 16 rows on the RTX 5090.
+Each pair reads and expands its common splits once. Each row keeps its own
 FP32 dot products and softmax in the original order. A second grid handles different
 split boundaries and the causal tails. The sliding window, shorter prompts and batches
 with several sequences keep the single-row path.
 
-Linux, CUDA 13.4, RTX 5090 at 575 W, Muse Glimmer 1.5 30B NVFP4, CUDA Graphs.
+Linux, CUDA 13.4, RTX 3090 at 350 W and RTX 5090 at 575 W, Muse Glimmer 1.5 30B NVFP4, CUDA Graphs.
 Each cell gives the median time in ms for one target verification, single rows → paired
 rows. The executor verified identical token IDs at fixed positions, with ten alternating
 pairs of six calls after warmup. All BF16 logits matched bit for bit within each width.
 These times exclude drafting and token selection.
 
-| Prefix tokens | 8 rows | 16 rows |
-|---:|---:|---:|
-| 16,384 | 13.025 → 13.000 | 15.225 → 14.864 |
-| 32,767 | 14.557 → 14.485 | 17.943 → 17.208 |
-| 64,000 | 17.276 → 16.159 | 23.475 → 21.233 |
+| GPU | Prefix tokens | 8 rows | 16 rows |
+|---|---:|---:|---:|
+| RTX 3090 | 16,384 | 29.775 → 29.021 | — |
+| RTX 3090 | 32,767 | 34.600 → 33.070 | — |
+| RTX 3090 | 64,000 | 43.943 → 40.443 | — |
+| RTX 5090 | 16,384 | 13.025 → 13.000 | 15.225 → 14.864 |
+| RTX 5090 | 32,767 | 14.557 → 14.485 | 17.943 → 17.208 |
+| RTX 5090 | 64,000 | 17.276 → 16.159 | 23.475 → 21.233 |
 
-Forcing the extra grid on 512 prefix tokens increased attention time by 29.1%
-at eight rows and forcing it on independent sequences at 4,096 tokens cost 5.3%.
+At 512 prefix tokens, forcing the extra grid at eight rows increased attention time by 24.4%
+on the RTX 3090 and 29.1% on the RTX 5090. On the RTX 5090 it also cost 5.3% on independent
+sequences at 4,096 tokens.
 
-The CLI summarized a 64,000-token document in fresh processes on the same GPU with
+The CLI summarized a 64,000-token document in fresh processes on each GPU with
 `--max-context 65536 --kv-dtype int8 --temperature 0 --reasoning-effort low --max-new 256`.
 The seven-draft run used the defaults. The wider run used
-`--spec dflash2 --draft-tokens 15 --draft-min-p 0`. One run per cell, with the order
-reversed at 15 drafts. Each pair produced identical token IDs and text. Differences in
-prefill are single observations. Pairing applies only to verification.
+`--spec dflash2 --draft-tokens 15 --draft-min-p 0`. The table compares the original and selected routes. Each pair produced identical
+token IDs and text. Each cell shows one run. The RTX 5090 ran the paired version first
+at 15 drafts. Prefill differences are single observations. Pairing applies only to
+verification. The 15-draft run on the RTX 3090 is a control with single-row reads.
 
-| Drafts | Prefill tok/s | Decode tok/s | Model time, s | Rounds | Accepted drafts | Fallback steps |
-|---:|---:|---:|---:|---:|---:|---:|
-| 7 | 7,680 → 7,640 | 150.2 → 156.7 | 10.0 → 10.0 | 83 | 166 | 6 |
-| 15 | 7,590 → 7,620 | 114.3 → 123.9 | 10.7 → 10.5 | 83 | 167 | 5 |
+| GPU | Drafts | Prefill tok/s | Decode tok/s | Model time, s | Rounds | Accepted drafts | Fallback steps |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX 3090 | 7 | 971.1 → 962.4 | 55.8 → 59.2 | 70.5 → 70.8 | 91 | 158 | 6 |
+| RTX 3090 | 15 | 961.0 → 960.3 | 38.3 → 38.3 | 73.2 → 73.3 | 25 | 40 | 190 |
+| RTX 5090 | 7 | 7,680 → 7,640 | 150.2 → 156.7 | 10.0 → 10.0 | 83 | 166 | 6 |
+| RTX 5090 | 15 | 7,590 → 7,620 | 114.3 → 123.9 | 10.7 → 10.5 | 83 | 167 | 5 |
+
+On the RTX 3090 with seven drafts, generation was 6.1% faster. Reading the prompt
+took about 0.6 s longer. Total model time increased by 0.3 s.
+
+On the RTX 3090, an experiment also paired 16 rows. At 16,384, 32,767 and 64,000 tokens
+the median times fell from 43.024 to 41.342, 52.601 to 48.915 and 70.811 to 63.149 ms.
+The logits matched at fixed positions. In two CLI comparisons with opposite run orders,
+the timing policy chose 25 draft rounds and 190 plain steps before the change, then
+88 rounds and 8 plain steps with it. The generated IDs first differed at token 198.
+The runs decoded at 38.3 and 38.4 versus 41.0 and 41.0 tok/s on different continuations.
+A separate test forced the same sequence of draft rounds and plain steps as the
+original run. With paired reads, all 256 IDs and the text then matched the original.
+The RTX 3090 therefore keeps the original path for 16 rows.
 
 ### Separate draft widths on an RTX 5090
 

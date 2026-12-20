@@ -237,7 +237,7 @@ struct Executor::Impl {
     std::size_t workspace_bytes = 0;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
-    bool pair_int8 = false;
+    int paired_row_limit = 0;
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
     // The DFlash2 drafter's ring and features (ExecutorOptions::dflash2): every pass stores its
@@ -590,10 +590,13 @@ struct Executor::Impl {
         // a wave of the kernel.
         decode_splits_full    = std::clamp(2 * sms / std::max(1, kv_heads), 1, 128);
         decode_splits_sliding = 16;
-        // RTX 5090, both KV heads on one device. The extra grid costs more than it
-        // saves on short histories and on independent rows.
-        pair_int8 = team == nullptr && device.compute_capability() == 120 && sms == 170 &&
-                    kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64;
+        // Both KV heads on one device. On the 3090, faster 16-row verification
+        // changed the timing gate's choice of plain steps and the generated text.
+        if (team == nullptr && kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64) {
+            const int cc = device.compute_capability();
+            if (cc == 86 && sms == 82) { paired_row_limit = 8; }
+            if (cc == 120 && sms == 170) { paired_row_limit = 16; }
+        }
         const std::size_t rows = staging_rows();
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
@@ -2015,7 +2018,8 @@ struct Executor::Impl {
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
         stage(tokens, pos, seq);
         const bool one = n == 1;
-        const bool pair = pair_int8 && one && (rows == 8 || rows == 16) && pos[0] >= 16384;
+        const bool pair = one && (rows == 8 || rows == 16) && rows <= paired_row_limit &&
+                          pos[0] >= 16384;
         const auto key = pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey);
         run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, pair); });
         verify_widths = std::move(row_widths);
