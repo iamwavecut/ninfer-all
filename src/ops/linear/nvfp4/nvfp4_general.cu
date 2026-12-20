@@ -155,6 +155,15 @@ void decode_tile(const Nvfp4A16Operands& p, LinearFp32Output out, cudaStream_t s
         p, out, LinearIdentityEpilogue{}, stream);
 }
 
+template <int K, int Capacity, int Tile>
+void decode_tail(const Nvfp4A16Operands& p, LinearFp32Output out, cudaStream_t stream) {
+    using Tail = Nvfp4A16SimtSchedule<
+        4, 1, 2, 16, Tile, 4, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct,
+        Nvfp4CodeCache::Streaming, 1, Nvfp4SimtBlockOrder::TokenTilesContiguous, 1>;
+    launch_nvfp4_a16_simt<Nvfp4ScheduleInstance<Tail, K, Capacity>>(
+        p, out, LinearIdentityEpilogue{}, stream);
+}
+
 template <int K>
 void decode_columns(Nvfp4A16Operands p, LinearFp32Output out, cudaStream_t stream) {
     // A long copy can use several full tiles and one masked tail.
@@ -169,11 +178,13 @@ void decode_columns(Nvfp4A16Operands p, LinearFp32Output out, cudaStream_t strea
     if (!remaining) { return; }
     p.tokens = remaining;
     if (remaining == 8) { return decode_tile<K, 8>(p, out, stream); }
-    using Tail = Nvfp4A16SimtSchedule<
-        4, 1, 2, 16, 4, 4, Nvfp4SimtActivationAccess::TokenPacked, Nvfp4ScaleAccess::Direct,
-        Nvfp4CodeCache::Streaming, 1, Nvfp4SimtBlockOrder::TokenTilesContiguous, 1>;
-    launch_nvfp4_a16_simt<Nvfp4ScheduleInstance<Tail, K, 16>>(
-        p, out, LinearIdentityEpilogue{}, stream);
+    // Each token tile streams the weights again. Bound the grid to the live
+    // tiles and reuse the weights across up to eight tokens per block.
+    if (remaining <= 2) { return decode_tail<K, 2, 2>(p, out, stream); }
+    if (remaining <= 4) { return decode_tail<K, 4, 4>(p, out, stream); }
+    if (remaining < 8) { return decode_tail<K, 8, 8>(p, out, stream); }
+    if (remaining <= 12) { return decode_tail<K, 12, 4>(p, out, stream); }
+    decode_tail<K, 16, 8>(p, out, stream);
 }
 } // namespace
 

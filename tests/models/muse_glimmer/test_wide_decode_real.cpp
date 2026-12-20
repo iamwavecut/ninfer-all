@@ -50,7 +50,7 @@ int main() {
             e.decode(row, {&token, 1});
             reference.push_back(test::shared_logits(e, 1).front());
         }
-        for (const std::uint32_t width : {2U, 7U, 8U, 16U, 33U}) {
+        for (const std::uint32_t width : {2U, 4U, 5U, 7U, 8U, 12U, 13U, 16U, 17U, 33U}) {
             e.reset(slot);
             e.forward(slot, prefix, 1);
             e.verify(row, std::span(steps).first(width));
