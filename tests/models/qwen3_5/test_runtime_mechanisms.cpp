@@ -3,6 +3,7 @@
 #include "models/qwen3_5/program/speculative/mtp_alignment.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/qwen3_5/program/vision_wave_plan.h"
 
 #include "models/qwen3_5/program/prefix_identity.h"
 #include "models/qwen3_5/program/planning/output_budget.h"
@@ -499,6 +500,72 @@ void test_vision_control() {
     }
 }
 
+void test_vision_wave_plan() {
+    // Shared planner has no Qwen dependency and accepts unequal native output sizes.
+    const std::size_t sizes[] = {4, 6, 8, 2};
+    const auto bytes          = [&](std::size_t i) noexcept { return sizes[i]; };
+    const auto all            = [](std::size_t, std::size_t) noexcept { return true; };
+    using ninfer::runtime::plan_vision_wave_end;
+    expect(plan_vision_wave_end(0, 1, 4, 4, 18, bytes, all) == 3,
+           "shared Wave respects a variable-size exact budget");
+    expect(plan_vision_wave_end(0, 1, 4, 4, 17, bytes, all) == 2,
+           "shared Wave refuses a task outside the remaining budget");
+    expect(plan_vision_wave_end(0, 1, 4, 2, 100, bytes, all) == 2,
+           "shared Wave respects worker cap");
+    expect(plan_vision_wave_end(0, 1, 4, 4, 100, bytes,
+                                [](std::size_t, std::size_t i) noexcept { return i != 2; }) == 2,
+           "shared Wave preserves adapter independence boundary");
+
+    q36::PreparedPromptData data;
+    q36::VisionControlPlan plan;
+    auto backing = std::make_shared<q36::PreparedMediaPayload>();
+    for (std::size_t i = 0; i < 5; ++i) {
+        q36::VisionItem v;
+        v.modality    = q36::PromptModality::Video;
+        v.grid        = {.temporal = 1, .height = 48, .width = 84};
+        v.patch_count = 4032;
+        v.patch_begin = i * 4032;
+        data.vision_items.push_back(v);
+        auto p            = std::make_shared<q36::PreparedMediaPayload>();
+        p->backing        = backing;
+        p->patch_elements = 4032 * 1536;
+        p->backing_offset = i * p->patch_elements;
+        data.media_payloads.push_back(p);
+        plan.items.push_back({.merged_count = 1008});
+    }
+    const q36::VisionControlRound first{.begin = 0, .end = 1, .ready = 1010};
+    const auto select = [&](std::size_t workers, std::size_t budget = 64ULL << 20) {
+        return q36::select_vision_wave_end(data, plan, first, workers, 2048, budget);
+    };
+    expect(select(1) == 1 && select(2) == 2 && select(8) == 5,
+           "Vision wave supports serial and arbitrary bounded lookahead");
+    expect(select(8, 8257536) == 2 && select(8, 8257535) == 1,
+           "Vision wave respects exact host bytes");
+    expect(q36::select_vision_wave_end(data, plan, {.begin = 4, .end = 5}, 8, 2048) == 5,
+           "Vision wave handles singleton tail");
+    expect(q36::select_vision_wave_end(data, plan, {.begin = 0, .end = 2}, 8, 2048) == 2,
+           "Vision wave leaves existing multi-item handoff unchanged");
+    data.vision_items[2].modality = q36::PromptModality::Image;
+    expect(select(8) == 2, "Vision wave stops at images");
+    data.vision_items[2].modality          = q36::PromptModality::Video;
+    data.vision_items[2].content_digest[0] = 1;
+    expect(select(8) == 2, "Vision wave stops at distinct media");
+    data.vision_items[2].content_digest[0] = 0;
+    auto saved                             = data.media_payloads[2];
+    auto repeat                            = std::make_shared<q36::PreparedMediaPayload>();
+    repeat->backing                        = backing;
+    repeat->patch_elements                 = saved->patch_elements;
+    repeat->backing_offset                 = 0;
+    data.media_payloads[2]                 = repeat;
+    expect(select(8) == 2, "Vision wave stops at repeated attachment");
+    repeat->backing_offset = saved->backing_offset;
+    repeat->backing        = std::make_shared<q36::PreparedMediaPayload>();
+    expect(select(8) == 2, "Vision wave stops at independent allocation");
+    data.media_payloads[2] = saved;
+    expect(select(8) == 5, "Vision wave original payload still eligible");
+    std::cout << "VISION_WAVE_PLAN_TEST passed" << std::endl;
+}
+
 q36::PreparedPromptData identity_prompt(std::uint8_t digest_byte = 1) {
     q36::PreparedPromptData prompt;
     prompt.token_ids   = {10, 248056, 248056, 11};
@@ -774,6 +841,7 @@ int main() {
     test_round_layout();
     test_mtp_alignment();
     test_vision_control();
+    test_vision_wave_plan();
     test_prefix_identity();
     test_rebuild_work_prompt_frontier_boundary();
     if (failures != 0) {

@@ -214,6 +214,17 @@ copies of the first prompt chunk's MTP embeddings from GPU 0 to GPU 1. It checks
 chunk cannot overwrite the source before the peer copy consumes it. The delay fixture assumes
 this prompt's seven MTP cells and device order `0,1`; use that order for this test.
 
+### Parallel video items
+
+Run `ninfer_tests ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_ARTIFACT`,
+`NINFER_FLASH_NEXT_DEVICES=0,1`, `NINFER_FLASH_NEXT_VIDEO` set to an MP4 path and
+`NINFER_VIDEO_WAVE=verify`. Use a clip with at least two full 1,024-token windows
+of equal geometry and set the matching table path or `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1`.
+The test enables adaptive video, disables embedding reuse and checks recovery after cancellation and a numerical
+failure. Require a `VISION_WAVE_VERIFY` line with zero changed and nonfinite values.
+A serial fallback cannot establish equality. For direct execution repeat with
+`NINFER_VIDEO_WAVE=1` and check for a `VISION_WAVE` line.
+
 ## Checkpoint slices and conversion
 
 `tools/reference/fetch_slice.py` range-fetches the first blocks, embedding, final mixer, head and
