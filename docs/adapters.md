@@ -121,7 +121,7 @@ their stored state comes from the unedited model; `prefill_kv` grafts do. MTP an
 run unedited: the output stays the steered model's, because the target verifies every draft, but
 the acceptance rate can fall. Mistral 5's MTP block runs unedited as well.
 
-Each adapter site is one more kernel per step. On an RTX 3090 with Ternary Bonsai 2 27B, a request
+On Qwen3.5-core, each adapter site adds one kernel per step. On an RTX 3090 with Ternary Bonsai 2 27B, a request
 with AtomicChat's abliteration adapter at scale 1 decodes at 83.9 tok/s against the plain model's
 90.9 (−7.8%) and prefills 1.4% slower; adapters loaded at scale 0 cost 1.8% of decode, and a
 control vector on one layer 0.1%.
