@@ -3,6 +3,7 @@
 Run `ninfer` for one request against a v3 or v4 `.ninfer` file. Use [the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html) for repeated requests.
 [Install the program](https://iamwavecut.github.io/ninfer-all/docs/) and [download the weights](https://iamwavecut.github.io/ninfer-all/docs/models.html#upstream-weights) first.
 For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use the MXFP4 v4 file on one GPU with optional host or disk experts.
+For [Mistral 5 LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5), add `--lora adapter.gguf` or `--lora-scaled adapter.gguf:0.5`.
 The commands use a local build and Qwen3.8-27B `groupwise-int` with INT8 KV storage.
 
 | Reference | Use this page to |
@@ -50,7 +51,10 @@ Changes to the file take effect after restarting NInfer:
   --chat-template tools/chat_templates/qwen3_8.jinja --prompt "Hello"
 ```
 
-Omitted thinking and effort options use the selected template's defaults. `--no-thinking` or
+For ordinary chat, omitted thinking and effort options use the template's defaults.
+For [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html),
+the CLI selects final content only unless you set an effort or thinking budget. On Mistral 5
+that default selects low effort. `--no-thinking` or
 `--reasoning-effort none` (alias `off`) requests disabled thinking; other effort values cannot be combined with
 `--no-thinking`. The template interprets the selected effort; a value the template rejects renders
 as the nearest one it accepts, and `none`/`off` maps to whichever disable keyword the template expects (see [serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)). `--greedy` selects exact argmax

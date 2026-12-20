@@ -887,7 +887,9 @@ Reasoning-loop guard for thinking-enabled requests: end the reply or close the t
 
 `--default-reasoning-effort E` · **Default** unset
 
-Effort for requests that name none: `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`.
+Set the default effort to `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`.
+[Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html) without
+a request-level reasoning mode or budget takes precedence and starts with final content.
 
 ### Vision
 
@@ -1239,7 +1241,7 @@ Apply a loaded graft to requests that state none; `"graft": ""` opts out.
 
 `--lora FNAME[,FNAME...]` · **Default** none
 
-Load llama.cpp [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) that remove a residual direction, at scale 1; repeatable, at most 8.
+Load llama.cpp [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) that remove residual directions, at scale 1; repeatable, at most 8.
 
 #### `--lora-scaled`
 

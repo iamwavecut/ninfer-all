@@ -34,6 +34,7 @@
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -165,7 +166,12 @@ struct MessageCheckpoint {
     }
 };
 
-// An image's header fields past `position` in a record: none by default.
+// What an image's state was computed with beside its tokens and media (a family's LoRA scales):
+// images of the same tokens and media with another identity hold other states. Zero for none.
+using ContextImageIdentity = std::array<std::uint64_t, 2>;
+
+// An image's header fields past `position` in a record: none by default. A codec may also give
+// an image's identity (`static ContextImageIdentity identity(const Header&)`); without one, none.
 struct PositionOnlyImageHeader {
     template <class Header>
     static void write(const Header&, std::vector<std::byte>&) {}
@@ -297,6 +303,15 @@ public:
         std::vector<std::weak_ptr<std::byte>> pages;
         Votes votes;
     };
+
+    // The codec's identity of an image's state (ContextImageIdentity), or none.
+    [[nodiscard]] static ContextImageIdentity identity_of(const Header& header) {
+        if constexpr (requires { Codec::identity(header); }) {
+            return Codec::identity(header);
+        } else {
+            return {};
+        }
+    }
 
     ContextImageStore()                                    = default;
     ContextImageStore(const ContextImageStore&)            = delete;
@@ -441,10 +456,12 @@ public:
 
     // The image of exactly these tokens and media.
     [[nodiscard]] std::optional<std::size_t>
-    index(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media) const {
+    index(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
+          const ContextImageIdentity& identity = {}) const {
         for (std::size_t i = 0; i < images_.size(); ++i) {
             if (std::ranges::equal(images_[i].tokens, tokens) &&
-                std::ranges::equal(images_[i].media, media)) {
+                std::ranges::equal(images_[i].media, media) &&
+                identity_of(images_[i].header) == identity) {
                 return i;
             }
         }
@@ -490,9 +507,10 @@ public:
     std::optional<std::uint64_t> put(std::vector<TokenId> tokens,
                                      std::vector<ContextMediaMark> media, PrefixReusePath path,
                                      std::uint32_t position, Lineage& lineage, Save&& save,
-                                     ImageAdmission admission = ImageAdmission::BestEffort) {
+                                     ImageAdmission admission = ImageAdmission::BestEffort,
+                                     const ContextImageIdentity& identity = {}) {
         if (!enabled()) { return std::nullopt; }
-        if (const auto known = index(tokens, media)) {
+        if (const auto known = index(tokens, media, identity)) {
             images_[*known].last_used = ++clock_;
             return std::nullopt;
         }
@@ -542,12 +560,13 @@ public:
     template <class Load>
     std::optional<std::uint64_t> load(std::span<const TokenId> tokens,
                                       std::span<const ContextMediaMark> media, Lineage& lineage,
-                                      Load&& load) {
-        auto at = index(tokens, media);
+                                      Load&& load, const ContextImageIdentity& identity = {}) {
+        auto at = index(tokens, media, identity);
         if (!at) { return std::nullopt; }
         if (images_[*at].pages.empty()) {
             const auto guard = protect(*at);
-            if (!make_room(page_rounded(images_[*at].bytes)) || !(at = index(tokens, media))) {
+            if (!make_room(page_rounded(images_[*at].bytes)) ||
+                !(at = index(tokens, media, identity))) {
                 return std::nullopt;
             }
             if (!read_file(images_[*at])) { return std::nullopt; }
@@ -624,12 +643,14 @@ public:
     // host pages that hold them. The pages stay the record's until it is gone; a later make_room
     // or take_pages on the worker takes them back (collect_lent), so the record may go on any
     // thread.
-    SnapshotBytes record(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media) {
-        auto at = index(tokens, media);
+    SnapshotBytes record(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
+                         const ContextImageIdentity& identity = {}) {
+        auto at = index(tokens, media, identity);
         if (!at) { throw std::invalid_argument("the host cache cannot hold the session"); }
         const auto guard = protect(*at);
         if (images_[*at].pages.empty() &&
-            (!make_room(page_rounded(images_[*at].bytes)) || !(at = index(tokens, media)) ||
+            (!make_room(page_rounded(images_[*at].bytes)) ||
+             !(at = index(tokens, media, identity)) ||
              !read_file(images_[*at]))) {
             throw std::invalid_argument("the session's image file is unreadable");
         }
@@ -774,7 +795,7 @@ public:
                 held.assign(pages.begin(), pages.begin() + std::ptrdiff_t(record.shared_pages));
             }
             const std::uint64_t rounded = page_rounded(image.bytes) - shared_bytes;
-            const auto known            = index(image.tokens, image.media);
+            const auto known = index(image.tokens, image.media, identity_of(image.header));
             if ((known && !images_[*known].pages.empty()) || held.size() != record.shared_pages ||
                 host_used_ + rounded > host_budget_) {
                 in.seekg(std::streamoff(image.bytes - shared_bytes), std::ios::cur);
@@ -1265,7 +1286,9 @@ private:
     }
 
     [[nodiscard]] static std::string file_name(const Image& image) {
-        std::uint64_t hash = 1469598103934665603ULL; // FNV-1a over the token ids and media units
+        // FNV-1a over the token ids, the media units and an identity the image has: images of
+        // one prompt with other identities are other files, and those without keep their names.
+        std::uint64_t hash = 1469598103934665603ULL;
         const auto mix     = [&](std::uint64_t value, int bytes) {
             for (int i = 0; i < bytes; ++i) {
                 hash ^= (value >> (8 * i)) & 0xffU;
@@ -1277,6 +1300,11 @@ private:
             mix(mark.begin, 4);
             mix(mark.count, 4);
             mix(mark.key, 8);
+        }
+        if (const ContextImageIdentity identity = identity_of(image.header);
+            identity != ContextImageIdentity{}) {
+            mix(identity[0], 8);
+            mix(identity[1], 8);
         }
         char name[40];
         std::snprintf(name, sizeof(name), "%016llx-%u.img", static_cast<unsigned long long>(hash),
@@ -1292,7 +1320,7 @@ private:
             Image image;
             ContextImageRecordHeader head;
             if (!read_record_head(in, image, head) || head.shared_pages != 0 ||
-                index(image.tokens, image.media)) {
+                index(image.tokens, image.media, identity_of(image.header))) {
                 continue;
             }
             image.file      = entry.path();

@@ -96,11 +96,50 @@ __device__ __forceinline__ void take(const Read& read, const float4 (&v)[3][kTur
     }
 }
 
-// Block t: token t's three streams, written when Writes, then read `Reads` times (connect()).
-template <class G, bool Writes, int Reads>
+// Token t's update u without its directions (Directions), unless every scale of its sequence is
+// zero: each direction's coefficient from the same u, then the subtractions. The scales are the
+// same for the whole block.
+template <class G>
+__device__ __forceinline__ void remove_directions(float4 (&u)[kTurns<G>], const Directions& d,
+                                                  int t) {
+    constexpr int T = G::threads, turns = kTurns<G>;
+    __shared__ float coefficient[write_directions];
+    const float* scales = d.scales + std::int64_t(d.rows[t / d.row_width]) * d.adapters;
+    bool steered        = false;
+    for (int e = 0; e < d.count; ++e) { steered = steered || scales[d.owner[e]] != 0.f; }
+    if (!steered) { return; }
+    const auto* unit = reinterpret_cast<const float4*>(d.unit);
+    for (int e = 0; e < d.count; ++e) {
+        const float scale = scales[d.owner[e]];
+        float dot         = 0.f;
+        if (scale != 0.f) {
+#pragma unroll
+            for (int j = 0; j < turns; ++j) {
+                const float4 q = unit[e * (G::hidden / 4) + j * T + threadIdx.x];
+                dot += q.x * u[j].x + q.y * u[j].y + q.z * u[j].z + q.w * u[j].w;
+            }
+            dot = scale * d.factor[e] * reduce(dot);
+        }
+        if (threadIdx.x == 0) { coefficient[e] = dot; }
+    }
+    __syncthreads();
+    for (int e = 0; e < d.count; ++e) {
+        const float c = coefficient[e];
+        if (c == 0.f) { continue; }
+#pragma unroll
+        for (int j = 0; j < turns; ++j) {
+            const float4 q = unit[e * (G::hidden / 4) + j * T + threadIdx.x];
+            u[j].x -= c * q.x, u[j].y -= c * q.y, u[j].z -= c * q.z, u[j].w -= c * q.w;
+        }
+    }
+}
+
+// Block t: token t's three streams, written when Writes (the update without its directions when
+// Steers), then read `Reads` times (connect()).
+template <class G, bool Writes, int Reads, bool Steers = false>
 __global__ void __launch_bounds__(G::threads)
     connect_kernel(float* r, Weight write, Weight retain, const B* update, const B* extra,
-                   Read first, Read second) {
+                   Read first, Read second, Directions directions) {
     constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     const std::int64_t pos = std::int64_t(blockIdx.x) * hidden;
     auto* at               = reinterpret_cast<float4*>(r + 3 * pos) + threadIdx.x;
@@ -116,9 +155,19 @@ __global__ void __launch_bounds__(G::threads)
         for (int j = 0; j < turns; ++j) {
             const int i = j * T + threadIdx.x;
             x[j]        = quad(update + pos, i);
-            if (extra) {
+            if (!Steers && extra) {
                 const float4 e = quad(extra + pos, i);
                 x[j].x += e.x, x[j].y += e.y, x[j].z += e.z, x[j].w += e.w;
+            }
+        }
+        if constexpr (Steers) {
+            remove_directions<G>(x, directions, blockIdx.x);
+            if (extra) {
+#pragma unroll
+                for (int j = 0; j < turns; ++j) {
+                    const float4 e = quad(extra + pos, j * T + threadIdx.x);
+                    x[j].x += e.x, x[j].y += e.y, x[j].z += e.z, x[j].w += e.w;
+                }
             }
         }
 #pragma unroll
@@ -704,17 +753,24 @@ void connect(float* streams, const Write& write, std::initializer_list<Read> rea
     if (reads.size() > 2 || (c && !write.update)) {
         throw std::invalid_argument("mistral5 connect: a write needs its update, at most two reads");
     }
+    const Directions* d = c ? write.directions : nullptr;
+    if (d && (d->count < 1 || d->count > write_directions || d->adapters < 1 || d->row_width < 1)) {
+        throw std::invalid_argument("mistral5 connect: a write removes 1 to 32 directions");
+    }
     const auto launch = [&](auto kernel) {
         kernel<<<n, G::threads, 0, stream>>>(streams, c ? c->write : nullptr,
                                              c ? c->retention : nullptr, write.update, write.extra,
-                                             first, second);
+                                             first, second, d ? *d : Directions{});
     };
-    switch (reads.size() + (c ? 3 : 0)) {
+    switch (reads.size() + (c ? 3 : 0) + (d ? 3 : 0)) {
     case 1: launch(connect_kernel<G, false, 1>); break;
     case 2: launch(connect_kernel<G, false, 2>); break;
     case 3: launch(connect_kernel<G, true, 0>); break;
     case 4: launch(connect_kernel<G, true, 1>); break;
     case 5: launch(connect_kernel<G, true, 2>); break;
+    case 6: launch(connect_kernel<G, true, 0, true>); break;
+    case 7: launch(connect_kernel<G, true, 1, true>); break;
+    case 8: launch(connect_kernel<G, true, 2, true>); break;
     default: return;
     }
     CUDA_CHECK(cudaGetLastError());

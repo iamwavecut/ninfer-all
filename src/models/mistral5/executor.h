@@ -1,12 +1,18 @@
 #pragma once
 
 #include "models/mistral5/kv_rows.h"
+#include "models/mistral5/lora.h"
 #include "ninfer/kv_cache_storage.h"
 #include "models/mistral5/model.h"
 #include "models/expert_profile.h"
 #include "models/score_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <span>
 
 namespace ninfer::models::mistral5 {
 
@@ -55,6 +61,8 @@ struct Options {
     // MMQ integer kernels, Q8_0 weights against Q8_1 inputs, and its routed experts in E4M3 or
     // int8 (grouped_experts).
     bool fast_prefill{};
+    // The LoRA adapters each sequence may run at its own scales (set_lora); none without --lora.
+    std::shared_ptr<const Lora> lora;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // attention rows (0: none; --kv-page-budget). It takes the place of growing caches.
     std::uint64_t kv_page_budget_bytes{};
@@ -78,6 +86,9 @@ struct Memory {
 
 struct Snapshot {
     std::uint32_t position{};
+    // The cache identity of the LoRA scales the state was computed with (Executor::set_lora): zero
+    // for none.
+    std::array<std::uint64_t, 2> lora{};
 };
 
 struct Piece {
@@ -133,6 +144,13 @@ public:
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
     std::uint32_t position(std::uint32_t sequence) const;
+    // The scales of Options::lora's adapters that the sequence's next tokens run with, and their
+    // cache identity (qwen3_5::lora_identity); a sequence starts with none. Its state holds what
+    // its tokens computed so far: lora_key() is the identity of that state, which snapshots and
+    // images keep (Snapshot::lora).
+    void set_lora(std::uint32_t sequence, std::span<const float> scales,
+                  const std::array<std::uint64_t, 2>& key);
+    std::array<std::uint64_t, 2> lora_key(std::uint32_t sequence) const;
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
                  std::uint32_t state_at = 0);
     void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,

@@ -153,13 +153,17 @@ EngineOptions with_family_kv_host_tier(EngineOptions options) {
     return options;
 }
 
-// LoRA adapters and control vectors edit the Qwen3.5 text layers' residual.
+// LoRA adapters edit the residual of the Qwen3.5 text layers and of Mistral 5's decoder layers;
+// control vectors the Qwen3.5 text layers'.
 EngineOptions with_family_steering(EngineOptions options) {
-    if ((!options.lora_adapters.empty() || !options.control_vectors.empty()) &&
-        own_family_artifact(options.artifact_path)) {
+    if (!options.control_vectors.empty() && own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--lora and --control-vector apply to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM "
-            "artifacts");
+            "--control-vector applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM artifacts");
+    }
+    if (!options.lora_adapters.empty() && own_family_artifact(options.artifact_path) &&
+        !runtime::is_mistral5_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--lora applies to Qwen3_5ForCausalLM, "
+                                    "Qwen3_5MoeForCausalLM and Mistral 5 artifacts");
     }
     return options;
 }
