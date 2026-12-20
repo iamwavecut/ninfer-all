@@ -1,6 +1,6 @@
 # TITAN RTX measurements, October 2026
 
-What a `75` build ([Turing](../build-linux.md#turing-sm_75)) does on the TITAN RTX: which models
+What a `75` build ([Turing](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#turing-sm_75)) does on the TITAN RTX: which models
 run on one 24 GB card and on two, the engine's prompt and decode rates per model, drafter and KV
 format next to an RTX 3090 with the same artifacts, several requests at once, Flash-Next's expert
 placements, perplexity against other cards, and where Turing's time goes. The setup is at the
@@ -14,13 +14,13 @@ circle.
 
 | model | artifact | one TITAN RTX | two, as pipeline stages |
 |---|---|---|---|
-| Ternary Bonsai 2 27B | [official](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) (8.9 GiB) | text, MTP, DFlash2, vision, video, all nine KV formats | |
-| Qwen3.8-27B | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) (14 GiB) | text, MTP, DFlash2, vision, video | text with MTP |
+| Ternary Bonsai 2 27B | [official](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-all) (8.9 GiB) | text, MTP, DFlash2, vision, video, all nine KV formats | |
+| Qwen3.8-27B | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all) (14 GiB) | text, MTP, DFlash2, vision, video | text with MTP |
 | Qwen3.8-27B | [official `groupwise-int`](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) (20 GiB) | text, chat history, MTP, vision on the GPU and on the CPU, video | |
-| Qwen3.8-27B | [MXFP8](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-v3) (17 GiB) | text, MTP | |
+| Qwen3.8-27B | [MXFP8](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-all) (17 GiB) | text, MTP | |
 | Qwen3.6-35B-A3B | official (22 GiB) | | text, MTP, DFlash, vision |
-| Qwen3.8-Flash-Next | [GSQ-RCO Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-v3) with its n-gram table | experts in pinned host memory or on disk | experts on the GPUs: text, MTP, vision |
-| Gemma 4 26B-A4B | [QAT Q4_0 with MTP](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3) (15 GiB) | text, chat history, MTP, vision on the GPU and on the CPU, video | |
+| Qwen3.8-Flash-Next | [GSQ-RCO Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all) with its n-gram table | experts in pinned host memory or on disk | experts on the GPUs: text, MTP, vision |
+| Gemma 4 26B-A4B | [QAT Q4_0 with MTP](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all) (15 GiB) | text, chat history, MTP, vision on the GPU and on the CPU, video | |
 
 The 35B-A3B weights do not fit one 24 GB card beside the runtime.
 
@@ -95,7 +95,7 @@ A 65,536-token prompt, then 64 decoded tokens, one run each:
 At 16,384 tokens IQ3_S prompts at 701 tok/s and decodes at 33.1, Gemma 4 (F16 KV) at 2,660 and
 158.5. That Gemma run predates the vendored combine-loop barrier: its full-attention blocks then
 took llama.cpp's 8-column tile, and they now take the 32-column one
-([Turing tier](../maintainer/build-system.md#turing-tier-75)).
+([Turing tier](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#turing-tier-75)).
 
 ### Prompt attention tiles
 
@@ -221,7 +221,7 @@ Perplexity on one TITAN RTX against the same artifact and protocol on other card
 | Qwen3.8-Flash-Next Q2_0 | the first 40,000 bytes of the corpus's WikiText stream (`wikitext/00.txt`), INT8 KV | 2.53655, host and disk experts alike | |
 
 A `bf16` cache on Turing multiplies Q, K and V as their FP16 roundings
-([Turing tier](../maintainer/build-system.md#turing-tier-75)).
+([Turing tier](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#turing-tier-75)).
 
 ## How these were measured
 

@@ -193,6 +193,15 @@ void the_masked_width_follows_survival_and_cost() {
             "eight rows of full survival left the wide round");
 }
 
+// A planner whose rounds of 1..most rows each measured as long as that many whole rounds.
+MtpPackedPlanner dear_rows(std::uint32_t most) {
+    MtpPackedPlanner dear;
+    for (int sample = 0; sample < 4; ++sample) {
+        for (std::uint32_t rows = 1; rows <= most; ++rows) { dear.observe(rows, 0.01 * rows); }
+    }
+    return dear;
+}
+
 void the_packed_plan_spends_rows_on_survival() {
     MtpAdaptiveSignal accepting;
     MtpAdaptiveSignal rejecting;
@@ -212,10 +221,11 @@ void the_packed_plan_spends_rows_on_survival() {
     require(extents[1] == 0, "a rejecting row verified drafts that never survive");
     require(extents[2] == 4, "a lookup's proposal lost drafts");
 
-    // Rows measured as dear as a whole round each: no draft repays its row.
+    // Rows measured as dear as a whole round each, every total the plan can take (3 to 19 rows)
+    // within its last 64 rounds: no draft repays its row.
     MtpPackedPlanner dear;
-    for (std::uint32_t rows = 1; rows <= MtpPackedPlanner::kMaximumRows; ++rows) {
-        for (int sample = 0; sample < 4; ++sample) { dear.observe(rows, 0.01 * rows); }
+    for (int sample = 0; sample < 4; ++sample) {
+        for (std::uint32_t rows = 1; rows <= 19; ++rows) { dear.observe(rows, 0.01 * rows); }
     }
     const std::array<const MtpAdaptiveSignal*, 3> models{&accepting, &rejecting, &rejecting};
     dear.plan(models, limits, extents);
@@ -229,6 +239,57 @@ void the_packed_plan_spends_rows_on_survival() {
         partial.observe(6, 0.014);
     }
     require(std::abs(partial.cost(4) - 0.012F) < 1e-6F, "an unmeasured total was not interpolated");
+
+    // Seven rows first measured while the expert cache was cold, ten times a lone row's cost: the
+    // plan leaves them, and once other totals have run 64 rounds it prices them from the totals
+    // that ran and takes them again.
+    MtpPackedPlanner aged;
+    for (int sample = 0; sample < 4; ++sample) {
+        aged.observe(1, 0.010);
+        aged.observe(7, 0.100);
+    }
+    const std::array<const MtpAdaptiveSignal*, 1> lone{&accepting};
+    const std::array<std::uint32_t, 1> six{6};
+    std::array<std::uint32_t, 1> extent{};
+    aged.plan(lone, six, extent);
+    require(extent[0] < 6, "seven rows at ten times the cost of one were planned");
+    for (int round = 0; round < 70; ++round) { aged.observe(1, 0.010); }
+    aged.plan(lone, six, extent);
+    require(extent[0] == 6, "a cost measured cold kept the plan off its total");
+}
+
+// A lone row cut to no drafts verifies none, so its first draft's survival would never move again:
+// a new request and one whose first draft went unverified for eight rounds verify one draft.
+void a_cut_row_probes_its_first_draft() {
+    MtpPackedPlanner dear = dear_rows(4);
+    const std::array<std::uint32_t, 1> limits{3};
+    std::array<std::uint32_t, 1> extents{};
+
+    MtpAdaptiveSignal fresh;
+    dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&fresh}, limits, extents);
+    require(extents[0] == 1, "a new request's first draft went unverified");
+    for (int round = 0; round < 3; ++round) { fresh.observe(1, 0); }
+    dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&fresh}, limits, extents);
+    require(extents[0] == 1, "a request stopped probing before four observations");
+
+    MtpAdaptiveSignal cut;
+    for (int round = 0; round < 40; ++round) { cut.observe(3, 0); }
+    for (int round = 0; round < 8; ++round) {
+        dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
+        require(extents[0] == 0, "a rejecting row verified drafts before its probe was due");
+        cut.observe(extents[0], 0);
+    }
+    dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
+    require(extents[0] == 1, "a row cut for eight rounds did not probe its first draft");
+    cut.observe(1, 0);
+    dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
+    require(extents[0] == 0, "a probe that failed kept the row verifying");
+
+    // Survival the probe finds again wins the row back on cheap rows.
+    MtpPackedPlanner cheap;
+    for (int round = 0; round < 12; ++round) { cut.observe(1, 1); }
+    cheap.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
+    require(extents[0] >= 1, "a first draft that survives again stayed cut");
 }
 
 // Steps of a lone request under the gate: a round commits `round_tokens` in `round_seconds`, a plain
@@ -286,6 +347,40 @@ void the_gate_runs_the_faster_mode() {
     require(losing.speculates() && losing.switches() == 0, "a reset gate did not speculate");
 }
 
+void fresh_rounds_answer_a_plain_probe() {
+    // Mistral 5 Nano on an RTX 3090, host experts, a reply after a prompt of a few dozen tokens: the
+    // first run of rounds commits 79.8 tok/s while the experts it routes to reach the device cache
+    // and its drafts widen, a plain step 82.6 tok/s, the rounds after them 113 to 172 tok/s (here
+    // three tokens in 20 ms).
+    SpeculationGate gate;
+    int plain = 0, step = 0;
+    double tokens = 0.0, seconds = 0.0;
+    for (; step < 400; ++step) {
+        if (gate.speculates()) {
+            const double round = step < 17 ? 3.0 / 79.8 : 0.020;
+            gate.observe(3, round);
+            tokens += 3.0;
+            seconds += round;
+        } else {
+            gate.observe(1, 1.0 / 82.6);
+            tokens += 1.0;
+            seconds += 1.0 / 82.6;
+            ++plain;
+        }
+    }
+    require(gate.switches() == 0 && gate.speculates(), "cold first rounds gave way to plain steps");
+    require(plain == 5, "rounds far ahead of plain decoding were probed again");
+    require(tokens / seconds > 0.95 * 150.0, "the plain probe cost more than 5% of the rounds' rate");
+
+    // Rounds that stay behind plain steps (63.6 tok/s against 67.1) give way nine rounds after the
+    // probe.
+    SpeculationGate behind;
+    int behind_plain = 0;
+    (void)gated_rate(behind, 90, 1.5, 0.0236, 0.0149, &behind_plain);
+    require(behind.switches() == 1 && !behind.speculates() && behind_plain == 90 - 16 - 9,
+            "rounds behind plain steps were not given up after the fresh rounds");
+}
+
 // Steps of `rows` requests under the batch gate: a round commits `round_tokens` (whole tokens
 // around that mean) in `round_seconds`, a plain step a token a request in `plain_seconds`.
 double batch_rate(BatchSpeculationGate& gate, std::size_t rows, int steps, double round_tokens,
@@ -324,7 +419,10 @@ void the_batch_gate_keeps_a_mode_per_request_count() {
     // Rounds far behind (245 tok/s against 392) quadruple the runs between their probes.
     require(batch_rate(gate, 4, 4000, 10.0, 10.0 / 245.0, 4.0 / 392.0) > 0.995 * 392.0,
             "probes of slower rounds cost more than 0.5%");
-    require(gate.speculates(0) && gate.speculates(9), "counts the gates do not hold lost their drafts");
+    require(gate.speculates(0) && gate.speculates(BatchSpeculationGate::kMaximumRows + 1U),
+            "counts the gates do not hold lost their drafts");
+    require(!gate.speculates(BatchSpeculationGate::kMaximumRows),
+            "a count past plain counts started in rounds");
     // A count no step has reached starts in plain steps past a count that runs them (six requests
     // after four), else in the mode of the nearest count that has run (three requests: four's).
     // Six requests then pay no first run of rounds, only the probes (rounds 290 tok/s, plain
@@ -349,6 +447,53 @@ void the_batch_gate_keeps_a_mode_per_request_count() {
     require(!fresh.speculates(7), "seven requests ignored eight requests' plain steps");
     require(batch_rate(fresh, 8, 4000, 13.6, 0.0385, 0.01552) > 0.995 * 8.0 / 0.01552,
             "the probes of eight requests' rounds cost more than 0.5%");
+}
+
+// Steps of one request under the batch gate, which learns before each step which request it runs.
+double lone_rate(BatchSpeculationGate& gate, std::uint64_t request, int steps, double round_tokens,
+                 double round_seconds, double plain_seconds) {
+    double tokens = 0.0, seconds = 0.0;
+    for (int step = 0; step < steps; ++step) {
+        gate.lone(request);
+        if (gate.speculates(1)) {
+            const auto whole = static_cast<std::uint32_t>(
+                std::floor(round_tokens + (step % 2 == 0 ? 0.5 : 0.0)));
+            gate.observe(1, whole, round_seconds);
+            tokens += whole;
+            seconds += round_seconds;
+        } else {
+            gate.observe(1, 1, plain_seconds);
+            tokens += 1.0;
+            seconds += plain_seconds;
+        }
+    }
+    return tokens / seconds;
+}
+
+void another_lone_request_starts_in_rounds() {
+    // Qwen4-35B-A3B on an RTX PRO 6000, one request: code commits 166.9 tok/s in rounds of 2.0
+    // tokens and 173 in plain steps, prose 245 in rounds of 3.0 tokens and 172 in plain steps.
+    BatchSpeculationGate gate;
+    // 2,100 steps end early in a run of 1,024 plain steps.
+    (void)lone_rate(gate, 1, 2100, 2.0, 2.0 / 166.9, 1.0 / 173.0);
+    require(!gate.speculates(1), "slower rounds of code kept running");
+    // The prose that follows starts in rounds, not in the run of up to 1,024 plain steps the code
+    // earned.
+    gate.lone(2);
+    require(gate.speculates(1), "another lone request did not start in rounds");
+    const double prose = lone_rate(gate, 2, 600, 3.0, 3.0 / 245.0, 1.0 / 172.0);
+    require(gate.speculates(1) && prose > 0.95 * 245.0, "another request kept the code's plain steps");
+    // One request named again and again keeps its run: rounds far ahead skip the plain probes.
+    require(lone_rate(gate, 2, 4000, 3.0, 3.0 / 245.0, 1.0 / 172.0) > 0.995 * 245.0,
+            "the same request probed plain steps again");
+    // Code again: plain steps after a first run of rounds and one plain probe.
+    const double code = lone_rate(gate, 3, 600, 2.0, 2.0 / 166.9, 1.0 / 173.0);
+    require(!gate.speculates(1) && code > 0.98 * 173.0, "code kept the prose's rounds");
+    // Counts of several requests keep their runs whatever request runs alone.
+    BatchSpeculationGate shared;
+    (void)batch_rate(shared, 4, 3000, 10.0, 10.0 / 245.0, 4.0 / 392.0);
+    shared.lone(7);
+    require(!shared.speculates(4), "a lone request renewed the gate of four requests");
 }
 
 void the_batch_width_follows_drafts_and_cost() {
@@ -386,8 +531,11 @@ int main() {
         the_controller_widens_and_narrows();
         the_masked_width_follows_survival_and_cost();
         the_packed_plan_spends_rows_on_survival();
+        a_cut_row_probes_its_first_draft();
         the_gate_runs_the_faster_mode();
+        fresh_rounds_answer_a_plain_probe();
         the_batch_gate_keeps_a_mode_per_request_count();
+        another_lone_request_starts_in_rounds();
         the_batch_width_follows_drafts_and_cost();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

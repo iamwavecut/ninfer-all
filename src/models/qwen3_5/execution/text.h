@@ -65,8 +65,15 @@ struct PrefillChunkResult {
     bool finalized                 = false;
     // The chunk wrote the states of the in-pass taps (TextContext::set_gdn_taps).
     bool tapped = false;
+    // The chunks the call ran, and the last one's tokens, whose hidden states prefill_hidden holds.
+    std::uint32_t chunks            = 0;
+    std::uint32_t last_chunk_tokens = 0;
     runtime::ExecutionTiming timing;
 };
+
+// Asked before each further chunk of a prompt call that overlaps pipeline stages, with the tokens
+// of the call's chunks every stage has finished: whether the call takes another chunk.
+using PromptProceed = std::function<bool(std::uint32_t completed_tokens)>;
 
 struct DFlashFeatureSink {
     static constexpr bool enabled = true;
@@ -81,6 +88,10 @@ struct DFlashFeatureSink {
     std::int32_t batch_size           = 0;
     std::span<const std::uint32_t> layers;
     PrefillConsumer consume_prefill;
+    // One pair of prefill buffers for each chunk that may be in flight across pipeline stages;
+    // `features` and `positions` are the current chunk's.
+    std::span<Tensor> feature_buffers;
+    std::span<Tensor> position_buffers;
     std::uint32_t captured_mask = 0;
     std::int32_t active_tokens  = 0;
 
@@ -88,6 +99,7 @@ struct DFlashFeatureSink {
     void capture_layer(int layer, const Tensor& value, cudaStream_t stream);
     void capture_positions(const Tensor& source, cudaStream_t stream);
     void consume_prefill_chunk(std::int32_t tokens, bool rewrite_checkpoint);
+    void use_prefill_buffers(std::size_t chunk);
 };
 
 class VisionPrefillSession;
@@ -117,6 +129,8 @@ struct PrefillSegment {
     // Negative for a branch block: its GDN state goes to a transient buffer per layer and is not
     // kept, and its K/V rows past the prompt frontier are scratch the next block overwrites.
     std::int32_t state_destination_slot = 0;
+    // The lane's write slot, which holds a sealed cache's edge rows (PagedKVBatchLayerView::edges).
+    std::int32_t state_edge_slot        = 0;
     SegmentOutput output                = SegmentOutput::Sample;
     // The device sampling record; Read takes its logprob adjustments from it, None ignores it.
     const ops::SamplingConfig* sampling = nullptr;
@@ -226,6 +240,10 @@ public:
     // chunk (causal scoring, forced tokens) leaves it off.
     void set_last_layer_kv_only(bool allowed) noexcept { last_layer_kv_only_allowed_ = allowed; }
 
+    // Lets the next prefill call run chunk after chunk across pipeline stages, overlapping them,
+    // while `proceed` allows it. Without stages, or for an empty function, a call runs one chunk.
+    void set_prompt_proceed(PromptProceed proceed) { prompt_proceed_ = std::move(proceed); }
+
     // Exact prefix-cache taps inside the next chunk, in frontier order, without splitting the
     // pass: each Gated DeltaNet layer runs its convolution and recurrence up to each frontier into
     // that tap's slot and continues from there. A text chunk on one device whose columns hold
@@ -292,11 +310,13 @@ public:
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
+                             const Tensor& linear_state_destination_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens);
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
+                             const Tensor& linear_state_destination_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens, DFlashFeatureSink& sink);
     // `draft_hidden`: `hidden` is the MTP head's own output of the step before (a draft chain),
@@ -401,6 +421,12 @@ private:
     // sees all of its layers on rank 0; a later stage's tapped outputs cross after the residual.
     template <class Tap>
     void run_staged(Tensor& x, Phase phase, Tap& tap);
+    // Its two halves: every stage's work, up to the last stage's send, and what rank 0 receives.
+    // `returns` is false when nobody reads the residual. The links' slot joins them.
+    template <class Tap>
+    [[nodiscard]] std::uint32_t issue_stages(Tensor& x, Phase phase, Tap& tap, bool returns);
+    template <class Tap>
+    void collect_stages(Tensor& x, Tap& tap, std::uint32_t slot, bool returns);
     // The whole layer stack with every rank running its share of each layer; the residual ends on
     // rank 0 as on one device.
     template <class Tap>
@@ -437,6 +463,7 @@ private:
                                   const Tensor& rope_positions, const Tensor& valid_columns,
                                   const Tensor& kv_table_rows,
                                   const Tensor& linear_state_source_slots,
+                                  const Tensor& linear_state_destination_slots,
                                   ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                                   Tensor& logits, Tensor& target_tokens, Tap& tap);
 
@@ -509,6 +536,7 @@ private:
         ops::CausalAttentionExecutionEnvelope envelope;
         std::int32_t state_source_slot      = 0;
         std::int32_t state_destination_slot = 0;
+        std::int32_t state_edge_slot        = 0;
     };
 
     DeviceContext& ctx_;
@@ -576,6 +604,7 @@ private:
     std::int32_t proposal_key_offset_           = 0;
     std::int32_t readout_count_                 = 0;
     std::function<void()> first_token_hook_;
+    PromptProceed prompt_proceed_;
     ops::RopeYarn rope_yarn_;
     MtpAttentionWindow mtp_attention_window_;
     const MtpParameters* mtp_                   = nullptr;

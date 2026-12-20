@@ -114,6 +114,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     card.set_gdn_taps(state.gdn_taps);
     card.set_last_layer_kv_only(state.last_layer_kv_only);
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
+    if (state.proceed) { card.set_prompt_proceed(state.proceed); }
     if (state.first_token) { card.set_first_token_hook(state.first_token); }
     const std::span<const int> prompt(ids.data(), ids.size());
     if (state.dflash != nullptr && state.drafter) {
@@ -149,6 +150,7 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
                                                    : -1);
     card.set_last_layer_kv_only(state.last_layer_kv_only);
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
+    if (state.proceed) { card.set_prompt_proceed(state.proceed); }
     if (state.dflash != nullptr && state.drafter) {
         DFlashFeatureSink sink = make_dflash_prefill_sink(state);
         return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision,
@@ -344,10 +346,8 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 sequence.state = ActiveStateBinding{.read = current, .write = current};
             } else {
                 const StateImageSelectors selectors = state_store->begin_fork(selected, current);
-                if (is_masked_draft_backend(speculative_backend)) {
-                    state_images->copy_dflash_local(selectors.source, selectors.destination,
-                                                    device.stream);
-                }
+                state_images->copy_in_place(selectors.source, selectors.destination,
+                                            compute_streams);
                 sequence.state = ActiveStateBinding{
                     .read           = selected,
                     .write          = current,
@@ -539,10 +539,8 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                                                      : StateReadOwnership::ExternalOwner;
                 const StateImageSelectors selectors =
                     state_store->begin_fork(selected, destination);
-                if (is_masked_draft_backend(speculative_backend)) {
-                    state_images->copy_dflash_local(selectors.source, selectors.destination,
-                                                    device.stream);
-                }
+                state_images->copy_in_place(selectors.source, selectors.destination,
+                                            compute_streams);
                 sequence.state = ActiveStateBinding{
                     .read           = selected,
                     .write          = destination,
@@ -743,6 +741,9 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         ensure_sequence_kv_mapped(sequence, prompt_tokens, backend_materialized);
         request.grammar  = request_plan.grammar;
         request.logprobs = request_plan.logprobs;
+        request.prompt_logprobs = request_plan.prompt_logprobs;
+        request.prompt_records.clear();
+        request.prompt_scored = 0;
         request.readout_tokens = request_plan.readout_tokens;
         request.branches       = request_plan.branches;
         install_sampling(sequence, request, request_plan.sampling,
@@ -793,11 +794,13 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
     }
 }
 
-runtime::PrefillStepResult
-ProgramImpl::advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* failed_timing,
-                                 std::uint32_t max_tokens) {
+runtime::PrefillStepResult ProgramImpl::advance_prefill_raw(std::uint32_t lane,
+                                                            runtime::ExecutionTiming* failed_timing,
+                                                            std::uint32_t max_tokens,
+                                                            const PrefillProceed& proceed) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
-    return advance_prefill(active_sequence(lane), requests[lane], failed_timing, max_tokens);
+    return advance_prefill(active_sequence(lane), requests[lane], failed_timing, max_tokens,
+                           proceed);
 }
 
 runtime::ExecutionTiming ProgramImpl::resolve_prefill_raw(std::uint32_t lane, bool terminal,
@@ -1005,6 +1008,9 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                 // A masked-draft image is whole once its context is (below).
                 if (draft_holds) { continue; }
                 SequenceState& sequence = active_sequence(lanes[row]);
+                // The round wrote its rows at the destination slot, whichever it accepts.
+                state_images->copy_in_place(state_selectors(sequence).destination, *hold_slots[row],
+                                            compute_streams);
                 if (holds[row]) {
                     hybrid_hold_keep(sequence, *holds[row]);
                     holds[row].reset();
@@ -1126,8 +1132,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             for (std::size_t row = 0; row < hold_span; ++row) {
                 if (!hold_slots[row]) { continue; }
                 const SequenceState& sequence = active_sequence(lanes[row]);
-                state_images->copy_dflash_local(state_selectors(sequence).source, *hold_slots[row],
-                                                device.stream);
+                state_images->copy_in_place(state_selectors(sequence).source, *hold_slots[row],
+                                            compute_streams);
                 hold_lanes[hold_size]        = lanes[row];
                 hold_starts[hold_size]       = requests[lanes[row]].pending.base_E;
                 hold_counts[hold_size]       = hold_columns[row];
@@ -1255,7 +1261,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
 runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                                                         RequestControl& request,
                                                         runtime::ExecutionTiming* failed_timing,
-                                                        std::uint32_t max_tokens) {
+                                                        std::uint32_t max_tokens,
+                                                        const PrefillProceed& proceed) {
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
     if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) {
         throw std::logic_error("staged prefill step requires an active concurrent request");
@@ -1271,6 +1278,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                                                                   : staged.base,
         .prefix_reuse_path    = staged.reuse};
     std::uint32_t processed_prompt_tokens = 0;
+    std::uint32_t chunks                  = 0;
     // After a failed disk restore the admitted prefix is recomputed without being reported.
     const auto reported_tokens = [&staged, &processed_prompt_tokens] {
         const std::uint32_t hidden = std::min(staged.hidden_replay_tokens, processed_prompt_tokens);
@@ -1401,8 +1409,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         };
         arm_logprobs(request.logprobs);
         schedule_state.readout_count = arm_readout(request.readout_tokens);
-        // This path reads prefill_hidden only after the chunk that finalizes the prompt.
-        schedule_state.last_layer_kv_only = true;
+        // This path reads prefill_hidden only after the chunk that finalizes the prompt, and a
+        // scored prompt's after each of its chunks.
+        schedule_state.last_layer_kv_only = !request.prompt_logprobs;
         // The first token leaves the device as soon as it is sampled. The drafter's work on the
         // prompt's end (its MTP pass or bridge and the initial proposals) finishes behind it, and
         // the initial drafts are taken when the lane's first round needs them. A Vision prompt's
@@ -1459,7 +1468,18 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         }
 
         if (staged.cursor < staged.prompt_tokens) {
-            std::uint32_t nominal = std::min(prefill_chunk, staged.prompt_tokens - staged.cursor);
+            // Across pipeline stages one call may run the rest of the prompt, chunk after chunk
+            // with the stages overlapped, for as long as `proceed` lets it.
+            const bool overlapped = proceed && max_tokens == 0 && hybrid_lane == nullptr &&
+                                    !request.prompt_logprobs && prefill_overlap(parameters) > 1;
+            std::uint32_t nominal = staged.prompt_tokens - staged.cursor;
+            if (overlapped) {
+                schedule_state.proceed = [&staged, &proceed](std::uint32_t completed) {
+                    return proceed(completed - std::min(staged.hidden_replay_tokens, completed));
+                };
+            } else {
+                nominal = std::min(prefill_chunk, nominal);
+            }
             // A cap only shortens the step: the chunk's workspace and reservation stay planned.
             // A media item's span decides its own step.
             if (max_tokens != 0 && !staged.vision) { nominal = std::min(nominal, max_tokens); }
@@ -1489,9 +1509,6 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     schedule_state.rewrite_checkpoint_hidden = nullptr;
                 }
 
-                // A branched read never samples its prompt: its branches run in shared passes.
-                const bool final_candidate = staged.cursor + remaining == staged.prompt_tokens &&
-                                             request.branches == nullptr;
                 const std::optional<std::uint32_t> capture_frontier =
                     staged.next_capture < staged.capture_groups.size()
                         ? std::optional<std::uint32_t>(
@@ -1578,13 +1595,22 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                                 next_use = std::min(next_use, chunk_end);
                             }
                         }
-                        if (std::uint64_t(chunk_end) + std::uint64_t(*draft->sliding_window) <=
-                            std::uint64_t(next_use)) {
+                        const std::uint64_t window = *draft->sliding_window;
+                        if (std::uint64_t(chunk_end) + window <= std::uint64_t(next_use)) {
                             skip_expired_dflash = true;
+                            // Overlapped chunks go on to the last one that expires too.
+                            if (overlapped) {
+                                const std::uint64_t expired = next_use - window - staged.cursor;
+                                remaining = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                    remaining, expired - expired % prefill_chunk));
+                            }
                         }
                     }
                 }
                 schedule_state.drafter = drafter && !skip_expired_dflash;
+                // A branched read never samples its prompt: its branches run in shared passes.
+                const bool final_candidate = staged.cursor + remaining == staged.prompt_tokens &&
+                                             request.branches == nullptr;
                 execution::PrefillChunkResult result;
                 timing.pause();
                 try {
@@ -1615,10 +1641,14 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
                 if (staged.vision) { staged.vision->release_encoded_media_payloads(); }
+                if (request.prompt_logprobs) {
+                    score_prompt_chunk(request, staged.prompt.token_ids, staged.cursor, result);
+                }
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
-                final_chunk_tokens     = result.processed_tokens;
+                chunks += result.chunks;
+                final_chunk_tokens     = result.last_chunk_tokens;
                 sequence.text_kv_valid = staged.cursor;
                 if (staged.prepare_mtp && drafter) { sequence.mtp_kv_valid = staged.cursor; }
                 if (is_masked_draft_backend(speculative_backend) && drafter) {
@@ -1656,13 +1686,15 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         return runtime::PrefillStepResult{
                             .summary                 = summary,
                             .processed_prompt_tokens = reported_tokens(),
+                            .chunks                  = chunks,
                             .timing                  = timing.finish(),
                         };
                     }
                 }
 
+                // Overlapped chunks end where the stages must drain or the Engine is wanted.
                 finalized = result.finalized;
-                if (finalized || remaining == 0) { break; }
+                if (finalized || remaining == 0 || overlapped) { break; }
             }
 
             if (!finalized) {
@@ -1674,6 +1706,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 return runtime::PrefillStepResult{
                     .summary                 = summary,
                     .processed_prompt_tokens = reported_tokens(),
+                    .chunks                  = chunks,
                     .timing                  = timing.finish(),
                 };
             }
@@ -1744,9 +1777,11 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             round_logprobs[0] = fetched_logprob(0, host_tokens[0]);
             attach_readout(round_logprobs[0], schedule_state.readout_count);
         }
-        return complete_prefill_step(sequence, request, summary, reported_tokens(),
-                                     std::span<const TokenId>(initial_drafts.data(), draft_count),
-                                     drafts_pending, timing);
+        runtime::PrefillStepResult step = complete_prefill_step(
+            sequence, request, summary, reported_tokens(),
+            std::span<const TokenId>(initial_drafts.data(), draft_count), drafts_pending, timing);
+        step.chunks = chunks;
+        return step;
     } catch (...) {
         timing.begin_wait();
         try {
@@ -1757,6 +1792,46 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         clear_execution_failure_lanes(std::span<const std::uint32_t>(&lane, 1));
         throw;
     }
+}
+
+void ProgramImpl::score_prompt_chunk(RequestControl& request, std::span<const TokenId> tokens,
+                                     std::uint32_t chunk_begin,
+                                     const execution::PrefillChunkResult& result) {
+    if (!prompt_scores || workspace_plan.prompt_score == 0) {
+        throw std::logic_error("Program was not constructed for prompt scoring");
+    }
+    // prefill_hidden holds the call's last chunk; a scored prompt's calls run one chunk each. The
+    // first token has a record of its own, and every row then predicts the token after it.
+    if (result.chunks != 1 || result.last_chunk_tokens != result.processed_tokens ||
+        request.prompt_scored != (chunk_begin == 0 ? 0U : chunk_begin + 1U) ||
+        chunk_begin + result.processed_tokens > tokens.size()) {
+        throw std::logic_error("a scored prompt's chunk does not continue its records");
+    }
+    if (chunk_begin == 0) {
+        request.prompt_records.push_back(runtime::PromptScores::first(tokens.front()));
+    }
+    // The prompt's last row predicts the first generated token, which its round reads.
+    const auto predicting = static_cast<std::uint32_t>(
+        std::min<std::size_t>(result.processed_tokens, tokens.size() - 1U - chunk_begin));
+    const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
+    const std::size_t before = request.prompt_records.size();
+    for (std::uint32_t column = 0; column < predicting; column += kPromptScoreTile) {
+        const auto columns =
+            static_cast<std::int32_t>(std::min(kPromptScoreTile, predicting - column));
+        work.reset();
+        mark_workspace_usage(workspace_plan.prompt_score);
+        Tensor logits = work.alloc(
+            logits_dtype, {execution::dimension(parameters.model.config().text.vocab_size), columns});
+        execution::project(prefill_hidden.slice(1, static_cast<std::int32_t>(column), columns),
+                           parameters.text.output_head, logits, work, device.stream);
+        prompt_scores->read(logits,
+                            tokens.subspan(chunk_begin + column + 1U,
+                                           static_cast<std::size_t>(columns)),
+                            device.stream, request.prompt_records);
+    }
+    work.reset();
+    request.prompt_scored += static_cast<std::uint32_t>(request.prompt_records.size() - before) +
+                             (chunk_begin == 0 ? 1U : 0U);
 }
 
 runtime::PrefillStepResult ProgramImpl::complete_prefill_step(
@@ -1849,7 +1924,8 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
     // Only a text prompt's last chunk with nothing that splits or extends the pass: no capture,
     // bridge, drafter work or exact tap ahead of the cursor. A grammar's first mask is already in
     // the lane's sampling record (install_sampling), which the pass samples its row with.
-    if (staged.batched || staged.pending_capture_offer != 0 || staged.vision ||
+    if (staged.batched || request.prompt_logprobs || staged.pending_capture_offer != 0 ||
+        staged.vision ||
         staged.prompt.has_media() || sequence.rope_delta != 0 || remaining > prefill_chunk ||
         (remaining == 0 && !branched) || (captures_left != 0 && !frontier_capture_only) ||
         staged.initial_mtp_extent != 0) {
@@ -1968,17 +2044,18 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
             }
             if (pass.prompt != 0) {
                 pass_segments.push_back(execution::PrefillSegment{
-                    .ids                    = std::span<const int>(staged.prompt.token_ids)
-                                                  .subspan(staged.cursor, pass.prompt),
+                    .ids = std::span<const int>(staged.prompt.token_ids)
+                               .subspan(staged.cursor, pass.prompt),
                     .begin                  = staged.cursor,
                     .kv_table_row           = kv_row,
                     .state_source_slot      = pass.selectors.source,
                     .state_destination_slot = pass.selectors.destination,
+                    .state_edge_slot        = pass.selectors.destination,
                     .output                 = branched ? execution::SegmentOutput::None
                                                        : execution::SegmentOutput::Sample,
                     .sampling               = sampling,
-                    .readout = branched ? std::span<const std::int32_t>{}
-                                        : std::span<const std::int32_t>(request.readout_tokens),
+                    .readout                = branched ? std::span<const std::int32_t>{}
+                                                       : std::span<const std::int32_t>(request.readout_tokens),
                 });
                 column += static_cast<std::int32_t>(pass.prompt);
                 pass.prompt_end = column;
@@ -2003,6 +2080,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                         .kv_table_row           = kv_row,
                         .state_source_slot      = block_source,
                         .state_destination_slot = -1,
+                        .state_edge_slot        = pass.selectors.destination,
                         .output                 = execution::SegmentOutput::Read,
                         .sampling               = sampling,
                         .readout = std::span<const std::int32_t>(branch.readout_tokens),

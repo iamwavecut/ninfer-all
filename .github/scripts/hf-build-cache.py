@@ -10,7 +10,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import threading
 
 import hf_client
 
@@ -81,16 +80,20 @@ def entries(directory):
         yield path, relative.as_posix()
 
 
-def write_baseline(directory, output):
-    """Record each cache file's size, so that a later save can leave out the unchanged ones."""
-    lines = []
+def baseline_sizes(directory):
+    """Record the size of each cache file that still exists."""
+    sizes = {}
     for path, name in entries(directory):
         try:
             if path.is_file():
-                lines.append(f'{path.stat().st_size}\t{name}')
+                sizes[name] = path.stat().st_size
         except FileNotFoundError:
             continue
-    output.write_text(''.join(line + '\n' for line in lines))
+    return sizes
+
+
+def write_baseline(directory, output):
+    output.write_text(''.join(f'{size}\t{name}\n' for name, size in baseline_sizes(directory).items()))
 
 
 def read_baseline(path):
@@ -162,11 +165,20 @@ def current(api, base, work):
         return None
     local = work / MANIFEST
     api.download_bucket_files(BUCKET, files=[(path, local)], raise_on_missing_files=True)
+    return read_manifest(local, base)
+
+
+def read_manifest(local, base):
     item = json.loads(local.read_text())
     if item['schema'] != 2 or not re.fullmatch(r'[0-9a-f]{64}', item['sha256']) or \
             item['archive'] != f"{base}/{item['sha256']}.tar":
         raise ValueError('Invalid cache manifest')
     return item
+
+
+def report_snapshot(state, item):
+    print(json.dumps({'state': state, 'family': item['family'], 'run_id': item['run_id'],
+                      'files': item['files'], 'bytes': item['bytes']}), flush=True)
 
 
 def save(api, directory, family, ref, verify=False, baseline=None, completed_head=None, source_run=None):
@@ -196,7 +208,6 @@ def save(api, directory, family, ref, verify=False, baseline=None, completed_hea
             if not re.fullmatch('[a-f0-9]{40}', completed_head):
                 raise ValueError('Invalid CI source revision')
             item['completed_head'] = completed_head
-        print(json.dumps({'state': 'uploading', 'family': family, 'bytes': item['bytes'], 'files': count}), flush=True)
         # Archives are named by content: an unchanged cache only republishes its manifest.
         stored = list(api.get_bucket_paths_info(BUCKET, [item['archive']]))
         if not stored or stored[0].size != item['bytes']:
@@ -214,14 +225,13 @@ def save(api, directory, family, ref, verify=False, baseline=None, completed_hea
         metadata = work / MANIFEST
         metadata.write_text(json.dumps(item) + '\n')
         api.batch_bucket_files(BUCKET, add=[(metadata, f'{base}/{MANIFEST}')])
-        print(json.dumps({'state': 'saved', **item}), flush=True)
+        report_snapshot('saved', item)
         # The family keeps only its current pair. Readers of the replaced archive follow the new manifest.
         try:
             stale = [entry.path for entry in api.list_bucket_tree(BUCKET, prefix=base + '/', recursive=True)
                      if entry.type == 'file' and entry.path not in (item['archive'], f'{base}/{MANIFEST}')]
             if stale:
                 api.batch_bucket_files(BUCKET, delete=stale)
-            print(json.dumps({'state': 'replaced', 'files': len(stale)}), flush=True)
         except Exception as error:
             print(f'::warning::The replaced cache archive remains ({type(error).__name__}); the next save removes it.', flush=True)
         return True
@@ -263,17 +273,49 @@ def fetch(api, base, item, directory, work, over=None):
             unpack(archive, directory, over)
         except Exception as error:
             print(json.dumps({'state': 'checkpoint-rejected', 'error': type(error).__name__}), flush=True)
+            # A transfer that exhausted its retries is different from an archive
+            # that disappeared during replacement or failed validation.
+            if hf_client.unavailable(error):
+                raise
             newer = current(api, base, work)
             if newer is None or newer['archive'] == item['archive']:
                 return False
             item = newer
             continue
-        print(json.dumps({'state': 'restored', **item}), flush=True)
+        report_snapshot('restored', item)
         return True
     return False
 
 
-def restore(api, directory, family, ref, required=False, fallback_families=(), extra_refs=(), over=None):
+def add_newer_shards(api, directory, family, ref, aggregate, count, work):
+    """Use checkpoints published after the aggregate, including those from cancelled releases."""
+    paths = {f'{prefix(f"{family}-shard-{index}", ref)}/{MANIFEST}': work / f'shard-{index}.json'
+             for index in range(count)}
+    try:
+        # Most runs find no new shards. Check all manifests in two bucket requests.
+        files = [(entry.path, paths[entry.path]) for entry in api.get_bucket_paths_info(BUCKET, list(paths))]
+        if not files:
+            return
+        api.download_bucket_files(BUCKET, files=files, raise_on_missing_files=True)
+    except Exception as error:
+        print(f'::warning::Cannot read shard manifests ({type(error).__name__}). Keeping aggregate.')
+        return
+    over = None
+    for remote, local in files:
+        base = remote.rsplit('/', 1)[0]
+        try:
+            item = read_manifest(local, base)
+            if not item['files'] or int(item['run_id']) <= int(aggregate['run_id']):
+                continue
+            if over is None:
+                over = baseline_sizes(directory)
+            fetch(api, base, item, directory, work, over)
+        except Exception as error:
+            print(f'::warning::Skipping unavailable object shard ({type(error).__name__}).')
+
+
+def restore(api, directory, family, ref, required=False, fallback_families=(), extra_refs=(), over=None,
+            newer_shards=0):
     """Unpack the family's snapshot of the branch, or else of master, then those of extra_refs.
 
     An extra ref is a branch whose objects this build can reuse, such as the one master merged.
@@ -290,6 +332,8 @@ def restore(api, directory, family, ref, required=False, fallback_families=(), e
             had_snapshots = True
             if fetch(api, base, item, directory, work, over):
                 restored = True
+                if newer_shards:
+                    add_newer_shards(api, directory, family, source_ref, item, newer_shards, work)
                 break
         if had_snapshots and not restored:
             raise ValueError('No verified cache checkpoint exists')
@@ -459,6 +503,8 @@ def main():
                         help='Also unpack this branch\'s snapshot of the family when it has one')
     reader.add_argument('--merged-branch', action='store_true',
                         help='On master, also unpack the snapshot of the branch the head commit merged')
+    reader.add_argument('--newer-shards', type=int, default=0, metavar='COUNT',
+                        help='Also read newer object checkpoints of the selected native aggregate')
     reader.add_argument('--baseline', type=Path,
                         help='Afterwards record the cache files, for a save with --exclude-baseline')
     reader.add_argument('--over-baseline', type=Path,
@@ -466,6 +512,8 @@ def main():
                              'however new (shard snapshots over the aggregate)')
     need = reader.add_mutually_exclusive_group()
     need.add_argument('--optional', action='store_true', help='Continue without an unavailable reader cache')
+    need.add_argument('--warm-start', action='store_true',
+                      help='Compile missing objects locally if the remote cache is temporarily unavailable')
     need.add_argument('--required', action='store_true')
     cleaner = actions.add_parser('prune', help='Delete caches and backups that no current build reads')
     cleaner.add_argument('--live-refs', type=Path, required=True,
@@ -509,34 +557,25 @@ def main():
                 promote_ci(api, f'ci-linux-cuda-{cuda}-v1', f'refs/heads/{args.branch}', args.head)
         elif args.action == 'restore':
             over = read_baseline(args.over_baseline) if args.over_baseline else None
-            restore(api, args.directory, args.family, ref, args.required, args.fallback_family, extra_refs, over)
+            restore(api, args.directory, args.family, ref, args.required, args.fallback_family,
+                    extra_refs, over, args.newer_shards)
         else:
             prune(api, live_refs, args.dry_run)
     except Exception as error:
-        if not optional:
+        if not optional and not (args.action == 'restore' and args.warm_start and hf_client.unavailable(error)):
             raise
-        # CI can compile without the cache. Do not print transport errors with signed URLs.
-        print(f'::warning::Native cache unavailable ({type(error).__name__}); continuing with local compilation.', flush=True)
+        print(f'::warning::Native cache unavailable ({hf_client.error_label(error)}). '
+              'Compiling missing objects locally.', flush=True)
     finally:
         if args.action == 'restore' and args.baseline:
             args.directory.mkdir(parents=True, exist_ok=True)
             write_baseline(args.directory, args.baseline)
 
 
-def heartbeat(done):
-    while not done.wait(60):
-        print('HF cache transfer or verification is still running.', flush=True)
-
-
 if __name__ == '__main__':
-    hf_client.throttle_progress()
-    done = threading.Event()
-    threading.Thread(target=heartbeat, args=(done,), daemon=True).start()
     try:
         main()
     except Exception as error:
         # Transport exceptions can contain signed URLs. Keep them out of public CI logs.
-        print(f'::error::HF cache operation failed ({type(error).__name__})', flush=True)
+        print(f'::error::HF cache operation failed ({hf_client.error_label(error)})', flush=True)
         sys.exit(1)
-    finally:
-        done.set()

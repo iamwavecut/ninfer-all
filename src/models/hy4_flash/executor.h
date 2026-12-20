@@ -9,6 +9,7 @@
 // context-lookup verification/commit, checkpoints, and host context images.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_delivery.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
@@ -16,6 +17,7 @@
 #include "models/hy4_flash/engram.h"
 #include "models/hy4_flash/model.h"
 #include "models/qwen4_exp/ngram_table.h"
+#include "models/score_rows.h"
 #include "ninfer/model_enums.h"
 
 #include <cuda_runtime.h>
@@ -30,8 +32,8 @@
 
 namespace ninfer::models::hy4_flash {
 
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
@@ -44,6 +46,9 @@ struct ExecutorOptions {
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
     std::uint32_t draft_tokens  = 0;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // sparse layers' latent and pool rows (0: none; --kv-page-budget).
+    std::uint64_t kv_page_budget_bytes = 0;
     bool checkpoints            = true;
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> expert_profile;
@@ -67,6 +72,11 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes              = 0;
     std::uint64_t workspace_bytes       = 0;
     std::uint64_t engram_resident_bytes = 0;
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages          = 0;
+    std::uint64_t kv_page_bytes     = 0;
+    std::uint32_t kv_page_positions = 0;
     ExpertDeliveryMemory experts;
 };
 
@@ -91,7 +101,17 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
-    void reset(std::uint32_t sequence);
+    // Position 0; the shared KV page pool takes the sequence's pages back unless `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     void warm_up();
     void check_experts() const;
@@ -104,13 +124,16 @@ public:
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions, in chunks of up
+    // to kMaxLogitRows, and hands `take` the logits of the rows from `first_row` on, in order.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     void forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                           std::span<const std::uint32_t> lengths);
     void forward_prompt_branches(std::uint32_t sequence, std::span<const std::int32_t> prompt,
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
     void forward_pieces(std::span<const PromptPiece> pieces);
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 

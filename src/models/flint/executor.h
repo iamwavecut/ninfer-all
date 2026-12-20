@@ -13,10 +13,12 @@
 // ring (a lane per sequence and one per checkpoint), and draft() proposes.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/flint/model.h"
+#include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
 
 #include <cuda_runtime.h>
@@ -33,8 +35,8 @@ namespace ninfer::models::flint {
 
 // The device lacks the memory the options need (the caches, or the workspace and CUDA graphs
 // beside them); the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
@@ -77,6 +79,13 @@ struct ExecutorOptions {
     // The full-attention blocks' KV storage (kv_format.h); BFloat16 and Float16 select the F16
     // cache.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // full-attention rows (0: none; --kv-page-budget).
+    std::uint64_t kv_page_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' full-attention caches cannot all reach
+    // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
+    // whole context; otherwise such a run does not start.
+    bool share_context = false;
 };
 
 // One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
@@ -93,6 +102,11 @@ struct ExecutorMemory {
     // bytes backed now, of kv_bytes at most.
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages          = 0;
+    std::uint64_t kv_page_bytes     = 0;
+    std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;
     // A DSpine drafter's ring, table, features and workspace (its weights are the model's).
     std::uint64_t drafter_bytes = 0;
@@ -127,8 +141,29 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
-    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows).
-    void reset(std::uint32_t sequence);
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
+    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows), and
+    // the shared KV page pool takes the sequence's pages back unless `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' full-attention caches share (ExecutorOptions::share_context):
+    // a request holds context_bytes() of its prompt and output in them while it runs
+    // (runtime/engine/shared_context.h). 0 where every sequence has room for max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's full-attention caches take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s full-attention caches are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();
@@ -151,6 +186,12 @@ public:
     // logit rows in its last chunk, and each of its chunks computes the bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::uint32_t state_at = 0);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else in chunks of up to kMaxLogitRows.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b
     // runs `lengths[b]` of `tokens` (in branch order, at most prefill_chunk in all, at most
     // kMaxLogitRows branches) at the positions after the sequence's, seeing the sequence's keys
@@ -171,9 +212,6 @@ public:
     // piece's own sequence. A row's arithmetic follows the call's width, as in a decode step of
     // several sequences. Leaves one logit column per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine drafter, whose pass keeps one sequence's
-    // rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().

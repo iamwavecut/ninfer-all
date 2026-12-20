@@ -141,15 +141,16 @@ struct DeepSeekImagePlan {
 // max_tokens cells (the release's bound, or --vision-max-merged below it) is first resized, PIL
 // bicubic, to the aligned size llama.cpp bounds it to; a low-detail image takes at most a quarter
 // of that. Images only.
-struct InklingMediaOptions {
+struct ImageGridOptions {
     int patch                = 20;
     int merge                = 2;
     std::uint32_t max_tokens = 4096;
+    bool pixtral = false; // Mistral 5 resizes to complete 28-pixel cells.
 };
 
 // An image's plan: its pixel size after any resize, and its patch grid (whole cells, the padding
 // past that size included).
-struct InklingImagePlan {
+struct ImageGridPlan {
     int width = 0, height = 0, grid_w = 0, grid_h = 0;
     [[nodiscard]] std::uint64_t cells(int merge) const noexcept {
         return std::uint64_t(grid_w / merge) * std::uint64_t(grid_h / merge);
@@ -157,24 +158,56 @@ struct InklingImagePlan {
 };
 
 // The plan of an image of width x height pixels under a budget of `budget` cells.
-[[nodiscard]] InklingImagePlan inkling_image_plan(int width, int height,
-                                                  const InklingMediaOptions& options,
+[[nodiscard]] ImageGridPlan image_grid_plan(int width, int height,
+                                                  const ImageGridOptions& options,
                                                   std::uint32_t budget);
 
 // The BF16 patches of RGB bytes [height][width][3] under `plan`: per patch of the row-major grid,
 // its channel, row and column values, the padding -1 before normalization.
 [[nodiscard]] std::vector<std::uint16_t> inkling_patches(std::span<const std::uint8_t> rgb,
                                                          int width, int height,
-                                                         const InklingImagePlan& plan,
-                                                         const InklingMediaOptions& options);
+                                                         const ImageGridPlan& plan,
+                                                         const ImageGridOptions& options);
+
+// Muse Glimmer 1.5's media (processor_config.json of the artifact's vision component; video as
+// vLLM prepares it): patches of `patch` pixels in pairs of frames (an image's frame twice),
+// `merge` x `merge` patches a prompt position. An image is resized (bicubic, antialiased) to the
+// grid of at most image_tokens cells of merge * patch pixels nearest its aspect (a quarter of that
+// at low detail). A video samples `fps` frames a second, at most `frames`, in pairs; its frames are
+// resized (PIL Lanczos) to the grid of at most frame_tokens cells of merge * pool * patch pixels,
+// fewer when the clip would take more than three quarters of the context or of the live bytes, and
+// the tower averages pool x pool patches, so a pair takes one position a cell.
+struct MuseMediaOptions {
+    int patch                  = 14;
+    int merge                  = 2;
+    int pool                   = 2;
+    std::uint32_t image_tokens = 4096;
+    std::uint32_t frame_tokens = 256;
+    double fps                 = 2.0;
+    int frames                 = 600;
+};
+
+// The release's smart_resize: the pixel size of the grid of `cell`-pixel cells, at most
+// max_tokens of them, nearest the aspect of height x width (CPython's choice among equals).
+struct MuseSize {
+    int height = 0, width = 0;
+};
+[[nodiscard]] MuseSize muse_resize(int height, int width, int cell, std::uint64_t max_tokens);
+
+// PIL's Image.resize with Resampling.LANCZOS of RGB bytes [height][width][3], exactly.
+[[nodiscard]] std::vector<std::uint8_t> pil_lanczos_resize(std::span<const std::uint8_t> rgb,
+                                                           int width, int height, int out_width,
+                                                           int out_height);
 
 struct ProcessorOptions {
     // Present for Gemma 4, whose media take its own geometry and placeholders.
     std::optional<GemmaMediaOptions> gemma;
+    // Present for Muse Glimmer 1.5, likewise.
+    std::optional<MuseMediaOptions> muse;
     // Present for DeepSeek-V4.1, likewise.
     std::optional<DeepSeekMediaOptions> deepseek;
-    // Present for Inkling 2, likewise.
-    std::optional<InklingMediaOptions> inkling;
+    // The image grid for Inkling 2 or Mistral 5.
+    std::optional<ImageGridOptions> image_grid;
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
     std::uint64_t image_max_pixels = 1024ULL * 1024ULL;
     std::uint64_t video_min_pixels = 128ULL * 32ULL * 32ULL;
@@ -250,7 +283,9 @@ inline constexpr MediaPads kGemmaMediaPads{"<|image|>", "<|video|>"};
 // DeepSeek-V4.1 takes no video.
 inline constexpr MediaPads kDeepSeekMediaPads{"<｜deepseek_image｜>", "<｜deepseek_image｜>"};
 // Inkling 2 takes no video; its template writes the image token after <|content_image|>.
+inline constexpr MediaPads kMistralMediaPads{"[IMG]", "[IMG]"};
 inline constexpr MediaPads kInklingMediaPads{"<|unused_200054|>", "<|unused_200054|>"};
+inline constexpr MediaPads kMuseMediaPads{"<|patch|>", "<|video|>"};
 
 EncodedChat
 encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,

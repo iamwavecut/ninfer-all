@@ -484,9 +484,9 @@ bool Program::wait_context_transfer() noexcept { return impl_->wait_context_tran
 
 PrefillProgress Program::advance_prefill(SequenceHandle sequence,
                                          runtime::ExecutionTiming* failed_timing,
-                                         std::uint32_t max_tokens) {
+                                         std::uint32_t max_tokens, const PrefillProceed& proceed) {
     if (impl_->experts) { impl_->experts->check(); }
-    auto result = impl_->advance_prefill(sequence, failed_timing, max_tokens);
+    auto result = impl_->advance_prefill(sequence, failed_timing, max_tokens, proceed);
     if (impl_->experts) { impl_->experts->check(); }
     return result;
 }
@@ -497,6 +497,10 @@ Program::prefill_batch_unit(SequenceHandle sequence) const noexcept {
 }
 
 std::uint32_t Program::prefill_chunk() const noexcept { return impl_->prefill_chunk; }
+
+std::uint32_t Program::prefill_overlap() const noexcept {
+    return static_cast<std::uint32_t>(detail::prefill_overlap(impl_->parameters));
+}
 
 std::uint32_t Program::prefill_batch_capacity() const noexcept { return impl_->prefill_chunk; }
 
@@ -694,6 +698,10 @@ std::optional<PhysicalUsageSnapshot> Program::fail_all_cleanup() noexcept {
     return impl_->fail_all_cleanup(detail::ProgramCleanup::Failure);
 }
 
+void Program::clear_disk_tier() {
+    if (impl_->disk_kv) { impl_->disk_kv->clear(); }
+}
+
 std::optional<PhysicalUsageSnapshot> Program::shutdown_cleanup() noexcept {
     return impl_->fail_all_cleanup(detail::ProgramCleanup::Shutdown);
 }
@@ -839,14 +847,15 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                         SequencePlan&& plan, DeviceContext& device,
                                         const StartupObserver& startup_observer) {
-    return create_program(parameters, std::move(plan), device, startup_observer, {}, nullptr);
+    return create_program(parameters, std::move(plan), device, startup_observer, {}, nullptr, {});
 }
 
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                         SequencePlan&& plan, DeviceContext& device,
                                         const StartupObserver& startup_observer,
                                         std::unique_ptr<execution::NativeExpertRuntime> experts,
-                                        const Steering* steering) {
+                                        const Steering* steering,
+                                        const VisionEmbeddings& embeddings) {
     if (plan.impl_ == nullptr) { throw std::invalid_argument("sequence plan is empty"); }
     if (plan.impl_->parameters != &parameters) {
         throw std::invalid_argument("sequence plan belongs to another model instance");
@@ -861,6 +870,7 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
     auto impl = std::make_unique<detail::ProgramImpl>(parameters, *plan.impl_, device,
                                                       startup_observer, std::move(experts),
                                                       steering);
+    impl->vision_embeddings = embeddings;
     plan.impl_.reset();
     return std::unique_ptr<Program>(new Program(std::move(impl)));
 }

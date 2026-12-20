@@ -3,10 +3,11 @@
 import json
 from pathlib import Path
 import posixpath
+import re
 import subprocess
 import sys
 
-SCOPES = ('objects', 'changed', 'native', 'calculator', 'host', 'includes', 'linux_scripts', 'linux_runtime', 'python', 'docker', 'release_tools')
+SCOPES = ('objects', 'changed', 'native', 'calculator', 'host', 'msvc_full', 'includes', 'linux_scripts', 'linux_runtime', 'python', 'docker', 'release_tools')
 COMPILER_INPUTS = {
     '.github/scripts/linux-toolchain.sh', '.github/linux-toolchain/CMakeLists.txt',
     '.github/linux-toolchain/Dockerfile', 'CMakeLists.txt', 'CMakePresets.json', '.gitmodules', 'vcpkg.json', 'scripts/fetch-webui.sh',
@@ -15,7 +16,11 @@ COMPILER_INPUTS = {
     '.github/workflows/native-linux.yml', '.github/workflows/native-windows.yml',
     'bench/CMakeLists.txt', 'bench/inference/benchmarks.cmake',
 }
-RUNTIME_INPUTS = {
+LAUNCH_INPUTS = {
+    'scripts/model-catalog.txt', 'scripts/chat-models.txt', 'scripts/chat.sh',
+    'scripts/chat.bat', 'scripts/setup-chat.sh', 'scripts/setup-chat.ps1',
+}
+RUNTIME_INPUTS = LAUNCH_INPUTS | {
     'scripts/run.sh', 'scripts/run.bat', 'scripts/download-model.sh',
     'scripts/download-model.bat', 'scripts/package-release.ps1',
     'scripts/package-linux-release.py', 'scripts/release_archive.py', 'scripts/assemble-universal-release.py',
@@ -28,6 +33,14 @@ RUNTIME_INPUTS = {
 # file costs the median of those samples. A small change is cheaper in the four link jobs.
 HOST_WEIGHTS = json.loads(Path(__file__).with_name('host-weights.json').read_text())
 DEFAULT_HOST_SECONDS = sorted(HOST_WEIGHTS.values())[len(HOST_WEIGHTS) // 2]
+# object-weights.py lists expensive CUDA units in Ninja output coordinates. Use the
+# slower platform for the shared matrix and the weight table's cutoff for other units.
+CUDA_WEIGHTS = {}
+for platform in json.loads(Path(__file__).with_name('object-weights.json').read_text()).values():
+    for output, seconds in platform.items():
+        source = re.sub(r'CMakeFiles/[^/]+[.]dir/', '', output)
+        CUDA_WEIGHTS[source] = max(CUDA_WEIGHTS.get(source, 0), seconds)
+DEFAULT_CUDA_SECONDS = 120
 PACKAGE_SECONDS = 480
 FULL_SHARDS = 8
 PRODUCT_ROOTS = ('src/', 'include/', 'apps/', 'third_party/', 'cmake/')
@@ -53,9 +66,7 @@ def include_lines():
 
 
 def object_shards(paths, includes):
-    """Choose shards per toolkit from the affected host work. CUDA and toolchain edits
-    use the full matrix. An include counts for every file whose path ends with the included name, so a
-    unit that might read a changed header counts as one that does."""
+    """Estimate work from transitive includes. The final job always builds every release target."""
     includers = {}
     for path, name in includes:
         relative = posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
@@ -81,13 +92,17 @@ def object_shards(paths, includes):
         path = pending.pop()
         if path in reached:
             continue
-        if path.endswith(CUDA_SOURCES):
-            return FULL_SHARDS
         reached.add(path)
-        pending += [includer for target, includer in includers.get(posixpath.basename(path), ())
-                    if path == target or path.endswith('/' + target)]
+        users = [includer for target, includer in includers.get(posixpath.basename(path), ())
+                 if path == target or path.endswith('/' + target)]
+        # A template or an unresolved CUDA header can generate many translation units.
+        if path.endswith('.cu.in') or (path.endswith('.cuh') and not users):
+            return FULL_SHARDS
+        pending.extend(users)
     seconds = sum(HOST_WEIGHTS.get(path, DEFAULT_HOST_SECONDS)
                   for path in reached if path.endswith(HOST_UNITS))
+    seconds += sum(CUDA_WEIGHTS.get(path, DEFAULT_CUDA_SECONDS)
+                   for path in reached if path.endswith('.cu'))
     for count in (1, 2, 4):
         if seconds <= PACKAGE_SECONDS * count:
             return 0 if count == 1 else count
@@ -108,11 +123,13 @@ def classify(paths):
         result['native'] |= product
         # tests/test_media_decode.cpp decodes the media fixtures.
         result['changed'] |= product or ci_source or path.startswith('tests/fixtures/media/')
-        result['host'] |= product or ci_source or path == 'scripts/check-host-compile.py'
+        host = product or ci_source or path == 'scripts/check-host-compile.py'
+        result['host'] |= host
+        result['msvc_full'] |= host and not (path.startswith('tests/') and path.endswith(('.cpp', '.cu')))
         result['includes'] |= path.startswith(('src/', 'include/')) or path == 'scripts/check-include-boundaries.py'
         result['calculator'] |= path.startswith('docs/config-calculator')
-        result['linux_scripts'] |= path.endswith('.sh') or path == '.gitattributes'
-        result['linux_runtime'] |= path in ('scripts/run.sh', 'scripts/download-model.sh', 'scripts/check-linux-scripts.sh', '.gitattributes')
+        result['linux_scripts'] |= path in LAUNCH_INPUTS or path.endswith('.sh') or path == '.gitattributes'
+        result['linux_runtime'] |= path in LAUNCH_INPUTS or path in ('scripts/run.sh', 'scripts/download-model.sh', 'scripts/check-linux-scripts.sh', '.gitattributes')
         result['python'] |= (path.startswith(('tools/', 'tests/artifact/', 'tests/convert/', 'tests/reference/', 'tests/pods/', 'scripts/pods/'))
                              or path.startswith(('src/artifact/', 'include/ninfer/artifact')))
         result['docker'] |= path in ('Dockerfile', '.dockerignore', 'tests/test_docker_build_cache.sh', '.github/scripts/toolchain-image.sh')

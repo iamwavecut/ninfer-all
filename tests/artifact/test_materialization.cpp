@@ -84,6 +84,42 @@ void materialization(DeviceContext& device) {
     require(code[0] == std::byte{0x52}, "native row pointer addressed a different row");
 }
 
+// WeightValues::Zero: the same arenas and pinned block as a stored load, without the weights'
+// bytes. Host objects and resources keep theirs.
+void zero_weights(DeviceContext& device) {
+    Fixture fixture;
+    fixture.write(true);
+    const auto load = [&](WeightValues weights) {
+        Reader reader(fixture.entry, {}, weights);
+        Binder binder(reader);
+        (void)binder.parameter("matrix", {2, 130});
+        binder.require_pinned(reader.find("divisors"), false);
+        (void)binder.resource("text", "tokenizer.json");
+        return materialize(reader, std::move(binder).finish(), device);
+    };
+    Reader reader(fixture.entry);
+    const auto matrix   = reader.find("q5");
+    const auto divisors = reader.find("divisors");
+    const auto stored   = load(WeightValues::Stored);
+    const auto zero     = load(WeightValues::Zero);
+    require(zero.stats().device_capacity_bytes == stored.stats().device_capacity_bytes &&
+                zero.stats().device_object_count == stored.stats().device_object_count &&
+                zero.stats().pinned_bytes == stored.stats().pinned_bytes &&
+                zero.stats().retained_host_bytes == stored.stats().retained_host_bytes,
+            "zero weights took other memory than stored ones");
+    require(zero.stats().h2d_bytes == 0 && stored.stats().h2d_bytes != 0,
+            "zero weights were uploaded");
+    std::vector<std::byte> actual(528, std::byte{1});
+    CUDA_CHECK(cudaMemcpy(actual.data(), zero.device_parent(matrix).data, actual.size(),
+                          cudaMemcpyDeviceToHost));
+    require(
+        std::all_of(actual.begin(), actual.end(), [](std::byte b) { return b == std::byte{0}; }),
+        "a zero device weight holds other bytes");
+    const std::byte* pinned = zero.pinned_parent(divisors).data;
+    require(std::all_of(pinned, pinned + 8, [](std::byte b) { return b == std::byte{0}; }),
+            "a zero pinned weight holds other bytes");
+}
+
 // Residency::PinnedOrFiles: objects that may stay in the artifact's files follow the required
 // ones, the block ends where MaterializeOptions::files_after_bytes does, and an object it does not
 // hold has no pinned parent and an empty view. HostPages pins a prefix in parts and gives the rest
@@ -153,6 +189,112 @@ void pinned_or_files(DeviceContext& device) {
                     all.stats().files_bytes == 0 && all.stats().files_object_count == 0 &&
                     all.stats().pinned_block_end == PinnedBlockEnd::Complete,
                 "without a budget the host left objects it could pin in the files");
+    }
+    {
+        // Pieces of such objects take the block's room when the whole objects do not fit.
+        Reader reader(fixture.entry);
+        Binder binder(reader);
+        const auto row      = binder.parameter("row", {1, 130}, Residency::PinnedOrFiles);
+        const auto divisors = reader.find("divisors");
+        const auto q5       = reader.find("q5");
+        binder.require_pinned(divisors, true);
+        auto plan           = std::move(binder).finish();
+        plan.pinned_pieces  = {{q5, 128, 256}, {divisors, 0, 8}, {q5, 0, 128}};
+        auto some = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 300});
+        const std::array pieces{some.pinned_bytes(q5, 128, 256), some.pinned_bytes(divisors, 0, 8)};
+        require(pieces[0] && pieces[1] && !some.pinned_bytes(q5, 0, 128),
+                "the block did not take the leading pieces that fit");
+        require(some.pinned_bytes(q5, 200, 184) == pieces[0] + 72 &&
+                    !some.pinned_bytes(q5, 200, 185) && !some.pinned_bytes(q5, 127, 8) &&
+                    !some.pinned_bytes(q5, 384, 8) && !some.pinned_bytes(divisors, 4, 8),
+                "bytes outside the held pieces count as pinned");
+        const auto stored = [&](ObjectHandle object, std::size_t begin) {
+            return fixture.payload.begin() +
+                   std::ptrdiff_t(reader.directory().tensor(object).offset + begin);
+        };
+        require(page_locked(pieces[0]) && page_locked(pieces[1]) &&
+                    std::equal(pieces[0], pieces[0] + 256, stored(q5, 128)) &&
+                    std::equal(pieces[1], pieces[1] + 8, stored(divisors, 0)),
+                "a pinned piece does not hold its stored bytes");
+        std::array<std::byte, 256> read{};
+        CUDA_CHECK(cudaMemcpy(read.data(), some.pinned_device_alias(pieces[0], read.size()),
+                              read.size(), cudaMemcpyDefault));
+        require(std::equal(read.begin(), read.end(), pieces[0]),
+                "a pinned piece's device alias reads other bytes");
+        require(!some.pinned(q5) && !some.pinned(divisors) && bind_view(row, some).parts.empty() &&
+                    some.stats().files_bytes == 528 + 8 - 264 &&
+                    some.stats().pinned_block_end == PinnedBlockEnd::Cap,
+                "an object held in pieces counts as pinned whole");
+        auto more = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 400});
+        const auto* first = more.pinned_bytes(q5, 0, 128);
+        require(first && first + 128 == more.pinned_bytes(q5, 128, 256) &&
+                    std::equal(first, first + 384, stored(q5, 0)) &&
+                    more.pinned_registration(first) == more.pinned_block().data() &&
+                    !more.pinned_registration(fixture.payload.data()),
+                "neighbouring pieces do not lie as they are stored");
+        auto all = materialize(reader, MaterializationPlan(plan), device);
+        const auto* whole = all.pinned_parent(q5).data;
+        require(all.pinned(q5) && all.pinned(divisors) &&
+                    all.pinned_bytes(q5, 0, 528) == whole &&
+                    !all.pinned_bytes(q5, 400, 129),
+                "the block took pieces though the whole objects fit");
+        plan.pinned_pieces = {{q5, 400, 129}};
+        rejects<ArtifactError>(
+            [&] {
+                (void)materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                  {.files_after_bytes = 0});
+            },
+            "a piece past its object's end was accepted");
+    }
+    {
+        // The pieces the pinned block leaves go to the locked block, in the same order, while they
+        // fit MaterializeOptions::locked_after_bytes and the available memory: ordinary host
+        // memory that holds their stored bytes. Without pieces it holds whole objects.
+        Reader reader(fixture.entry);
+        Binder binder(reader);
+        (void)binder.parameter("row", {1, 130}, Residency::PinnedOrFiles);
+        const auto divisors = reader.find("divisors");
+        const auto q5       = reader.find("q5");
+        binder.require_pinned(divisors, true);
+        auto plan          = std::move(binder).finish();
+        const auto stored  = [&](ObjectHandle object, std::size_t begin) {
+            return fixture.payload.begin() +
+                   std::ptrdiff_t(reader.directory().tensor(object).offset + begin);
+        };
+        plan.pinned_pieces = {{q5, 128, 256}, {divisors, 0, 8}, {q5, 384, 144}, {q5, 0, 128}};
+        // A piece costs its bytes and an alignment's 64 of the budget.
+        auto one = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                               {.files_after_bytes = 300, .locked_after_bytes = 144 + 64});
+        const auto* tail = one.locked_bytes(q5, 384, 144);
+        require(tail && !one.locked_bytes(q5, 0, 128) && !one.locked_bytes(q5, 128, 256) &&
+                    one.pinned_bytes(q5, 128, 256) && !one.pinned_bytes(q5, 384, 144),
+                "the locked block did not take the next piece the pinned block left");
+        require(std::equal(tail, tail + 144, stored(q5, 384)) && !page_locked(tail) &&
+                    one.locked_bytes(q5, 400, 128) == tail + 16 && !one.locked_bytes(q5, 400, 129),
+                "a locked piece does not hold its stored bytes in ordinary memory");
+        require(one.stats().locked_bytes == 144 && one.stats().files_bytes == 528 + 8 - 264,
+                "the locked bytes are not counted among those the pinned block left");
+        auto both = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 300});
+        const auto* head = both.locked_bytes(q5, 0, 128);
+        require(head && std::equal(head, head + 128, stored(q5, 0)) &&
+                    both.locked_bytes(q5, 384, 144) && both.stats().locked_bytes == 272,
+                "the available memory did not hold every piece the pinned block left");
+        auto none = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 300, .locked_after_bytes = 0});
+        require(!none.locked_bytes(q5, 0, 128) && !none.locked_bytes(q5, 384, 144) &&
+                    none.stats().locked_bytes == 0,
+                "a zero locked budget held pieces");
+        plan.pinned_pieces.clear();
+        auto whole = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                 {.files_after_bytes = 0});
+        const auto* object = whole.locked_bytes(q5, 0, 528);
+        require(object && std::equal(object, object + 528, stored(q5, 0)) &&
+                    whole.locked_bytes(divisors, 0, 8) && !whole.pinned(q5) &&
+                    whole.stats().locked_bytes == 536 && whole.stats().files_bytes == 536,
+                "the locked block did not hold the whole objects the pinned block left");
     }
     {
         constexpr std::size_t kPart = 64 << 10;
@@ -806,6 +948,28 @@ int main(int argc, char** argv) {
         }
         CUDA_CHECK(result);
         DeviceContext device;
+        if (argc == 4 && std::string_view(argv[1]) == "--overlay-fixture") {
+            const std::filesystem::path overlay(argv[3]);
+            Reader reader(argv[2], {&overlay, 1});
+            const auto& d     = reader.directory();
+            const auto matrix = reader.read_object(d.bindings.at("text/w").parts.front().object);
+            require(matrix.size() == 33800, "wrong base size");
+            for (std::size_t i = 0; i < matrix.size(); ++i) {
+                require(matrix[i] == std::byte((i * 37 + 11) % 251), "incorrect mapped base bytes");
+            }
+            const auto layer = reader.read_object(d.bindings.at("loop/w").parts.front().object);
+            const auto hot   = reader.read_object(d.component("text").resources.at("hot_profile"));
+            require(layer.size() == 4 && std::memcmp(layer.data(), "loop", 4) == 0 &&
+                        hot.size() == 8 && std::memcmp(hot.data(), "NFNGHOT1", 8) == 0 &&
+                        d.uses.at({"text/w", "a"}).activation_policy == ActivationPolicy::AllowA8,
+                    "overlay changed the base or lost the profile");
+            if (!d.extents.empty()) {
+                require(d.expert_counts.size() == 1 &&
+                            d.expert_counts[0] == std::vector<std::uint64_t>{3, 8},
+                        "incorrect binary expert counts");
+            }
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--selected-stress") {
             for (int round = 0; round < 256; ++round) {
                 selected_upload(device);
@@ -826,6 +990,7 @@ int main(int argc, char** argv) {
         failure_and_host_only(device);
         overlay_placement(device);
         pinned_or_files(device);
+        zero_weights(device);
         selected_upload(device);
         selected_nvfp4(device);
         selected_panel(device);

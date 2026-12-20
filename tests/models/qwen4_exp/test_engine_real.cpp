@@ -1,5 +1,6 @@
 #include "artifact/reader.h"
 #include "guarded_main.h"
+#include "../real_test_env.h"
 #include "ninfer/engine.h"
 #include "runtime/engine/worker_fault.h"
 
@@ -7,22 +8,31 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <future>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 // Opt-in public Engine regression: text + MTP, with an embedded or named companion ngram table.
 // The full model needs two 24 GiB cards; NINFER_FLASH_NEXT_DEVICES defaults to 0,1.
 // NINFER_FLASH_NEXT_LOOP_ADAPTER runs every check with a loop adapter overlay
 // (NINFER_FLASH_NEXT_LOOP_PASSES and NINFER_FLASH_NEXT_LOOP_CD_OMEGA set its run).
+// NINFER_TEST_KV names the --kv-dtype (default int8).
 namespace {
 int failures = 0;
 int target_differences = 0, batch_differences = 0;
@@ -41,6 +51,15 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t drafts = 0) {
         none && std::string_view(none) == "1") {
         o.ngram_table.disabled = true;
     }
+    // An FP8 artifact on sm_89 needs the A8-admitting load policy (production's
+    // --ada-fp8): without it the stored A8 permissions demote to A16 and
+    // moe_experts_native refuses the FP8 E4M3 experts outright.
+    if (const char* ada = std::getenv("NINFER_FLASH_NEXT_ADA_FP8"); ada && *ada) {
+        o.ada_fp8 = true;
+    }
+    if (const char* state = std::getenv("NINFER_FLASH_NEXT_GDN_FP16"); state && *state == '1') {
+        o.gdn_state_fp16 = true;
+    }
     const char* devices = std::getenv("NINFER_FLASH_NEXT_DEVICES");
     std::string list = devices ? devices : "0,1";
     for (std::size_t begin = 0; begin < list.size();) {
@@ -51,7 +70,8 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t drafts = 0) {
     }
     o.max_context = 4096;
     o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(12288);
-    o.kv_cache = ninfer::KvCacheStorage::Int8Group64;
+    o.kv_cache              = std::getenv("NINFER_TEST_KV") != nullptr ? ninfer::test::kv_from_env()
+                                                                       : ninfer::KvCacheStorage::Int8Group64;
     o.max_concurrency = 3;
     o.max_pending_requests = 3;
     o.prefill_chunk = 512;
@@ -568,8 +588,14 @@ void warm_prefix_test(const char* artifact) {
         check(fresh.reused_prompt_tokens == 0, "a request can opt out of prefix reuse");
         check(fresh.slot == -1 && fresh.session_digest.empty(),
               "a request that opts out leaves no cached session");
-        check(results[i].generated_token_ids == reference[i],
-              "each answer matches serial generation from an empty cache");
+        // A state kept in FP16 is rounded once more where a prompt resumes a stored prefix, so
+        // there its text may differ from a cold prompt's.
+        const bool same = results[i].generated_token_ids == reference[i];
+        if (setup.gdn_state_fp16) {
+            std::cout << "FP16_RESUMED_EQUALS_COLD " << same << '\n';
+        } else {
+            check(same, "each answer matches serial generation from an empty cache");
+        }
     }
     std::sort(reused.begin(), reused.end());
     std::cout << "WARM_PREFIX reused=";
@@ -690,11 +716,253 @@ void shared_prefix_test(const char* artifact) {
     std::cout << " failures=" << failures << '\n';
 }
 
+// The peer-prefill span cap (NINFER_FLASH_NEXT_SPANCAP_ONLY=1). Request host
+// or disk experts on one device to exercise the full eight-chunk span. A long
+// prompt prefilling beside a short one advances by at most two chunks a step while the
+// short one is in flight with the cap at two chunks (its first token no longer waits out
+// a whole span packed behind the long prompt's chunks), by a full span with the cap off,
+// and by a full span alone either way.
+// Overlap is read from the shared order the two sinks' events were reported in: the long
+// prompt's deltas after the short one's first prompt step and up to its last published
+// token. The span already running when the short one was admitted ends before that
+// first step (one worker, sequential steps), so it is never counted. Without spans a
+// step is one chunk and the cap cannot show; only the outputs are checked then.
+// Outputs are checked by policy against the alone runs and by token equality between
+// the capped and uncapped concurrent pairs: span grouping can move a greedy token by
+// rounding, so equality with alone is reported, not asserted (the batch pattern in
+// the MTP checks below). The short request's submitted/admitted/prefill/first-token
+// decomposition is printed from its result timings (phase_timings).
+struct SpancapOrder {
+    std::mutex mutex;
+    std::uint64_t next = 0;
+};
+
+class SpancapSteps final : public ninfer::OutputSink {
+public:
+    explicit SpancapSteps(std::shared_ptr<SpancapOrder> order) : order_(std::move(order)) {}
+    void start(ninfer::GenerationStart) override {}
+    void progress(ninfer::PromptProgress progress) override {
+        std::lock_guard lock(order_->mutex);
+        events.emplace_back(order_->next++, progress.processed_prompt_tokens);
+        progress_count.fetch_add(1);
+    }
+    void timing(ninfer::GenerationTimingObservation) override {}
+    void publish(ninfer::OutputDelta) override {
+        std::lock_guard lock(order_->mutex);
+        last_publish = order_->next++;
+    }
+
+    // (shared order, processed prompt tokens) per prompt step, and the shared order of
+    // the last published token; read only after the handle has waited, progress_count
+    // (atomic) while it runs.
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> events;
+    std::uint64_t last_publish = 0;
+    std::atomic<std::size_t> progress_count{0};
+
+private:
+    std::shared_ptr<SpancapOrder> order_;
+};
+
+void spancap_test(const char* artifact) {
+    std::atomic<bool> guard_fired{false};
+    std::atomic<int> cap_engaged{0};
+    auto o = options(artifact, 4);
+    o.max_concurrency = 2;
+    o.max_context     = 32768;
+    o.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(32768);
+    o.diagnostic_observer.callback = [&](const ninfer::Diagnostic& diagnostic) {
+        if (diagnostic.message.find("guard fired") != std::string::npos) { guard_fired = true; }
+        if (diagnostic.message.find("span cap engaged") != std::string::npos) {
+            cap_engaged.fetch_add(1);
+        }
+    };
+    bool spans = false;
+    if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
+        const std::string_view place(experts);
+        if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
+        if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
+        if ((place == "host" || place == "disk") && !o.devices.empty()) {
+            o.devices = {o.devices.front()};
+        }
+        spans = (place == "host" || place == "disk") && o.devices.size() == 1;
+    }
+    constexpr std::uint32_t chunk = 512; // options()' prefill chunk; a span is eight
+    std::string long_text;
+    for (int i = 0; i < 800; ++i) {
+        long_text += "The mountain station log records steady wind, clear skies, and cold "
+                     "nights each day.\n";
+    }
+    const auto make_input = [](const std::string& text) {
+        ninfer::PromptInput input;
+        input.messages.push_back(ninfer::ChatMessage{
+            .role  = ninfer::ChatRole::User,
+            .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = text}}});
+        input.options.enable_thinking = false;
+        return input;
+    };
+    const auto long_input  = make_input(long_text);
+    const auto short_input = make_input("What is 2+2? Answer briefly.");
+    const auto r           = request(24);
+    const auto deltas_of   = [](const SpancapSteps& sink) {
+        std::vector<std::uint32_t> deltas;
+        std::uint32_t previous = 0;
+        for (const auto& event : sink.events) {
+            deltas.push_back(event.second - previous);
+            previous = event.second;
+        }
+        return deltas;
+    };
+    const auto overlap_deltas = [](const SpancapSteps& long_steps,
+                                   const SpancapSteps& short_steps) {
+        std::vector<std::uint32_t> deltas;
+        if (short_steps.events.empty()) { return deltas; }
+        const std::uint64_t lo = short_steps.events.front().first;
+        const std::uint64_t hi = short_steps.last_publish != 0 ? short_steps.last_publish : lo;
+        std::uint32_t previous = 0;
+        for (const auto& event : long_steps.events) {
+            const std::uint32_t delta = event.second - previous;
+            previous                = event.second;
+            if (event.first > lo && event.first <= hi) { deltas.push_back(delta); }
+        }
+        return deltas;
+    };
+    const auto run_pair = [&](std::uint32_t cap, ninfer::GenerationResult& long_out,
+                              ninfer::GenerationResult& short_out, SpancapSteps& long_steps,
+                              SpancapSteps& short_steps) {
+        auto pair_options                          = o;
+        pair_options.peer_prefill_span_chunks      = cap;
+        ninfer::Engine engine(pair_options);
+        auto long_handle = engine.submit(engine.prepare(long_input), r,
+                                         ninfer::OutputConsumerMode::Streaming,
+                                         {.phase_timings = true, .prompt_progress = true});
+        // Drain the stream while waiting for progress. Only wait() calls the sink.
+        auto long_result = std::async(std::launch::async, [&] {
+            return long_handle.wait(&long_steps);
+        });
+        while (long_steps.progress_count.load() == 0 &&
+               long_result.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {}
+        check(long_steps.progress_count.load() != 0 &&
+                  long_result.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+              "the long prompt is still running after reporting progress");
+        auto short_handle = engine.submit(engine.prepare(short_input), r,
+                                          ninfer::OutputConsumerMode::Streaming,
+                                          {.phase_timings = true, .prompt_progress = true});
+        short_out = short_handle.wait(&short_steps);
+        long_out  = long_result.get();
+    };
+
+    const auto policy_ok = [](const ninfer::GenerationResult& result) {
+        return result.generated_token_ids.size() == 24 &&
+               result.finish_reason == ninfer::FinishReason::OutputLimit;
+    };
+    const auto differing = [](const std::vector<ninfer::TokenId>& a,
+                              const std::vector<ninfer::TokenId>& b) {
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+            if (a[i] != b[i]) { ++count; }
+        }
+        return count + (a.size() > b.size() ? a.size() - b.size() : b.size() - a.size());
+    };
+    const auto print_timing = [](const char* label, const ninfer::GenerationResult& result) {
+        const auto& t = result.timings;
+        const double queue = (t.first_token_seconds - t.prepare_seconds) - t.prompt_wall_seconds;
+        std::cout << "SPANCAP timing " << label << " submitted_to_admitted=" << queue
+                  << " admitted_to_first=" << t.prompt_wall_seconds
+                  << " prefill=" << t.prefill_seconds << " first_token=" << t.first_token_seconds
+                  << '\n';
+    };
+
+    ninfer::GenerationResult ref_long, ref_short;
+    SpancapSteps alone_long_steps(std::make_shared<SpancapOrder>()),
+        alone_short_steps(std::make_shared<SpancapOrder>());
+    {
+        auto alone_options                      = o;
+        alone_options.peer_prefill_span_chunks  = 2;
+        ninfer::Engine engine(alone_options);
+        auto long_handle = engine.submit(engine.prepare(long_input), r,
+                                         ninfer::OutputConsumerMode::Streaming,
+                                         {.prompt_progress = true});
+        ref_long = long_handle.wait(&alone_long_steps);
+        auto short_handle = engine.submit(engine.prepare(short_input), r,
+                                          ninfer::OutputConsumerMode::Streaming,
+                                          {.prompt_progress = true});
+        ref_short = short_handle.wait(&alone_short_steps);
+    }
+    check(policy_ok(ref_long) && policy_ok(ref_short), "the alone runs meet their output policy");
+    check(ref_long.prompt.prompt_tokens > 8 * chunk, "the long prompt spans more than one span");
+    if (spans) {
+        const auto alone_deltas = deltas_of(alone_long_steps);
+        check(std::any_of(alone_deltas.begin(), alone_deltas.end(),
+                          [](std::uint32_t delta) { return delta == 8 * chunk; }),
+              "a lone long prompt runs full spans with the cap on");
+    }
+
+    ninfer::GenerationResult capped_long_out, capped_short_out;
+    {
+        const auto order = std::make_shared<SpancapOrder>();
+        SpancapSteps long_steps(order), short_steps(order);
+        run_pair(2, capped_long_out, capped_short_out, long_steps, short_steps);
+        check(policy_ok(capped_long_out) && policy_ok(capped_short_out),
+              "the capped pair meets its output policy beside each other");
+        print_timing("cap=2 short", capped_short_out);
+        check(short_steps.events.size() == 1, "the short prompt prefills in one step");
+        if (spans) {
+            const auto overlap = overlap_deltas(long_steps, short_steps);
+            check(!overlap.empty(), "some long step overlaps the short request (cap on)");
+            check(std::all_of(overlap.begin(), overlap.end(),
+                              [](std::uint32_t delta) { return delta <= 2 * chunk; }),
+                  "while a short peer prefills, the long prompt advances at most two chunks "
+                  "a step (cap on)");
+            std::cout << "SPANCAP cap=2 overlap=";
+            for (const auto delta : overlap) { std::cout << delta << ','; }
+            std::cout << '\n';
+        }
+    }
+
+    ninfer::GenerationResult control_long_out, control_short_out;
+    {
+        const auto order = std::make_shared<SpancapOrder>();
+        SpancapSteps long_steps(order), short_steps(order);
+        run_pair(0, control_long_out, control_short_out, long_steps, short_steps);
+        check(policy_ok(control_long_out) && policy_ok(control_short_out),
+              "the uncapped pair meets its output policy beside each other");
+        print_timing("cap=0 short", control_short_out);
+        if (spans) {
+            const auto overlap = overlap_deltas(long_steps, short_steps);
+            check(!overlap.empty(), "some long step overlaps the short request (cap off)");
+            check(!overlap.empty() && overlap.front() > 2 * chunk,
+                  "with the cap off, the long prompt fills a whole span behind the short "
+                  "one");
+            std::cout << "SPANCAP cap=0 overlap=";
+            for (const auto delta : overlap) { std::cout << delta << ','; }
+            std::cout << '\n';
+        }
+    }
+    check(capped_long_out.generated_token_ids == control_long_out.generated_token_ids &&
+              capped_short_out.generated_token_ids == control_short_out.generated_token_ids,
+          "the capped and uncapped concurrent pairs decode identically");
+    std::cout << "SPANCAP differing_vs_alone capped_long="
+              << differing(capped_long_out.generated_token_ids, ref_long.generated_token_ids)
+              << " control_long="
+              << differing(control_long_out.generated_token_ids, ref_long.generated_token_ids)
+              << " capped_short="
+              << differing(capped_short_out.generated_token_ids, ref_short.generated_token_ids)
+              << " control_short="
+              << differing(control_short_out.generated_token_ids, ref_short.generated_token_ids)
+              << '\n';
+    check(!guard_fired.load(), "the packed budget guard never fired");
+    if (spans) { check(cap_engaged.load() >= 1, "the cap engaged and logged at least once"); }
+    std::cout << "SPANCAP spans=" << spans << " failures=" << failures << '\n';
+}
+
 // A prompt whose media pass --vision-max-merged is encoded in rounds: three images of 192 merged
 // tokens under a limit of 256 go one a round, the prompt steps stop where each next round starts,
 // and the answer is the one the Engine gives when it encodes all three at once; a single image
-// larger than 256 merged tokens is downscaled at preprocessing.
-// NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
+// larger than 256 merged tokens is downscaled at preprocessing. The images are plain colours to
+// name in order, which the model answers with one clear token after another: the rounds' prompt
+// steps have other widths and round differently, and an open question's first token then moves by
+// as much as it does when a few pixels change by one. NINFER_FLASH_NEXT_EXPERTS=host|disk places
+// the experts.
 void media_rounds_test(const char* artifact) {
     auto o            = options(artifact, 4);
     o.enable_vision   = true;
@@ -704,16 +972,28 @@ void media_rounds_test(const char* artifact) {
         if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
         if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
     }
-    const auto make_input = [](int width, int height, int count, const char* question) {
+    using Colour         = std::array<std::uint8_t, 3>;
+    const auto plain_ppm = [](int width, int height, const Colour& colour) {
+        const std::string header =
+            "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
+        std::vector<std::uint8_t> ppm(header.begin(), header.end());
+        for (int pixel = 0; pixel < width * height; ++pixel) {
+            ppm.insert(ppm.end(), colour.begin(), colour.end());
+        }
+        return ppm;
+    };
+    const auto make_input = [&](int width, int height, std::initializer_list<Colour> colours,
+                                const char* question) {
         ninfer::ChatMessage user;
         user.role = ninfer::ChatRole::User;
-        for (int i = 0; i < count; ++i) {
+        int i     = 0;
+        for (const Colour& colour : colours) {
             ninfer::MessagePart image;
             image.kind              = ninfer::MessagePartKind::Media;
             image.media.kind        = ninfer::MediaKind::Image;
-            image.media.bytes       = gradient_ppm(width, height, 61 * i);
+            image.media.bytes       = plain_ppm(width, height, colour);
             image.media.media_type  = "image/x-portable-pixmap";
-            image.media.source_name = "round" + std::to_string(i) + ".ppm";
+            image.media.source_name = "round" + std::to_string(i++) + ".ppm";
             user.parts.push_back(std::move(image));
         }
         user.parts.push_back(ninfer::MessagePart{
@@ -724,9 +1004,13 @@ void media_rounds_test(const char* artifact) {
         return prompt_input;
     };
     const auto input =
-        make_input(512, 384, 3, "Describe how these three images differ, in two sentences.");
-    const auto oversized = make_input(1024, 1024, 1, "Describe this image in one sentence.");
-    const auto r         = request(32);
+        make_input(512, 384, {{220, 20, 20}, {20, 160, 40}, {20, 40, 220}},
+                   "Name the color of each image in order, one word each, separated by commas.");
+    const auto oversized =
+        make_input(1024, 1024, {{220, 20, 20}}, "Describe this image in one sentence.");
+    const auto r                        = request(32);
+    auto colours                        = r;
+    colours.stop.include_model_defaults = true;
 
     struct RunResult {
         ninfer::GenerationResult multi;
@@ -737,8 +1021,9 @@ void media_rounds_test(const char* artifact) {
         auto limited                     = o;
         limited.vision_max_merged_tokens = merged_limit;
         ninfer::Engine engine(limited);
-        auto handle = engine.submit(engine.prepare(input), r, ninfer::OutputConsumerMode::Streaming,
-                                    {.prompt_progress = true});
+        auto handle =
+            engine.submit(engine.prepare(input), colours, ninfer::OutputConsumerMode::Streaming,
+                          {.prompt_progress = true});
         auto multi  = handle.wait(&steps);
         auto single = engine.generate(engine.prepare(oversized), r);
         return RunResult{std::move(multi), std::move(single)};
@@ -748,14 +1033,20 @@ void media_rounds_test(const char* artifact) {
     const auto round_run = run(256, round_steps);
     const auto& whole    = whole_run.multi;
     const auto& rounds   = round_run.multi;
-    check(whole.prompt.has_media && whole.generated_token_ids.size() == 32 &&
-              rounds.generated_token_ids.size() == 32,
-          "media prompts complete with and without rounds");
+    const auto named     = [](const ninfer::GenerationResult& result) {
+        std::string text = result.content;
+        std::transform(text.begin(), text.end(), text.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const auto red = text.find("red"), green = text.find("green"), blue = text.find("blue");
+        return red < green && green < blue && blue != std::string::npos;
+    };
+    check(whole.prompt.has_media && named(whole) && named(rounds),
+          "media prompts name the images in order with and without rounds");
     check(rounds.prompt.prompt_tokens == whole.prompt.prompt_tokens,
           "the merged-token limit leaves the 192-token images whole");
     check(round_steps.processed.size() > whole_steps.processed.size(),
           "the prompt steps stop where each next media round starts");
-    check(rounds.generated_token_ids == whole.generated_token_ids,
+    check(whole.generated_token_ids == rounds.generated_token_ids,
           "a prompt encoded in media rounds answers as one encoded at once");
     check(whole_run.oversized.prompt.has_media &&
               whole_run.oversized.generated_token_ids.size() == 32 &&
@@ -846,6 +1137,75 @@ void layer_slice_test(const char* artifact) {
     std::cout << "LAYER_SLICE_DONE failures=" << failures << '\n';
 }
 
+// Host and disk caches can borrow context pages under either limit. Compare short,
+// long and short again, then both at once. The single-request host case also
+// compares shared slots on partially pinned A3B with its capped per-layer cache.
+void elastic_test(const char* artifact) {
+    const auto run = [&](ninfer::ExpertResidency experts, bool automatic, std::uint32_t concurrency,
+                         bool shared) {
+        auto o            = options(artifact, 4);
+        o.devices         = {0};
+        o.max_context     = 49152;
+        o.max_concurrency = concurrency;
+        o.kv_capacity =
+            shared ? ninfer::KvCapacityPolicy::explicit_capacity(65536)
+                   : ninfer::KvCapacityPolicy::explicit_capacity(o.max_context * concurrency);
+        o.context_cache.enabled = true;
+        o.expert_residency      = experts;
+        if (experts == ninfer::ExpertResidency::Host && concurrency == 1) {
+            o.hybrid_experts.host_bytes = std::uint64_t{1} << 30;
+            o.hybrid_experts.dma_share  = 1.0F;
+        }
+        if (!automatic) { o.expert_cache_bytes = std::uint64_t{2} << 30; }
+        o.diagnostic_observer.callback = [](const ninfer::Diagnostic& event) {
+            std::cerr << event.message << '\n';
+        };
+        ninfer::Engine engine(o);
+        if (!automatic) {
+            check(engine.memory_summary().expert_cache_bytes <= *o.expert_cache_bytes,
+                  "elastic cache including loans stays within its limit");
+        }
+        const bool disk = experts == ninfer::ExpertResidency::Disk;
+        std::cout << "ELASTIC experts=" << (disk ? "disk" : "host") << " automatic=" << automatic
+                  << " concurrency=" << concurrency << " shared=" << shared
+                  << " cache_mib=" << (engine.memory_summary().expert_cache_bytes >> 20)
+                  << std::endl;
+        std::vector<std::vector<ninfer::TokenId>> out;
+        auto kept                         = request(24);
+        kept.execution.allow_prefix_reuse = true;
+        for (const std::size_t length : {std::size_t{200}, std::size_t{40000}, std::size_t{300}}) {
+            const auto result = engine.generate(engine.prepare_tokens(tokens(length, 61)), kept);
+            out.push_back(result.generated_token_ids);
+        }
+        if (concurrency > 1) {
+            std::vector<ninfer::GenerationHandle> handles;
+            for (const std::size_t length : {std::size_t{150}, std::size_t{30000}}) {
+                handles.push_back(engine.submit(engine.prepare_tokens(tokens(length, 67)),
+                                                request(length < 1000 ? 96 : 24)));
+            }
+            for (auto& handle : handles) { out.push_back(handle.wait().generated_token_ids); }
+            // The long prompt's prefix comes back from the store or a slot.
+            const auto again = engine.generate(engine.prepare_tokens(tokens(40000, 61)), kept);
+            check(again.generated_token_ids == out[1], "elastic context: a kept prefix repeats");
+        }
+        return out;
+    };
+    for (const auto experts : {ninfer::ExpertResidency::Host, ninfer::ExpertResidency::Disk}) {
+        for (const auto& [concurrency, shared] :
+             {std::pair{1U, false}, std::pair{2U, false}, std::pair{2U, true}}) {
+            const auto fixed   = run(experts, false, concurrency, shared);
+            const auto elastic = run(experts, true, concurrency, shared);
+            for (std::size_t i = 0; i < fixed.size(); ++i) {
+                check(fixed[i] == elastic[i] && !fixed[i].empty(),
+                      "elastic context: concurrency " + std::to_string(concurrency) + " shared " +
+                          std::to_string(shared) + " request " + std::to_string(i) +
+                          " matches the capped cache");
+            }
+        }
+    }
+    std::cout << "ELASTIC_DONE failures=" << failures << '\n';
+}
+
 void hybrid_test(const char* artifact) {
     const auto input = tokens(128, 47);
     const char* direct_option = std::getenv("NINFER_FLASH_NEXT_HYBRID_DIRECT");
@@ -902,11 +1262,16 @@ void hybrid_test(const char* artifact) {
 // verification graphs, logprob strides and recovery. Without --spec, host experts draft with the
 // DFlash2 drafter of an artifact that carries one (Qwen4-35B-A3B keeps its MTP block),
 // kAutomaticDFlash2Tokens a round with the floor kAutomaticDFlash2MinP, else with the MTP block,
-// kAutomaticDraftTokens a round with the floor kAutomaticDraftMinP; --draft-min-p sets another
-// floor (zero: the whole window). DFlash2 drafts at most seven tokens a round.
+// kAutomaticDraftTokens a round with the floor kAutomaticDraftMinP (Qwen4-35B-A3B:
+// kAutomaticLongDraftTokens and kAutomaticLongDraftMinP); --draft-min-p sets another floor (zero:
+// the whole window). DFlash2 drafts at most seven tokens a round.
 void draft_confidence_test(const char* artifact) {
     const auto input = tokens(128, 47);
     std::vector<ninfer::TokenId> one_draft;
+    const ninfer::artifact::Reader reader(artifact);
+    const auto& text = reader.directory().components.at("text").config;
+    const bool a3b   = text.contains("num_experts") && !text.contains("latent_moe") &&
+                     text.value("hidden_size", std::int64_t{0}) == 2048;
     struct Case {
         unsigned drafts;
         std::optional<float> floor;
@@ -931,9 +1296,11 @@ void draft_confidence_test(const char* artifact) {
             const bool dflash2 = resolved.backend == ninfer::SpeculativeBackend::DFlash2;
             check((dflash2 || resolved.backend == ninfer::SpeculativeBackend::Mtp) &&
                       drafts == (dflash2 ? SpeculativeOptions::kAutomaticDFlash2Tokens
+                                 : a3b   ? SpeculativeOptions::kAutomaticLongDraftTokens
                                          : SpeculativeOptions::kAutomaticDraftTokens) &&
                       floor == c.floor.value_or(dflash2 ? SpeculativeOptions::kAutomaticDFlash2MinP
-                                                        : SpeculativeOptions::kAutomaticDraftMinP),
+                                                : a3b ? SpeculativeOptions::kAutomaticLongDraftMinP
+                                                      : SpeculativeOptions::kAutomaticDraftMinP),
                   "host experts draft with the automatic drafter's width, and its floor unless "
                   "one is set");
         }
@@ -977,12 +1344,8 @@ void draft_confidence_test(const char* artifact) {
                   "variable-width generation recovers after cancellation");
         }
     }
-    // Qwen4-35B-A3B's device experts draft kAutomaticDeviceDraftTokens a round without --spec,
-    // through the first draft at or below kAutomaticDeviceDraftMinP.
-    const ninfer::artifact::Reader reader(artifact);
-    if (const auto& text = reader.directory().components.at("text").config;
-        text.contains("num_experts") && !text.contains("latent_moe") &&
-        text.value("hidden_size", std::int64_t{0}) == 2048) {
+    // Qwen4-35B-A3B's device experts draft as many without --spec.
+    if (a3b) {
         using ninfer::SpeculativeOptions;
         auto o                  = options(artifact);
         o.devices               = {0};
@@ -993,9 +1356,9 @@ void draft_confidence_test(const char* artifact) {
         ninfer::Engine engine(o);
         const auto& resolved = engine.options().speculative;
         check(resolved.backend == ninfer::SpeculativeBackend::Mtp &&
-                  resolved.draft_tokens == SpeculativeOptions::kAutomaticDeviceDraftTokens &&
-                  resolved.draft_min_p == SpeculativeOptions::kAutomaticDeviceDraftMinP,
-              "A3B's device experts draft with their own width and floor");
+                  resolved.draft_tokens == SpeculativeOptions::kAutomaticLongDraftTokens &&
+                  resolved.draft_min_p == SpeculativeOptions::kAutomaticLongDraftMinP,
+              "A3B's device experts draft with the long chain's width and floor");
         const auto result = engine.generate(engine.prepare_tokens(input), request(64));
         check(result.generated_token_ids.size() == 64 && result.speculative.rounds > 0,
               "A3B's device experts draft at their floor");
@@ -1263,6 +1626,139 @@ bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationRe
         }
     }
     return true;
+}
+
+// Pipeline stages run prompt chunks overlapped: the first stage takes the next chunk while the
+// later stages still run the ones before it, with or without the MTP block's catch-up, whose token
+// embeddings cross from the first device to the last. Over two stages and over every listed device
+// a prompt of eight chunks, two such prompts at once and a prompt whose progress is observed give
+// the tokens and log probabilities of one device.
+void overlapped_stages_test(const char* artifact) {
+    auto o = options(artifact);
+    if (o.devices.size() < 2) {
+        check(false, "overlapped stages need two devices in NINFER_FLASH_NEXT_DEVICES");
+        return;
+    }
+    const std::vector<int> devices = o.devices;
+    o.max_context                  = 4608;
+    o.max_concurrency              = 2;
+    o.kv_capacity                  = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4608);
+    auto r                         = request(24);
+    r.execution.logprobs           = true;
+    const bool drafts              = std::getenv("NINFER_FLASH_NEXT_STAGES_PLAIN") == nullptr;
+    for (const std::uint32_t k : {0U, 3U}) {
+        if (k != 0 && !drafts) { break; }
+        if (k != 0) {
+            o.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
+            o.speculative.draft_tokens = k;
+        }
+        std::vector<ninfer::GenerationResult> alone;
+        std::vector<std::size_t> widths{1, 2};
+        if (devices.size() > 2) { widths.push_back(devices.size()); }
+        for (const std::size_t stages : widths) {
+            o.devices.assign(devices.begin(), devices.begin() + std::ptrdiff_t(stages));
+            ninfer::Engine engine(o);
+            std::vector<ninfer::GenerationResult> results;
+            results.push_back(engine.generate(engine.prepare_tokens(tokens(4000, 21)), r));
+            PromptSteps seen;
+            results.push_back(engine
+                                  .submit(engine.prepare_tokens(tokens(3900, 22)), r,
+                                          ninfer::OutputConsumerMode::Streaming,
+                                          {.prompt_progress = true})
+                                  .wait(&seen));
+            check(!seen.processed.empty() && seen.processed.back() == 3900 &&
+                      std::is_sorted(seen.processed.begin(), seen.processed.end()),
+                  "a prompt over " + std::to_string(stages) + " stages reports its progress");
+            auto first  = engine.submit(engine.prepare_tokens(tokens(3000, 23)), request(1));
+            auto second = engine.submit(engine.prepare_tokens(tokens(2600, 24)), request(1));
+            results.push_back(first.wait());
+            results.push_back(second.wait());
+            if (stages == 1) {
+                alone = std::move(results);
+                continue;
+            }
+            for (std::size_t i = 0; i < results.size(); ++i) {
+                check(same_logprobs(results[i], alone[i]),
+                      "prompt " + std::to_string(i) + " over " + std::to_string(stages) +
+                          " stages with " + std::to_string(k) + " drafts is one device's");
+            }
+        }
+    }
+    std::cout << "OVERLAPPED_STAGES failures=" << failures << '\n';
+}
+
+// The peers fork inside a chunk. A marker at the fork, a cached shorter prompt and a
+// concurrent reader must all leave the same products as a serial pass without reuse.
+void stable_prefill_test(const char* artifact) {
+    auto o = options(artifact);
+    o.tensor_parallel = o.devices.size() > 1;
+    o.context_cache.enabled = true;
+    o.context_cache.stable_prefill = true;
+    o.context_cache.host_cache_budget_bytes = 1ULL << 30;
+    o.max_concurrency = o.max_pending_requests = 4;
+    o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(4 * o.max_context);
+    ninfer::Engine engine(o);
+    auto cold = request(8);
+    cold.execution.logprobs = true;
+    auto cached = cold;
+    cached.execution.allow_prefix_reuse = true;
+    const char* tasks[] = {"Fix parser errors.", "Review imports.", "Test file lookup.",
+                           "Document the cache."};
+    for (int lines : {0, 80, 48, 96, 132}) {
+        std::string prefix = "AGENTS.md\nReview the following packages before editing.\n";
+        for (int i = 0; i < lines; ++i) {
+            prefix += "In package " + std::to_string(i) +
+                      " use read_file, search and run_tests. Preserve the existing public API.\n";
+        }
+        const auto prepare = [&](const char* task, bool mark) {
+            auto input = prompt();
+            input.messages.front().parts = {
+                {.kind = ninfer::MessagePartKind::Text, .text = prefix},
+                {.kind = ninfer::MessagePartKind::Text, .text = task}};
+            if (mark) {
+                input.context_cache.markers = {
+                    {.after_message_count = 1,
+                     .location = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+                     .after_message_part_count = 1}};
+            }
+            return engine.prepare(input);
+        };
+        std::vector<ninfer::GenerationResult> reference;
+        for (auto task : tasks) {
+            auto& result = reference.emplace_back(engine.generate(prepare(task, false), cold));
+            check(!result.content_logprobs.empty() && result.generated_token_ids.size() == 8,
+                  "the serial reference has tokens and logprobs");
+        }
+        for (bool mark : {false, true}) {
+            std::vector<ninfer::GenerationSubmission> group;
+            for (auto task : tasks) {
+                group.push_back({.prompt = prepare(task, mark), .options = cached});
+            }
+            auto handles = engine.submit_group(std::move(group));
+            std::size_t hits = 0;
+            for (std::size_t i = 0; i < handles.size(); ++i) {
+                const auto result = handles[i].wait();
+                check(same_logprobs(result, reference.at(i)),
+                      "a stable prefill matches uncached serial tokens and logprobs");
+                check(result.reused_prompt_tokens % o.prefill_chunk == 0,
+                      "only complete chunks serve a stable prefill");
+                if (result.reused_prompt_tokens) { ++hits; }
+            }
+            check(handles.size() == 4 && (lines == 0 ? hits == 0 : hits >= 3),
+                  "stable prefill shares full chunks and computes short prompts from scratch");
+        }
+    }
+
+    // A continuation includes tokens from the previous decode. Its live endpoint is
+    // longer than the last complete prefill chunk, but only that chunk is reusable.
+    auto raw = tokens(700, 27);
+    const auto first = engine.generate(engine.prepare_tokens(raw), cached);
+    raw.insert(raw.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+    raw.push_back(101);
+    const auto continued = engine.generate(engine.prepare_tokens(raw), cached);
+    const auto fresh = engine.generate(engine.prepare_tokens(raw), cold);
+    check(continued.reused_prompt_tokens == o.prefill_chunk && same_logprobs(continued, fresh),
+          "a continuation recomputes the tail and the previous decode as prompt tokens");
 }
 
 // The loop adapter (NINFER_FLASH_NEXT_LOOP_ADAPTER, NINFER_FLASH_NEXT_LOOP_ONLY=1): one pass is the
@@ -1645,6 +2141,11 @@ int run_test() {
         hybrid_test(artifact);
         return failures ? 1 : 0;
     }
+    if (const char* elastic_only = std::getenv("NINFER_FLASH_NEXT_ELASTIC_ONLY");
+        elastic_only && std::string_view(elastic_only) == "1") {
+        elastic_test(artifact);
+        return failures ? 1 : 0;
+    }
     if (const char* slice_only = std::getenv("NINFER_FLASH_NEXT_SLICE_ONLY");
         slice_only && std::string_view(slice_only) == "1") {
         layer_slice_test(artifact);
@@ -1676,10 +2177,25 @@ int run_test() {
         vision_residency_test(artifact);
         return failures ? 1 : 0;
     }
+    if (const char* stages = std::getenv("NINFER_FLASH_NEXT_STAGES_ONLY");
+        stages && std::string_view(stages) == "1") {
+        overlapped_stages_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* stable = std::getenv("NINFER_FLASH_NEXT_STABLE_ONLY");
+        stable && std::string_view(stable) == "1") {
+        stable_prefill_test(artifact);
+        return failures ? 1 : 0;
+    }
     if (const char* shared_only = std::getenv("NINFER_FLASH_NEXT_SHARED_ONLY");
         shared_only && std::string_view(shared_only) == "1") {
         warm_prefix_test(artifact);
         shared_prefix_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* spancap_only = std::getenv("NINFER_FLASH_NEXT_SPANCAP_ONLY");
+        spancap_only && std::string_view(spancap_only) == "1") {
+        spancap_test(artifact);
         return failures ? 1 : 0;
     }
     if (const char* loop_only = std::getenv("NINFER_FLASH_NEXT_LOOP_ONLY");
@@ -1834,6 +2350,7 @@ int run_test() {
         std::cout << "MTP K=" << k << " rounds=" << rounds << " failures=" << failures << '\n';
     }
     cache_test(artifact);
+    stable_prefill_test(artifact);
     warm_prefix_test(artifact);
     shared_prefix_test(artifact);
     tensor_parallel_test(artifact);

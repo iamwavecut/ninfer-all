@@ -915,9 +915,9 @@ std::string words_digest(std::span<const std::uint16_t> words) {
 
 void test_image_processing() {
     const OrderedJson cases = OrderedJson::parse(read_fixture("image_cases.json"));
-    const fi::InklingMediaOptions options;
+    const fi::ImageGridOptions options;
     for (const OrderedJson& c : cases.at("plans")) {
-        const auto plan = fi::inkling_image_plan(c[0], c[1], options, c[2]);
+        const auto plan = fi::image_grid_plan(c[0], c[1], options, c[2]);
         expect(plan.width == c[3] && plan.height == c[4] && plan.grid_w == c[5] &&
                    plan.grid_h == c[6] && plan.cells(options.merge) <= c[2].get<std::uint64_t>(),
                "image plan of " + c.dump());
@@ -926,7 +926,7 @@ void test_image_processing() {
     const int width = synthetic["width"], height = synthetic["height"];
     const std::vector<std::uint8_t> rgb = synthetic_image(width, height);
     for (const OrderedJson& c : synthetic.at("patches")) {
-        const auto plan = fi::inkling_image_plan(width, height, options, c["budget"]);
+        const auto plan = fi::image_grid_plan(width, height, options, c["budget"]);
         expect(plan.width == c["size"][0] && plan.height == c["size"][1] &&
                    plan.grid_w == c["grid"][0] && plan.grid_h == c["grid"][1],
                "synthetic plan at budget " + c["budget"].dump());
@@ -954,6 +954,7 @@ void test_image_prompt() {
         picture.media.kind       = ninfer::MediaKind::Image;
         picture.media.bytes      = std::move(png);
         picture.media.media_type = "image/png";
+        const ninfer::MessagePart last_picture = picture;
         input.messages.push_back(
             {.role  = ninfer::ChatRole::User,
              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"},
@@ -985,6 +986,35 @@ void test_image_prompt() {
         expect(data.token_ids == expected, label + "the image's cells among the prompt's tokens");
         expect(!item.token_spans.empty() && item.token_spans.front().begin == begin,
                label + "the cells start after <|content_image|>");
+
+        // A cache boundary after a message's last part that is the picture (OpenAI's automatic
+        // boundary) lands at the end of its cells: the template writes nothing to close them.
+        ninfer::PromptInput last;
+        last.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"}, last_picture}});
+        last.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        last.options.enable_thinking = false;
+        last.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count      = 1,
+            .kind                     = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count = 2});
+        const auto last_prompt = frontend.prepare(std::move(last));
+        const auto& last_data  = ninfer::models::qwen3_5::FrontendTestAccess::inspect(last_prompt);
+        const auto marked      = std::find_if(
+            last_data.context_cache.opportunities.begin(),
+            last_data.context_cache.opportunities.end(), [](const auto& opportunity) {
+                return ninfer::has_shared_candidate_evidence(
+                    opportunity.evidence, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+            });
+        expect(marked != last_data.context_cache.opportunities.end() &&
+                   last_data.vision_items.size() == 1 &&
+                   last_data.vision_items.front().token_spans.size() == 1 &&
+                   marked->frontier ==
+                       last_data.vision_items.front().token_spans.front().begin +
+                           last_data.vision_items.front().token_spans.front().count,
+               label + "a boundary after the last part, a picture, follows its cells");
     }
     // A video is refused: Inkling 2 reads images only.
     const auto frontend = inkling_frontend(true);

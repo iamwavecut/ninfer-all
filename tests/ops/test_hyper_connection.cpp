@@ -1,13 +1,14 @@
-// hyper_connection_read/write against an FP64 oracle of the Qwen4 family's gated residual, at the implemented shapes (4 streams with hidden 2560 and lowrank 320, 2048 and
-// 256, or 5120 and 640) and decode, verify and prefill widths,
-// with and without the inject rows (the final mixer has none), with BF16 and with Q8_0 matrices
-// (the oracle reads the values the blocks represent) and with Q8_0 matrices beside a BF16 inject,
-// eagerly and under graph replay; and
-// hyper_connection_expand, which must widen the embedding into every stream exactly, and its MTP
-// form, which adds each stream's own term.
+// hyper_connection_read/write against an FP64 oracle of the Qwen4 family's gated residual, at the
+// implemented shapes (4 streams with hidden 2560 and lowrank 320, 2048 and 256, or 5120 and 640)
+// and decode, verify and prefill widths, with and without the inject rows (the final mixer has
+// none), with BF16 and with Q8_0 matrices (the oracle reads the values the blocks represent) and
+// with Q8_0 matrices beside a BF16 inject, with the BF16 matrices in their 12-bit form, all of them
+// or some, eagerly and under graph replay; and hyper_connection_expand, which must widen the
+// embedding into every stream exactly, and its MTP form, which adds each stream's own term.
 #include "core/arena.h"
 #include "core/device_launch.h"
 #include "ninfer/ops/hyper_connection.h"
+#include "ops/coded_bf16.h"
 #include "ops/common/device_route.h"
 #include "ops/op_tester.h"
 
@@ -118,16 +119,41 @@ Oracle oracle(const std::vector<float>& stack, const std::vector<float>& norm,
     return out;
 }
 
+// The BF16 matrices a case stores in 12 bits a value.
+enum Coded : unsigned { kNone = 0, kDown = 1, kUp = 2, kInject = 4, kAll = 7 };
+
+// The inputs of each block that carry a masked case's products.
+bool carries(int index) {
+    const int at = index % (kLowrank == 640 ? 320 : kLowrank);
+    return at == 0 || at == 37 || at == 66 || at == 101 || at == 130 || at == 227 || at == 255;
+}
+
+// Values of which the seven carrying ones of a block are small and the others, whose inputs are
+// zero, beyond the range a 12-bit block's codes share with them: the products are the sums of the
+// values a block stores outside its codes. Rows that `row_carries` refuses are zero.
+template <class Row>
+void mask_matrix(std::vector<float>& values, int columns, Row&& row_carries) {
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (!row_carries(static_cast<int>(i / columns))) {
+            values[i] = 0.0f;
+        } else if (!carries(static_cast<int>(i % columns))) {
+            values[i] = std::copysign(2048.0f + 8192.0f * std::abs(values[i]), values[i]);
+        } else {
+            values[i] = std::copysign(0.0625f + 0.5f * std::abs(values[i]), values[i]);
+        }
+    }
+}
+
 // bf16_inject: Q8_0 down and up beside a BF16 inject (a Basalt pack's prompt injection).
 int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool fused = false,
-             bool fp32_y = false, bool q8 = false, bool fp32_norm = false,
-             bool bf16_inject = false, bool decode = false) {
-    const std::string label = "hyper_connection H=" + std::to_string(kHidden) +
-                              " T=" + std::to_string(tokens) +
-                              (with_inject ? "" : " mixer") + (graph ? " graph" : "") +
-                              (fused ? (fp32_y ? " write_read FP32" : " write_read BF16") : "") +
-                              (q8 ? " Q8_0" : "") + (fp32_norm ? " FP32 gamma" : "") +
-                              (bf16_inject ? " BF16 inject" : "");
+             bool fp32_y = false, bool q8 = false, bool fp32_norm = false, bool bf16_inject = false,
+             bool decode = false, unsigned coded = kNone, bool masked = false) {
+    const std::string label =
+        "hyper_connection H=" + std::to_string(kHidden) + " T=" + std::to_string(tokens) +
+        (with_inject ? "" : " mixer") + (graph ? " graph" : "") +
+        (fused ? (fp32_y ? " write_read FP32" : " write_read BF16") : "") + (q8 ? " Q8_0" : "") +
+        (fp32_norm ? " FP32 gamma" : "") + (bf16_inject ? " BF16 inject" : "") +
+        (coded != kNone ? " 12-bit " + std::to_string(coded) : "") + (masked ? " masked" : "");
     std::vector<float> stack(static_cast<std::size_t>(kWidth) * tokens), norm(kWidth),
         down(static_cast<std::size_t>(kLowrank) * kWidth), up(static_cast<std::size_t>(kWidth) * kLowrank),
         inject(static_cast<std::size_t>(kStreams) * kWidth), y(static_cast<std::size_t>(kHidden) * tokens);
@@ -141,6 +167,16 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
     fill_uniform(up, seed + 3, -0.1f, 0.1f);
     fill_uniform(inject, seed + 4, -0.03f, 0.03f);
     fill_uniform(y, seed + 5, -4.0f, 4.0f);
+    if (masked) {
+        for (auto* values : {&stack, &y}) {
+            for (std::size_t i = 0; i < values->size(); ++i) {
+                if (!carries(static_cast<int>(i % kHidden))) { (*values)[i] = 0.0f; }
+            }
+        }
+        mask_matrix(down, kWidth, carries);
+        mask_matrix(up, kLowrank, [](int) { return true; });
+        mask_matrix(inject, kWidth, [](int) { return true; });
+    }
     if (fp32_norm) {
         for (auto& value : norm) value += 1.0f;
     } else {
@@ -158,6 +194,11 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
     } else {
         for (auto* v : {&down, &up, &inject}) round_to_bf16(*v);
     }
+    std::vector<std::uint8_t> down_c12, up_c12, inject_c12;
+    const int block = kLowrank == 640 ? 320 : kLowrank;
+    if (coded & kDown) { down_c12 = encode_coded_bf16(encode_bf16(down), block); }
+    if (coded & kUp) { up_c12 = encode_coded_bf16(encode_bf16(up), block); }
+    if (coded & kInject) { inject_c12 = encode_coded_bf16(encode_bf16(inject), block); }
     if (!fp32_y) { round_to_bf16(y); }
     std::vector<float> input_stack = stack;
     std::vector<float> previous(static_cast<std::size_t>(kStreams) * tokens);
@@ -168,6 +209,12 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
         return matrix_q8 ? values.size() / 32 * 34 : values.size() * 2;
     };
     const bool inject_q8_format = q8 && !bf16_inject;
+    GuardedDeviceBuffer d_down_c12(std::max<std::size_t>(down_c12.size(), 16)),
+        d_up_c12(std::max<std::size_t>(up_c12.size(), 16)),
+        d_inject_c12(std::max<std::size_t>(inject_c12.size(), 16));
+    if (coded & kDown) { d_down_c12.copy_from_host(down_c12.data(), down_c12.size()); }
+    if (coded & kUp) { d_up_c12.copy_from_host(up_c12.data(), up_c12.size()); }
+    if (coded & kInject) { d_inject_c12.copy_from_host(inject_c12.data(), inject_c12.size()); }
     GuardedDeviceBuffer d_stack(stack.size() * 4), d_norm(norm.size() * (fp32_norm ? 4 : 2)),
         d_down(matrix_bytes(down, q8)), d_up(matrix_bytes(up, q8)),
         d_inject(matrix_bytes(inject, inject_q8_format)),
@@ -207,14 +254,18 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
     Tensor t_y(d_y.data(), fp32_y ? DType::FP32 : DType::BF16, {kHidden, tokens});
     const auto format = q8 ? ops::HyperConnectionMatrix::Format::Q8_0
                            : ops::HyperConnectionMatrix::Format::BF16;
-    const ops::HyperConnectionWeights weights{&t_norm,
-                                              {d_down.data(), format},
-                                              {d_up.data(), format},
-                                              {with_inject ? d_inject.data() : nullptr,
-                                               inject_q8_format
-                                                   ? ops::HyperConnectionMatrix::Format::Q8_0
-                                                   : ops::HyperConnectionMatrix::Format::BF16},
-                                              !fp32_norm};
+    ops::HyperConnectionWeights weights{
+        &t_norm,
+        {d_down.data(), format},
+        {d_up.data(), format},
+        {with_inject ? d_inject.data() : nullptr, inject_q8_format
+                                                      ? ops::HyperConnectionMatrix::Format::Q8_0
+                                                      : ops::HyperConnectionMatrix::Format::BF16},
+        !fp32_norm};
+    constexpr auto kC12 = ops::HyperConnectionMatrix::Format::BF16_C12;
+    if (coded & kDown) { weights.down = {d_down_c12.data(), kC12}; }
+    if (coded & kUp) { weights.up = {d_up_c12.data(), kC12}; }
+    if (with_inject && (coded & kInject)) { weights.inject = {d_inject_c12.data(), kC12}; }
     WorkspaceArena workspace(
         ops::hyper_connection_read_workspace_bytes(kStreams, kHidden, kLowrank, tokens));
 
@@ -564,13 +615,40 @@ int main() {
             failures += run_case(4, true, false, 7901u + hidden, false, false, q8);
         }
     }
+    // Prompt widths around the launches' tiles and spans, and on both sides of the down product's
+    // change of form.
     for (const int hidden : {2048, 2560, 5120}) {
         use_geometry(hidden, hidden / 8);
-        for (const char* route : {"grouped", "fused"}) {
-            const ops::DeviceRouteForce force(
-                "hyper_connection_prompt/q8_0/" + std::to_string(hidden), route);
-            failures += run_case(9, true, false, 8000u + hidden, false, false, true);
-            failures += run_case(17, true, true, 8100u + hidden, true, true, true, true);
+        for (const int tokens : {9, 17, 63, 64, 65, 128, 129, 257}) {
+            if (hidden == 5120 && tokens > 129) { continue; }
+            const std::uint32_t seed = 8000u + hidden + tokens;
+            const bool q8            = tokens != 17 && tokens != 65;
+            failures += run_case(tokens, tokens != 63, tokens % 3 == 0, seed, tokens % 4 != 0,
+                                 tokens % 2 == 1, q8, tokens > 64, q8 && tokens == 128);
+        }
+    }
+    // The BF16 matrices in 12 bits a value: every narrow width, both sides of the down product's
+    // change of form, a prefill interior, the final mixer, the fused write/read with both
+    // block-output dtypes, graph replays and each matrix alone in this form; then the same products
+    // where the values outside the blocks' codes carry the result.
+    for (const int hidden : {2048, 2560, 5120}) {
+        use_geometry(hidden, hidden / 8);
+        for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 37, 64, 65, 129}) {
+            const std::uint32_t seed = 10000u + hidden + tokens;
+            failures += run_case(tokens, tokens != 3, tokens % 4 == 0, seed, tokens % 3 != 0,
+                                 tokens % 2 == 0, false, false, false, false, kAll);
+        }
+        for (const unsigned coded : {kDown, kUp, kInject}) {
+            for (const int tokens : {1, 8, 40}) {
+                failures += run_case(tokens, true, false, 10300u + hidden + 8u * tokens + coded,
+                                     true, true, false, false, false, false, coded);
+            }
+        }
+        for (const int tokens : {1, 4, 8, 40, 130}) {
+            for (const unsigned coded : {kNone, kAll}) {
+                failures += run_case(tokens, true, false, 10600u + hidden + tokens, tokens == 4,
+                                     false, false, false, false, false, coded, true);
+            }
         }
     }
     // Refusals: an unsupported geometry and an inject output without inject rows.

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/sealed_kv.h"
 #include "models/qwen4_exp/executor.h"
+#include "models/qwen4_exp/verification.h"
 #include "ninfer/ops/kv_stream.h"
 
 #include <algorithm>
@@ -11,11 +13,29 @@ namespace ninfer::models::qwen4_exp {
 
 // TP does not automatically trade device KV for host storage. A numeric
 // --kv-resident request uses the same block rounding/minimum as one device.
-[[nodiscard]] inline std::uint32_t resident_positions(
-    const std::optional<std::uint32_t>& requested, bool tensor_parallel,
-    ExpertResidency experts) {
+[[nodiscard]] inline std::uint32_t resident_positions(const std::optional<std::uint32_t>& requested,
+                                                      bool tensor_parallel, ExpertResidency experts,
+                                                      KvCacheStorage storage) {
+    if (kv_storage_sealed(storage)) {
+        if (requested.value_or(0U) != 0) {
+            throw std::invalid_argument(
+                "--kv-resident streams 4-position blocks of the KV cache, which the pages of a "
+                "sealed --kv-dtype (sk4v4, sk4v2, sk2v2) do not divide into; leave it unset");
+        }
+        return 0;
+    }
     return requested.value_or(tensor_parallel || experts == ExpertResidency::Device
                                   ? 0U : kDefaultKvResidentPositions);
+}
+
+// The most queries one call that reads the pool resolves at once: the widest decode,
+// verification or MTP call (`verify_width`, at least one), or kVectorTokens where passes of more
+// columns keep a decode step's bits (`wide_exact`), since such a pass resolves kVectorTokens
+// queries a call (qsa_part_wide) at any verification width, a plain run of a control span's
+// tokens included.
+[[nodiscard]] inline std::uint32_t streamed_width(std::uint32_t verify_width, bool wide_exact) {
+    return wide_exact ? static_cast<std::uint32_t>(kVectorTokens)
+                      : std::max<std::uint32_t>(verify_width, 1);
 }
 
 [[nodiscard]] inline std::uint32_t streamed_slots(std::uint32_t resident,

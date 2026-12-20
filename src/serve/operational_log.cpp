@@ -154,6 +154,12 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
         return "k8v4";
     case ninfer::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case ninfer::KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case ninfer::KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case ninfer::KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     }
     return "unknown";
 }
@@ -329,13 +335,14 @@ OperationalRecord render_request_done(const RequestLogContext& context,
                 << product::format_pretty_count(metrics.ngram_archive.sources) << " sources";
         }
     }
-    if (outcome.thinking.requested_budget) {
+    // A cap the answer reserve set shows once it closed the reasoning.
+    if (const auto& cap = outcome.thinking.effective_budget ? outcome.thinking.effective_budget
+                                                            : outcome.thinking.requested_budget;
+        cap && (outcome.thinking.requested_budget || outcome.thinking.injected_tokens != 0)) {
         out << " | thinking "
             << product::format_pretty_count(outcome.thinking.model_thinking_tokens) << '/'
-            << product::format_pretty_count(
-                   outcome.thinking.effective_budget.value_or(*outcome.thinking.requested_budget));
-        if (outcome.thinking.effective_budget &&
-            *outcome.thinking.effective_budget != *outcome.thinking.requested_budget) {
+            << product::format_pretty_count(*cap);
+        if (outcome.thinking.requested_budget && *cap != *outcome.thinking.requested_budget) {
             out << " (requested "
                 << product::format_pretty_count(*outcome.thinking.requested_budget) << ")";
         }
@@ -524,6 +531,11 @@ void OperationalLog::slot_erased(std::uint32_t slot, std::uint32_t tokens) const
                       std::to_string(tokens) + " tokens"});
 }
 
+void OperationalLog::cache_cleared(std::string_view model) const {
+    write({.severity = OperationalSeverity::Info,
+           .message  = "context cache cleared | " + product::format_pretty_text(model)});
+}
+
 void OperationalLog::slot_auto_save(const ninfer::SlotAutoSaveEvent& event) const {
     std::ostringstream out;
     out << "slot auto-save | " << product::format_pretty_text(event.path) << " | "
@@ -585,6 +597,43 @@ void OperationalLog::http_failure(std::string_view endpoint, const RequestFailur
     write({.severity = failure_severity(failure.classification), .message = out.str()});
 }
 
+namespace {
+
+std::string device_memory_line(const ninfer::DeviceMemorySummary& stage) {
+    std::string line = "device " + std::to_string(stage.device) + " | weights " +
+                       product::format_pretty_bytes(stage.weights.capacity_bytes) + " | state " +
+                       product::format_pretty_bytes(stage.sequence.capacity_bytes) +
+                       " | workspace " +
+                       product::format_pretty_bytes(stage.workspace.capacity_bytes);
+    if (stage.expert_cache_bytes != 0) {
+        line += " | expert cache " + product::format_pretty_bytes(stage.expert_cache_bytes);
+    }
+    return line;
+}
+
+} // namespace
+
+void OperationalLog::memory_plan(const GenerationService& service, double seconds) const {
+    const ninfer::MemorySummary memory = service.memory_summary();
+    const ninfer::LoadSummary load     = service.load_summary();
+    logger_->info("memory plan | {} | {} | the weights were left zero, not read",
+                  product::format_pretty_text(load.model_name),
+                  product::format_pretty_duration(seconds));
+    // Several devices have their lines in engine_capacity.
+    if (memory.devices.empty()) {
+        logger_->info("{}", device_memory_line({.device             = memory.device,
+                                                .weights            = memory.weights,
+                                                .sequence           = memory.sequence,
+                                                .workspace          = memory.workspace,
+                                                .expert_cache_bytes = memory.expert_cache_bytes}));
+    }
+    if (load.pinned_weight_bytes != 0) {
+        logger_->info("host | {} of pinned weights",
+                      product::format_pretty_bytes(load.pinned_weight_bytes));
+    }
+    engine_capacity(service);
+}
+
 void OperationalLog::engine_capacity(const GenerationService& service) const {
     const ninfer::MemorySummary memory            = service.memory_summary();
     const ninfer::EngineOptions& engine           = service.engine_options();
@@ -599,14 +648,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                   product::format_pretty_bytes(memory.runtime_reservation_bytes),
                   product::format_pretty_bytes(memory.available_after_startup_bytes));
     for (const ninfer::DeviceMemorySummary& stage : memory.devices) {
-        logger_->info("device {} | weights {} | state {} | workspace {}{}", stage.device,
-                      product::format_pretty_bytes(stage.weights.capacity_bytes),
-                      product::format_pretty_bytes(stage.sequence.capacity_bytes),
-                      product::format_pretty_bytes(stage.workspace.capacity_bytes),
-                      stage.expert_cache_bytes == 0
-                          ? std::string()
-                          : " | expert cache " +
-                                product::format_pretty_bytes(stage.expert_cache_bytes));
+        logger_->info("{}", device_memory_line(stage));
     }
     if (engine.embedding_residency == ninfer::EmbeddingResidency::Host) {
         logger_->info("embedding | pinned host memory, read in place");
@@ -628,6 +670,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                            architecture == "DeepseekV41ForCausalLM" ||
                            architecture == "HYV4FlashForCausalLM" ||
                            architecture == "Inkling2ForCausalLM" ||
+                           architecture == "Mistral5ForCausalLM" ||
+                           architecture == "MuseGlimmerForCausalLM" ||
                            architecture == "Qwen4ExpForCausalLM" ||
                            architecture == "Qwen4ForCausalLM";
     if (cache.enabled && own_cache) {

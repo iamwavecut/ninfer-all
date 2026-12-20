@@ -60,7 +60,8 @@ struct ConstructedQwen4Exp {
 };
 
 [[nodiscard]] bool is_qwen4_exp_artifact(const std::filesystem::path& path);
-[[nodiscard]] ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options,
+// Resolves options.vision_residency where it is Auto.
+[[nodiscard]] ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options,
                                                       DeviceContext& device);
 
 class Qwen4ExpCore {
@@ -105,6 +106,7 @@ public:
     [[nodiscard]] std::pair<std::uint32_t, std::string>
     restore_slot(std::uint32_t slot, std::span<const std::uint8_t> record);
     std::uint32_t erase_slot(std::uint32_t slot, const std::string& expected_digest);
+    void clear_context_cache();
     [[nodiscard]] std::vector<SlotState> slot_states() const;
 
     Submission submit(models::qwen3_5::PreparedPrompt prompt, PromptSummary prompt_summary,

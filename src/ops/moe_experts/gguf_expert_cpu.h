@@ -1,20 +1,22 @@
 #pragma once
 
 // Host-resident GGUF routed experts computed on the CPU, from the same stored blocks the GPU reads:
-// Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_S, IQ3_XXS,
-// IQ3_S, IQ4_XS and NVFP4. The Program
-// splits a layer's missing experts between copies to the GPU and these products; it owns the
-// threads, the activations and the weighted merge.
+// Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+// IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4. The Program splits a layer's missing experts between
+// copies to the GPU and these products; it owns the threads, the activations and the weighted merge.
 //
 // Arithmetic: the GPU's decode products (ggml_bridge_vec.cuh), bit for bit. The activation is
 // quantized as ggml's q8_1, the GPU's way: per 32 values d = amax / 127, codes round(v / d) (halves
 // away from zero) and the scale used is d rounded to binary16. A row's 32-value slice s gives the
 // exact integer dot of its stored codes with the activation's, and its product is
 // (factor * scale) * dot, each step rounded, where the factor is the block's binary16 multiplier
-// times the slice's integer scale and an i-quant's constant (exact); IQ2_S's and IQ1_M's are
-// scale * fma(factor0, dot0, factor1 * dot1) over their two halves (IQ1_M's weights eight times its
-// values, whose eighth its factors carry), Q3_K's, Q6_K's and NVFP4's
-// scale * (factor0 * dot0 + factor1 * dot1) (NVFP4's factors its UE4M3 scales, halved),
+// times the slice's integer scale and an i-quant's constant (exact); IQ2_S's, IQ2_XS's and IQ1_M's
+// are scale * fma(factor0, dot0, factor1 * dot1) over their two halves (IQ1_M's weights eight times
+// its values, whose eighth its factors carry), Q3_K's, Q6_K's and NVFP4's
+// scale * (factor0 * dot0 + factor1 * dot1) (NVFP4's factors its UE4M3 scales, halved), Q2_K's
+// scale * v with v = fma(factor0, dot0, factor1 * dot1) less factor2 times the first half's
+// activation codes' sum, then less factor3 times the second's, each a fused step (factors 2 and 3
+// the halves' minimums),
 // Q4_K's and Q5_K's (factor * scale) * dot less minimum * sum, and IQ1_S's
 // factor0 * fma(scale, dot, factor1 * sum) over its codes 0..2 (factor1 its delta less one), the
 // sum being the slice's activation values added as a warp adds them and rounded to binary16
@@ -39,8 +41,8 @@ namespace ninfer::ops {
 // Avx512Vnni run the same AVX2 code with one vpdpbusd per dot instead, from AVX-VNNI or from
 // AVX512-VNNI with AVX512VL on 256-bit vectors, and the middles of AVX2; the formats whose VNNI
 // rows measured no faster run AVX2's rows (gguf_cpu_rows_backend). Automatic takes the first of
-// AvxVnni, Avx512Vnni, Avx2 and Scalar that the CPU (and this build) has; all give the same bits.
-enum class GgufCpuBackend { Automatic, Scalar, Avx2, AvxVnni, Avx512Vnni };
+// AvxVnni, Avx512Vnni, Avx2, Avx and Scalar that the CPU (and this build) has; all give the same bits.
+enum class GgufCpuBackend { Automatic, Scalar, Avx, Avx2, AvxVnni, Avx512Vnni };
 [[nodiscard]] bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept;
 [[nodiscard]] const char* gguf_cpu_backend_name(GgufCpuBackend backend) noexcept;
 [[nodiscard]] GgufCpuBackend gguf_cpu_backend_selected(GgufCpuBackend requested) noexcept;
@@ -95,9 +97,13 @@ public:
     [[nodiscard]] const float* scales(int token) const noexcept {
         return scales_.data() + std::size_t(token) * groups_;
     }
-    // Per 32 values, the sum of their codes (Q2_0's offset term).
+    // Per 32 values, the sum of their codes (Q2_0's offset term, Q2_K's minimum terms).
     [[nodiscard]] const std::int32_t* sums(int token) const noexcept {
         return sums_.data() + std::size_t(token) * groups_;
+    }
+    // Per 32 values, the sum of the first 16 values' codes (Q2_K's first half).
+    [[nodiscard]] const std::int32_t* first_sums(int token) const noexcept {
+        return first_sums_.data() + std::size_t(token) * groups_;
     }
     // Per 32 values, q8_1's s: their sum as a warp adds them, rounded to binary16 (the K-quants'
     // minimum term).
@@ -113,7 +119,7 @@ private:
     QType format_ = QType::GGUF_Q2_0;
     std::vector<std::int8_t> codes_;
     std::vector<float> scales_, value_sums_;
-    std::vector<std::int32_t> sums_;
+    std::vector<std::int32_t> sums_, first_sums_;
 };
 
 // y[t * y_stride + r] = row r . x[t] for rows [row_begin, row_end) and every prepared token.
@@ -125,10 +131,12 @@ void gguf_cpu_swiglu_bf16(const float* gate, const float* up, std::size_t count,
 // out[i] = BF16(gelu_tanh(gate[i]) * up[i]), Gemma 4's middle.
 void gguf_cpu_geglu_bf16(const float* gate, const float* up, std::size_t count, std::uint16_t* out,
                          GgufCpuBackend backend);
-// out[i] = BF16(silu(min(g, limit)) * min(max(u, -limit), limit)) with g = BF16(gate[i] * scale)
-// and u = BF16(up[i] * scale): DeepSeek-V4.1's middle, its input's guard factor `scale` taken back.
+// out[i] = BF16(silu(min(g, limit)) * min(max(u, -limit), limit)) with g = gate[i] * scale and
+// u = up[i] * scale, the input's guard factor `scale` taken back. With `bf16_inputs` g and u are
+// rounded to BF16 first (DeepSeek-V4.1's middle); without, they stay FP32 (Hy4-Flash's).
 void gguf_cpu_clamped_swiglu_bf16(const float* gate, const float* up, std::size_t count, float scale,
-                                  float limit, std::uint16_t* out, GgufCpuBackend backend);
+                                  float limit, bool bf16_inputs, std::uint16_t* out,
+                                  GgufCpuBackend backend);
 
 namespace gguf_cpu_detail {
 using Rows = void (*)(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*,
@@ -136,8 +144,9 @@ using Rows = void (*)(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, 
 void rows_scalar(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
 void swiglu_scalar(const float*, const float*, std::size_t, std::uint16_t*);
 void geglu_scalar(const float*, const float*, std::size_t, std::uint16_t*);
-void clamped_swiglu_scalar(const float*, const float*, std::size_t, float, float, std::uint16_t*);
+void clamped_swiglu_scalar(const float*, const float*, std::size_t, float, float, bool, std::uint16_t*);
 #if defined(NINFER_CPU_EXPERT_X86)
+void rows_avx(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
 void rows_avx2(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
 #    if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
 void rows_avx_vnni(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
@@ -145,7 +154,7 @@ void rows_avx_vnni(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, flo
 void rows_avx512_vnni(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
 void swiglu_avx2(const float*, const float*, std::size_t, std::uint16_t*);
 void geglu_avx2(const float*, const float*, std::size_t, std::uint16_t*);
-void clamped_swiglu_avx2(const float*, const float*, std::size_t, float, float, std::uint16_t*);
+void clamped_swiglu_avx2(const float*, const float*, std::size_t, float, float, bool, std::uint16_t*);
 #endif
 // Q2_0 activations are stored in the lane order of the vector decoders: within each 64-value
 // block, position L * 16 + i holds value 4 * i + L, so a lane's first 8 positions belong to the
@@ -161,12 +170,12 @@ float round_to_half(float value) noexcept;
 std::uint16_t float_to_bf16(float value) noexcept;
 
 // One 32-value slice of a stored row as the GPU's decoder forms it: signed weights and the slice
-// factors, each exact. factor[1] is IQ2_S's, IQ1_M's, Q3_K's, Q6_K's and NVFP4's for the second
-// 16 values (the others use factor[0] for all 32), Q4_K's and Q5_K's minimum, or IQ1_S's delta
-// less one.
+// factors, each exact. factor[1] is IQ2_S's, IQ2_XS's, IQ1_M's, Q2_K's, Q3_K's, Q6_K's and NVFP4's
+// for the second 16 values (the others use factor[0] for all 32), Q4_K's and Q5_K's minimum, or
+// IQ1_S's delta less one; factor[2] and factor[3] are Q2_K's minimums of its two halves.
 struct GgufCpuSlice {
     std::int8_t weights[32];
-    float factor[2];
+    float factor[4];
 };
 // Slice `slice` of the row at `row` (Q2_0 weights are its codes less one).
 void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice& out) noexcept;

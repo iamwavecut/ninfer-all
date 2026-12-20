@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/device_snapshot.h"
+#include "core/snapshot_file.h"
 #include "ninfer/base.h"
 #include "ninfer/observability/execution.h"
 #include "ninfer/observability/resources.h"
@@ -12,6 +13,7 @@
 #include "runtime/contract/resources.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "runtime/prefix_cache/cost.h"
 
 #include <cstddef>
@@ -140,7 +142,7 @@ struct ContinuationSummary {
 // A retained continuation serialized for disk: the session snapshot bytes, the resident depth
 // and the session digest (FNV-1a 64 of the token ledger, 16 hex characters).
 struct SessionSnapshot {
-    std::vector<std::uint8_t> bytes;
+    SnapshotBytes bytes;
     std::uint32_t tokens = 0;
     std::string session_digest;
 };
@@ -880,15 +882,22 @@ private:
     friend struct detail::RuntimeContractAccess;
 };
 
+using runtime::PrefillProceed;
+
 struct PrefillProgress {
     runtime::BeginSummary summary;
     std::uint32_t processed_prompt_tokens = 0;
+    // The prompt chunks the step ran; zero when a shared pass had computed them.
+    std::uint32_t chunks                  = 0;
     bool complete                         = false;
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<CaptureOffer> capture;
     // A completed branched read: one record per branch, in branch order.
     std::vector<runtime::RawTokenLogprob> branches;
+    // A scored prompt's records since its previous step, in prompt order
+    // (ExecutionOptions::prompt_logprobs).
+    std::vector<runtime::RawTokenLogprob> prompt_logprobs;
 };
 
 // One sequence's share of a shared prefill pass (Program::prefill_batch_unit).
@@ -1127,10 +1136,15 @@ public:
     // prefill steps in this unit.
     [[nodiscard]] std::uint32_t prefill_chunk() const noexcept;
     // Runs one prefill step. `max_tokens` (0: none) cuts a text step below the planned chunk, as a
-    // capture frontier cuts it; a step through a media item runs as planned.
-    [[nodiscard]] PrefillProgress
-    advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
-                    std::uint32_t max_tokens = 0);
+    // capture frontier cuts it; a step through a media item runs as planned. Where
+    // prefill_overlap() is above one, an uncapped step goes on chunk after chunk, its stages
+    // overlapped, while `proceed` allows it.
+    [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
+                                                  runtime::ExecutionTiming* failed_timing = nullptr,
+                                                  std::uint32_t max_tokens                = 0,
+                                                  const PrefillProceed& proceed           = {});
+    // The prompt chunks one step may run at once: the pipeline stages, else one.
+    [[nodiscard]] std::uint32_t prefill_overlap() const noexcept;
     // The columns and segments a sequence's next prefill step adds to a pass shared with other
     // sequences' last chunks; empty when its step must run alone (a media prompt, a capture or tap
     // inside the rest of the prompt, drafter work, more than one chunk left, ...). A branched read
@@ -1234,6 +1248,8 @@ public:
     // Host KV extent outlives its owner; the usage that survived the ordinary cleanup is returned
     // then, for diagnostics.
     [[nodiscard]] std::optional<PhysicalUsageSnapshot> fail_all_cleanup() noexcept;
+    // Drops every page of the disk tier, when there is one.
+    void clear_disk_tier();
     // fail_all_cleanup for the Engine's orderly stop. With a hybrid cache file attached, the Host
     // tier is saved once every lane has written its blocks through and before the cleanup drops
     // it; hybrid_shutdown_save() reports the result.
@@ -1326,7 +1342,7 @@ private:
     friend std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,
                                                    DeviceContext&, const StartupObserver&,
                                                    std::unique_ptr<execution::NativeExpertRuntime>,
-                                                   const Steering*);
+                                                   const Steering*, const VisionEmbeddings&);
 };
 
 namespace detail {
@@ -1498,11 +1514,12 @@ struct RuntimeContractAccess {
 [[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                                       SequencePlan&& plan, DeviceContext& device,
                                                       const StartupObserver& startup_observer);
-// `steering`, when given, holds the LoRA adapters and control vectors the plan was sized for.
-[[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
-                                                      SequencePlan&& plan, DeviceContext& device,
-                                                      const StartupObserver& startup_observer,
-                                                      std::unique_ptr<execution::NativeExpertRuntime> experts,
-                                                      const Steering* steering);
+// `steering`, when given, holds the LoRA adapters and control vectors the plan was sized for;
+// `embeddings` is the cache of encoded media.
+[[nodiscard]] std::unique_ptr<Program>
+create_program(const execution::Parameters& parameters, SequencePlan&& plan, DeviceContext& device,
+               const StartupObserver& startup_observer,
+               std::unique_ptr<execution::NativeExpertRuntime> experts, const Steering* steering,
+               const VisionEmbeddings& embeddings);
 
 } // namespace ninfer::models::qwen3_5

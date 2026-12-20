@@ -3,6 +3,7 @@
 #include "artifact/schema.h"
 #include "artifact/selection.h"
 #include "core/arena.h"
+#include "core/device_buffer.h"
 #include "core/host_pages.h"
 #include "core/device.h"
 #include "core/evictable_weight_pool.h"
@@ -19,6 +20,14 @@
 namespace ninfer::artifact {
 
 class Reader;
+
+// A device's weights need more than its free memory. The device's memory runs short, so an Engine
+// that chose a drafter or a resident Vision tower by itself loads again without it
+// (Engine::Impl::construct).
+class DeviceWeightShortage : public DeviceMemoryExhausted {
+public:
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
+};
 
 struct DevicePlacement {
     ObjectHandle object;
@@ -54,6 +63,14 @@ struct PinnedPlacement {
     bool files_fallback = false;
 };
 
+// A run of a Residency::PinnedOrFiles object's stored bytes (an expert's rows of its layer's bank,
+// say) that the pinned block can hold without the rest of the object.
+struct PinnedPiece {
+    ObjectHandle object;
+    std::uint64_t begin = 0; // in the object's stored bytes
+    std::uint64_t bytes = 0;
+};
+
 struct HostPlacement {
     ObjectHandle object;
     // Already-read resources move into final storage without invalidating their byte views.
@@ -82,6 +99,10 @@ struct MaterializationPlan {
     std::vector<PinnedPlacement> pinned_objects;
     std::vector<PinnedPlacement> mapped_objects;
     std::vector<HostPlacement> host_objects;
+    // What the pinned block takes when it cannot hold every Residency::PinnedOrFiles object:
+    // these pieces of them, the first ones first, in place of whole objects. Empty: whole objects
+    // in their own order.
+    std::vector<PinnedPiece> pinned_pieces;
 
     [[nodiscard]] std::size_t device_rank_count() const noexcept {
         return device_capacity_by_rank.empty() ? 1 : device_capacity_by_rank.size();
@@ -95,6 +116,11 @@ struct MaterializationPlan {
 // Kept free of the GPU's shared memory segment for what startup pins after the weights, where the
 // platform reports what that segment can still lock (pinnable_host_memory_bytes).
 inline constexpr std::uint64_t kPinnedHeadroomBytes = 4ULL << 30;
+
+// Kept free of the host's available memory by the locked block of host experts the pinned block
+// does not hold (MaterializeOptions::locked_after_bytes), for what startup and requests allocate
+// after the weights.
+inline constexpr std::uint64_t kLockedHeadroomBytes = 4ULL << 30;
 
 // What ended the pinned block of Residency::PinnedOrFiles objects.
 enum class PinnedBlockEnd : std::uint8_t {
@@ -114,6 +140,11 @@ struct MaterializationStats {
     std::uint64_t device_capacity_bytes = 0; // primary device (rank 0)
     // The weight arena of every rank, the primary device's first; one entry on one device.
     std::vector<std::uint64_t> device_capacity_by_rank;
+    // The weight arena of `rank`.
+    [[nodiscard]] std::uint64_t device_bytes(std::size_t rank) const noexcept {
+        return rank < device_capacity_by_rank.size() ? device_capacity_by_rank[rank]
+                                                     : (rank == 0 ? device_capacity_bytes : 0);
+    }
     std::uint64_t retained_host_bytes   = 0;
     std::uint64_t owned_value_bytes     = 0;
     std::uint64_t pinned_bytes          = 0; // pinned and mapped blocks plus registered Host objects
@@ -124,6 +155,10 @@ struct MaterializationStats {
     // Residency::PinnedOrFiles objects the pinned block does not hold, which stay in the files.
     std::uint64_t files_bytes           = 0;
     std::size_t files_object_count      = 0;
+    // Of files_bytes, those the locked block holds in host memory, and whether the host refused to
+    // lock its pages, which it may then page out.
+    std::uint64_t locked_bytes          = 0;
+    bool locked_pageable                = false;
     PinnedBlockEnd pinned_block_end     = PinnedBlockEnd::Complete;
     std::uint64_t pinned_block_limit_bytes = 0; // the memory figure that ended it, if any
     std::size_t mapped_object_count     = 0;
@@ -143,6 +178,13 @@ struct MaterializeOptions {
     // segment can still lock: the host's available memory and its first refusal still end the
     // block. Unset: as many as the host can pin, within that estimate less kPinnedHeadroomBytes.
     std::optional<std::uint64_t> files_after_bytes;
+    // Of the Residency::PinnedOrFiles objects (or MaterializationPlan::pinned_pieces) the pinned
+    // block leaves, the next ones in the same order are read into a block of ordinary pages, locked
+    // in physical memory where the host allows (MaterializedArtifact::locked_bytes), while they fit
+    // this many bytes (--expert-locked-mib) and the host's available memory beyond the pinned block
+    // less kLockedHeadroomBytes; readers copy them from there instead of the artifact's files.
+    // Unset: within that memory alone. 0: none.
+    std::optional<std::uint64_t> locked_after_bytes;
     // Appended to the refusal when a device's weights need more than its free memory: what the
     // caller's options could keep off that device (its routed experts, for example).
     std::string device_shortage_hint;
@@ -165,10 +207,22 @@ public:
     // Whether the pinned block holds the object (a Residency::PinnedOrFiles object may stay in the
     // artifact's files).
     [[nodiscard]] bool pinned(ObjectHandle handle) const noexcept;
+    // Where the pinned block holds `bytes` of the object's stored bytes from `begin` on, in the whole
+    // object or in one of MaterializationPlan::pinned_pieces; null when it does not hold them.
+    [[nodiscard]] const std::byte* pinned_bytes(ObjectHandle handle, std::uint64_t begin,
+                                                std::uint64_t bytes) const noexcept;
     [[nodiscard]] std::span<const std::byte> pinned_block() const noexcept;
+    // Where the locked block holds `bytes` of the object's stored bytes from `begin` on: ordinary
+    // host memory, which the CPU reads in place and copies to pinned memory for a device; null when
+    // it does not hold them.
+    [[nodiscard]] const std::byte* locked_bytes(ObjectHandle handle, std::uint64_t begin,
+                                                std::uint64_t bytes) const noexcept;
     // Device address for a subrange within a single registration of the pinned host block.
     // nullptr means the input is not in that block; crossing registration boundaries is rejected.
     [[nodiscard]] const void* pinned_device_alias(const void* data, std::size_t bytes) const;
+    // Where the registration of the pinned host block that holds `data` begins; nullptr outside it.
+    // One copy may read across neighbours of one registration.
+    [[nodiscard]] const std::byte* pinned_registration(const void* data) const;
     // A Residency::Mapped object: its data addresses the primary device's mapping of the mapped
     // Host block, which only device code may dereference.
     [[nodiscard]] const WeightParent& mapped_parent(ObjectHandle handle) const;
@@ -230,6 +284,17 @@ private:
     // ever touches.
     std::vector<std::unique_ptr<DeviceArena>> arenas_;
     std::unique_ptr<HostPages> pinned_;
+    struct HeldPiece {
+        PinnedPiece piece;
+        const std::byte* data = nullptr;
+    };
+    std::vector<HeldPiece> held_pieces_; // by object, then by begin
+    std::unique_ptr<HostPages> locked_;
+    std::vector<HeldPiece> locked_pieces_; // by object, then by begin
+    // The piece of `pieces` (by object, then by begin) that holds the range; null without one.
+    [[nodiscard]] static const std::byte* held_at(const std::vector<HeldPiece>& pieces,
+                                                  ObjectHandle handle, std::uint64_t begin,
+                                                  std::uint64_t bytes) noexcept;
     // Never released by a model suspend: a captured graph keeps reading it at the same address.
     std::unique_ptr<HostPages> mapped_;
     std::vector<ObjectStorage> objects_;

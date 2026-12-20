@@ -33,8 +33,9 @@ constexpr int kCopyThreads   = 256;
 constexpr int kCopyBlocks    = 64;
 
 // control words: [0] epoch, [1] hand, [2] copies of the last call, [3] overflow, then u64 calls,
-// lookups and copies.
+// lookups and copies, then [10] the limit of the slots a resolve takes (0: none).
 constexpr int kControlWords = 16;
+constexpr int kLimitWord    = 10;
 
 static_assert(kHostPage % kKvStreamPageTokens == 0);
 
@@ -82,6 +83,16 @@ __device__ int block_scan(int value, int* warp_sums, int& total) {
 
 __device__ __forceinline__ unsigned long long* counters(const KvStreamMap& m) {
     return reinterpret_cast<unsigned long long*>(m.control + 4);
+}
+
+// A slot's previous block (owner * blocks + block) leaves its owner's table.
+__device__ __forceinline__ void drop_previous(const KvStreamMap& m, int named) {
+    const int owner = named / m.blocks, block = named - owner * m.blocks;
+    if (owner == m.owner) {
+        m.table[block] = -1;
+    } else {
+        m.tables[owner][block] = -1;
+    }
 }
 
 __global__ void __launch_bounds__(kResolveThreads)
@@ -161,7 +172,8 @@ __global__ void __launch_bounds__(kResolveThreads)
     //    per thread (a pool smaller than the CTA must not show a slot to two threads). A slot this
     //    call uses (stamped with this epoch) is never taken; a referenced one loses its bit as the
     //    hand passes and is taken on the next pass.
-    const int need = s_misses, n = m.slots;
+    const int limit = m.control[kLimitWord];
+    const int need = s_misses, n = limit > 0 && limit < m.slots ? limit : m.slots;
     const int window = n < kResolveThreads ? n : kResolveThreads;
     const bool sweeps = static_cast<int>(threadIdx.x) < window;
     int hand = m.control[1], got = 0;
@@ -199,8 +211,8 @@ __global__ void __launch_bounds__(kResolveThreads)
         }
         const int slot = m.copy_slot[k];
         const int old  = m.slot_block[slot];
-        if (old >= 0) m.table[old] = -1;
-        m.slot_block[slot] = b;
+        if (old >= 0) drop_previous(m, old);
+        m.slot_block[slot] = m.owner * m.blocks + b;
         m.slot_ref[slot]   = 1;
         m.table[b]         = slot;
     }
@@ -252,19 +264,40 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
     }
 }
 
-__global__ void reset_kernel(KvStreamMap m) {
+// `table`: the owner's table, else (nullptr) every slot of the pool and its control.
+__global__ void reset_kernel(KvStreamMap m, bool table, int limit) {
     const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
     const long long start  = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    for (long long i = start; i < m.blocks; i += stride) m.table[i] = -1;
+    const bool shared      = m.owners > 1;
+    if (table) {
+        for (long long i = start; i < m.blocks; i += stride) m.table[i] = -1;
+    }
     for (long long i = start; i < m.slots; i += stride) {
+        if (shared && table) {
+            // The owner's blocks only; the stamps stay, as the epoch does.
+            const int named = m.slot_block[i];
+            if (named >= 0 && named / m.blocks == m.owner) {
+                m.slot_block[i] = -1;
+                m.slot_ref[i]   = 0;
+            }
+            continue;
+        }
         m.slot_block[i] = -1;
         m.slot_stamp[i] = -1;
         m.slot_ref[i]   = 0;
     }
-    if (start < kControlWords) m.control[start] = 0;
+    if ((!shared || !table) && start < kControlWords) {
+        m.control[start] = start == kLimitWord ? limit : 0;
+    }
 }
 
-__global__ void evict_kernel(KvStreamMap m, int first_block, int end_block) {
+__global__ void limit_kernel(int* word, int limit) { *word = limit; }
+
+// The blocks of the `tokens` positions from the device word's first one.
+__global__ void evict_kernel(KvStreamMap m, const int* __restrict__ first_word, int tokens) {
+    const int first       = *first_word;
+    const int first_block = max(first / kKvStreamPageTokens, 0);
+    const int end_block   = min((first + tokens - 1) / kKvStreamPageTokens + 1, m.blocks);
     for (int b = first_block + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
          b < end_block; b += static_cast<int>(gridDim.x * blockDim.x)) {
         const int slot = m.table[b];
@@ -384,15 +417,28 @@ Planes planes_of(const KvStreamMap& map, const PagedKVLayerView& host,
 
 } // namespace
 
-std::size_t kv_stream_map_bytes(std::int32_t blocks, std::int32_t slots) {
-    require(blocks > 0 && slots > 0, "a map needs blocks and slots");
-    const auto words = [](std::int64_t n) { return aligned(std::size_t(n) * 4); };
-    return words(blocks) + 3 * words(slots) + 2 * words(std::int64_t(slots) + kWrittenBlocks) +
-           words(kControlWords);
+std::size_t kv_stream_table_bytes(std::int32_t blocks) {
+    require(blocks > 0, "a table needs blocks");
+    return aligned(std::size_t(blocks) * 4);
 }
 
-KvStreamMap kv_stream_map(void* memory, std::int32_t blocks, std::int32_t slots) {
+std::size_t kv_stream_shared_bytes(std::int32_t blocks, std::int32_t slots, std::int32_t owners) {
+    require(blocks > 0 && slots > 0 && owners > 0, "a map needs blocks, slots and owners");
+    require(std::int64_t(owners) * blocks <= std::int64_t(INT32_MAX),
+            "the owners' blocks must fit a 32-bit slot name");
+    const auto words = [](std::int64_t n) { return aligned(std::size_t(n) * 4); };
+    return 3 * words(slots) + 2 * words(std::int64_t(slots) + kWrittenBlocks) +
+           words(kControlWords) + aligned(std::size_t(owners) * sizeof(std::int32_t*));
+}
+
+std::size_t kv_stream_map_bytes(std::int32_t blocks, std::int32_t slots) {
+    return kv_stream_table_bytes(blocks) + kv_stream_shared_bytes(blocks, slots, 1);
+}
+
+KvStreamMap kv_stream_shared_map(void* memory, std::int32_t blocks, std::int32_t slots,
+                                 std::int32_t owners) {
     require(memory != nullptr, "the map needs memory");
+    (void)kv_stream_shared_bytes(blocks, slots, owners);
     auto* at       = static_cast<unsigned char*>(memory);
     const auto take = [&](std::int64_t n) {
         auto* p = reinterpret_cast<std::int32_t*>(at);
@@ -402,22 +448,57 @@ KvStreamMap kv_stream_map(void* memory, std::int32_t blocks, std::int32_t slots)
     KvStreamMap map;
     map.blocks     = blocks;
     map.slots      = slots;
-    map.table      = take(blocks);
+    map.owners     = owners;
     map.slot_block = take(slots);
     map.slot_stamp = take(slots);
     map.slot_ref   = take(slots);
     map.copy_block = take(std::int64_t(slots) + kWrittenBlocks);
     map.copy_slot  = take(std::int64_t(slots) + kWrittenBlocks);
     map.control    = take(kControlWords);
-    (void)kv_stream_map_bytes(blocks, slots);
+    map.tables     = reinterpret_cast<std::int32_t**>(at);
     return map;
 }
 
-void kv_stream_reset(const KvStreamMap& map, cudaStream_t stream) {
+KvStreamMap kv_stream_owner_map(const KvStreamMap& shared, void* table, std::int32_t owner) {
+    require(shared.tables != nullptr && table != nullptr,
+            "an owner needs a shared map and a table");
+    require(owner >= 0 && owner < shared.owners, "the owner is outside the shared map");
+    KvStreamMap map = shared;
+    map.table       = static_cast<std::int32_t*>(table);
+    map.owner       = owner;
+    CUDA_CHECK(
+        cudaMemcpy(map.tables + owner, &map.table, sizeof(map.table), cudaMemcpyHostToDevice));
+    return map;
+}
+
+KvStreamMap kv_stream_map(void* memory, std::int32_t blocks, std::int32_t slots) {
+    require(memory != nullptr, "the map needs memory");
+    auto* at = static_cast<unsigned char*>(memory);
+    return kv_stream_owner_map(
+        kv_stream_shared_map(at + kv_stream_table_bytes(blocks), blocks, slots, 1), at, 0);
+}
+
+void kv_stream_reset(const KvStreamMap& map, cudaStream_t stream, std::int32_t limit) {
     require(map.table != nullptr && map.blocks > 0 && map.slots > 0, "an empty map");
+    require(limit == 0 || (limit > 0 && limit <= map.slots && map.owners == 1),
+            "a limit takes a pool of one owner and at most its slots");
     const int grid = static_cast<int>(
         std::clamp<std::int64_t>((std::max(map.blocks, map.slots) + 255) / 256, 1, 1024));
-    reset_kernel<<<grid, 256, 0, stream>>>(map);
+    reset_kernel<<<grid, 256, 0, stream>>>(map, true, limit);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_stream_limit(const KvStreamMap& map, std::int32_t limit, cudaStream_t stream) {
+    require(map.control != nullptr && map.owners == 1 && limit >= 0 && limit <= map.slots,
+            "a limit takes a pool of one owner and at most its slots");
+    limit_kernel<<<1, 1, 0, stream>>>(map.control + kLimitWord, limit);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_stream_reset_shared(const KvStreamMap& map, cudaStream_t stream) {
+    require(map.slot_block != nullptr && map.slots > 0, "an empty map");
+    const int grid = static_cast<int>(std::clamp<std::int64_t>((map.slots + 255) / 256, 1, 1024));
+    reset_kernel<<<grid, 256, 0, stream>>>(map, false, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -446,14 +527,16 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
     CUDA_CHECK(cudaGetLastError());
 }
 
-void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
+void kv_stream_evict(const KvStreamMap& map, const Tensor& first_position, std::int32_t tokens,
                      cudaStream_t stream) {
     require(map.table != nullptr, "an empty map");
-    first_block = std::max(first_block, 0);
-    end_block   = std::min(end_block, map.blocks);
-    if (first_block >= end_block) { return; }
-    const int grid = std::clamp((end_block - first_block + 255) / 256, 1, 1024);
-    evict_kernel<<<grid, 256, 0, stream>>>(map, first_block, end_block);
+    require(first_position.dtype == DType::I32 && first_position.data != nullptr,
+            "first_position must be a device I32 word");
+    require(tokens > 0, "an eviction needs the positions of one call");
+    // `tokens` positions span at most tokens / 4 + 2 blocks.
+    const int grid = std::clamp((tokens / kKvStreamPageTokens + 2 + 255) / 256, 1, 1024);
+    evict_kernel<<<grid, 256, 0, stream>>>(map, static_cast<const int*>(first_position.data),
+                                           tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 

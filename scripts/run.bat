@@ -9,7 +9,8 @@ rem   model             profiles
 rem   qwen38-27b        tuned (default), int8, c8   <- recommended
 rem   qwen36-35b-a3b    tuned (default)
 rem   any other model or adapter key of model-catalog.txt (download-model.bat --list): its launch
-rem   configuration from configs\, or the server's defaults where it has none
+rem   configuration from configs\, or the server's defaults where it has none; the profile names
+rem   another file of configs\, without .ini (run.bat bonsai2-27b bonsai2-27b-8gb)
 rem
 rem A catalog key starts `ninfer-serve <model> --config <its configuration>`, with the n-gram table
 rem the model needs (--ngram-table) and, for an adapter key, the adapter over its base model
@@ -25,9 +26,9 @@ rem `int8` and `c8` are the older reference profiles for the 27B -- one user at 
 rem (the quality default), and eight lanes at 8K -- with every serving flag fixed.
 rem
 rem Every measurement behind these defaults, the memory model, and the reasoning for each flag are
-rem in docs\maintainer\launcher-profiles.md. What follows is what you need to run it.
+rem in https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html. What follows is what you need to run it.
 rem
-rem QWEN3.8-27B, `tuned`: two flag sets, each measured (docs\maintainer\launcher-profiles.md),
+rem QWEN3.8-27B, `tuned`: two flag sets, each measured (https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html),
 rem chosen with NINFER_SPEC. The default is the fast one.
 rem
 rem   NINFER_SPEC=dflash2 (default): fastest at one stream, 172,032 tokens of context
@@ -47,7 +48,7 @@ rem
 rem   set NINFER_SPEC=mtp && run.bat qwen38-27b
 rem
 rem   MTP accepts NINFER_DRAFT_TOKENS up to 15. Three suits chat and prose; for coding work that
-rem   returns edited files, 11-15 decodes up to 1.85x faster (docs\performance.md has the table).
+rem   returns edited files, 11-15 decodes up to 1.85x faster (https://iamwavecut.github.io/ninfer-all/docs/performance.html has the table).
 rem
 rem rk4v4 KV (Lloyd-Max 4-bit keys) is 31%% smaller than rk8v4 at the same decode speed, for +0.10%%
 rem perplexity over it. Measured on a desktop RTX 3090 (2026-09-24), the DFlash2 set starts at up to
@@ -155,10 +156,7 @@ if "%TABLE_KEY%"=="-" goto :catalog_resolved
 call :catalog_lookup "%TABLE_KEY%"
 if /i "%E_KIND%"=="table" set "TABLE=%E_FILE%"
 :catalog_resolved
-if "%PROFILE_GIVEN%"=="" goto :catalog_profile
-echo Model %MODEL_KEY% has no profile %PROFILE_GIVEN%: it starts with its launch configuration. 1>&2
-exit /b 2
-:catalog_profile
+if not "%PROFILE_GIVEN%"=="" set "CONFIG=%PROFILE_GIVEN%.ini"
 set "PROFILE=catalog"
 set "CATALOG_KEY=1"
 goto :model_known
@@ -223,7 +221,7 @@ if not "%NINFER_SERVER%"=="" set "SERVER=%NINFER_SERVER%"
 rem PROMPT GRAFTS are optional and never shipped: nothing here needs one to start. Every NAME.bin
 rem with its NAME.json sidecar in grafts\<model>\ (beside models\, by the same layout rule, or
 rem NINFER_GRAFT_DIR) is loaded as --graft NAME=<file>, and a request selects it with
-rem "graft": "NAME" (docs\serving.md). No directory or an empty one serves without grafts.
+rem "graft": "NAME" (https://iamwavecut.github.io/ninfer-all/docs/adapters.html#prompt-grafts). No directory or an empty one serves without grafts.
 rem NINFER_GRAFTS=off skips them; NINFER_DEFAULT_GRAFT=NAME applies one to every request that
 rem names none. Same contract as run.sh.
 set "GRAFT_DIR=%~dp0grafts\%MODEL_KEY%"
@@ -311,6 +309,8 @@ if "%CONFIG%"=="-" goto :catalog_table
 set "CONFIG_PATH=%~dp0configs\%CONFIG%"
 if /i "%SCRIPT_DIRNAME%"=="scripts" if exist "%ROOT%\configs\%CONFIG%" set "CONFIG_PATH=%ROOT%\configs\%CONFIG%"
 if exist "%CONFIG_PATH%" goto :catalog_config_found
+if not "%PROFILE_GIVEN%"=="" echo Model %MODEL_KEY% has no profile %PROFILE_GIVEN%: configs\ has no %CONFIG%. 1>&2
+if not "%PROFILE_GIVEN%"=="" exit /b 2
 echo Missing launch configuration "%CONFIG_PATH%" 1>&2
 exit /b 1
 :catalog_config_found
@@ -478,7 +478,7 @@ rem rather than corrected because it is right on Linux, where the full 8 GiB of 
 rem and because it is harmless here: the clamp takes what is actually free after the KV cache is
 rem allocated, so it costs no context, and prefix reuse falls back to device pages when the pin is
 rem zero. Do not read "8192" as a description of this machine. See
-rem docs\maintainer\launcher-profiles.md.
+rem https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html.
 rem Not a parenthesised block: NINFER_CHAT_TEMPLATE (like NINFER_GRAFT_DIR) is an arbitrary local
 rem path and may contain ")" (e.g. "C:\templates\customer (v2)\chat.jinja"). Expanded inside a
 rem "( ... )" command group, that character can be taken as the group's own closing paren and

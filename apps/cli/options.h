@@ -61,7 +61,7 @@ struct Options {
     LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     SpeculativeOptions speculative;
     bool enable_vision  = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency               = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video                     = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
@@ -70,7 +70,7 @@ struct Options {
     bool lm_head_q6     = false;
     bool embedding_q4   = false;
     bool embedding_q6   = false;
-    ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Device;
+    ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Auto;
     bool mtp_experts_q4 = false;
     bool gdn_state_fp16 = false;
     bool rope_yarn      = false;
@@ -86,6 +86,7 @@ struct Options {
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8        = false;
     bool prefill_cublas = false;
+    bool fast_prefill   = false;
     bool prefill_cublas_projections = true;
 
     bool raw_output      = false;
@@ -93,6 +94,7 @@ struct Options {
     std::optional<bool> log_colours; // --log-colours on|off: colour the statistics (unset = off)
     std::optional<bool> enable_thinking;
     std::optional<std::uint32_t> thinking_budget;
+    std::uint32_t thinking_answer_reserve = ninfer::ThinkingControlOptions::kDefaultAnswerReserve;
     ninfer::ReasoningLoopAction reasoning_loop = ninfer::ReasoningLoopAction::Off;
     std::optional<ReasoningEffort> reasoning_effort;
     // LoRA adapters (at their scales) and control vectors the run steers with.

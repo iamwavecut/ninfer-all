@@ -13,8 +13,8 @@
 
 namespace ninfer::product {
 
-// "3,2": the relative size of each tensor-parallel device's share, one positive weight per device in
-// --devices. Whether there is one per device is checked against the parsed --devices.
+// One relative weight per device. DeepSeek-V4.1 expert parallelism permits an empty root.
+// Other models still require all shares to be positive when planning the split.
 inline std::vector<double> parse_tensor_split(std::string_view text) {
     std::vector<double> weights;
     std::size_t start = 0;
@@ -26,8 +26,10 @@ inline std::vector<double> parse_tensor_split(std::string_view text) {
         double value            = 0.0;
         const auto [end, error] = std::from_chars(piece.data(), piece.data() + piece.size(), value);
         if (piece.empty() || error != std::errc{} || end != piece.data() + piece.size() ||
-            !std::isfinite(value) || value <= 0.0) {
-            throw std::invalid_argument("--tensor-split entries must be positive numbers");
+            !std::isfinite(value) || value < 0.0 ||
+            (value == 0.0 && (!weights.empty() || comma == std::string_view::npos))) {
+            throw std::invalid_argument(
+                "--tensor-split requires positive weights except for an optional zero root");
         }
         weights.push_back(value);
         if (comma == std::string_view::npos) { break; }
@@ -63,8 +65,8 @@ inline constexpr std::string_view kExpertPlacementHelp =
     "                                device holds: a run of consecutive experts\n"
     "                                (default), or each layer's most routed on the\n"
     "                                first device, the next on the next, by\n"
-    "                                --expert-profile or the built-in profile; each\n"
-    "                                device holds as many either way\n";
+    "                                --expert-profile, embedded v4 counts or the family\n"
+    "                                profile. Each device holds as many either way\n";
 
 // "auto", "host", "peer-read" or "peer-write" (--tensor-parallel-transport).
 inline TensorParallelTransport parse_tensor_parallel_transport(std::string_view text) {

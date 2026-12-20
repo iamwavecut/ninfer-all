@@ -8,15 +8,11 @@ rem   download-model.bat <key>     the artifact and what it needs (a model's n-g
 rem                                adapter's base model)
 rem   download-model.bat --list    every key
 rem
-rem The keys, their pins and what each needs are in model-catalog.txt beside this file: every model
-rem of the README's Supported Models and the official upstream artifacts. qwen38-27b is the
-rem recommended 27B and the one every benchmark in this repository and
-rem docs\config-calculator.html's "27b" rows are measured against: the official v3 artifact with the
-rem DFlash2 bundle, carrying the MTP weights too, so one file serves both --spec mtp and
-rem --spec dflash2. qwen36-27b is a different model family from it, which is why having qwen38-27b
-rem does not satisfy the four Qwen3.6-27B real-model tests. To repin, edit the catalog line (its
-rem header says where the size and sha256 come from); a changed pin makes the staging hazard below
-rem live rather than hypothetical.
+rem The file model-catalog.txt lists the repositories, revisions, sizes, digests and dependencies.
+rem See https://iamwavecut.github.io/ninfer-all/docs/models.html
+rem The qwen38-27b file includes MTP and DFlash2. It also supplies the reference 27B weights
+rem for the calculator at https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html
+rem Tests that require qwen36-27b need that exact artifact.
 rem
 rem Run with no argument (for instance by double-clicking it) it lists the keys and asks for one; an
 rem unknown key prints the usage and exits 2.
@@ -138,7 +134,8 @@ if not defined E_KIND (
 )
 set "ORDER=!ORDER!%~1 "
 if "!E_NEEDS!"=="-" exit /b 0
-for %%N in (!E_NEEDS:,= !) do (
+rem Expand before FOR splits its list. A delayed substitution would split at the comma.
+for %%N in (%E_NEEDS:,= %) do (
   call :add "%%N" "%~1"
   if errorlevel 1 exit /b 1
 )
@@ -150,15 +147,15 @@ set "REVISION=!E_REV!"
 set "EXPECTED_SIZE=!E_BYTES!"
 set "EXPECTED_SHA256=!E_SHA!"
 set "MODEL=!MODEL_DIR!\!E_FILE!"
-rem Staged under a revision-scoped name so that curl -C - can only ever resume the same artifact.
+rem Staged under a digest-scoped name so that curl -C - can only ever resume the same artifact.
 rem curl -C - resumes by appending at the current file length, without checking what wrote those
-rem bytes, so a leftover partial from a different revision -- for instance the previous pin's, on any
-rem machine that ran an older script -- would be spliced onto the head of this one: a file of
-rem entirely plausible size that is corrupt throughout. A name that carries the revision means a
-rem resume can only ever continue the same artifact, and the checks below are what promote it to
-rem the final name.
-set "PART=!MODEL!.!REVISION!.part"
-set "PART_NAME=!E_FILE!.!REVISION!.part"
+rem bytes, so a leftover partial of another file under the same name -- for instance the one an older
+rem catalog listed, on any machine that ran an older script -- would be spliced onto the head of this
+rem one: a file of entirely plausible size that is corrupt throughout. A name that carries the
+rem catalog's sha256 means a resume can only ever continue the same artifact, and the checks below
+rem are what promote it to the final name.
+set "PART=!MODEL!.!EXPECTED_SHA256:~0,16!.part"
+set "PART_NAME=!E_FILE!.!EXPECTED_SHA256:~0,16!.part"
 
 if exist "!MODEL!" (
   call :verify "!MODEL!"
@@ -166,7 +163,7 @@ if exist "!MODEL!" (
     echo Model already present: !MODEL!
     exit /b 0
   )
-  echo Existing !MODEL! did not verify against revision !REVISION!; fetching the pinned one.
+  echo Existing !MODEL! does not match the catalog's size and sha256; fetching the listed file.
   echo If it is the v2 file from an earlier release, you can upgrade it instead of downloading:
   echo   python tools\upgrade_ninfer_v2_to_v3.py "!MODEL!" "!MODEL!.v3" ^&^& move /y "!MODEL!.v3" "!MODEL!"
 )
@@ -177,7 +174,7 @@ where /q aria2c
 if not errorlevel 1 (
   rem 16 parallel ranges over one file, not single-stream curl. On the Vast rental boxes this repo
   rem downloads at ~98 MB/s over aria2c against the same throttled-to-~1MB/s (and once outright
-  rem stalled at 11 of 21 GiB) single-stream curl -- see scripts\multi-gpu-testing\README.md. -c
+  rem stalled at 11 of 21 GiB) single-stream curl -- see https://iamwavecut.github.io/ninfer-all/scripts/multi-gpu-testing/. -c
   rem resumes into the same .part name curl would use, and HuggingFace serves ranges fine.
   aria2c -x16 -s16 -c --file-allocation=none -d "!MODEL_DIR!" -o "!PART_NAME!" "!URL!"
 ) else (
@@ -190,7 +187,9 @@ if errorlevel 1 (
 
 call :verify "!PART!"
 if not "!VERIFY_OK!"=="1" (
-  echo Downloaded file at "!PART!" failed verification against revision !REVISION!. Delete it and run this file again.
+  echo Downloaded file at "!PART!" does not match the catalog ^(!EXPECTED_SIZE! bytes, sha256 !EXPECTED_SHA256!^).
+  echo Delete it and run this file again. If it fails again, !E_REPO! has published
+  echo a newer file: download the latest NInfer-all release, whose catalog lists it.
   exit /b 1
 )
 

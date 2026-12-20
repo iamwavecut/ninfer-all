@@ -112,6 +112,9 @@ struct PrefillContext {
     // The lane's MTP proposal sampler (runtime::draft_sampling of `sampling`), or null for argmax
     // proposals.
     const ops::SamplingConfig* draft_sampling = nullptr;
+    // Across pipeline stages: lets the call run chunk after chunk, overlapping the stages
+    // (TextContext::set_prompt_proceed). Empty runs one chunk.
+    PromptProceed proceed;
 };
 
 struct OrdinaryBatchContext {

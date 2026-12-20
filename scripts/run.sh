@@ -8,7 +8,8 @@
 #   qwen38-27b        tuned (default), int8, c8   <- recommended
 #   qwen36-35b-a3b    tuned (default)
 #   any other model or adapter key of model-catalog.txt (download-model.sh --list): its launch
-#   configuration from configs/, or the server's defaults where it has none
+#   configuration from configs/, or the server's defaults where it has none; the profile names
+#   another file of configs/, without .ini (run.sh bonsai2-27b bonsai2-27b-8gb)
 #
 # A catalog key starts `ninfer-serve <model> --config <its configuration>`, with the n-gram table
 # the model needs (--ngram-table) and, for an adapter key, the adapter over its base model
@@ -24,9 +25,9 @@
 # default), and eight lanes at 8K -- with every serving flag fixed.
 #
 # Every measurement behind these defaults, the memory model, and the reasoning for each flag are
-# in docs/maintainer/launcher-profiles.md. What follows is what you need to run it.
+# in https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html. What follows is what you need to run it.
 #
-# QWEN3.8-27B, `tuned`: two flag sets, each measured (docs/maintainer/launcher-profiles.md),
+# QWEN3.8-27B, `tuned`: two flag sets, each measured (https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html),
 # chosen with NINFER_SPEC. The default is the fast one.
 #
 #   NINFER_SPEC=dflash2 (default): fastest at one stream, the full 262,144-token context headless
@@ -44,7 +45,7 @@
 #     --vision --vision-residency overlay
 #
 #   MTP accepts NINFER_DRAFT_TOKENS up to 15. Three suits chat and prose; for coding work that
-#   returns edited files, 11-15 decodes up to 1.85x faster (docs/performance.md has the table).
+#   returns edited files, 11-15 decodes up to 1.85x faster (https://iamwavecut.github.io/ninfer-all/docs/performance.html has the table).
 #
 # rk4v4 KV (Lloyd-Max 4-bit keys) is 31% smaller than rk8v4 at the same decode speed, for +0.10%
 # perplexity over it. Measured beside a desktop on an RTX 3090 (2026-09-24), the DFlash2 set starts
@@ -77,7 +78,7 @@
 #
 # PROMPT GRAFTS are optional and never shipped: nothing here needs one to start. Every NAME.bin with
 # its NAME.json sidecar in grafts/<model>/ (beside models/, or NINFER_GRAFT_DIR) is loaded as
-# --graft NAME=<file>, and a request selects it with "graft": "NAME" (docs/serving.md). No
+# --graft NAME=<file>, and a request selects it with "graft": "NAME" (https://iamwavecut.github.io/ninfer-all/docs/adapters.html#prompt-grafts). No
 # directory or an empty one serves without grafts. NINFER_GRAFTS=off skips them;
 # NINFER_DEFAULT_GRAFT=NAME applies one to every request that names none.
 # ------------------------------------------------------------------------------------------------
@@ -119,10 +120,8 @@ case "$model_key" in
       *) printf '%s is a %s, not a model: download-model.sh fetches it with the models that need it.\n' \
            "$model_key" "$kind" >&2; exit 2 ;;
     esac
-    if [[ -n "$profile" ]]; then
-      printf 'Model %s has no profile %s: it starts with its launch configuration.\n' "$model_key" "$profile" >&2
-      exit 2
-    fi
+    given_config="$profile"
+    [[ -z "$given_config" ]] || config="$given_config.ini"
     profile='catalog'
     catalog_key=1
     adapter=''
@@ -290,6 +289,10 @@ case "$model_key/$profile" in
     else
       config_path="$root/configs/$config"
       [[ -f "$config_path" ]] || config_path="$script_dir/configs/$config"
+      if [[ ! -f "$config_path" && -n "$given_config" ]]; then
+        printf 'Model %s has no profile %s: configs/ has no %s\n' "$model_key" "$given_config" "$config" >&2
+        exit 2
+      fi
       if [[ ! -f "$config_path" ]]; then
         printf 'Missing launch configuration %s (looked in %s and %s)\n' "$config" "$root/configs" \
           "$script_dir/configs" >&2
@@ -411,7 +414,7 @@ fi
 # --host-kv-mib 8192 is honoured in full here: on Linux this really does pin 8 GiB of host RAM, and
 # it is host RAM, not device memory. run.bat passes the same number and gets far less -- WDDM
 # charges a pinned host allocation against the card, so the runtime clamps to
-# (free VRAM - 1 GiB) / 2. See docs/maintainer/launcher-profiles.md.
+# (free VRAM - 1 GiB) / 2. See https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html.
 if (( ! ladder )); then
   exec "$server" "$MODEL" --host "$HOST" --port "$PORT" ${profile_args[@]+"${profile_args[@]}"}
 fi

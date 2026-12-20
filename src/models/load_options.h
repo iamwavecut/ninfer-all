@@ -13,6 +13,17 @@
 
 namespace ninfer::models {
 
+// What decides which host experts are pinned when the host cannot pin every one
+// (models::order_pinned_experts).
+struct ExpertPinning {
+    // An empty --expert-profile path selects embedded counts, then the family profile.
+    std::filesystem::path profile;
+    // --expert-cache-mib, the device memory asked for the expert cache; unset: automatic.
+    std::optional<std::uint64_t> cache_bytes;
+
+    bool operator==(const ExpertPinning&) const = default;
+};
+
 struct LoadOptions {
     EnginePurpose purpose          = EnginePurpose::Generation;
     bool vision                    = false;
@@ -32,6 +43,7 @@ struct LoadOptions {
     // Host as Device.
     EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     ExpertResidency expert_residency = ExpertResidency::Device;
+    ExpertPinning expert_pinning;
     std::optional<std::uint32_t> experts_per_token;
     bool expert_token_alpha = false;
     // Execution selection carried with the instance: admit the integer small-T gate_up route at
@@ -50,7 +62,7 @@ struct LoadOptions {
     // EngineOptions::nvfp4_w4a16.
     bool nvfp4_w4a16 = false;
     // See EngineOptions::prefill_cublas: hands wide prefill GEMMs to cuBLAS, a further quality
-    // trade on top of prefill_a8 and therefore off unless asked for.
+    // trade on top of prefill_a8 and therefore off unless asked for (or EngineOptions::fast_prefill).
     bool prefill_cublas = false;
     // See EngineOptions::prefill_cublas_projections.
     bool prefill_cublas_projections = true;
@@ -190,6 +202,7 @@ struct LoadOptions {
             .mtp_experts_q4 = options.mtp_experts_q4,
             .embedding_residency = options.embedding_residency,
             .expert_residency = options.expert_residency,
+            .expert_pinning = {options.hybrid_experts.routing_profile, options.expert_cache_bytes},
             .experts_per_token = options.hybrid_experts.experts_per_token,
             .expert_token_alpha = options.hybrid_experts.token_alpha,
             .mlp_a8_decode  = options.mlp_a8_decode,
@@ -199,7 +212,7 @@ struct LoadOptions {
             .fp8_fuse_gated_norm = options.fp8_fuse_gated_norm,
             .ada_fp8        = options.ada_fp8,
             .nvfp4_w4a16    = options.nvfp4_w4a16,
-            .prefill_cublas = options.prefill_cublas,
+            .prefill_cublas = options.prefill_cublas || options.fast_prefill,
             .prefill_cublas_projections = options.prefill_cublas_projections,
             .gdn_state_fp16 = options.gdn_state_fp16,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,

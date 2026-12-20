@@ -4,6 +4,10 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      diagnostics:
+        description: Upload detailed build logs for seven days
+        type: boolean
+        default: false
       publish:
         description: Publish native release assets and both Docker images (master only)
         type: boolean
@@ -24,7 +28,7 @@ on:
         options: ['0', '2', '4', '8']
         default: '8'
       linux_runner:
-        description: Linux runner (configured follows the NINFER_LINUX_RUNNER repository variable; the temporary runner must already provide Debian 13)
+        description: Linux runner (configured takes the temporary runner while one is online, see NINFER_LINUX_RUNNER; it must already provide Debian 13)
         type: choice
         options: [configured, github-hosted, ninfer-native-debian13]
         default: configured
@@ -89,20 +93,15 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      # A push follows the repository variable NINFER_LINUX_RUNNER, which names a temporary runner
-      # while one is registered; a dispatch may choose either runner.
+      # A push takes the temporary runner while one is online (.github/scripts/choose-linux-runner.py);
+      # a dispatch may choose either runner.
       - name: Choose the Linux runner
         id: runner
         env:
           CHOICE: ${{ inputs.linux_runner || 'configured' }}
           CONFIGURED: ${{ vars.NINFER_LINUX_RUNNER }}
-        run: |
-          label="$CHOICE"
-          [[ "$label" != configured ]] || label="${CONFIGURED:-github-hosted}"
-          case "$label" in
-            github-hosted|ninfer-native-debian13) echo "label=$label" >> "$GITHUB_OUTPUT" ;;
-            *) echo "Unknown Linux runner: $label" >&2; exit 1 ;;
-          esac
+          RUNNER_TOKEN: ${{ secrets.NINFER_RUNNER_TOKEN }}
+        run: python .github/scripts/choose-linux-runner.py
       - name: Check publication scope
         env:
           PUBLISH: ${{ inputs.publish }}
@@ -125,8 +124,7 @@ jobs:
             --releases releases.json --refs release-refs.json --revision "$GITHUB_SHA")
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
-  # A change that reaches no CUDA unit and few host units needs no object jobs: the package jobs
-  # compile it over the last build's cache (change_scopes.py, object_shards).
+  # Package jobs compile small changes over the aggregate, including local CUDA edits.
   windows-objects:
     needs: [changes, validate]
     if: inputs.platforms != 'linux' && inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true'
@@ -273,7 +271,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
           HF_HUB_DISABLE_TELEMETRY: '1'
         run: |
-          python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0
+          python3.11 -m pip install -qq --disable-pip-version-check huggingface_hub==1.17.0
           python3.11 .github/scripts/archive-linux-artifact.py
       - uses: actions/upload-artifact@v7
         env:
@@ -286,15 +284,16 @@ jobs:
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish != 'true' && 7 || 1 }}
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         with:
           name: universal-linux-logs
           path: universal-package.log
           if-no-files-found: ignore
+          retention-days: 7
 
   universal-windows:
     name: Assemble universal windows package
@@ -314,7 +313,7 @@ jobs:
           avail=$(df -B1 --output=avail . | tail -1)
           echo "Free disk: $((avail >> 30)) GiB"
           if (( avail < 24 << 30 )); then sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; fi
-          command -v 7z > /dev/null || { sudo apt-get update && sudo apt-get install -y p7zip-full; }
+          command -v 7z > /dev/null || .github/scripts/install-ubuntu-packages.sh p7zip-full
       - uses: actions/download-artifact@v8
         with:
           pattern: native-windows-cuda-*
@@ -336,15 +335,16 @@ jobs:
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish != 'true' && 7 || 1 }}
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         with:
           name: universal-windows-logs
           path: universal-package.log
           if-no-files-found: ignore
+          retention-days: 7
 
   containers:
     name: Docker images from Linux artifacts

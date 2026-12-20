@@ -44,7 +44,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/sparse_moe/sources.cmake")
 
 set(_ninfer_fp8_archs "")
-if(NINFER_ARCH_ADA AND NINFER_SM89_FP8)
+if(NINFER_ARCH_ADA)
   list(APPEND _ninfer_fp8_archs 89-real)
 endif()
 if(NINFER_ARCH_BLACKWELL)
@@ -67,7 +67,7 @@ endif()
 if(NINFER_ARCH_BLACKWELL)
   target_compile_definitions(ninfer_ops PUBLIC NINFER_SM120_NVFP4=1 NINFER_SM120_FP8=1)
 endif()
-if(NINFER_ARCH_ADA AND NINFER_SM89_FP8)
+if(NINFER_ARCH_ADA)
   target_compile_definitions(ninfer_ops PUBLIC NINFER_SM89_FP8=1)
 endif()
 
@@ -156,16 +156,18 @@ if(NOT NINFER_CUDA_PTX AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.
   endif()
 endif()
 
-# The units that convert FP8 values: FP8 weights, the FP8 scales of NVFP4 rows and experts, and the
-# KV formats with FP8 or NVFP4 planes. The families above are no longer among these sources.
+# The units that convert FP8 values: FP8 weights, the FP8 scales of NVFP4 rows and experts, the KV
+# formats with FP8 or NVFP4 planes and the indexer's E4M3 pooled keys. The families above are no
+# longer among these sources.
 ninfer_cuda_fp8_units(ninfer_ops "/fp8/.+\\.cu$|/linear_topk/fp8[^/]*\\.cu$")
 ninfer_cuda_fp8_units(ninfer_ops
   "/causal_cache/(nvfp4|k8v4|sm70)/prompt\\.cu$|/causal_cache/small_t_(fp8|nvfp4|k8v4)_h[^/]+\\.cu$")
 ninfer_cuda_fp8_units(ninfer_ops
   "/kv_cache/(row128_rotate|append/((k8v4|nvfp4)_)?launch)\\.cu$|/sparse_attention/sparse_attention\\.cu$")
 ninfer_cuda_fp8_units(ninfer_ops
-  "/moe_experts/(dense_rows|moe_experts_gguf|moe_latent_gguf)\\.cu$|/sparse_moe/(decode|prefill)/[^/]+_kernels\\.cu$")
-ninfer_cuda_fp8_units(ninfer_ops "/(launcher/embed_gather|ple_inject/ngram_rows)\\.cu$")
+  "/moe_experts/(dense_rows|moe_experts_gguf|moe_experts_native|moe_latent_gguf)\\.cu$|/sparse_moe/(decode|prefill)/[^/]+_kernels\\.cu$")
+ninfer_cuda_fp8_units(ninfer_ops
+  "/(launcher/embed_gather|ple_inject/ngram_rows|qsa_indexer/qsa_indexer)\\.cu$")
 
 # Windows release builds divide the device code between the shared runtime and this kernel DLL:
 # the Windows loader refuses a PE image whose SizeOfImage passes 0x77000000 (1904 MiB). The DLL

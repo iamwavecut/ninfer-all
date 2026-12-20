@@ -1,11 +1,11 @@
-// GGUF CPU expert rows (Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M,
-// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4) against FP64 from independently decoded
-// stored blocks, at the Flash-Next, Gemma 4, DeepSeek-V4.1, Edge0 and Inkling 2 expert shapes, for
-// every backend this host supports.
+// GGUF CPU expert rows (Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S,
+// IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4) against FP64 from independently
+// decoded stored blocks, at the Flash-Next, Qwen4-35B-A3B, Gemma 4, DeepSeek-V4.1, Edge0 and
+// Inkling 2 expert shapes, for every backend this host supports.
 // Blocks are decoded by ggml's reference dequantizers. Two oracles: the exact product bounds the
 // int8 activation's error, and the q8_1 product (the activation quantized per 32 values as the GPU
-// does, d = amax / 127 rounded to binary16, codes round(v / d); a K-quant's minimum and IQ1_S's
-// delta times the values' binary16 sum s) must agree to FP32 summation, so the CPU computes the
+// does, d = amax / 127 rounded to binary16, codes round(v / d); Q4_K's and Q5_K's minimum and
+// IQ1_S's delta times the values' binary16 sum s, Q2_K's minimums times the codes) must agree to FP32 summation, so the CPU computes the
 // GPU's arithmetic; every vector backend must give the scalar products' bits (test_moe_experts_gguf
 // compares those with the GPU's), and so must the GPU's planar q8_1 activation (load_q8_1). SiLU
 // and the tanh-approximated GELU (ops/common/silu.h) against FP64, and the BF16 middles of every
@@ -114,9 +114,9 @@ void scale_min_k4(int j, const std::uint8_t* q, int& d, int& m) {
     }
 }
 
-// ggml-quants.c's dequantize_row_q4_0, _q5_0, _q4_K, _q5_K and _q6_K (llama.cpp a25c9865, MIT),
-// with FP64 output, from the stored bytes (ggml-common.h's layouts): one block to its values, and
-// the K-quants' minimum per 32 values.
+// ggml-quants.c's dequantize_row_q4_0, _q5_0, _q2_K, _q4_K, _q5_K and _q6_K (llama.cpp a25c9865,
+// MIT), with FP64 output, from the stored bytes (ggml-common.h's layouts): one block to its values,
+// and the K-quants' minimum per 32 values.
 void reference_plain_block(QType format, const std::uint8_t* x, double* y, double* minimum) {
     if (format == QType::GGUF_Q4_0) {
         const double d = exact_half(load16(x));
@@ -135,6 +135,23 @@ void reference_plain_block(QType format, const std::uint8_t* x, double* y, doubl
             const std::uint8_t xh_1 = ((qh >> (j + 12))) & 0x10;
             y[j]      = (((x[6 + j] & 0x0F) | xh_0) - 16) * d;
             y[j + 16] = (((x[6 + j] >> 4) | xh_1) - 16) * d;
+        }
+        return;
+    }
+    if (format == QType::GGUF_Q2_K) {
+        const double d = exact_half(load16(x + 80)), dmin = exact_half(load16(x + 82));
+        const std::uint8_t* q = x + 16;
+        int is = 0;
+        for (int n = 0; n < QK_K; n += 128) {
+            for (int shift = 0; shift < 8; shift += 2) {
+                for (int half = 0; half < 2; ++half, ++is) {
+                    const double dl = d * (x[is] & 0xF), ml = dmin * (x[is] >> 4);
+                    for (int l = 0; l < 16; ++l) {
+                        *y++ = dl * int((q[16 * half + l] >> shift) & 3) - ml;
+                    }
+                }
+            }
+            q += 32;
         }
         return;
     }
@@ -448,8 +465,9 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
         }
         return m;
     }
-    if (format == QType::GGUF_Q4_0 || format == QType::GGUF_Q5_0 || format == QType::GGUF_Q3_K ||
-        format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K || format == QType::GGUF_Q6_K) {
+    if (format == QType::GGUF_Q4_0 || format == QType::GGUF_Q5_0 || format == QType::GGUF_Q2_K ||
+        format == QType::GGUF_Q3_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K ||
+        format == QType::GGUF_Q6_K) {
         // Random codes and scales; the block multipliers are set to sensible sizes.
         const auto [group, block] = gguf_block_shape(format);
         Matrix m{format, rows, k, std::int64_t(k / group) * block, {}, {}, {}};
@@ -464,11 +482,14 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
                 std::uint8_t* p = m.bytes.data() + std::size_t(r) * m.row_bytes + std::size_t(b) * block;
                 const auto d    = half_bits(scale(rng));
                 const std::uint16_t signed_d = (rng() % 4 == 0) ? std::uint16_t(d | 0x8000) : d;
-                std::memcpy(p + (format == QType::GGUF_Q6_K ? 208 : format == QType::GGUF_Q3_K ? 108 : 0),
-                            &signed_d, 2);
-                if (k_minimum(format)) {
+                const int d_at = format == QType::GGUF_Q6_K   ? 208
+                                 : format == QType::GGUF_Q3_K ? 108
+                                 : format == QType::GGUF_Q2_K ? 80
+                                                              : 0;
+                std::memcpy(p + d_at, &signed_d, 2);
+                if (k_minimum(format) || format == QType::GGUF_Q2_K) {
                     const auto dmin = half_bits(scale(rng));
-                    std::memcpy(p + 2, &dmin, 2);
+                    std::memcpy(p + d_at + 2, &dmin, 2);
                 }
                 reference_plain_block(format, p,
                                       m.values.data() + std::size_t(r) * k + std::size_t(b) * group,
@@ -579,14 +600,19 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
         for (int r = 0; r < m.rows; ++r) {
             double sum = 0, size = 0;
             for (int s = 0; s < m.k / 32; ++s) {
-                // A K-quant's minimum comes off as minimum * s, not through the codes.
+                // Q4_K's and Q5_K's minimum comes off as minimum * s, not through the codes.
                 const double minimum = k_minimum(m.format) ? m.minimums[std::size_t(r) * (m.k / 32) + s] : 0;
-                double dot = 0;
+                double dot = 0, terms = 0;
                 for (int i = 32 * s; i < 32 * s + 32; ++i) {
-                    dot += (m.values[std::size_t(r) * m.k + i] + minimum) * codes[i];
+                    const double term = (m.values[std::size_t(r) * m.k + i] + minimum) * codes[i];
+                    dot += term;
+                    terms += std::abs(term);
                 }
                 sum += scales[s] * dot - minimum * sums[s];
-                size += std::abs(scales[s] * dot) + std::abs(minimum * sums[s]);
+                // Q2_K's two minimums cancel against its dots within a slice, so its rounding
+                // scales with the slice's terms and not with their sum.
+                size += std::abs(scales[s] * (m.format == QType::GGUF_Q2_K ? terms : dot)) +
+                        std::abs(minimum * sums[s]);
             }
             q8[std::size_t(t) * m.rows + r]        = sum;
             magnitude[std::size_t(t) * m.rows + r] = size;
@@ -624,7 +650,7 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
                     "the planar q8_1 activation's products differ");
         }
     }
-    for (const auto backend : {GgufCpuBackend::Scalar, GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
+    for (const auto backend : {GgufCpuBackend::Scalar, GgufCpuBackend::Avx, GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
                                GgufCpuBackend::Avx512Vnni}) {
         if (!gguf_cpu_backend_available(backend)) { continue; }
         std::vector<float> y(oracle.size()), again(oracle.size());
@@ -695,7 +721,7 @@ void check_extreme_dots() {
         std::vector<float> scalar(std::size_t(tokens) * rows);
         gguf_cpu_rows(w, a, 0, rows, scalar.data(), rows, GgufCpuBackend::Scalar);
         require(scalar[0] < 0 && scalar[rows] > 0, "the extreme dots have the wrong signs");
-        for (const auto backend : {GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
+        for (const auto backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
                                    GgufCpuBackend::Avx512Vnni}) {
             if (!gguf_cpu_backend_available(backend)) { continue; }
             std::vector<float> y(scalar.size());
@@ -745,7 +771,7 @@ void check_silu(std::mt19937& rng) {
         const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
         require(std::abs(got - exact) <= step, "the BF16 middle strays from FP64");
     }
-    for (const auto backend : {GgufCpuBackend::Avx2}) {
+    for (const auto backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2}) {
         if (!gguf_cpu_backend_available(backend)) { continue; }
         std::vector<std::uint16_t> y(gate.size());
         gguf_cpu_swiglu_bf16(gate.data(), up.data(), gate.size(), y.data(), backend);
@@ -781,38 +807,49 @@ void check_silu(std::mt19937& rng) {
         const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
         require(std::abs(got - exact) <= step, "the GeGLU BF16 middle strays from FP64");
     }
-    for (const auto backend : {GgufCpuBackend::Avx2}) {
+    for (const auto backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2}) {
         if (!gguf_cpu_backend_available(backend)) { continue; }
         std::vector<std::uint16_t> y(gate.size());
         gguf_cpu_geglu_bf16(gate.data(), up.data(), gate.size(), y.data(), backend);
         require(y == geglu, "a vector backend's GeGLU middle differs from the scalar one");
         std::cout << gguf_cpu_backend_name(backend) << " GeGLU middle: " << y.size() << " words equal\n";
     }
-    // DeepSeek-V4.1's clamped middle: g and u times the guard's power of two, rounded to BF16, g at
-    // most 10 and u within +-10; FP64's silu(g) u within one BF16 unit.
-    for (const float factor : {1.0F, 4.0F}) {
-        std::vector<float> g(gate.begin(), gate.begin() + 20011), u(g.size());
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            g[i] /= factor;
-            u[i] = 3.0F * up[i];
-        }
-        std::vector<std::uint16_t> clamped(g.size());
-        gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, clamped.data(),
-                                     GgufCpuBackend::Scalar);
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            const double gr = std::min(double(std::bit_cast<float>(std::uint32_t(bf16(g[i] * factor)) << 16)), 10.0);
-            const double ur = std::clamp(double(std::bit_cast<float>(std::uint32_t(bf16(u[i] * factor)) << 16)), -10.0, 10.0);
-            const double exact = silu64(gr) * ur;
-            const double got   = double(std::bit_cast<float>(std::uint32_t(clamped[i]) << 16));
-            const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
-            require(std::abs(got - exact) <= step, "the clamped BF16 middle strays from FP64");
-        }
-        for (const auto backend : {GgufCpuBackend::Avx2}) {
-            if (!gguf_cpu_backend_available(backend)) { continue; }
-            std::vector<std::uint16_t> y(g.size());
-            gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, y.data(), backend);
-            require(y == clamped, "a vector backend's clamped middle differs from the scalar one");
-            std::cout << gguf_cpu_backend_name(backend) << " clamped middle: " << y.size() << " words equal\n";
+    // The clamped middle: g and u times the guard's power of two, rounded to BF16 (DeepSeek-V4.1's)
+    // or kept in FP32 (Hy4-Flash's), g at most 10 and u within +-10; FP64's silu(g) u within one
+    // BF16 unit.
+    for (const bool bf16_inputs : {true, false}) {
+        const auto in = [bf16_inputs](float v) {
+            return double(bf16_inputs ? std::bit_cast<float>(std::uint32_t(bf16(v)) << 16) : v);
+        };
+        for (const float factor : {1.0F, 4.0F}) {
+            std::vector<float> g(gate.begin(), gate.begin() + 20011), u(g.size());
+            for (std::size_t i = 0; i < g.size(); ++i) {
+                g[i] /= factor;
+                u[i] = 3.0F * up[i];
+            }
+            std::vector<std::uint16_t> clamped(g.size());
+            gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, bf16_inputs,
+                                         clamped.data(), GgufCpuBackend::Scalar);
+            for (std::size_t i = 0; i < g.size(); ++i) {
+                const double gr    = std::min(in(g[i] * factor), 10.0);
+                // Past e^-g's range silu is a zero of g's sign; the backends' agreement covers it.
+                if (gr <= -88.0) { continue; }
+                const double ur    = std::clamp(in(u[i] * factor), -10.0, 10.0);
+                const double exact = silu64(gr) * ur;
+                const double got   = double(std::bit_cast<float>(std::uint32_t(clamped[i]) << 16));
+                const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
+                require(std::abs(got - exact) <= step, "the clamped BF16 middle strays from FP64");
+            }
+            for (const auto backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2}) {
+                if (!gguf_cpu_backend_available(backend)) { continue; }
+                std::vector<std::uint16_t> y(g.size());
+                gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, bf16_inputs,
+                                             y.data(), backend);
+                require(y == clamped, "a vector backend's clamped middle differs from the scalar one");
+                std::cout << gguf_cpu_backend_name(backend) << " clamped middle"
+                          << (bf16_inputs ? " (BF16 inputs)" : " (FP32 inputs)") << ": " << y.size()
+                          << " words equal\n";
+            }
         }
     }
 }
@@ -841,7 +878,8 @@ int main() {
                 check(down, tokens, rng);
             }
         }
-        for (const QType format : {QType::GGUF_Q4_K, QType::GGUF_Q5_K, QType::GGUF_Q6_K}) {
+        for (const QType format : {QType::GGUF_Q2_K, QType::GGUF_Q4_K, QType::GGUF_Q5_K,
+                                   QType::GGUF_Q6_K}) {
             const Matrix gate_up = make(format, 1408, 2816, rng);
             for (const int tokens : {1, 2, 3, 8, 9}) { check(gate_up, tokens, rng); }
             require(gguf_cpu_supported(format), "a K-quant is not supported");
@@ -887,7 +925,13 @@ int main() {
             const Matrix down = make(format, 512, 1152, rng);
             for (const int tokens : {1, 2, 8, 9}) { check(down, tokens, rng); }
         }
-        require(!gguf_cpu_supported(QType::GGUF_Q2_K), "an unimplemented format is supported");
+        // Qwen4-35B-A3B's QUASAR IQ2_S: down rows of 512 values (two blocks) in Q2_K; [gate; up]
+        // rows of 2048 and DeepSeek-V4.1's and Inkling 2's odd block counts.
+        for (const auto& [rows, k] : {std::pair{2048, 512}, {512, 2048}, {640, 2560}, {256, 2304}}) {
+            const Matrix m = make(QType::GGUF_Q2_K, rows, k, rng);
+            for (const int tokens : {1, 2, 3, 4, 5, 8, 9}) { check(m, tokens, rng); }
+        }
+        require(!gguf_cpu_supported(QType::GGUF_MXFP4), "an unimplemented format is supported");
         bool refused = false;
         try {
             GgufCpuActivation a(1, 2560);

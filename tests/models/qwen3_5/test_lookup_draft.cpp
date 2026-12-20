@@ -4,6 +4,7 @@
 // occurrence is the one continued unless the sequence is already copying another, that a stale copy
 // source falls back to the scan, and that a proposal never runs off the end of the ledger.
 
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 
 #include <cstddef>
@@ -243,6 +244,21 @@ void latest_match_across_offsets() {
     }
 }
 
+void a_copy_is_as_long_as_it_agrees() {
+    LookupCursor cursor;
+    std::vector<TokenId> ledger{9, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4};
+    TokenId out[4]{};
+    require(!lookup_copies(ledger, cursor, 2), "no source, no copy");
+    require(lookup_draft(ledger, 2, 4, out, cursor) == 4 && out[0] == 5, "wrong source");
+    require(lookup_copies(ledger, cursor, 4), "the last four tokens are the source's");
+    require(!lookup_copies(ledger, cursor, 5), "the fifth one back is not");
+    require(!lookup_copies(ledger, cursor, 6), "a source without that many tokens before it");
+    ledger.push_back(5);
+    require(lookup_copies(ledger, cursor, 5), "the copy grows with the ledger");
+    ledger.push_back(60);
+    require(!lookup_copies(ledger, cursor, 1), "a changed token ends it");
+}
+
 void indexed_proposals_match_the_scan() {
     LookupIndex index;
     for (const std::uint32_t n : {1U, 4U, 7U, 8U, 9U, 16U}) {
@@ -261,10 +277,24 @@ void indexed_proposals_match_the_scan() {
     }
 }
 
+void verification_fits_one_round() {
+    for (unsigned slots = 1; slots <= 64; ++slots) {
+        for (unsigned width = 0; width <= 15; ++width) {
+            const auto rows = verification_rows(slots, width);
+            const auto peak = width ? std::max(width, std::min(slots, 3U)) : 0U;
+            require(rows == peak, "verification storage must follow active requests");
+            for (unsigned n = 1; n <= slots; ++n) {
+                require(n * round_drafts(n, width) <= rows, "a verification round must fit");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        verification_fits_one_round();
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();
         replacement_and_rewind_drop_old_links();
@@ -276,6 +306,7 @@ int main() {
         a_copy_keeps_its_source();
         a_stale_source_falls_back_to_the_scan();
         an_edit_resumes_the_copy();
+        a_copy_is_as_long_as_it_agrees();
         a_lookup_round_has_its_own_width();
         std::printf("lookup draft checks passed\n");
         return 0;

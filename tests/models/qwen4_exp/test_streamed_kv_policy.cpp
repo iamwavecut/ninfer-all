@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 using namespace ninfer;
@@ -12,12 +13,23 @@ int main() {
     auto check = [&](bool yes, const char* label) {
         if (!yes) { std::cerr << "FAIL: " << label << '\n'; ++failures; }
     };
-    check(resident_positions({}, true, ExpertResidency::Device) == 0, "TP auto keeps all");
-    check(resident_positions({}, true, ExpertResidency::Host) == 0, "TP auto never streams");
-    check(resident_positions({}, false, ExpertResidency::Host) == kDefaultKvResidentPositions,
+    const auto resident = [](std::optional<std::uint32_t> requested, bool tensor_parallel,
+                             ExpertResidency experts,
+                             KvCacheStorage storage = KvCacheStorage::BFloat16) {
+        return resident_positions(requested, tensor_parallel, experts, storage);
+    };
+    check(resident({}, true, ExpertResidency::Device) == 0, "TP auto keeps all");
+    check(resident({}, true, ExpertResidency::Host) == 0, "TP auto never streams");
+    check(resident({}, false, ExpertResidency::Host) == kDefaultKvResidentPositions,
           "single device host expert default");
-    check(resident_positions(0, true, ExpertResidency::Device) == 0, "explicit all");
-    check(resident_positions(32768, true, ExpertResidency::Device) == 32768, "numeric option");
+    check(resident(0, true, ExpertResidency::Device) == 0, "explicit all");
+    check(resident(32768, true, ExpertResidency::Device) == 32768, "numeric option");
+    check(resident({}, false, ExpertResidency::Host, KvCacheStorage::SealedK4V4) == 0,
+          "a sealed KV cache stays on the device");
+    try {
+        (void)resident(32768, false, ExpertResidency::Host, KvCacheStorage::SealedK4V4);
+        check(false, "a sealed KV cache does not stream");
+    } catch (const std::invalid_argument&) {}
     check(streamed_slots(32768, 65536, 3) == 8192, "numeric pool size");
     check(streamed_slots(1, 65536, 3) == 1539, "MTP minimum");
     check(streamed_slots(32765, 65536, 3) == 8192, "round up");
@@ -25,6 +37,22 @@ int main() {
     check(streamed_slots(std::numeric_limits<std::uint32_t>::max(), 65536, 3) == 0,
           "large numeric value does not overflow");
     check(streamed_slots(0, 65536, 3) == 0, "all");
+    // Passes of more than eight columns that keep a decode step's bits resolve eight queries a
+    // call whatever the verification width: a plain run of a control span's tokens beside MTP
+    // with 3 drafts, or with no drafter, at --kv-resident 12288 or 16384.
+    check(streamed_width(4, true) == 8, "exact wide passes beside a narrow verification");
+    check(streamed_width(0, true) == 8, "exact wide passes without a drafter");
+    check(streamed_width(32, true) == 8, "exact wide verification");
+    check(streamed_width(4, false) == 4, "verification width");
+    check(streamed_width(0, false) == 1, "decode");
+    check(streamed_slots(12288, 131072, streamed_width(4, true)) ==
+              std::uint32_t(ops::kv_stream_minimum_slots(8)),
+          "a 12288-position pool holds eight queries' blocks");
+    check(streamed_slots(16384, 131072, streamed_width(4, true)) ==
+              std::uint32_t(ops::kv_stream_minimum_slots(8)),
+          "a 16384-position pool holds eight queries' blocks");
+    check(streamed_slots(4096, 16384, streamed_width(4, true)) == 0,
+          "a pool that would hold the context leaves it resident");
     TextConfig c;
     c.hidden_size = 2048; c.num_attention_heads = 16; c.num_key_value_heads = 2;
     c.head_dim = 256; c.indexer_compress_ratio = 4; c.indexer_budget = 2048;

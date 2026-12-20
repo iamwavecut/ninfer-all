@@ -227,6 +227,19 @@ int test_structured_output() {
                       "JSON mode reaches Engine");
     failures += check(semantics(generation).enable_thinking == false,
                       "JSON mode disables thinking default");
+    const auto check_effort = [&](Json request) {
+        ServeOptions server;
+        server.default_reasoning_effort = RequestedReasoningEffort::High;
+        const auto implied = resolve_prompt_semantics(parse(request).generation, server);
+        failures += check(implied.enable_thinking == false && !implied.reasoning_effort,
+                          "structured default takes precedence over server effort");
+        request["reasoning_effort"] = "high";
+        const auto explicit_high = resolve_prompt_semantics(parse(request).generation, server);
+        failures += check(explicit_high.enable_thinking == true &&
+                              explicit_high.reasoning_effort == ninfer::ReasoningEffort::High,
+                          "structured request keeps explicit high effort");
+    };
+    check_effort(body);
     const auto json_prompt = prompt(generation);
     failures += check(json_prompt.messages.front().role == ninfer::ChatRole::System &&
                           json_prompt.messages.front().parts.back().text.find("raw JSON") !=
@@ -269,6 +282,7 @@ int test_structured_output() {
                                              {"required", Json::array({"x"})},
                                              {"additionalProperties", false}}}}}};
     generation = parse(body).generation;
+    check_effort(body);
     failures += check(prompt(generation)
                               .messages.front()
                               .parts.back()

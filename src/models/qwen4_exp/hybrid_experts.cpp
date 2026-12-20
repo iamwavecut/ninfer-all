@@ -8,7 +8,7 @@
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
-#include "models/qwen4_exp/read_pool.h"
+#include "core/read_pool.h"
 #include "ninfer/ops/residual_add.h"
 
 #include <algorithm>

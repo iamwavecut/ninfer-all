@@ -40,12 +40,14 @@
 // further back than the run's first position (the window floor).
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/deepseek_v41/engram.h"
 #include "models/deepseek_v41/model.h"
 #include "models/expert_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
+#include "models/score_rows.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/ops/sampling.h"
 
@@ -63,8 +65,8 @@ namespace ninfer::models::deepseek_v41 {
 
 // The device lacks the memory the options need (the caches, or the workspace and CUDA graphs
 // beside them); the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
@@ -95,6 +97,13 @@ struct ExecutorOptions {
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
     std::uint32_t lookup_tokens = 0;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // compressed rows (0: none; --kv-page-budget).
+    std::uint64_t kv_page_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' compressed caches cannot all reach
+    // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
+    // whole context; otherwise such a run does not start.
+    bool share_context = false;
     // One checkpoint of every sequence's rings and tails (snapshot/restore) and one held state
     // (hold/restore_hold), allocated with the caches.
     bool checkpoints = true;
@@ -133,7 +142,9 @@ struct ExecutorOptions {
     // routed experts, which it serves from host memory or the files through a delivery and device
     // cache of its own; everything else stays on rank 0. Empty with several ranks: shares that give
     // every rank's misses the same bus time from the memory left for its cache (delivery_shares).
+    // A leading zero leaves rank 0 without routed experts. Every peer has a positive share.
     std::vector<double> expert_split;
+    bool record_expert_profile = false;
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
@@ -166,6 +177,11 @@ struct ExecutorMemory {
     // backed now, of kv_bytes at most.
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages          = 0;
+    std::uint64_t kv_page_bytes     = 0;
+    std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;
     // The most a prompt span borrows from an elastic expert cache while it runs (0: none).
     std::uint64_t span_borrow_bytes = 0;
@@ -217,8 +233,28 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
-    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows).
-    void reset(std::uint32_t sequence);
+    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows), and
+    // the shared KV page pool takes the sequence's pages back unless `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' compressed caches share (ExecutorOptions::share_context): a
+    // request holds context_bytes() of its prompt and output in them while it runs
+    // (runtime/engine/shared_context.h). 0 where every sequence has room for max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's compressed caches take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s compressed caches are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass on
     // (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state computed
     // one way serves only prompts that run the same way: snapshots and images record it
@@ -255,6 +291,12 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                  std::uint32_t state_at = 0, NextPromptCall next = {});
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else in chunks of up to kMaxLogitRows. Every row runs, also under a prefill tail.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Text prompt tokens of several sequences (distinct, at most prefill_chunk tokens in all) in
     // one pass, each piece at its sequence's next positions as forward() runs it: the Engram,
     // mixes, products, routers and experts take every piece's rows in one call, the window
@@ -262,9 +304,6 @@ public:
     // arithmetic follows the call's width, as in a decode step of several sequences. Leaves one
     // logit column per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine drafter, whose taps keep one sequence's
-    // rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // Whether a prompt call of `tokens` at the sequence's next positions (with its last row's
     // logits, before the kept state at `state_at`, as in PromptPiece) runs every row through the
     // decoder blocks: always without a prefill tail, and under one where the tail's rows reach the

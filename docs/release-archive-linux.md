@@ -1,4 +1,6 @@
-# NInfer Linux archive
+# Linux package for NInfer-all
+
+[Download a release](https://github.com/iamwavecut/ninfer-all/releases/latest) · [Supported GPUs](https://iamwavecut.github.io/ninfer-all/docs/gpus.html) · [Troubleshooting](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
 
 This archive contains prebuilt x64 binaries. Single-CUDA names record the Toolkit, GPU architectures and source commit.
 Universal names use `cuda12.9-13.4-<commit12>` and contain both backends. `BUILD-INFO.json` records the version (the release
@@ -46,7 +48,7 @@ xargs -a packages/multi.txt sudo apt-get install -y ca-certificates curl
 ```
 
 This installs the resolved system dependencies, and `ca-certificates` for
-[HTTPS media URLs](https://github.com/iamwavecut/ninfer-all/blob/master/docs/serving.md#trusted-certificates).
+[HTTPS media URLs](https://iamwavecut.github.io/ninfer-all/docs/media.html#trusted-certificates).
 It does not install a
 CUDA Toolkit or a driver. The build's temporary driver stub is never shipped. The executables load
 one private runtime from the selected backend directory. All commands share that backend's kernel
@@ -56,7 +58,7 @@ images. Keep `backends/` and `help/` beside the executables when moving the inst
 
 On a GeForce card, `nvidia-application-profile.json` lets NInfer's processes run at the card's P0
 memory clock instead of P2
-([GeForce memory clocks](https://github.com/iamwavecut/ninfer-all/blob/master/docs/gpus.md#geforce-memory-clocks)):
+([GeForce memory clocks](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#geforce-memory-clocks)):
 
 ```bash
 sudo install -D -m 644 nvidia-application-profile.json /etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer
@@ -65,7 +67,7 @@ sudo install -D -m 644 nvidia-application-profile.json /etc/nvidia/nvidia-applic
 ## Media libraries
 
 The runtime contains FFmpeg and dav1d, built from their release archives with only the decoders of
-the [media formats](https://github.com/iamwavecut/ninfer-all/blob/master/docs/serving.md#media-formats)
+the [media formats](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-formats)
 NInfer reads, and Mbed TLS, the TLS library of HTTPS media URLs. FFmpeg is licensed under the GNU
 LGPL 2.1 or later, dav1d under the BSD 2-Clause licence and Mbed TLS under the Apache 2.0 licence
 (or the GPL 2.0 or later). `LICENSE-ffmpeg.txt`, `LICENSE-dav1d.txt` and `LICENSE-mbedtls.txt` hold
@@ -91,15 +93,23 @@ workflow packages both Native release archives as `cuda12.9` and `cuda13.4`, wit
 ## Start a model
 
 ```bash
+./setup-chat.sh
+```
+
+It reads the GPU's memory, offers the models measured on a card of that size or smaller, downloads
+the chosen one and starts it with `chat.sh`, which takes the arguments of `run.sh` and opens the
+model's chat page in the browser (or prints its address). By hand:
+
+```bash
 ./download-model.sh qwen38-27b
 ./run.sh qwen38-27b
 ```
 
-`./download-model.sh --list` prints every key of `model-catalog.txt`: the README's models, their
-n-gram tables and the official artifacts. A key brings what it needs (a model its n-gram table, an
-adapter its base model). `run.sh` serves `qwen38-27b` and `qwen36-35b-a3b` with their
-[measured profiles](maintainer/launcher-profiles.md) and any other model or adapter key with its
-file in `configs/`; options after `--` go to the server:
+`./download-model.sh --list` prints the keys for the [model catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html).
+Each download includes required tables or base weights. `run.sh` serves `qwen38-27b` and `qwen36-35b-a3b` with their
+[measured profiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) and any other model or adapter key with its
+file in `configs/`. A second argument names another file there (`run.sh bonsai2-27b
+bonsai2-27b-8gb`); options after `--` go to the server:
 
 ```bash
 ./download-model.sh qwen4-35b-a3b-ud-iq4_xs
@@ -108,8 +118,8 @@ file in `configs/`; options after `--` go to the server:
 
 Set `NINFER_MODEL_DIR` to choose storage,
 `NINFER_MODEL` to use an existing artifact, and `NINFER_HOST`/`NINFER_PORT` for the server address.
-`configs/` holds the [launch recipes](recipes.md) as
-[launch configuration files](cli.md#launch-configuration-files):
+`configs/` holds the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) as
+[launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files):
 `./ninfer-serve --config configs/<file>.ini` from the directory that holds `models/`.
 CI checks device images, dynamic dependencies and `--help`; it does not run GPU inference or
 measure performance. Verify the intended model and GPU before relying on a package for serving.

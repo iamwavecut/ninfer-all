@@ -412,6 +412,7 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
         };
         input.context_cache.markers.insert(input.context_cache.markers.begin(), automatic);
     }
+    product::apply_response_format(input, request.structured_output);
     if (semantics.structured_output_instruction) {
         product::apply_structured_output_instruction(input, request.structured_output);
     }
@@ -460,6 +461,7 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     if (semantics.enable_thinking != false) {
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
+        options.execution.thinking.answer_reserve = server.thinking_answer_reserve;
         // Constrained requests too: the guard's control span goes through the same grammar-checked
         // path a reached thinking budget uses.
         options.execution.thinking.loop = server.reasoning_loop;
@@ -484,6 +486,7 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.banned_scripts = request.banned_scripts.value_or(server.banned_scripts);
     options.execution.logprobs       = request.logprobs;
     options.execution.readout_tokens = request.readout_tokens;
+    options.execution.prompt_logprobs = request.prompt_logprobs;
     options.execution.speculative_drafting = request.speculative_drafting;
     options.output.raw                     = request.raw_output;
     options.output.preserve_special_tokens =

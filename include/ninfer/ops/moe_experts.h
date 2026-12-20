@@ -425,15 +425,19 @@ void moe_latent_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weig
 
 /**
  * One native expert projection bank. `experts` is a caller-owned device array of prepared
- * Weight operands, all in `format`: BF16 or Q2/Q4/Q5/Q6/Q8 row-split weights. The operands
+ * Weight operands, all in `format`: BF16, row-scaled FP8 or Q2/Q4/Q5/Q6/Q8 row-split weights. The operands
  * retain their actual code/high/scale planes and layout; no selected-weight repack is needed.
  * `integer_a8` selects private group-32 activation quantization and signed-byte dot products;
- * BF16 banks take A16 only. Preparation validates the represented shapes and storage.
+ * BF16 banks take A16 only. A row-scaled E4M3 bank defaults to the E4M3-activation A8 route;
+ * `e4m3_a16` instead runs it on the A16 route -- the codes widen exactly to BF16 in the fragment
+ * load and the row scale folds into the FP32 accumulator, so the activations stay BF16 and the
+ * stored plane stays one byte a code. Preparation validates the represented shapes and storage.
  */
 struct NativeExpertTable {
     QType format = QType::BF16;
     const Weight* experts = nullptr;
     bool integer_a8 = false;
+    bool e4m3_a16 = false;
 };
 
 struct NativeMoeWeights {
@@ -443,7 +447,7 @@ struct NativeMoeWeights {
 };
 
 [[nodiscard]] Weight prepare_native_expert(const WeightInput& input, std::int32_t rows,
-                                           std::int32_t columns, bool integer_a8);
+                                           std::int32_t columns, bool use_a8);
 [[nodiscard]] std::size_t moe_experts_native_workspace_bytes(std::int32_t tokens, std::int32_t top = 10);
 
 /**

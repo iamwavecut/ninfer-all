@@ -14,6 +14,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -121,8 +122,23 @@ void geometry_and_views() {
     WeightView fp8_rows{{128, 64}, {{&fp8_parent, 0, 128 * 64}}};
     require(weight_row_planes(fp8_rows.parts.front()).scales == fp8.data() + 16384,
             "FP8 view recomputed the parent scale base");
+    // The dense ABI still refuses a row-scaled FP8 submatrix: the dense FP8 consumer addresses
+    // scales as a complete parent.
     rejects<std::invalid_argument>([&] { (void)native_weight(fp8_rows); },
                                    "complete-parent ABI accepted an FP8 submatrix");
+    // The native MoE expert bank is the supported consumer of a row-range slice: the codes and the
+    // per-row scales address the range exactly (code row 64 bytes, scale row 2 bytes).
+    const auto fp8_bank_head = native_weight(fp8_rows, 0.0F, /*expert_bank=*/true);
+    const WeightView fp8_tail{{128, 64}, {{&fp8_parent, 128 * 64, 256 * 64}}};
+    const auto fp8_bank_tail = native_weight(fp8_tail, 0.0F, /*expert_bank=*/true);
+    require(fp8_bank_head.qdata == fp8.data() &&
+                fp8_bank_head.scales == fp8.data() + 16384 &&
+                fp8_bank_tail.qdata == fp8.data() + 128 * 64 &&
+                fp8_bank_tail.scales == fp8.data() + 16384 + 128 * 2 &&
+                fp8_bank_head.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                fp8_bank_head.layout == QuantLayout::RowScale &&
+                fp8_bank_tail.n == 128 && fp8_bank_tail.k == 64,
+            "expert-bank FP8 slice lost its code or per-row scale plane");
 
     std::array<std::byte, 486> interleaved{};
     WeightParent row_parent{weight_geometry(QType::FP8_E4M3FN_ROW_FP16,
@@ -160,6 +176,10 @@ void geometry_and_views() {
     require(query.weight_scale_divisor == 2 && query.input_scale_divisor == 3 &&
                 context.input_scale_divisor == 4 && nv_parent.weight_scale_divisor == 2,
             "per-use native parameters changed the parent");
+    // expert_bank does not relax NVFP4: its swizzled 128-row tiles do not decompose over a slice.
+    const WeightView nv_slice{{64, 64}, {{&nv_parent, 0, 64 * 64}}};
+    rejects<std::invalid_argument>([&] { (void)native_weight(nv_slice, 0.0F, true); },
+                                   "expert_bank relaxed the NVFP4 complete-parent ABI");
 }
 
 // A load reads host-kept objects with several threads on one direct handle, and an artifact may
@@ -320,6 +340,50 @@ void invalid_directories() {
 #endif
 }
 
+// Readers of the same directory bytes share one parse, and edited bytes are parsed again.
+void parsed_directory_reuse() {
+    Fixture fixture;
+    fixture.root["metadata"]["name"] = "concurrent first open";
+    fixture.write(true);
+    std::array<std::future<Reader>, 4> opens;
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    for (auto& open : opens) {
+        open = std::async(std::launch::async, [&, ready] {
+            ready.get();
+            return Reader(fixture.entry);
+        });
+    }
+    start.set_value();
+    const Reader first = opens.front().get();
+    for (std::size_t i = 1; i < opens.size(); ++i) {
+        const Reader other = opens[i].get();
+        require(&other.directory() == &first.directory(),
+                "simultaneous opens parsed separate directories");
+    }
+
+    // Only the header ID changes. A hit must still read and validate the current file.
+    {
+        std::fstream file(fixture.entry, std::ios::binary | std::ios::in | std::ios::out);
+        file.exceptions(std::ios::badbit | std::ios::failbit);
+        file.seekp(16);
+        file.put('Z');
+    }
+    const Reader changed_id(fixture.entry);
+    require(changed_id.artifact_id() != first.artifact_id() &&
+                &changed_id.directory() == &first.directory(),
+            "a directory hit reused the file identity");
+    Json root                                            = fixture.root;
+    root["components"]["vision"]["config"]["model_type"] = "edited";
+    fixture.write(true, root.dump());
+    const Reader edited(fixture.entry);
+    require(&edited.directory() != &first.directory() &&
+                edited.directory().component("vision").config.at("model_type") == "edited",
+            "edited directory served from the kept parse");
+    require(first.directory().component("vision").config.at("model_type") == "unused",
+            "an open Reader's directory changed");
+}
+
 // An overlay's components replace the base's of the same names with their bindings and uses, its
 // objects read from its own file after the base's payload, and the identity covers both files.
 void overlays() {
@@ -377,6 +441,9 @@ void overlays() {
                 merged.artifact_id() == Reader(base.entry, layers).artifact_id(),
             "overlay identity is not distinct and deterministic");
     require(merged.file_bytes() > plain.file_bytes(), "overlay file bytes not counted");
+    require(!Reader(base.entry).directory().components.contains("loop") &&
+                !plain.directory().components.contains("loop"),
+            "an overlay merged into the shared base directory");
 
     rejects([&] { Reader alone(overlay.entry); }, "overlay opened as an artifact");
     const std::vector<std::filesystem::path> artifact{base.entry};
@@ -411,6 +478,7 @@ int main(int argc, char** argv) {
         concurrent_direct_reads();
         direct_reads_without_o_direct();
         invalid_directories();
+        parsed_directory_reuse();
         overlays();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {

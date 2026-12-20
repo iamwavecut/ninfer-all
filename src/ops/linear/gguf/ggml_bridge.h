@@ -106,12 +106,15 @@ void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
                     const void* activation, int columns, const VectorOutput& out,
                     cudaStream_t stream);
 
-// One of vector_products' products: `rows` rows of `weight` times `activation` into `out`.
+// One of vector_products' products: `rows` rows of `weight` times `activation` into `out`. With
+// `row_map` (INT32 [rows], Weight::output_rows) output row r reads stored row row_map[r]: such a
+// product takes a call of its own, unfused; PTQ1_0 refuses it.
 struct VectorJob {
     const void* weight     = nullptr;
     int rows               = 0;
     const void* activation = nullptr;
     VectorOutput out;
+    const std::int32_t* row_map = nullptr;
 };
 inline constexpr int kMaxVectorJobs = 4;
 
@@ -240,17 +243,6 @@ void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* 
                        cudaStream_t stream);
 void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* parts, int count,
                      std::int64_t n, cudaStream_t stream);
-
-// One projection of every expert: expert e's `rows` rows of `k` values start at experts[e].
-struct MoeTable {
-    const void* const* experts = nullptr; // device array [experts]
-    std::int64_t row_bytes     = 0;
-    int rows                   = 0;
-    int k                      = 0;
-    bool aligned16             = false; // every expert's base pointer is 16-byte aligned
-    // The engine's permission for NVFP4 activations in the matrix products (moe_matrix_fp4).
-    bool a4 = false;
-};
 
 // Where a product over experts puts pair p's row r.
 struct MoeOutput {

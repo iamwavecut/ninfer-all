@@ -625,17 +625,17 @@ int run_forced_padded_widths() {
     return failures;
 }
 
-// The int8 family's width ladder: a row-form kernel answers up to eight columns -- llama.cpp's own
-// crossover -- and the MMA mainloops take everything above it, whichever int8 route is named. Which
-// row-form kernel depends on the table this binary pins: the unified one runs its own narrow kernel
-// at exactly the call's width, the legacy one runs the port, whose column stage is the width rounded
-// up to a power of two plus six. Both halves of that are what run_narrow_band_bitexact_port below
+// The int8 family's width ladder: a row-form kernel answers the narrow band and the MMA mainloops take
+// everything above it, whichever int8 route is named. Which row-form kernel, and how wide the band,
+// depends on the table this binary pins: the unified one runs its own narrow kernel at exactly the
+// call's width up to sixteen columns, the legacy one runs the port up to llama.cpp's crossover of
+// eight, whose column stage is the width rounded up to a power of two plus six. Both halves of that are what run_narrow_band_bitexact_port below
 // holds against each other; here the ladder only has to land on the FP64 oracle at the widths it
 // serves, including both sides of each power-of-two column stage, so that whatever number of columns
 // a stage retires, the call stores exactly the columns its caller asked for. A single column is where
 // a token tile wastes the most, and the row-form kernel is the only thing that covers it. The wide
 // half is here for the crossover itself: a width above kMaxTokens has to leave the row-form kernel,
-// whose column stages stop at eight, rather than quietly keeping it.
+// whose column stages stop at sixteen, rather than quietly keeping it.
 int run_narrow_band_width_ladder() {
     int failures = 0;
 
@@ -643,7 +643,7 @@ int run_narrow_band_width_ladder() {
     // The route this binary pins is Grouped, which is the point: the narrow band answers under any
     // int8 route, not only a name of its own, and under this one it answers with the narrow kernel.
     std::vector<Invocation> narrow_widths;
-    for (int t : {1, 2, 3, 4, 5, 6, 7, 8}) {
+    for (int t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16}) {
         narrow_widths.push_back({t, CallForm::Policy, ops::LinearPolicy::AllowNvfp4Int8});
     }
     failures += run_shape("NVFP4_Int8NarrowBand", ActivationCompute::Int8Grouped,
@@ -654,7 +654,7 @@ int run_narrow_band_width_ladder() {
     // selects. The geometry pair keeps K a whole ITER_K partition, and the case is the crossover
     // guard: these widths must reach the MMA loop instead of the row-form kernel.
     std::vector<Invocation> wide;
-    for (int t : {9, 16, 256}) {
+    for (int t : {17, 24, 256}) {
         wide.push_back({t, CallForm::Policy, ops::LinearPolicy::AllowNvfp4Int8});
     }
     failures += run_shape("NVFP4_Int8NarrowBand_Crossover", ActivationCompute::Int8Grouped,
@@ -664,7 +664,7 @@ int run_narrow_band_width_ladder() {
     // [4096, 2048] has no table row and no A16 composition, so a green run here can only mean the
     // ladder answered these widths itself.
     std::vector<Invocation> alignment_only;
-    for (int t : {1, 3, 8, 37, 129}) {
+    for (int t : {1, 3, 8, 13, 37, 129}) {
         alignment_only.push_back({t, CallForm::Policy, ops::LinearPolicy::AllowNvfp4Int8});
     }
     failures += run_shape("NVFP4_Int8NarrowBand_AlignedOnly", ActivationCompute::Int8Grouped,
@@ -710,11 +710,12 @@ void append_output(RouteSnapshot& snapshot, const test::GuardedDeviceBuffer& out
     snapshot.bytes.insert(snapshot.bytes.end(), payload.begin(), payload.end());
 }
 
-// The arena is the witness that the two pins really ran the two different kernels: below the widest
-// stage the narrow route sizes its planes to the call and must reserve strictly less than the port,
-// while at the widest stage the two agree because the port's padded tile is eight and so is the call.
-// Equality of the two peaks below that width would mean both pins resolved to the SAME route -- an
-// A16 or A4 composition answering twice, which is exactly the hollow green this layer exists to avoid.
+// The arena is the witness that the two pins really ran the two different kernels: the narrow route
+// sizes its planes to the call and must reserve strictly less than the port, which pads to its tile
+// (eight columns for the MMVQ port, the wide mainloop's tile from nine on), except at the widths that
+// fill that tile exactly (eight and sixteen), where the two agree. Equality of the two peaks at any
+// other width would mean both pins resolved to the SAME route -- an A16 or A4 composition answering
+// twice, which is exactly the hollow green this layer exists to avoid.
 int compare_narrow_port(std::string_view label, std::int32_t tokens, const RouteSnapshot& narrow_run,
                         const RouteSnapshot& port_run) {
     int failures = narrow_run.guard_failures + port_run.guard_failures;
@@ -728,7 +729,8 @@ int compare_narrow_port(std::string_view label, std::int32_t tokens, const Route
                   << " B, the port it replaces " << port_run.peak
                   << " B -- its planes are not sized to the call\n";
         ++failures;
-    } else if (tokens < narrow::kMaxTokens && narrow_run.peak == port_run.peak) {
+    } else if (tokens != ops::detail::unified::nvfp4_int8_padded_tokens(tokens) &&
+               narrow_run.peak == port_run.peak) {
         std::cerr << label << ": both pins reserved " << narrow_run.peak
                   << " B, so T=" << tokens << " ran one route twice rather than the narrow kernel and "
                      "the port\n";

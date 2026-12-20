@@ -93,7 +93,7 @@ int launch_configuration_tests() {
     failures += check(overridden.enable_thinking == false && !overridden.thinking_budget,
                       "--no-thinking must take the file's thinking budget away");
     failures += check(!overridden.enable_vision &&
-                          overridden.vision_residency == ninfer::VisionResidency::Resident,
+                          overridden.vision_residency == ninfer::VisionResidency::Auto,
                       "--no-vision must take the file's vision residency away");
 
     const std::string later = write("later.ini", "max-context = 16384\nspec = dflash2\n");
@@ -398,6 +398,15 @@ int run_tests() {
                                            "--expert-host-mib", "-1"});
                           }),
                       "CLI did not parse --expert-host-mib");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-residency",
+                             "host", "--expert-locked-mib", "0"}).hybrid_experts.locked_bytes == 0ULL &&
+                          !parse({"ninfer-cli", "model.ninfer", "--prompt", "x"})
+                               .hybrid_experts.locked_bytes &&
+                          rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                           "--expert-locked-mib", "1.5"});
+                          }),
+                      "CLI did not parse --expert-locked-mib");
     for (const auto* share : {"-0.1", "1.1", "nan", "inf", "0.5x", "Auto"}) {
         failures += check(rejects([&] {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-dma-share", share});
@@ -409,11 +418,11 @@ int run_tests() {
         }), "CLI accepted an invalid hybrid CPU worker count");
     }
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).embedding_residency ==
-                              ninfer::EmbeddingResidency::Device &&
+                              ninfer::EmbeddingResidency::Auto &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                                  "--embedding-residency", "host"})
                                   .embedding_residency == ninfer::EmbeddingResidency::Host,
-                      "CLI did not default the embedding to the device or keep a host one");
+                      "CLI did not leave the embedding's place to the Engine or keep a host one");
     failures += check(rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                                        "--embedding-residency", "disk"});
@@ -572,6 +581,11 @@ int run_tests() {
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--thinking-budget", "37"});
     failures += check(configured.thinking_budget == 37,
                       "--thinking-budget did not preserve its positive value");
+    failures += check(configured.thinking_answer_reserve == 512 &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                 "--thinking-answer-reserve", "0"})
+                                  .thinking_answer_reserve == 0,
+                      "--thinking-answer-reserve did not preserve its value");
     failures +=
         check(ninfer::cli::usage_text("ninfer-cli").find("--thinking-budget") != std::string::npos,
               "CLI help omits --thinking-budget");
@@ -695,6 +709,14 @@ int run_tests() {
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    for (const auto& [name, storage] : {std::pair{"sk4v4", ninfer::KvCacheStorage::SealedK4V4},
+                                        std::pair{"sk4v2", ninfer::KvCacheStorage::SealedK4V2},
+                                        std::pair{"sk2v2", ninfer::KvCacheStorage::SealedK2V2}}) {
+        failures +=
+            check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", name})
+                          .kv_cache == storage,
+                  "--kv-dtype sk4v4, sk4v2 or sk2v2 did not select its sealed KV storage");
+    }
     const std::string help = ninfer::cli::usage_text("ninfer-cli");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).rope_yarn_factor ==
                           1.0F,
@@ -779,6 +801,7 @@ int run_tests() {
                                         "--stop",
                                         "--stop-token-id",
                                         "--temperature",
+                                        "--thinking-answer-reserve",
                                         "--thinking-budget",
                                         "--top-k",
                                         "--top-p",
@@ -798,7 +821,8 @@ int run_tests() {
         failures += check(help.find(section) != std::string::npos, "CLI help omits a category");
     }
     failures +=
-        check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos,
+        check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos &&
+                  help.find("sk4v4, sk4v2 or sk2v2") != std::string::npos,
               "CLI help omits a production KV storage mode");
     const ninfer::cli::Options route_defaults =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"});
@@ -918,6 +942,10 @@ int run_tests() {
                              "--tensor-parallel", "--tensor-split", "3,1.5"})
                               .tensor_split == std::vector<double>{3.0, 1.5},
                       "--tensor-split did not reach the options");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
+                             "--tensor-parallel", "--tensor-split", "0,1"})
+                              .tensor_split == std::vector<double>{0.0, 1.0},
+                      "--tensor-split lost the empty expert root");
     for (const std::vector<std::string>& split :
          {std::vector<std::string>{"--tensor-parallel", "--tensor-split", "1,2,3"},
           std::vector<std::string>{"--tensor-split", "1,1"},

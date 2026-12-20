@@ -806,6 +806,49 @@ void test_prompt_and_output() {
                "strict call output: [" + turn.content + "]");
     }
     {
+        // A calls block opened in unfinished thinking ends the thinking there, under strict tools
+        // and beside a response format: the block is constrained and then the turn can end.
+        for (const bool json : {false, true}) {
+            auto input                    = user_prompt("Weather in Paris?");
+            input.options.enable_thinking = true;
+            input.options.tool_jsons.push_back(strict);
+            const auto prompt = frontend.prepare(std::move(input));
+            auto session      = frontend.make_output_session(
+                prompt, {}, {}, {},
+                ninfer::StructuredOutputOptions{.kind =
+                                                    json ? ninfer::StructuredOutputKind::JsonObject
+                                                         : ninfer::StructuredOutputKind::None});
+            const std::string block =
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n" + city +
+                "true\">Paris</｜DSML｜ parameter>\n" + parameter +
+                "days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>";
+            const auto grammar = session.grammar_state();
+            expect(prompt.summary().starts_in_reasoning && grammar != nullptr &&
+                       !admits(*grammar, "Look.<｜DSML｜ calls>\n", 'x'),
+                   "a call in open thinking is constrained");
+            std::string reasoning, content;
+            const auto feed = [&](std::span<const ninfer::TokenId> tokens) {
+                const auto decision =
+                    session.preview_model(tokens, 100'000, ninfer::FinishReason::OutputLimit);
+                for (const auto& delta : session.commit_preview()) {
+                    (delta.channel == ninfer::OutputChannel::Reasoning ? reasoning : content) +=
+                        delta.text;
+                }
+                return decision.finish_reason;
+            };
+            for (const ninfer::TokenId token : bytes("Look." + block)) { feed({&token, 1}); }
+            const ninfer::TokenId end = frontend.default_stop_policy().token_ids.front();
+            expect(feed({&end, 1}) == ninfer::FinishReason::StopToken,
+                   "the turn ends after a call that ended its thinking");
+            const auto calls = session.take_tool_calls();
+            expect(reasoning == "Look." && content.empty() && calls.size() == 1 &&
+                       Json::parse(calls[0].arguments_json) ==
+                           Json({{"city", "Paris"}, {"days", 3}}),
+                   "a call in open thinking is returned: [" + reasoning + "|" + content + "]");
+        }
+    }
+    {
         // A forced strict call: the grammar starts in its parameters.
         auto input                     = user_prompt("Weather in Paris?");
         input.options.enable_thinking  = false;
@@ -833,6 +876,22 @@ void test_prompt_and_output() {
                           'd') &&
                    !admits(*grammar, "", 'x'),
                "structured output beside tools admits the JSON and a calls block");
+    }
+    {
+        // Beside a forced call the response format does not apply: the turn is the opened block.
+        auto input                     = user_prompt("Weather in Paris?");
+        input.options.enable_thinking  = false;
+        input.options.forced_tool_name = "get_weather";
+        input.options.tool_jsons.push_back(tool);
+        const auto session = frontend.make_output_session(
+            frontend.prepare(std::move(input)), {}, {}, {},
+            ninfer::StructuredOutputOptions{.kind = ninfer::StructuredOutputKind::JsonObject});
+        const auto grammar = session.grammar_state();
+        expect(grammar != nullptr && admits(*grammar, "", '<') && !admits(*grammar, "", '{') &&
+                   admits(*grammar, city, 't') &&
+                   admits(*grammar,
+                          city + "true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n", '<'),
+               "a forced call beside a response format starts in its parameters");
     }
 }
 
@@ -890,8 +949,9 @@ void test_image_prompt() {
     ninfer::MessagePart picture;
     picture.kind             = ninfer::MessagePartKind::Media;
     picture.media.kind       = ninfer::MediaKind::Image;
-    picture.media.bytes      = std::move(png);
+    picture.media.bytes      = png;
     picture.media.media_type = "image/png";
+    const ninfer::MessagePart last_picture = picture;
     input.messages.push_back(
         {.role  = ninfer::ChatRole::User,
          .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"},
@@ -919,6 +979,34 @@ void test_image_prompt() {
     expected.insert(expected.end(), tail.begin(), tail.end());
     expect(data.token_ids == expected, "the image's span among the prompt's tokens");
     expect(item.token_spans.front().begin == begin, "the span starts after the first text block");
+
+    // A cache boundary after a message's last part that is the picture (OpenAI's automatic
+    // boundary) lands at the end of its image tokens: the template writes nothing to close it.
+    ninfer::PromptInput last;
+    last.messages.push_back(
+        {.role  = ninfer::ChatRole::User,
+         .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"}, last_picture}});
+    last.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+    last.options.enable_thinking = false;
+    last.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+        .after_message_count      = 1,
+        .kind                     = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+        .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+        .after_message_part_count = 2});
+    const auto last_prompt = frontend.prepare(std::move(last));
+    const auto& last_data  = ninfer::models::qwen3_5::FrontendTestAccess::inspect(last_prompt);
+    const auto marked      = std::find_if(
+        last_data.context_cache.opportunities.begin(), last_data.context_cache.opportunities.end(),
+        [](const auto& opportunity) {
+            return ninfer::has_shared_candidate_evidence(
+                opportunity.evidence, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+        });
+    expect(marked != last_data.context_cache.opportunities.end() &&
+               last_data.vision_items.size() == 1 &&
+               last_data.vision_items.front().token_spans.size() == 1 &&
+               marked->frontier == last_data.vision_items.front().token_spans.front().begin +
+                                       last_data.vision_items.front().token_spans.front().count,
+           "a boundary after the last part, a picture, follows its image tokens");
 }
 
 } // namespace

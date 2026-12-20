@@ -852,8 +852,9 @@ void vector_products(GgmlType type, std::int64_t row_bytes, int k,
     }
     detail::VecJobs jobs{};
     for (const VectorJob& p : products) {
-        jobs.job[jobs.count++] = detail::vector_args(p.weight, row_bytes, p.rows, k, p.activation,
-                                                     columns, vector_store(p.out));
+        jobs.job[jobs.count] = detail::vector_args(p.weight, row_bytes, p.rows, k, p.activation,
+                                                   columns, vector_store(p.out));
+        jobs.job[jobs.count++].row_map = p.row_map;
     }
     detail::vector_launch(type)(jobs, columns, false, stream);
 }
@@ -1681,7 +1682,8 @@ bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
         return detail::moe_matrix_fits_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(rows, k, tail);
     }
     if (moe_matrix_sm70()) {
-        return has_matrix_kernel(type) && rows > 0 && rows % 32 == 0 && k > 0 &&
+        return (has_matrix_kernel(type) || type == GgmlType::MXFP4) && rows > 0 &&
+               rows % 32 == 0 && k > 0 &&
                k % block_shape(type).elements == 0;
     }
 #define NINFER_GGUF_MOE_FITS_CASE(NAME)                                                            \
@@ -1931,8 +1933,8 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
             NINFER_GGUF_MOE_SM70_CASE(IQ4_NL);
             NINFER_GGUF_MOE_SM70_CASE(IQ4_XS);
             NINFER_GGUF_MOE_SM70_CASE(NVFP4);
+            NINFER_GGUF_MOE_SM70_CASE(MXFP4);
         case GgmlType::IQ1_M:
-        case GgmlType::MXFP4:
         case GgmlType::PTQ1_0:
             break;
         }

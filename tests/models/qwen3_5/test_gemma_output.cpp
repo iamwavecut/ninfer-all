@@ -534,6 +534,85 @@ void test_call_in_open_thought() {
     }
 }
 
+// A response format beside tools: the grammar takes the format's text or calls in Gemma's own
+// markup, which the session returns as calls; a forced call takes its arguments and further calls.
+void test_response_format_beside_tools() {
+    constexpr ninfer::TokenId kCallOpenId = 260, kCallCloseId = 261, kQuoteId = 262;
+    const auto frontend = gemma_frontend();
+    const auto prepared = [&](bool tools, std::string forced = {}) {
+        ninfer::PromptInput input;
+        input.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Weather?"}}});
+        if (!forced.empty()) { input.options.enable_thinking = false; }
+        input.options.forced_tool_name = std::move(forced);
+        if (tools) {
+            input.options.tool_jsons = {
+                R"({"type":"function","function":{"name":"get_weather","parameters":)"
+                R"({"type":"object","properties":{"city":{"type":"string"}}}}})"};
+        }
+        return frontend.prepare(std::move(input));
+    };
+    const auto session_of = [&](const auto& prompt) {
+        return frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64}, {},
+            ninfer::StructuredOutputOptions{.kind = ninfer::StructuredOutputKind::JsonObject});
+    };
+    const auto admits = [](const ninfer::text::GrammarState& grammar,
+                           const std::vector<ninfer::TokenId>& prefix, ninfer::TokenId next) {
+        const auto state = grammar.fork();
+        try {
+            state->accept(prefix);
+        } catch (const std::exception&) { return false; }
+        std::vector<std::uint32_t> mask(9); // 264 tokens
+        state->fill_masks(mask, {});
+        return (mask[next / 32] & (1U << (next % 32))) != 0;
+    };
+    // The plain response grammar first: its compiler keeps the call markup out.
+    const auto plain = session_of(prepared(false)).grammar_state();
+    expect(admits(*plain, {}, '{') && !admits(*plain, {}, kCallOpenId) &&
+               !admits(*plain, tokens_of({}, "{\""), kCallOpenId),
+           "a response format without tools admits no call markup");
+
+    std::vector<ninfer::TokenId> arguments = tokens_of({}, "city:");
+    arguments.push_back(kQuoteId);
+    for (const char byte : std::string_view("Oslo")) {
+        arguments.push_back(static_cast<unsigned char>(byte));
+    }
+    arguments.insert(arguments.end(), {kQuoteId, '}', kCallCloseId});
+    std::vector<ninfer::TokenId> call = tokens_of({kCallOpenId}, "call:get_weather{");
+    call.insert(call.end(), arguments.begin(), arguments.end());
+    {
+        const auto prompt  = prepared(true);
+        auto session       = session_of(prompt);
+        const auto grammar = session.grammar_state();
+        expect(admits(*grammar, {}, '{') && admits(*grammar, {}, kCallOpenId) &&
+                   !admits(*grammar, {}, 'x'),
+               "beside tools the response is JSON or a call in Gemma's markup");
+        expect(admits(*grammar, tokens_of({kCallOpenId}, "call:"), 'g') &&
+                   !admits(*grammar, tokens_of({kCallOpenId}, "call:"), 'x'),
+               "a call names a declared function");
+        expect(admits(*grammar, call, kEosId) && admits(*grammar, call, kCallOpenId) &&
+                   !admits(*grammar, call, '{'),
+               "after a call the turn ends or another call opens");
+        std::vector<ninfer::TokenId> turn = call;
+        turn.push_back(kEosId);
+        (void)session.preview_model(turn, 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        const auto calls = session.take_tool_calls();
+        expect(calls.size() == 1 && calls[0].name == "get_weather" &&
+                   nlohmann::json::parse(calls[0].arguments_json) ==
+                       nlohmann::json({{"city", "Oslo"}}),
+               "a call beside a response format is returned");
+    }
+    {
+        const auto grammar = session_of(prepared(true, "get_weather")).grammar_state();
+        expect(admits(*grammar, {}, 'c') && admits(*grammar, arguments, kEosId) &&
+                   !admits(*grammar, arguments, 'x'),
+               "a forced call beside a response format starts in its arguments");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -568,6 +647,64 @@ int main() {
                    nlohmann::json({{"a:b", 1}, {"c", "x"}}),
                "quoted keys keep no quotes: " + call.arguments_json);
         expect(!parse_gemma_call("call:f{\"a:1}", call), "reject an unclosed quoted key");
+    }
+    {
+        // Values the model writes as JSON strings: separators and braces inside them, escapes, an
+        // empty one, in an array, with spaces around them.
+        ninfer::GeneratedToolCall call;
+        expect(parse_gemma_call(R"(call:f{city:"Paris, France",b:"x}",c:"a \"b\"\n",d:"",)"
+                                R"(e:["1", "2,3"] , g: "z" ,h:3})",
+                                call),
+               "parse plain quoted values");
+        expect(nlohmann::json::parse(call.arguments_json) ==
+                   nlohmann::json({{"city", "Paris, France"},
+                                   {"b", "x}"},
+                                   {"c", "a \"b\"\n"},
+                                   {"d", ""},
+                                   {"e", {"1", "2,3"}},
+                                   {"g", "z"},
+                                   {"h", 3}}),
+               "plain quotes are no part of the value: " + call.arguments_json);
+        // Quotes inside the text that nothing separates, a raw line break, and text that only
+        // starts with a quote.
+        expect(parse_gemma_call("call:f{a:\"say \"hi\" now\",b:\"x\ny\",c:\"d\" e}", call),
+               "parse irregular plain quotes");
+        expect(nlohmann::json::parse(call.arguments_json) ==
+                   nlohmann::json({{"a", "say \"hi\" now"}, {"b", "x\ny"}, {"c", "\"d\" e"}}),
+               "irregular plain quotes: " + call.arguments_json);
+    }
+    {
+        // A string opened by the quote token and closed by something else: the next argument's
+        // quote token shows where it ended, or the call's closing brackets.
+        ninfer::GeneratedToolCall call;
+        for (const std::string closer : {"\"", "</td>"}) {
+            expect(parse_gemma_call("call:f{caption:" + q + "a, <b>cat</b>" + closer +
+                                        ",prompt:" + q + "b" + q + "}",
+                                    call),
+                   "parse a string closed by " + closer);
+            expect(nlohmann::json::parse(call.arguments_json) ==
+                       nlohmann::json({{"caption", "a, <b>cat</b>"}, {"prompt", "b"}}),
+                   "a string closed by " + closer + ": " + call.arguments_json);
+            expect(parse_gemma_call("call:f{n:1,caption:" + q + "a" + closer + "}", call) &&
+                       nlohmann::json::parse(call.arguments_json) ==
+                           nlohmann::json({{"n", 1}, {"caption", "a"}}),
+                   "a last string closed by " + closer + ": " + call.arguments_json);
+        }
+        // Nothing marks the end, or the tag is the text's own.
+        expect(!parse_gemma_call("call:f{caption:" + q + "a,prompt:" + q + "b" + q + "}", call),
+               "reject a string without an end");
+        expect(
+            !parse_gemma_call("call:f{caption:" + q + "<b>a</b>,prompt:" + q + "b" + q + "}", call),
+            "reject a string whose last tag is its own");
+    }
+    {
+        // An empty marker pair beside a call leaves no text.
+        std::string streamed;
+        const auto terminal =
+            run_bytewise("<|tool_call>call:a{x:1}<tool_call|><|tool_call><tool_call|>", streamed);
+        expect(terminal.tool_calls.size() == 1 && streamed.empty() &&
+                   terminal.diagnostics.fallback_reason == ToolCallParseFallbackReason::None,
+               "an empty marker pair is dropped: '" + streamed + "'");
     }
     {
         // Streamed with the markers split across feeds, text before the call kept as content.
@@ -730,6 +867,7 @@ int main() {
         test_bad_words();
         test_bad_words_rewind();
         test_call_in_open_thought();
+        test_response_format_beside_tools();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         ++failures;

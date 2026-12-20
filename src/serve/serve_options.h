@@ -71,6 +71,7 @@ struct ServeOptions {
     std::uint32_t pending_timeout_ms   = 600000;
     std::uint32_t prefill_chunk        = 0; // 0: the Engine's automatic chunk
     std::uint32_t decode_rounds_per_prefill = 0;
+    std::uint32_t peer_prefill_span_chunks  = 0;
     std::uint32_t prefill_stall_budget_ms   = 0;
     // `--prefill-stall-budget-ms round`; unset follows the request count (EngineOptions).
     std::optional<bool> prefill_stall_round_budget;
@@ -92,6 +93,9 @@ struct ServeOptions {
     // head and round state. Empty keeps the single-device route selected by `device`. Mutually
     // exclusive with --device.
     std::vector<int> devices;
+    // --copies: the device list of each copy of the model, one Engine per entry behind the one
+    // name (copy_options gives each its options). Empty runs one Engine on `device` or `devices`.
+    std::vector<std::string> copies;
     // Layers per stage, one count per entry of `devices`. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
     // The `devices` share every layer instead (tensor parallelism).
@@ -110,6 +114,7 @@ struct ServeOptions {
     NgramTableOptions ngram_table;
     // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
     std::uint32_t kv_page_budget_mib = 0;
+    QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32; // Flash-Next: --qsa-indexer-dtype
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
@@ -127,12 +132,14 @@ struct ServeOptions {
     // families with an Engine core of their own then accept.
     std::string catalog_cache_flag;
     bool enable_vision      = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency            = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video                  = false;
-    bool vision_embedding_cache                 = false;
+    bool vision_embedding_cache                 = true;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
+    // --memory-plan: report what the start would take and exit (EngineOptions::memory_plan).
+    bool memory_plan = false;
     bool lm_head_q4         = false;
     bool lm_head_q6         = false;
     bool embedding_q4       = false;
@@ -176,6 +183,7 @@ struct ServeOptions {
     bool nvfp4_w4a8_int     = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
+    bool fast_prefill       = false;
     bool prefill_cublas_projections = true;
     // Explicit total CUDA Graph driver-state allowance in MiB; 0 keeps the computed allowance.
     std::uint64_t cuda_graph_allowance_mib = 0;
@@ -213,6 +221,9 @@ struct ServeOptions {
     // --prefill-tail and --iq1m-experts.
     product::PromptRouteFlags prompt_routes;
     std::optional<std::uint32_t> default_thinking_budget;
+    // --thinking-answer-reserve: the output tokens a thinking request keeps for its answer
+    // (ThinkingControlOptions::answer_reserve).
+    std::uint32_t thinking_answer_reserve = ninfer::ThinkingControlOptions::kDefaultAnswerReserve;
     // --reasoning-loop off|stop|conclude: the reasoning-loop guard for every thinking request,
     // constrained ones included (off by default).
     ninfer::ReasoningLoopAction reasoning_loop = ninfer::ReasoningLoopAction::Off;
@@ -238,6 +249,8 @@ struct ServeOptions {
     // ui_settings, which llama.cpp's WebUI applies as its defaults. Empty without the option.
     std::string ui_settings;
     bool structured_output = false; // accept JSON/JSON Schema constrained requests
+    // ninfer::EngineOptions::prompt_logprobs: score the prompt of /v1/completions echo + logprobs.
+    bool prompt_logprobs = false;
     // --banned-script (repeatable): the scripts whose letters the reply to a request that names
     // none (banned_scripts) never contains, normalized; needs structured_output. Empty bans none.
     std::vector<std::string> banned_scripts;
@@ -293,6 +306,10 @@ struct ServeOptions {
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.
 ServeOptions parse_serve_options(const product::CommandLine& command_line);
+// The options copy `index` of --copies runs with: the server's, parsed again with that copy's
+// device list in place of --copies, so options that need several devices fall away where it has
+// one. Copies after the first keep files of their own (--prefix-cache-file, --disk-kv-path).
+ServeOptions copy_options(const ServeOptions& options, std::size_t index);
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_name);
 std::string serve_usage_text(const char* argv0);

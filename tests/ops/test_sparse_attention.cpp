@@ -74,6 +74,12 @@ const char* storage_name(KvCacheStorage storage) {
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return "rk4v4-e8";
     case KvCacheStorage::RotatedE8RootKeyInt4Value: return "rk2v4-e8";
     case KvCacheStorage::Bf16Packed: return "bf16p";
+    case KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case KvCacheStorage::Mxfp8: return "mxfp8";
     }
     return "?";
@@ -155,7 +161,11 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
             key[d] = f16(k.at<std::uint16_t>(page, head, slot, d));
             break;
         case S::BFloat16:
-        case S::Mxfp8: break;
+        case S::Mxfp8:
+        case S::SealedK4V4:
+        case S::SealedK4V2:
+        case S::SealedK2V2:
+            break;
         }
         switch (storage) {
         case S::Int8Group64:
@@ -186,7 +196,11 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
             value[d] = f16(v.at<std::uint16_t>(page, head, slot, d));
             break;
         case S::BFloat16:
-        case S::Mxfp8: break;
+        case S::Mxfp8:
+        case S::SealedK4V4:
+        case S::SealedK4V2:
+        case S::SealedK2V2:
+            break;
         }
     }
 }

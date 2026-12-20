@@ -13,12 +13,18 @@ follows the author's code ([jasontitus/loopedqwen](https://github.com/jasontitus
 
 Jason Titus's adapters for Qwen3.8-Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1-Flash run the same
 way, as the `loop` component of a Flash-Next, Qwen4-35B-A3B or DeepSeek-V4.1 artifact
-([Looped Qwen3.8-Flash-Next](#looped-qwen38-flash-next),
-[Looped Qwen4-35B-A3B](#looped-qwen4-35b-a3b), [Looped DeepSeek-V4.1](#looped-deepseek-v41)).
+([Looped Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#looped-qwen38-flash-next),
+[Looped Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#looped-qwen4-35b-a3b), [Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
 
 Inkling 2 Mini, a looped model of its own family, takes LoopCD-Hidden and LoopCD-Logits as options
-([Inkling 2](inkling2.md#loopcd-hidden)); an adapter takes LoopCD-Hidden only
+([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-hidden)); an adapter takes LoopCD-Hidden only
 ([LoopCD-Logits](#loopcd-logits)).
+
+| Reference | Use this page to |
+|---|---|
+| [Looped Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html) | Set passes and choose a launch profile for Flash-Next. |
+| [Looped Qwen4](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html) | Match the adapter to Qwen4-35B-A3B and compare pass counts. |
+| [Looped DeepSeek](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html) | Run repeated core blocks on DeepSeek-V4.1. |
 
 ## The mathematics
 
@@ -46,7 +52,7 @@ both are done.
 
 ## The published adapter
 
-[WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3)
+[WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-all](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-all)
 holds the v3.1 adapter as an overlay, `Looped-Qwen3.8-27B-v3.1.2-adapter-ninfer-v3.ninfer` (251,566,080
 bytes, 0.23 GiB): every tensor FP32 as published, `passes: 3`, LoopCD omega 0.15 against the previous
 pass. `--loop-adapter` attaches it to any of these artifacts:
@@ -54,10 +60,10 @@ pass. `--loop-adapter` attaches it to any of these artifacts:
 | Base artifact | Weights | Its drafters, kept with the loop |
 |---|---|---|
 | [Official Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | the official groupwise-int recipe (Q4/Q5) | Qwen3.8-27B's MTP head, z-lab's DFlash2, proposal head |
-| [Qwen3.8-27B GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) | ISTA-DASLab's GGUF blocks | ISTA-DASLab's Q6_K MTP head, z-lab's DFlash2, proposal head |
-| [Ternary Bonsai 2.5 27B PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-v3) | PrismML's PTQ1_0 blocks | PrismML's MTP head, proposal head |
-| [Ternary Bonsai 2.5 27B PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-v3) | PrismML's PQ2_0 as `t2_g128_fp16` | PrismML's MTP head, proposal head |
-| [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) | PrismML's PQ2_0 as `t2_g128_fp16` | ProCreations' MTP head and DFlash2, proposal head |
+| [Qwen3.8-27B GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all) | ISTA-DASLab's GGUF blocks | ISTA-DASLab's Q6_K MTP head, z-lab's DFlash2, proposal head |
+| [Ternary Bonsai 2.5 27B PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-all) | PrismML's PTQ1_0 blocks | PrismML's MTP head, proposal head |
+| [Ternary Bonsai 2.5 27B PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all) | PrismML's PQ2_0 as `t2_g128_fp16` | PrismML's MTP head, proposal head |
+| [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-all) | PrismML's PQ2_0 as `t2_g128_fp16` | ProCreations' MTP head and DFlash2, proposal head |
 
 The overlay carries no MTP head: each base keeps its own, which accepts more drafts at `T = 3` than the
 release's calibrated head (`model-mtp.safetensors`, which reads the last layer's residual before the
@@ -89,7 +95,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe loop_adapter --co
 
 `--components ...,loop` beside `text` bakes the adapter into a model's artifact instead, as the
 `loop` component; the other options are the base model's
-([weight conversion](weight-conversion.md)):
+([weight conversion](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html)):
 
 ```bash
 # The official recipe from the BF16 checkpoint, with its MTP head, Vision tower and z-lab's DFlash2 adapter.
@@ -112,7 +118,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe bonsai2_27b_terna
 The GSQ-RCO IQ3_S model takes `--recipe qwen3_8_27b_gguf --source
 gguf=Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --source vision=mmproj-Qwen3.8-27B-BF16.gguf` and keeps the
 GGUF's MTP head; Bonsai 2 takes its PQ2_0 GGUF with ProCreations' MTP head and DFlash2 adapter as in
-[weight conversion](weight-conversion.md#ternary-bonsai-2-and-25-27b).
+[weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#ternary-bonsai-2-and-25-27b).
 On a Hadamard-rotated model (Bonsai) the adapter keeps its published matrices: its updates read
 the unrotated inputs, which the engine normalizes or copies beside a rotated projection's input.
 
@@ -131,7 +137,7 @@ LoopCD unless options say otherwise:
 | `--loop-cd-mode hidden` | LoopCD's form; an adapter refuses `logits` and `adaptive` ([LoopCD-Logits](#loopcd-logits)) | `hidden` |
 
 ```bash
-ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3 \
+ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-all \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
 
@@ -152,7 +158,7 @@ At `T = 3` the official artifact plans 17.4 GiB on a 24 GB card with an 8,192-to
 ### LoopCD-Logits
 
 An adapter refuses `--loop-cd-mode logits` and `adaptive`, which Inkling 2 runs
-([LoopCD-Logits](inkling2.md#loopcd-logits)). LoopCD-Logits would run the coda, layers 40-63, a
+([LoopCD-Logits](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-logits)). LoopCD-Logits would run the coda, layers 40-63, a
 second time from the reference pass's output, with keys, values and Gated DeltaNet states of its
 own, and the head twice: at `T = 3` 120 visits a token instead of 96, the keys and values of 30
 attention visits instead of 24 and 90 Gated DeltaNet states instead of 72 (+25% each). The nearest
@@ -364,7 +370,7 @@ raise the NLL in both, and LoopCD moves it by less than that distance: the refer
 
 All 30 problems, one sample each, thinking on with Qwen3.8's sampling (temperature 1.0, top-p 0.95,
 top-k 20), at most 24,576 output tokens, scored by EvalScope 1.10.0's rule judge through the
-repository's [evaluation coordinator](../eval/README.md), November 30, 2026:
+repository's [evaluation coordinator](https://iamwavecut.github.io/ninfer-all/eval/), November 30, 2026:
 
 | Artifact and arm | Score | Output tokens, mean (median) | At the cap | Wall time |
 |---|---:|---:|---:|---:|
@@ -429,7 +435,7 @@ reruns each capped answer with at most 49,152 tokens and counts it when the reru
   no answer at the cap (4 without), 25 finished and correct (23 without). The four answers that
   reached the budget closed their reasoning and answered, one correctly; the other differences fall
   on problems that finished in both runs, since eight requests at once do not repeat their tokens
-  ([determinism](performance.md#determinism)).
+  ([determinism](https://iamwavecut.github.io/ninfer-all/docs/performance.html#determinism)).
 - **Wall time**: the three new seed bases (90 answers) took 1,991 s in NInfer at `T = 3`, 1,802 s at
   `T = 1`, and 3,770 s in vLLM at `T = 3`.
 
@@ -456,7 +462,7 @@ Decode in tok/s with the code prompt at `T = 3`, one run each:
 | Qwen3.8-27B GSQ-RCO IQ3_S | 44.5 | 44.5 | 57.9 | 121.4 | 151.3 |
 | Ternary Bonsai 2.5 PTQ1_0 | 73.1 | 73.1 | 77.6 | 152.1 | 160.0 |
 
-Two stages run one request at one device's rate. Tensor parallelism decodes 6 to 41% faster.
+Two stages decode one request at one device's rate. Tensor parallelism decodes 6 to 41% faster.
 
 ### Context cache and serving
 
@@ -464,633 +470,6 @@ A 2,779-token prompt sent twice to `ninfer-serve` reads 2,770 tokens from the co
 second time with the same answer. Requests with thinking on run beside requests with thinking off,
 each with its own LoopCD weight. Greedy requests sent at once do not give the answers they give one
 at a time, as for the base model: a batch sums in another order, and the arrival order sets the
-batches ([determinism](performance.md#determinism)). Of four requests sent at once (three with
+batches ([determinism](https://iamwavecut.github.io/ninfer-all/docs/performance.html#determinism)). Of four requests sent at once (three with
 thinking off, one with it on), two to four answered otherwise than one at a time on each base with
 the overlay at `T = 3`, and three of four on the official and IQ3_S artifacts without it (RTX 4090).
-
-## Looped Qwen3.8-Flash-Next
-
-Jason Titus's [Looped Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)
-(MIT) runs layers 16-31 of Qwen3.8-Flash-Next's 48 twice a token. Its `ckpt_final.safetensors`
-(70,222,976 FP32 parameters) merges Alexey's RLVR adapter
-([alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next),
-version 3) with the release's own tuning on answers without thinking. NInfer runs it as the `loop`
-component of a Flash-Next artifact. The transcription follows the release's code
-([jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next) at `176ba96`). The
-converter also reads Alexey's adapter and the release's `v1` and `sft_v21_direct` checkpoints;
-only `ckpt_final` was run.
-
-### The Flash-Next adapter's mathematics
-
-Flash-Next carries a hyper-connection stack of four 2,560-wide streams instead of one residual, and
-the adapter works on the whole stack. With `T` passes over the core layers 16-31 (12 Gated DeltaNet
-layers and 4 sparse attention layers):
-
-1. The prelude, layers 0-15 with the n-gram embedding at layer 1, gives the anchor stack `a`. Pass 0
-   runs the core unchanged and leaves the stack `m_0`.
-2. Pass `p = 1 .. T-1` starts from
-   `a + tanh(g_s) (n_s(m_{p-1}) rms(a) - a) + g_m B (A [n_s(m_{p-1}); n_a(a)])`, with the RMS norms
-   and `rms(a)` per stream and `A` and `B` of rank 128 over the whole stack. Before each core layer
-   the stack becomes `x + dk x + g B (A n(m_{p-1}))` (rank 128). Inside each core layer rank-16
-   updates (alpha 32), each gated by `1 + pass[p-1] + rem[T-1-p]`, add to the Gated DeltaNet `qkv`,
-   `z`, `a`, `b` and output projections, the sparse attention's query (with its output gate), key,
-   value and output projections, the MoE router's logits before the softmax, and the shared
-   expert's `gate`, `up` and `down` projections. The routed experts take no update; the router's
-   update changes which of them a visit selects. Every gate and weight comes from the pass index and
-   the passes remaining. The pass leaves `m_p`.
-3. LoopCD-Hidden before the coda: `h = m + omega (m - m_ref)`, RMS-matched to `m` over the whole
-   stack. The adapter's weight is 0, so LoopCD runs only when `--loop-cd-omega` sets a weight.
-4. The coda, layers 32-47; with `T > 1` layers 32-39 add ungated rank-16 updates to the same
-   projections, router and shared expert.
-
-`T = 1` is the base model. A token runs 48 + 16 (T - 1) visits, 64 at `T = 2`: the keys and values
-of 16 sparse attention visits instead of 12, and 48 Gated DeltaNet states instead of 36. Every
-visit of a layer reads that layer's experts through the same tables: device, host and disk experts,
-the expert cache, its profile and the CPU share serve the passes as they serve the base model, and
-the cache counts each visit's routes toward its stored layer. A visit with shared-expert updates
-computes the shared expert beside the routed experts: the gate and up projections with their
-updates in FP32, the activation in BF16, the down projection with its update in FP32. The adapter's
-matrices stay FP32; the other updates accumulate in FP32 and add into the planes they update with
-one rounding. The release's `dflash_bridges` tensors are a training loss and are not converted.
-
-### The published Flash-Next overlay
-
-[WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer-v3)
-holds `ckpt_final` as an overlay, `Looped-Qwen3.8-Flash-Next-adapter-ninfer-v3.ninfer`
-(277,118,976 bytes, 0.26 GiB): every tensor FP32 as published, `passes: 2`, LoopCD off.
-`--loop-adapter` attaches it to the published Q2_0, IQ3_S, UD-IQ2_XS and UD-IQ3_XXS artifacts
-([Qwen3.8-Flash-Next](qwen3-8-flash-next.md)), which share the model's geometry; each keeps its
-MTP block and DFlash2 drafter. The measurements [below](#flash-next-measurements) ran UD-IQ2_XS. The
-Coder IQ1_M build refuses it: its router scores 256 experts a layer and the adapter's router updates
-score 512. Edge0's latent experts refuse it too, and so does dense Qwen4, whose MLP blocks have no
-router or shared expert for its updates; Qwen4-35B-A3B refuses it by its hyper-connection stack
-(4 × 2048 values, the adapter's 4 × 2560) and takes an adapter of its own
-([Looped Qwen4-35B-A3B](#looped-qwen4-35b-a3b)).
-
-### Converting the Flash-Next adapter
-
-The recipe `loop_adapter` writes the overlay; `--model` names a directory with the model's
-`config.json`, which gives the widths:
-
-```bash
-hf download sliderforthewin/Looped-Qwen3.8-Flash-Next ckpt_final.safetensors ckpt_final.json \
-  --revision f20f46a4 --local-dir loop-flash-next
-hf download Qwen/Qwen3.8-Flash-Next config.json --revision de4b8e4d --local-dir Qwen3.8-Flash-Next
-python3 -m tools.convert --model Qwen3.8-Flash-Next --recipe loop_adapter --components loop \
-  --source loop=loop-flash-next/ckpt_final.safetensors --device cpu \
-  --name Looped-Qwen3.8-Flash-Next-adapter-ninfer-v3 \
-  --out models/Looped-Qwen3.8-Flash-Next-adapter-ninfer-v3.ninfer
-```
-
-`--components ...,loop` beside `text` bakes the adapter into a model's artifact instead, as for the
-27B; the qualification slice below is made that way.
-
-### Running Flash-Next with the adapter
-
-The options are those of [running](#running); the adapter's defaults are two passes and no LoopCD. The
-smaller IQ4_NL table is for machines short of disk space
-([which table to use](qwen3-8-flash-next.md#which-table-to-use)):
-
-```bash
-hf download WaveCut/Edge0-ngram-table-FP8-NInfer-v3 Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
-ninfer WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-v3 \
-  --ngram-table models/Edge0-ngram-table-FP8-ninfer-v3.ninfer \
-  --loop-adapter WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer-v3 --expert-residency host \
-  --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
-```
-
-Everything else the base model does runs with the loop: prompt chunks and spans, decode and
-verification of 1 to 64 requests, CUDA Graphs, every `--kv-dtype`, the context cache and its host
-and disk tiers, perplexity and causal scoring, images and video, MTP, DFlash2, DSpine (no
-Flash-Next DSpine drafter is published to run it) and context lookup, device, host and disk experts
-with the CPU share, pipeline stages and tensor parallelism.
-With `--loop-cd-omega` a request with thinking off runs without LoopCD, as for the 27B. Drafters
-read the visits that leave the stored layers they were trained on: DFlash2's features after blocks
-5, 15, 25, 35 and 45 take each block's last visit. Pipeline stages cut the stored layers outside
-the core (a cut at layer 16 or before it, or at layer 32 or after it); the automatic plan keeps the
-core on one device. Tensor parallelism divides each update with the projection it updates: the
-rows of the Gated DeltaNet `qkv`, `z`, `a` and `b` updates and of the query, key and value updates
-follow the rank's heads, the columns of the output updates its heads' inputs, and the shared
-expert's updates its share of the shared expert; the entry, the mixers, the router update and
-LoopCD run whole on every device.
-
-### Flash-Next measurements
-
-Two NVIDIA A40 (48 GB, 300 W, driver 595.112.07; Xeon Gold 6342), a CUDA 13.4 build of this
-line, the UD-IQ2_XS artifact with the IQ4_NL n-gram table and the published overlay (or the same
-adapter converted under another name, which gives the same tokens), December 2, 2026.
-
-**Against an FP64 reference.** [`tools/reference/qwen4_exp_loop.py`](../tools/reference/qwen4_exp_loop.py)
-transcribes the release's looped forward in FP64 over the BF16 checkpoint's weights and the
-adapter's FP32 tensors. The slice: layers 2-5 of `Qwen/Qwen3.8-Flash-Next` (revision `de4b8e4d`)
-with the embedding, the final mixer and the head; core layers 3-4 take the adapter's layers 19 and
-20, layer 5 its coda layer 32 (`qwen4_exp_loop remap`), the entry is the adapter's own. Its 501
-targets are the first 2,000 bytes of WikiText `00.txt`, one window, BF16 KV. Mean NLL:
-
-| Run | FP64 reference | NInfer, BF16 weights | Difference | NInfer, official recipe |
-|---|---:|---:|---:|---:|
-| `T = 1` | 13.114936 | 13.111069 | -0.0295% | 13.083785 |
-| `T = 2` | 13.097986 | 13.095267 | -0.0208% | 13.075208 |
-| `T = 3` | 13.112383 | 13.111707 | -0.0052% | 13.088386 |
-| `T = 3`, LoopCD 0.15, `prev` | 13.113014 | 13.112447 | -0.0043% | 13.088755 |
-| `T = 3`, LoopCD 0.15, `first` | 13.112310 | 13.111908 | -0.0031% | 13.089196 |
-
-With the checkpoint's BF16 weights, the second pass lowers the NLL by 0.015802 against the
-reference's 0.016950, and LoopCD with `prev` raises it by 0.000740 against 0.000631. From `T = 1`
-to `T = 3` NInfer rises 0.000638 where the reference falls 0.002553, a change smaller than NInfer's
-distance from the reference at `T = 1`. The official recipe's Q4, Q5 and Q8 weights move every
-pass count by 0.023-0.031.
-
-**Perplexity of the whole model**: the first 40 KB of WikiText `00.txt`, 9,450 scored tokens in
-windows of 4,096 with a stride of 2,048, `int8` KV:
-
-| Run | Mean NLL | Scored tokens/s |
-|---|---:|---:|
-| Base, host experts, one A40 | 0.676089 | 822 |
-| Overlay, `T = 1`, host experts | 0.676089 (identical) | 838 |
-| Overlay, `T = 2`, host experts | 0.760857 | 594 |
-| Overlay, `T = 2`, disk experts | 0.760857 (identical) | 334 |
-| Overlay, `T = 2`, two pipeline stages, device experts | 0.760857 (identical) | 670 |
-| Overlay, `T = 2`, tensor parallelism over two | 0.762241 | 696 |
-| Base, tensor parallelism over two | 0.677953 | 950 |
-
-The second pass raises the WikiText NLL by 0.0848 nats a token (12.5%). Whether the BF16 model
-shows the same rise was not measured; the slice above, which runs the same arithmetic, follows the
-reference at every pass count. Tensor parallelism sums the devices' parts in another order: +0.18%
-at `T = 2`, +0.28% for the base.
-
-**KV formats** on the official-recipe slice at `T = 2` (mean NLL, 501 targets): `fp16` 13.074211,
-`int8` 13.075547, `fp8` 13.074265, `rk8v4` 13.066367, `rk4v4` 13.068585, `rk4v4-e8` 13.074828,
-`rk2v4-e8` 13.055038, `nvfp4` 13.071925, `k8v4` 13.080288, `bf16p` 13.075208 (the same as BF16 KV).
-
-**Engine checks** (`ninfer_qwen4_exp_engine_real`, the overlay at `T = 2`, two pipeline stages):
-MTP with 1, 4, 8 and 15 drafts against decoding without drafts, rounds of several requests, the
-context cache with its disk tier restored after a restart, a shared prefix and tensor parallelism
-passed; with 15 drafts one answer departed from decoding without them at token 91 and one row of
-a batch of three from the same request alone. With `T = 1` the overlay gives the base model's tokens
-and log probabilities. With three passes and LoopCD 0.15, a request with thinking on changes its log
-probabilities; one with thinking off is unchanged alone, beside it in a batch and in the context
-cache, where it resumes from no state LoopCD computed and 19 tokens from its own, with the log
-probabilities of a cold start. Seeded sampling repeated 20 times, draft confidence
-floors, the CPU share of host experts and image prompts in the context cache (a follow-up resumes
-258 of its 265 tokens after a restart) passed too. An image and a video in one prompt (1,615 tokens,
-[`mixed_image_video.json`](../examples/cli/messages/mixed_image_video.json)) gave the same answer at
-`T = 1` and `T = 2`.
-
-**Speed**, 256 greedy tokens after a code prompt, one request, decode tok/s:
-
-| Configuration | `T = 1` | `T = 2` | `T = 2` / `T = 1` |
-|---|---:|---:|---:|
-| Tensor parallelism over two, device experts, no drafts | 85.0 | 58.6 | 0.69 |
-| Tensor parallelism, MTP, 3 drafts | 132.5 | 96.7 | 0.73 |
-| Tensor parallelism, DFlash2, 4 drafts | 131.8 | 98.7 | 0.75 |
-| Two pipeline stages, device experts, no drafts | 67.9 | 48.0 | 0.71 |
-| One A40, host experts, DFlash2 by default (4 drafts) | 115.3 | 90.8 | 0.79 |
-| One A40, host experts, `--expert-dma-share 0.5` | | 93.7 | |
-
-Each drafted answer is the answer without drafts at the same pass count, the CPU share's the host
-experts' and the stages' the one device's, byte for byte. MTP accepted 75.6% of its drafts at
-`T = 1` and 73.8% at `T = 2`, DFlash2 64.8% at both. A token runs 64 visits at `T = 2` against 48
-(0.75).
-
-**Memory** at a context of 4,096, one request: on one A40 with host experts the sequence state
-grows from 252 to 323 MiB, the workspace from 1,388 to 1,810 MiB and the CUDA Graphs from 106 to
-136 MiB, and the expert cache gives up 570 MiB (37,755 to 37,185 MiB); under tensor parallelism the
-state grows from 219 to 292 MiB and the workspace from 1,920 to 2,272 MiB; over two stages from
-212 to 283 MiB and from 1,347 to 1,435 MiB.
-
-Not run with the adapter: answer quality (AIME and the like), context lookup, more than eight
-requests at once, the Q2_0, IQ3_S and UD-IQ3_XXS artifacts, and cards other than the A40 (`sm_86`).
-
-## Looped Qwen4-35B-A3B
-
-Jason Titus's [Looped Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
-(revision `7b08957d`, MIT) runs layers 12-27 of Qwen4-35B-A3B's 40 three times a token. Its
-`ckpt_best.safetensors` (26,133,120 FP32 parameters) is the release's step-40 checkpoint, in which
-every low-rank update of a layer's projections has a zero `B` matrix: the adapter that runs is the
-entry and four cross-pass mixers (12,812,288 parameters). NInfer runs it as the `loop` component
-of a [Qwen4-35B-A3B](qwen4-35b-a3b.md) artifact, with the Flash-Next adapter's code and one new
-rule, the adapter's deltas scaled to the streams they update. The transcription follows the
-release's code ([jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next) at
-`8288d80`). The converter also reads the release's `ckpt_best_alesha_v3.safetensors` and writes the
-same tensors from it.
-
-### The A3B adapter's mathematics
-
-Qwen4-35B-A3B carries a hyper-connection stack of four 2,048-wide streams; its 40 layers are ten
-groups of three Gated DeltaNet layers and one sparse attention layer. With `T` passes over the core
-layers 12-27:
-
-1. The prelude, layers 0-11 with the n-gram embedding at layer 1, gives the anchor stack `a`. Pass 0
-   runs the core unchanged and leaves the stack `m_0`.
-2. Pass `p = 1 .. T-1` starts from
-   `a + tanh(g_s) (match(n_s(m_{p-1}), a) - a) + tanh(g_m) match(B (A [n_s(m_{p-1}); n_a(a)]), a)`,
-   where `match(x, y)` scales each stream of `x` to the RMS of that stream of `y`. Before each
-   sparse attention layer of the core (layers 15, 19, 23 and 27) the stack becomes
-   `x + tanh(dk) x + tanh(g) match(B (A n(m_{p-1})), x)`. The norms are RMS norms per stream, `A`
-   and `B` have rank 128 over the whole stack, and every gate comes from the pass index and the
-   passes remaining. The pass leaves `m_p`.
-3. LoopCD-Hidden before the coda: `h = m + omega (m - m_ref)`, each stream RMS-matched to the same
-   stream of `m`. The adapter's weight is 0, so LoopCD runs only when `--loop-cd-omega` sets a
-   weight; its reference is the first pass.
-4. The coda, layers 28-39, runs the base model's weights.
-
-The Flash-Next adapter adds its deltas as `g_m d` and `dk x + g d`. Here (`delta_rms_match` in the
-release's metadata, `delta_scale: rms_match` in the artifact's loop config) a delta has the size of
-the stream it updates, and its gate, through `tanh`, gives its share.
-
-`T = 1` is the base model. A token runs 40 + 16 (T - 1) visits, 72 at `T = 3`: the keys and values
-of 18 sparse attention visits instead of 10, and 54 Gated DeltaNet states instead of 30. No visit
-changes a layer's projections, router or shared expert, so every visit runs the base model's
-kernels on that layer's weights, and device, host and disk experts, the expert cache and the CPU
-share serve the passes as they serve the base model. The adapter's matrices stay FP32, and the
-stack they update is FP32.
-
-The checkpoint also stores rank-16 updates of the core's and the first eight coda layers'
-projections, routers and shared experts: 684 tensors, 13,320,832 parameters. Each update's `B`
-matrix is zero, so it adds exact zeros, and the converter leaves such an update out, as the
-release's own exports for Sushi and MLX do. A checkpoint of this layout with a nonzero update
-converts with it and runs it as the Flash-Next adapter's updates run
-([mathematics](#the-flash-next-adapters-mathematics)).
-
-### The published A3B overlay
-
-[WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-v3)
-holds `ckpt_best` as an overlay, `Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer` (51,261,440 bytes,
-0.05 GiB): the entry's and the mixers' 46 tensors, FP32 as published, `passes: 3`, LoopCD off.
-`--loop-adapter` attaches it to the published UD-IQ1_S, UD-IQ4_XS, UD-Q4_K_M and Q8_0 artifacts
-([Qwen4-35B-A3B](qwen4-35b-a3b.md#published-artifacts)); each keeps its MTP block, proposal head
-and Vision tower. The measurements [below](#a3b-measurements) ran UD-IQ4_XS. A Flash-Next artifact
-refuses the overlay by its hyper-connection stack (4 × 2560 values, the adapter's 4 × 2048).
-
-### Converting the A3B adapter
-
-```bash
-hf download sliderforthewin/Looped-Qwen4-35B-A3B ckpt_best.safetensors ckpt_best.json \
-  --revision 7b08957d --local-dir loop-a3b
-hf download Qwen/Qwen4-35B-A3B config.json --revision 849378c8 --local-dir Qwen4-35B-A3B
-python3 -m tools.convert --model Qwen4-35B-A3B --recipe loop_adapter --components loop \
-  --source loop=loop-a3b/ckpt_best.safetensors --device cpu \
-  --name Looped-Qwen4-35B-A3B-adapter-ninfer-v3 \
-  --out models/Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer
-```
-
-`--components ...,loop` beside `text` bakes the adapter into a model's artifact instead; the
-qualification slice below is made that way.
-
-### Running Qwen4-35B-A3B with the adapter
-
-The options are those of [running](#running); the adapter's defaults are three passes and no
-LoopCD, and `--loop-cd-ref` is `first` unless set. The smaller Q8_0 and IQ4_NL tables are for machines
-short of disk space ([which table to use](qwen3-8-flash-next.md#which-table-to-use)):
-
-```bash
-hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
-  Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
-ninfer WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3 \
-  --ngram-table models/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer \
-  --loop-adapter WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-v3 --expert-residency host \
-  --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
-```
-
-The loop runs through the Flash-Next family's code, so what
-[Flash-Next runs with its adapter](#running-flash-next-with-the-adapter) applies: the base model's
-prompt and decode paths, drafters, expert placements, context cache, pipeline stages (cut at layer
-12 or before it, or at layer 28 or after it) and tensor parallelism, with the entry, the mixers and
-LoopCD whole on every device. [A3B measurements](#a3b-measurements) lists what was run.
-
-### A3B measurements
-
-Two NVIDIA GeForce RTX 3090 (24 GB, 390 W, their default limit; driver 580.178.04; Ryzen 9 9900X;
-the second card on a PCIe 3.0 x4 link), a CUDA 13.4.3 build of this line, the UD-IQ4_XS artifact
-with the IQ4_NL n-gram table and the published overlay, December 5, 2026. The overlay converted on
-that host holds the published file's payload byte for byte, and the engine loaded the published
-file by its repository name with the same answer.
-
-**Op tests.** `ninfer_loop_test` compares the entry and a pass's four mixers with matched deltas
-against FP64 oracles at this adapter's shapes (four streams of 2,048, rank 128) on 1, 9, 64 and 70
-columns and with shut gates, and small shapes on up to 600 columns, beside the Flash-Next cases;
-it passed.
-
-**Against an FP64 reference.** [`tools/reference/qwen4_exp_loop.py`](../tools/reference/qwen4_exp_loop.py)
-transcribes the release's looped forward in FP64 over the BF16 checkpoint's weights and the
-adapter's FP32 tensors. The slice: layers 2-5 of `Qwen/Qwen4-35B-A3B` (revision `849378c8`) with
-the embedding, the final mixer and the head; core layers 3-4 take the adapter's layers 15 and 16
-with layer 19's mixer before layer 4, layer 5 is the coda layer 28, and the entry is the adapter's
-own, so the slice runs the entry and two mixers. Its 501 targets are the first 2,000 bytes of
-WikiText `00.txt`, one window, BF16 KV. Mean NLL:
-
-| Run | FP64 reference | NInfer, BF16 weights | Difference | NInfer, official recipe |
-|---|---:|---:|---:|---:|
-| `T = 1` | 12.124053 | 12.115247 | -0.0726% | 12.133997 |
-| `T = 2` | 12.108197 | 12.104625 | -0.0295% | 12.110130 |
-| `T = 3` | 12.106533 | 12.102362 | -0.0345% | 12.110727 |
-| `T = 3`, LoopCD 0.15, `prev` | 12.105554 | 12.102672 | -0.0238% | 12.110453 |
-| `T = 3`, LoopCD 0.15, `first` | 12.106277 | 12.102035 | -0.0350% | 12.108377 |
-
-With the checkpoint's BF16 weights the second pass lowers the NLL by 0.010622 against the
-reference's 0.015856, and three passes by 0.012885 against 0.017520. LoopCD with `first` lowers it
-by 0.000327 against 0.000256; with `prev` NInfer rises 0.000310 where the reference falls
-0.000979. Each of these gaps is smaller than NInfer's distance from the reference at `T = 1`
-(0.008806), the base model without a loop. The adapter's gates are small (`|tanh g|` up to 0.036),
-so this table bounds an error of the loop loosely.
-
-**A stress adapter** bounds it tighter. The same slice adapter with seeded noise on every gate
-(standard deviation 0.1) and on every low-rank update's `B` matrix (0.01), converted with rank-16
-updates of the projections, routers and shared experts, changes the slice's NLL by 0.24 to 0.35:
-
-| Run | FP64 reference | NInfer, BF16 weights | Difference | Q8_0 blocks, one device | Q8_0 blocks, two tensor-parallel ranks |
-|---|---:|---:|---:|---:|---:|
-| `T = 1` | 12.124053 | 12.115247 | -0.0726% | 12.108172 | 12.123723 |
-| `T = 2` | 11.775122 | 11.778722 | +0.0306% | 11.777284 | 11.786870 |
-| `T = 3` | 11.881233 | 11.892764 | +0.0971% | 11.874457 | 11.875824 |
-| `T = 3`, LoopCD 0.15, `first` | 11.854140 | 11.872038 | +0.1510% | 11.853112 | 11.853306 |
-
-The second pass lowers the NLL by 0.336525 against the reference's 0.348931, and the third raises
-it again by 0.114042 against 0.106111. At three passes the BF16 slice is 0.0115 above the reference
-and the Q8_0 slice 0.0068 below it. Two pipeline stages give the one device's NLL at `T = 3` for
-both slices, digit for digit. This is the check of a checkpoint whose updates are not zero; the
-published adapter has none.
-
-**Perplexity of the whole model**: the first 40 KB of WikiText `00.txt`, 9,450 scored tokens in
-windows of 4,096 with a stride of 2,048, `int8` KV:
-
-| Run | Mean NLL | Scored tokens/s |
-|---|---:|---:|
-| Base, host experts, one RTX 3090 | 1.882633 | 454 (the host's first run) |
-| Overlay, `T = 1`, host experts | 1.882633 (identical) | 1,733 |
-| Overlay, `T = 2`, host experts | 1.882326 | 1,292 |
-| Overlay, `T = 3`, host experts | 1.880099 | 1,031 |
-| Overlay, `T = 3`, disk experts | 1.880099 (identical) | 817 |
-| Overlay, `T = 3`, two pipeline stages, device experts | 1.880099 (identical) | 1,160 |
-| Overlay, `T = 3`, `--loop-cd-omega 0.15`, host experts | 1.880973 | 1,036 |
-| Base, tensor parallelism over two, `--tensor-split 1,1` | 1.883384 | 1,043 |
-| Overlay, `T = 1`, tensor parallelism, `--tensor-split 1,1` | 1.883384 (identical) | 1,043 |
-| Overlay, `T = 2`, tensor parallelism, experts 128 and 128 | 1.881886 | 740 |
-| Overlay, `T = 3`, tensor parallelism, `--tensor-split 1,1` | 1.882374 | 575 |
-
-Two passes lower the WikiText NLL of UD-IQ4_XS by 0.000306 nats a token (0.016%) and three by
-0.002534 (0.13%); LoopCD at 0.15 gives 0.000874 of that back. The release reports 0.16205, 0.15474
-and 0.15450 on its own evaluation text with the FP8 model; whether the BF16 model shows the gain on
-WikiText was not measured. Tensor parallelism sums the devices' parts in another order: +0.04% for
-the base and +0.12% at `T = 3`, where three passes lower its NLL by 0.001011. Its automatic split
-moved one expert between the devices on one start (127 and 129), and the NLL at `T = 1` with it to
-1.879282, 0.0041 from the base's: under tensor parallelism the division changes the NLL by more
-than the adapter does, so the pass counts are compared there at one division.
-
-**Engine checks** (`ninfer_qwen4_exp_engine_real`, the overlay at `T = 3`, two pipeline stages):
-MTP with 1, 4, 8 and 15 drafts against decoding without drafts, the context cache against a cold
-start and with its disk tier restored after a restart, a shared prefix, a run without the n-gram
-table and tensor parallelism passed with no failure and no answer that departed from decoding
-without drafts; with 4 and with 8 drafts one row of a batch differed from the same request alone.
-With `T = 1` the overlay gives the base model's tokens and log probabilities, and three passes
-change them. With LoopCD 0.15 a request with thinking on changes its log probabilities and keeps
-its five content tokens, and a request that resumes 32 tokens from the context cache answers as a
-cold start does.
-
-**Speed** on the first card, 256 greedy tokens after a code prompt (37 tokens), one request, a
-context of 4,096, decode tok/s, each the mean of two runs that differ by 0.6% at most unless both
-are given:
-
-| Configuration | Base | Overlay, `T = 1` | `T = 3` | `T = 3` / base |
-|---|---:|---:|---:|---:|
-| Device experts, no drafts | 168.8 | 169.4 | 95.1 | 0.56 |
-| Device experts, MTP, 2 drafts (`--spec mtp`) | 236.1 | 236.3 | 154.8 | 0.66 |
-| Device experts, RadixArk's DFlash2, 4 drafts, floor 0.7 | 246.5, 282.5 | | 181.3, 193.4 | 0.68 to 0.74 |
-| Host experts, MTP, 3 drafts (`--spec mtp`) | 161.4, 167.8 | | 120.6 | 0.72 to 0.75 |
-| Host experts, no drafts | 125.8 | 125.7 | 77.9 | 0.62 |
-| Host experts, MTP, 3 drafts, `--expert-dma-share 0.5` | 170.1 | | 123.5 | 0.73 |
-
-Each drafted answer is the answer without drafts at the same pass count, the host experts' and the
-CPU share's the device experts', and the overlay's at `T = 1` the base model's, byte for byte. A
-token runs 72 visits at `T = 3` against 40 (0.56). MTP accepted 61.2% of its two drafts for the
-base and 70.7% at `T = 3` (51.3% and 59.2% of three with host experts), DFlash2 47.4% and 63.2%
-(2.90 and 3.53 tokens a round). A first pass of the device runs, started right after the engine
-checks, measured 135.3 (`T = 1`), 87.8 (`T = 3`), 171.4 and 140.7 tok/s (MTP); the cause was not
-found, and the two later passes in the table repeat each other. Speed over two devices was not
-measured: the second card's link is PCIe 3.0 x4.
-
-**Context lookup.** The MTP rows predate the [context lookup](qwen4-35b-a3b.md#context-lookup)
-that a request without `--spec` now adds beside the MTP block; `--spec mtp` drafts as they did. On
-that section's card (another RTX 3090 at 350 W, its default limit; EPYC 7502) and copy prompt (400
-tokens that repeat a 1,959-token prompt word for word; `ninfer-serve`, a context of 16,384, the
-table in RAM, greedy, thinking off), one run each at `T = 3`, decode tok/s:
-
-| Experts | No drafts | Without `--spec` (MTP, lookup 8, 7 drafts) | Drafts accepted | CUDA Graphs, MiB |
-|---|---:|---:|---:|---:|
-| Device | 92.7 | 288.7 | 343 of 353 | 14 and 168 |
-| Host | 83.0 | 259.3 | 343 of 358 | 22 and 238 |
-
-The four answers are one text; the lookup proposed 339 of the drafts and 334 of them were
-accepted. Against the base model's runs there (163.3 tok/s without drafts and 497.2 without
-`--spec` on device experts, 452.7-453.3 on host experts) three passes decode the copy at 0.57 of
-its speed without drafts and at 0.57 to 0.58 with them. With device experts `nvidia-smi` showed
-23,386 and 23,350 MiB in use of the card's 24,576 at this context.
-
-**Memory** at a context of 4,096, one request, BF16 KV: with device experts and no drafts the
-sequence state grows from 147 to 264 MiB (its keys and values from 80 to 144 MiB), the workspace
-from 1,681 to 2,011 MiB and the CUDA Graphs from 10 to 20 MiB, and the planned device total from
-20.3 to 20.8 GiB of the card's 24; the overlay's weights take 0.05 GiB. With host experts and MTP
-the state grows from 155 to 272 MiB, the workspace from 2,153 to 2,486 MiB and the CUDA Graphs
-from 82 to 152 MiB, and the expert cache gives up 50 MiB (17,227 to 17,177 MiB).
-
-Not run with the adapter: answer quality (AIME and the like), speed over two devices, images and
-video, a context lookup past that one prompt, rounds of more than a few requests, the UD-IQ1_S,
-UD-Q4_K_M and Q8_0 artifacts, and cards other than the RTX 3090 (`sm_86`).
-
-## Looped DeepSeek-V4.1
-
-Jason Titus's [Looped DeepSeek-V4.1-Flash](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/)
-([sliderforthewin/Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash),
-revision `fd4a6945`, MIT) runs blocks 24-35 of DeepSeek-V4.1-Flash-1017's 40 again a token. The
-adapter (35,405,824 FP32 parameters) comes as kforge's sushi export (`sushi-dsv41-loop-v1`): the
-repository's root holds checkpoint `r5a-000300`, which the release runs on full-precision weights
-with two passes and no LoopCD; `checkpoints/` adds `r5a-000250`, which it runs on Sushi's 1.75-bit
-STQ pack with two passes and LoopCD 0.3, and `r5a-000225` and `r4bp-000200`. NInfer runs such an
-adapter as the `loop` component of a [DeepSeek-V4.1](deepseek-v41.md) artifact. The transcription
-follows the release's vLLM plugin (`vllm_loop/dsv41_loop`: `plugin.py` and `math_ops.py`) and
-Sushi's looped decoder ([beamivalice/sushi#280](https://github.com/beamivalice/sushi/pull/280)).
-
-### The DeepSeek-V4.1 adapter's mathematics
-
-DeepSeek-V4.1 carries four hyper-connection streams of 5,120, and each sublayer collapses them
-with the pre mix of the sublayer before it ([DeepSeek-V4.1](deepseek-v41.md#what-runs)). With `T`
-passes over the core blocks 24-35:
-
-1. The prelude, blocks 0-23 with the Engram at blocks 1 and 14 and the compressed caches that
-   block 20 writes last, gives the anchor streams `a` and the FFN pre mix of block 23. Pass 0 runs
-   the core unchanged and leaves `m_0`.
-2. Pass `p = 1 .. T-1` starts from
-   `a + tanh(g_s) (n(m_{p-1}) rms(a) / rms(n(m_{p-1})) - a) + g_m B (A [n(m_{p-1}); n(a)])` per
-   stream: `n(x) = x / rms(x)` and `rms` over the stream's 5,120 values (epsilon 1e-6), `A` (10,240
-   by 128) and `B` (128 by 5,120) one projection every stream shares, `g_s` and `g_m` a row of
-   5,120 per stream; entry `p` of the two trained ones (`min(p, 2)`). Its first block collapses the
-   streams with the anchor's pre mix. Inside each core block rank-16 updates (alpha 32, the factor
-   2) add to the attention's query latent and key/value projections before their norms, the query
-   projection before its rotation, each of the eight groups of the grouped output projection, the
-   output projection, and the shared expert's gate, up and down projections. The routed experts
-   and the router take no update. Each pass's window attention reads its own pass's latents, and
-   blocks 24, 28 and 32 select the compressed positions from their own pass's queries. The pass
-   leaves `m_p`.
-3. LoopCD-Hidden before the coda: `h = m + omega (m - m_ref)`, RMS-matched to `m` per stream,
-   `m_ref` the pass before the last (`prev`) or the first (`first`). The coda's first block
-   collapses the streams with the last pass's pre mix.
-4. The coda, blocks 36-39; with `T > 1` they add the same updates (their own).
-
-`T = 1` is the base model. A token runs 40 + 12 (T - 1) visits, 52 at `T = 2`, each core visit with
-window latents of its own: 12 window rings more a sequence for each pass past the first (a ring
-holds 256 positions), and the compressed caches stay as many as without the adapter. Every visit
-of a block reads that block's experts through the same tables: host and disk experts, the expert
-cache, its profile, the CPU share and expert parallelism serve the passes as they serve the base
-model, and the cache counts each visit's routes toward its stored block. The adapter's matrices
-stay FP32. The updates add their FP32 sums into the projections' FP32 outputs where the model keeps
-them (the query latent and key/value, the grouped output, the output, the shared expert), and into
-the BF16 queries with one rounding; each reads its projection's own input before a guard of the
-GGUF products scales it, and the grouped output's updates read it as the products do, rounded to
-FP8 as the release's model rounds it (the vLLM plugin feeds them the unrounded output). The release
-computes the entry and LoopCD in FP32 and rounds the streams to BF16, where NInfer keeps its FP32
-streams.
-
-### The published DeepSeek-V4.1 overlays
-
-[WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-v3)
-holds two checkpoints as overlays, every tensor FP32 as published (141,725,696 bytes, 0.13 GiB
-each):
-
-| File | Checkpoint | Defaults |
-|---|---|---|
-| `Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer` | the repository's root, `r5a-000300` | two passes, no LoopCD |
-| `Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer` | `checkpoints/r5a-000250` | two passes, LoopCD 0.3 against the previous pass |
-
-`--loop-adapter` attaches either to the published IQ1_M and Coder IQ2_XXS artifacts
-([DeepSeek-V4.1](deepseek-v41.md#running)); the overlays change no routed expert, so the Coder's
-pruned experts take them as well. The [measurements](#deepseek-v41-measurements) ran the IQ1_M
-artifact.
-
-### Converting the DeepSeek-V4.1 adapter
-
-The recipe `loop_adapter` reads the export's directory: `loop.json`, `entry.safetensors`, `core/`
-and `coda/`, each file checked against the digests `loop.json` records. `--model` names a
-directory with DeepSeek-V4.1's `config.json`. The export records no run settings: the release's
-README names them per checkpoint, and `--loop-passes`, `--loop-cd-omega` and `--loop-cd-ref` set the
-overlay's defaults (two passes, no LoopCD, `prev` when not given):
-
-```bash
-hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash --revision fd4a69459657a8198257ce1c171ab2e52b606562 \
-  --include 'loop.json' 'entry.safetensors' 'core/*' 'coda/*' 'checkpoints/r5a-000250/*' \
-  --local-dir loop-dsv41
-hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 config.json --local-dir DeepSeek-V4.1-Flash-1017
-python3 -m tools.convert --model DeepSeek-V4.1-Flash-1017 --recipe loop_adapter --components loop \
-  --source loop=loop-dsv41 --device cpu --name Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3 \
-  --out models/Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer
-python3 -m tools.convert --model DeepSeek-V4.1-Flash-1017 --recipe loop_adapter --components loop \
-  --source loop=loop-dsv41/checkpoints/r5a-000250 --loop-cd-omega 0.3 --device cpu \
-  --name Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3 \
-  --out models/Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer
-```
-
-The converter refuses an export the engine cannot run: a control export (its adapters at one
-pass), updates of the routed experts, a core that writes compressed caches or does not start at an
-index source, and another stream or group geometry.
-
-### Running DeepSeek-V4.1 with the adapter
-
-The options are those of [running](#running). The overlay's LoopCD weight applies from two passes
-on (`--loop-cd-omega auto`), as the release runs its 1.75-bit recipe; a request with thinking off
-runs without LoopCD, as Sushi's does:
-
-```bash
-M=WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3
-A=WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-v3
-hf download WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3 \
-  DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
-ninfer $M --ngram-table models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --expert-residency host \
-  --loop-adapter $A:Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer \
-  --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
-```
-
-Everything else the base model does runs with the loop: prompt chunks and spans, the prefill tail
-(the decoder blocks' visits reach 12 (T - 1) windows further back: 3,938 rows at `T = 2` against
-2,414), decode and verification of 1 to 64 requests, shared prompt passes, CUDA Graphs, the context
-cache with its host and disk tiers, perplexity and causal scoring, images, the DSpark drafter (it
-taps blocks 37-39 in the coda, after the passes), DSpine and context lookup, host and disk experts
-with the CPU share, and expert parallelism over several devices (the adapter on the first, with the
-attention). DeepSeek-V4.1 has no pipeline stages.
-
-### DeepSeek-V4.1 measurements
-
-One RTX 4090 (450 W) on a host whose container may use 80 GiB of memory, December 2, 2026: the IQ1_M
-artifact with the Engram table, BF16 KV, host experts with 56,092 MiB of them pinned and the other
-53,156 MiB read from the artifact's files (`--expert-host-mib 57344`). Every prompt step and decode
-call reads the experts it misses from disk, so the rates below are those of this host, not of the
-card; the base model's rates with every expert pinned are in [DeepSeek-V4.1](deepseek-v41.md#measurements).
-
-**The real-artifact test** (`ninfer_deepseek_v41_loop_real_test`, `r5a-000300` and an overlay of zero
-entry gates and up matrices) passed its 17 checks: one pass of the adapter and two and three passes of
-the zero overlay give the base model's logits bit for bit; graphs and eager execution, a restored
-snapshot and a verification's rows give the decode steps' logits bit for bit; the exact prefill
-tail runs 3,938 of a 5,200-token prompt's rows and gives the full prompt's logits; a sequence with
-LoopCD off gives the logits of the adapter without LoopCD; and through the Engine a prompt with
-thinking off runs without LoopCD, alone and after a LoopCD state in the context cache, which it
-does not resume from.
-
-**Against an FP64 reference.** [`tools/reference/deepseek_v41_loop.py`](../tools/reference/deepseek_v41_loop.py)
-transcribes the release's looped forward in FP64 over the GGUF's exactly decoded blocks and
-`r5a-000300`'s FP32 tensors read from the release's export, with the release's FP8 and FP4
-attention roundings and without the Engram table on both sides. Its 81 targets are the first 360
-bytes of WikiText `00.txt` after the BOS; NInfer's per-token NLLs come from the Engine's causal
-scoring (`Engine::score_tokens`). The IQ1 products, which take their activations as q8_1 blocks,
-put NInfer's per-token NLL 0.126 nats from the reference on average at `T = 1` (mean 2.975718
-against 2.966969, +0.29%), more than the loop's mean effect, so the comparison is of each change
-token by token:
-
-| Change | Reference, mean NLL change | NInfer | Per-token correlation |
-|---|---:|---:|---:|
-| `T = 2` against `T = 1` | -0.033914 | -0.024674 | 0.908 |
-| `T = 3` against `T = 1` | -0.027482 | -0.028019 | 0.916 |
-| LoopCD 0.3, `prev`, at `T = 2` | -0.002281 | +0.012441 | 0.276 |
-| LoopCD 2, `prev`, at `T = 2` | +0.018258 | +0.015065 | 0.853 |
-| LoopCD 2, `first`, at `T = 3` | +0.017702 | -0.022280 | 0.919 |
-| LoopCD 2, `prev`, at `T = 3` | +0.020371 | -0.018257 | 0.353 |
-
-The passes follow the reference token by token. LoopCD 0.3 moves a token's NLL by 0.05 nats (the
-reference's standard deviation), below the IQ1 noise, so the check runs LoopCD at 2 as well. At
-`T = 2` its mean change matches; at `T = 3` both references move NInfer's mean NLL 0.038-0.040 nats
-below the reference's while the tokens follow it (correlation 0.919 against the first pass; 0.353
-against the previous one, whose change is 2.6 times smaller in the reference). Whether the
-extrapolation, which multiplies the last pass's deviation by three, accounts for that offset was
-not established. Neither published overlay runs LoopCD at three passes by default.
-
-**Perplexity**, one 2,048-token window of WikiText `00.txt` (`--disjoint`, 2,047 scored tokens):
-
-| Run | Mean NLL | Perplexity | Against the base |
-|---|---:|---:|---:|
-| Base model | 0.861846 | 2.3675 | |
-| `r5a-000300`, `T = 1` | 0.861846 (identical) | 2.3675 | 0 |
-| `r5a-000300`, `T = 2` | 0.824215 | 2.2801 | -4.37% |
-| `r5a-000300`, `T = 2`, LoopCD 0.3 | 0.822785 | 2.2768 | -4.53% |
-| `r5a-000300`, `T = 3` | 0.825329 | 2.2826 | -4.24% |
-| `r5a-000250`, its defaults (`T = 2`, LoopCD 0.3) | 0.818460 | 2.2670 | -5.03% |
-
-A third pass, which the adapter was not trained for (`T = 3` reuses the second entry), keeps most of
-the second pass's gain. `r5a-000300` at `T = 2` with disk experts gives the host experts' NLL bit
-for bit, and so does `r5a-000250` from the published repository (`OWNER/REPO:FILE`) against the
-converted file. Scoring took 142-157 s a run, bound by the expert reads.
-
-**Decode**, 256 greedy tokens after a 33-token code prompt with thinking off (`ninfer`):
-
-| Run | Decode tok/s | DSpark acceptance |
-|---|---:|---|
-| Base model | 5.3 | |
-| Base model, DSpark | 5.6 | 76.4%, 3.94 tokens a round |
-| `r5a-000300`, `T = 2` | 4.7 | |
-| `r5a-000300`, `T = 2`, DSpark | 4.7 | 74.8%, 3.79 tokens a round |
-
-DSpark's answers equal the answers without drafts byte for byte, for the base model and for the
-loop. With the adapter at `T = 2` the device holds a 1,636 MiB workspace instead of 1,316 MiB, the
-latent caches grow from 14 to 17 MiB at most, and the expert cache takes 6,236 MiB (876 slots)
-instead of 6,694 MiB (940).
-
-Not run with the adapter: answer quality (AIME and the like), the Coder IQ2_XXS artifact, a card
-other than the RTX 4090, every expert pinned, expert parallelism over several devices, images,
-DSpine, context lookup, and more than two sequences at once.

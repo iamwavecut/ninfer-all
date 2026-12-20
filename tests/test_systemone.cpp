@@ -272,6 +272,62 @@ void prompts() {
                close_to(digits.probabilities[5], 0.2 * 0.1 * 0.1) &&
                close_to(digits.label_mass, 1.0),
            "a wide label's probability is the product along its digits");
+    {
+        DecisionRequest mixed;
+        mixed.layout = DecisionLayout::SchemaFirst;
+        mixed.questions.resize(3);
+        mixed.questions[0].options.resize(2);
+        mixed.questions[1].options.resize(255);
+        mixed.questions[2].type = DecisionType::Box;
+        mixed.questions[2].options.resize(101);
+        const auto chars = [](const std::string& code) {
+            return std::vector<ninfer::TokenId>(code.begin(), code.end());
+        };
+        resolve_decision_labels(mixed, chars);
+        expect(decision_labels(mixed.questions[1]).texts.back() == "254",
+               "separate digit tokens keep decimal labels");
+        resolve_decision_labels(mixed, [&](const std::string& code) {
+            // An interior label merges even though the last label tokenizes cleanly.
+            return code == "023" ? std::vector<ninfer::TokenId>{999} : chars(code);
+        });
+        const auto& choice = mixed.questions[1];
+        const auto codes = decision_labels(choice);
+        expect(codes.texts.front() == "A0" && codes.texts.back() == "Z4" &&
+                   decision_labels(mixed.questions[0]).texts.back() == "B" &&
+                   decision_labels(mixed.questions[2]).texts.back() == "K0",
+               "wide choices and fine grids switch alphabets independently of small choices");
+        const auto tree = decision_read_nodes(codes, [](const std::string& piece) {
+            return static_cast<ninfer::TokenId>(piece.front());
+        });
+        expect(tree.size() == 27 && tree[26].next.size() == 5,
+               "255 codes fit in one root and 26 children");
+        std::vector<ninfer::TokenLogprob> probs(tree.size());
+        std::vector<const ninfer::TokenLogprob*> paths;
+        for (std::size_t i = 0; i < tree.size(); ++i) {
+            probs[i].top_ids.fill(-1);
+            probs[i].top_ids[0] = tree[i].readout.front();
+            probs[i].readout.assign(tree[i].readout.size(), float(-std::log(double(tree[i].readout.size()))));
+            paths.push_back(&probs[i]);
+        }
+        const auto result = read_decision(paths, tree, codes);
+        expect(result.exact && close_to(result.label_mass, 1.0) &&
+                   close_to(result.probabilities.front(), 1.0 / 260) &&
+                   close_to(result.probabilities.back(), 1.0 / 130),
+               "the partial final group uses five conditional probabilities");
+        const auto read = make_decision_read(mixed, choice, tree.front().readout);
+        expect(user_text(read).find("A0 to Z4") != std::string::npos &&
+                   user_text(read).find("K0") != std::string::npos,
+               "the schema and answer request use the selected alphabet");
+        DecisionRequest invalid;
+        invalid.questions.push_back(wide_choice);
+        bool refused = false;
+        try {
+            resolve_decision_labels(invalid, [](const std::string& code) {
+                return std::vector<ninfer::TokenId>(code.size(), 7);
+            });
+        } catch (const ApiException& error) { refused = error.error().status == 400; }
+        expect(refused, "aliased labels cannot identify distinct answers");
+    }
     expect(urgent.texts == std::vector<std::string>({"yes", "Yes", "no", "No"}) &&
                urgent.option == std::vector<std::size_t>({0, 0, 1, 1}),
            "a noul reads yes and no in both cases");

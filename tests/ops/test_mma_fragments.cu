@@ -10,6 +10,7 @@
 // and is skipped elsewhere; its operands are finite-only, since e4m3fn has no infinity and its
 // top two encodings are NaN.
 #include "ops/common/mma.cuh"
+#include "ops/common/mma_u8s8.cuh"
 #include "ops/op_tester.h"
 
 #include <cuda_bf16.h>
@@ -114,12 +115,12 @@ __device__ int frag_c_index(int lane, int i) {
     return (g + 8 * (i >> 1)) * kN + 2 * t + (i & 1);
 }
 
-enum class Kind { bf16, f16, f16_f16acc, tf32, s8, e4m3 };
+enum class Kind { bf16, f16, f16_f16acc, tf32, s8, u8s8, e4m3 };
 
 struct Tiles {
     std::vector<std::uint16_t> a16, b16t;  // 16-bit operands, A [16][16], B^T [8][16]
     std::vector<std::uint32_t> a32, b32t;  // TF32 operands, A [16][8], B^T [8][8]
-    std::vector<std::int8_t> a8, b8t;      // INT8 operands, A [16][32], B^T [8][32]
+    std::vector<std::int8_t> a8, b8t;      // INT8 operands, A [16][32] (u8s8: UINT8), B^T [8][32]
     std::vector<std::uint8_t> af8, bf8t;   // E4M3 operands, A [16][32], B^T [8][32]
     std::vector<float> c;                  // [16][8] accumulator input
     std::vector<int> ci;
@@ -179,9 +180,16 @@ __global__ void run(Kind kind, int tiles, const std::uint16_t* a16, const std::u
         int* cio             = ci_out + tile * kM * kN;
         int s[4];
         for (int i = 0; i < 4; ++i) { s[i] = ci[frag_c_index(lane, i)]; }
-        ninfer::ops::mma_s8(s[0], s[1], s[2], s[3], frag_a_s8(a, lane, 0), frag_a_s8(a, lane, 1),
-                            frag_a_s8(a, lane, 2), frag_a_s8(a, lane, 3), frag_b_s8(b, lane, 0),
-                            frag_b_s8(b, lane, 1));
+        const auto run = [&](auto mma) {
+            mma(s[0], s[1], s[2], s[3], frag_a_s8(a, lane, 0), frag_a_s8(a, lane, 1),
+                frag_a_s8(a, lane, 2), frag_a_s8(a, lane, 3), frag_b_s8(b, lane, 0),
+                frag_b_s8(b, lane, 1));
+        };
+        if (kind == Kind::u8s8) {
+            run([](auto&&... x) { ninfer::ops::mma_u8s8(x...); });
+        } else {
+            run([](auto&&... x) { ninfer::ops::mma_s8(x...); });
+        }
         for (int i = 0; i < 4; ++i) { cio[frag_c_index(lane, i)] = s[i]; }
         return;
     }
@@ -312,10 +320,11 @@ int check_case(const Case& test, int tiles, std::mt19937& rng) {
         for (int row = 0; row < kM; ++row) {
             for (int col = 0; col < kN; ++col) {
                 const std::size_t at = (std::size_t(tile) * kM + row) * kN + col;
-                if (test.kind == Kind::s8) {
+                if (test.kind == Kind::s8 || test.kind == Kind::u8s8) {
                     std::int64_t expected = t.ci[at];
                     for (int k = 0; k < 32; ++k) {
-                        expected += std::int64_t(t.a8[(tile * 16 + row) * 32 + k]) *
+                        const std::int8_t a = t.a8[std::size_t(tile * 16 + row) * 32 + k];
+                        expected += std::int64_t(test.kind == Kind::u8s8 ? std::uint8_t(a) : a) *
                                     std::int64_t(t.b8t[(tile * 8 + col) * 32 + k]);
                     }
                     if (iout[at] != expected && ++failures <= 8) {
@@ -546,11 +555,15 @@ std::vector<Case> cases() {
         fill_c(rng, t, s, 1.0F);
     });
     // INT8: the whole range, exact.
-    add("s8", Kind::s8, [](Rng& rng, int, Tiles& t, std::size_t s) {
-        for (int i = 0; i < 16 * 32; ++i) { t.a8[s * 512 + i] = std::int8_t(rng()); }
-        for (int i = 0; i < 8 * 32; ++i) { t.b8t[s * 256 + i] = std::int8_t(rng()); }
-        for (int i = 0; i < kM * kN; ++i) { t.ci[s * kM * kN + i] = int(rng() % 200001u) - 100000; }
-    });
+    for (const Kind kind : {Kind::s8, Kind::u8s8}) {
+        add(kind == Kind::s8 ? "s8" : "u8s8", kind, [](Rng& rng, int, Tiles& t, std::size_t s) {
+            for (int i = 0; i < 16 * 32; ++i) { t.a8[s * 512 + i] = std::int8_t(rng()); }
+            for (int i = 0; i < 8 * 32; ++i) { t.b8t[s * 256 + i] = std::int8_t(rng()); }
+            for (int i = 0; i < kM * kN; ++i) {
+                t.ci[s * kM * kN + i] = int(rng() % 200001u) - 100000;
+            }
+        });
+    }
     // E4M3: random over the whole finite range (subnormals through 448, both signs), and a tile
     // holding the range corners so every fragment mixes the extreme exponents in one k-sum.
     add("e4m3 random finite", Kind::e4m3, [](Rng& rng, int, Tiles& t, std::size_t s) {

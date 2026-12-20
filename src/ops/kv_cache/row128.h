@@ -1,9 +1,10 @@
 #pragma once
 
 // Quantized KV planes of 128-wide rows (one KV head of one position), as Inkling 2's full-attention
-// visits and Flint's full-attention blocks store them: a row's codes and scales lie in two planes,
-// in the engine's row codings (kv_row.h) at D = 128: Int8G64, Int4G32, Lloyd4 (rk4v4 keys) and
-// Mxfp8.
+// visits and Flint's and Muse Glimmer's full-attention blocks store them: a row's codes and scales
+// lie in two planes, in the engine's row codings (kv_row.h) at D = 128: Int8G64, Int4G32, Lloyd4
+// (rk4v4 keys) and Mxfp8, and for Muse Glimmer also Fp8Row (one scale a row), Nvfp4G16, Int4E8 and
+// RootE8.
 //
 // A plane stores its rows as they are, or rotated: each row as H x / 8, H the unnormalized
 // 128-point Sylvester-Hadamard transform, the attention turning its queries by H / 16 instead (the

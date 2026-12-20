@@ -5,6 +5,9 @@ the models' full 262,144-token window where the card holds it, with this line's 
 route profile of each card (built in), `--gdn-state-fp16`, text only, one request at a time unless a
 section says otherwise.
 
+For Qwen3.8 GSQ-RCO IQ3_S and Bonsai **2.5**, see the [December comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html).
+The September tables use the official Qwen3.8 weights and Bonsai **2**.
+
 ## RTX 5090
 
 ### Ternary Bonsai 2 27B
@@ -649,7 +652,7 @@ Decode tokens/s with the draft acceptance in brackets, `rk8v4`, one request: sho
 
 ## Several requests at once
 
-Total generated tokens per second of wall time when N requests arrive together: the short-chat prompts in turn (the essay alone at 1, the essay and the Python module at 2, and so on), 512 tokens each, `rk8v4`, `--max-concurrency 8 --max-context 16384 --kv-capacity 131072`. Speculation pays less as the batch grows, since the verify widths add up to more of the card's compute. Batched answers keep their quality but can part from a lone request's at near-tied tokens ([batch composition](../device-profiles.md#batch-composition)). A dash at 8: eight lanes of 16,384 tokens do not fit beside that model and drafter on the card, and the row ran with four:
+Total generated tokens per second of wall time when N requests arrive together: the short-chat prompts in turn (the essay alone at 1, the essay and the Python module at 2, and so on), 512 tokens each, `rk8v4`, `--max-concurrency 8 --max-context 16384 --kv-capacity 131072`. Speculation pays less as the batch grows, since the verify widths add up to more of the card's compute. Batched answers keep their quality but can part from a lone request's at near-tied tokens ([batch composition](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#batch-composition)). A dash at 8: eight lanes of 16,384 tokens do not fit beside that model and drafter on the card, and the row ran with four:
 
 | card | model | speculation | 1 at once | 2 at once | 4 at once | 8 at once |
 |---|---|---|---:|---:|---:|---:|
@@ -703,7 +706,7 @@ node.
 
 **Software.** This repository at the commit that ships the built-in profiles, built for the card
 (`sm_86`, `sm_89`, `sm_120a` on the `mma.sync` path), CUDA 13.1. Artifacts:
-[Ternary-Bonsai-2-27B-NInfer-v3](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) and
+[Ternary-Bonsai-2-27B-NInfer-all](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-all) and
 [Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) (`groupwise-int`).
 
 **Server.** `ninfer-serve <artifact> --max-context W --kv-capacity W --max-concurrency 1 --kv-dtype KV

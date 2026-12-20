@@ -10,7 +10,8 @@
 // that cannot see a wrong-device access. What it does cover is everything else about the stage path,
 // including the pinned-host protocol (forced, since same-device stages would otherwise take a
 // device-to-device shortcut), CUDA graph capture across stages, and prefill that spans several
-// chunks.
+// chunks, which the stages run overlapped: the next chunk starts on the first stage while the later
+// stages still run the ones before it.
 //
 // On a machine with several GPUs, NINFER_TEST_DEVICE_IDS=0,1 puts stage i on the i-th listed device
 // (wrapping around), which is the check the aliased run cannot make. Two settings adapt it to a
@@ -105,12 +106,15 @@ bool flag(const char* name) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
+constexpr std::uint32_t kContext = 4608;
+
 ninfer::EngineOptions engine_options(const char* artifact, const Configuration& configuration) {
     ninfer::EngineOptions options;
     options.artifact_path = artifact;
-    options.max_context   = 2048;
-    options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(2048);
+    options.max_context     = kContext;
+    options.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(2 * kContext);
     options.prefill_chunk = 512;
+    options.max_concurrency = 2;
     options.kv_cache      = ninfer::KvCacheStorage::Int8Group64;
     options.cuda_graph_mode =
         configuration.cuda_graph ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
@@ -138,13 +142,14 @@ ninfer::RequestOptions greedy(std::uint32_t outputs, bool reuse = false) {
     return options;
 }
 
-// Token ids inside the vocabulary and not special. 1,300 of them is three prefill chunks of 512
-// with a partial last one, so the stage loop runs for every chunk shape and the KV grows across them.
-std::vector<ninfer::TokenId> long_prompt() {
+// Token ids inside the vocabulary and not special. 4,000 of them is eight prefill chunks of 512
+// with a partial last one: more than the chunks that overlap over three stages, so each stage's
+// buffers are used again, the stage loop runs for every chunk shape and the KV grows across them.
+std::vector<ninfer::TokenId> long_prompt(std::uint32_t step = 37) {
     std::vector<ninfer::TokenId> prompt;
     prompt.push_back(248045);
-    for (std::uint32_t index = 0; index < 1300; ++index) {
-        prompt.push_back(static_cast<ninfer::TokenId>(1000 + (index * 37U) % 5000U));
+    for (std::uint32_t index = 0; index < 4000; ++index) {
+        prompt.push_back(static_cast<ninfer::TokenId>(1000 + (index * step) % 5000U));
     }
     return prompt;
 }
@@ -193,6 +198,10 @@ struct Outputs {
     // its state and KV come back from the cache, on whichever devices hold them.
     std::vector<ninfer::TokenId> continued_run;
     std::uint32_t reused_tokens = 0;
+    // The first token and its log probability of two other long prompts that enter together, whose
+    // chunks take turns over the stages.
+    std::vector<ninfer::TokenId> pair_run;
+    std::vector<float> pair_logprobs;
     // A chat request selecting NINFER_TEST_GRAFT; empty without it.
     std::vector<ninfer::TokenId> graft_run;
     // The image prompt's tokens, with Vision on; empty otherwise.
@@ -219,6 +228,22 @@ Outputs generate(const char* artifact, const Configuration& configuration) {
         engine.generate(engine.prepare_tokens(std::move(continuation)), greedy(8, true));
     out.continued_run = continued.generated_token_ids;
     out.reused_tokens = continued.reused_prompt_tokens;
+
+    std::vector<ninfer::GenerationSubmission> pair;
+    for (const std::uint32_t step : {41U, 43U}) {
+        ninfer::RequestOptions options = greedy(1);
+        options.execution.logprobs     = true;
+        // A log probability comes with every token of the output text: a special token is one only
+        // with these.
+        options.output.raw                     = true;
+        options.output.preserve_special_tokens = true;
+        pair.push_back({.prompt = engine.prepare_tokens(long_prompt(step)), .options = options});
+    }
+    for (ninfer::GenerationHandle& handle : engine.submit_group(std::move(pair))) {
+        const ninfer::GenerationResult result = handle.wait();
+        out.pair_run.push_back(result.generated_token_ids.at(0));
+        out.pair_logprobs.push_back(result.content_logprobs.at(0).logprob);
+    }
 
     if (configuration.vision) {
         const ninfer::GenerationResult image =
@@ -368,12 +393,15 @@ int run() {
         const bool long_ok      = outputs.long_run == expected.long_run;
         const bool cache_ok     = outputs.continued_run == expected.continued_run &&
                               outputs.reused_tokens == expected.reused_tokens;
+        const bool pair_ok = outputs.pair_run == expected.pair_run &&
+                             outputs.pair_logprobs == expected.pair_logprobs;
         const bool graft_ok     = outputs.graft_run == expected.graft_run;
         const bool vision_ok    = outputs.vision_run == expected.vision_run &&
                                outputs.vision_prompt_tokens == expected.vision_prompt_tokens;
         std::cout << configuration.label << ": short " << (short_ok ? "identical" : "DIFFERS")
                   << ", long " << (long_ok ? "identical" : "DIFFERS") << ", prefix reuse ("
-                  << outputs.reused_tokens << " tokens) " << (cache_ok ? "identical" : "DIFFERS");
+                  << outputs.reused_tokens << " tokens) " << (cache_ok ? "identical" : "DIFFERS")
+                  << ", two at once " << (pair_ok ? "identical" : "DIFFERS");
         if (!expected.graft_run.empty()) {
             std::cout << ", graft " << (graft_ok ? "identical" : "DIFFERS");
         }
@@ -382,6 +410,7 @@ int run() {
                       << (vision_ok ? "identical" : "DIFFERS");
         }
         std::cout << '\n';
+        if (!pair_ok) { ++failures; }
         if (!vision_ok) {
             ++failures;
             std::size_t first = 0;

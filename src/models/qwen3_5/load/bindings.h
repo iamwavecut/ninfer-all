@@ -2,6 +2,8 @@
 
 #include "artifact/binder.h"
 #include "core/qtype.h"
+#include "models/expert_pinning.h"
+#include "models/proposal_rows.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/expert_sources.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -107,8 +109,8 @@ public:
     [[nodiscard]] std::vector<WeightId> joint_piece(std::span<const JointPart> parts,
                                                     std::size_t rank);
     // The same for a piece of each parameter, in one device selection: rows [begin, end) of each
-    // part's own rows (a row cut, one range), or the columns of `piece.ranges` of every part (a
-    // column cut). Each view takes the piece's shape; a column cut refuses a rotated or gathered
+    // part's own rows (a row cut: one range for every part, or one range per part), or the columns
+    // of `piece.ranges` of every part (a column cut). Each view takes the piece's shape; a column cut refuses a rotated or gathered
     // input, whose columns a piece would have to carry. The parts lie in the object in order.
     [[nodiscard]] std::vector<WeightId> joint_piece(std::span<const JointPart> parts,
                                                     std::size_t rank, const ParameterPiece& piece);
@@ -223,9 +225,14 @@ bind_attention_shares(Bindings& bindings, const TextConfig& config, const std::s
                                       const std::string& component);
 void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig& config,
                   const TextConfig& target);
-[[nodiscard]] ProposalWeights bind_proposal(Bindings& bindings, const artifact::Proposal& proposal,
-                                            const TextConfig& target, const LoadOptions& options,
-                                            std::uint32_t public_tokens);
+// The proposal head the drafts project through: the stored one, or, given the text head `head`,
+// that head's rows when the stored proposal is a copy of them (`check` reads which rows) and
+// neither tensor parallelism nor a load-time transcode of the head (--lm-head-q4/q6) applies.
+[[nodiscard]] ProposalWeights bind_proposal(
+    Bindings& bindings, const artifact::Proposal& proposal, const TextConfig& target,
+    const LoadOptions& options, std::uint32_t public_tokens,
+    std::optional<WeightId> head = std::nullopt,
+    models::ProposalRowCheck check = models::ProposalRowCheck::Sampled);
 // --lm-head-q4/q6, --embedding-q4/q6 and --mtp-experts-q4: validate the combination and request
 // the load-time transcodes on the selected parameters.
 void apply_storage_trades(Bindings& bindings, const Config& config, const ModelWeights& weights,
@@ -260,6 +267,11 @@ resolve_weights(std::vector<PendingWeight>&& pending,
     return "the routed experts can stay in host memory or in the artifact's files "
            "(--expert-residency host|disk)";
 }
+
+// Where each expert of the host layers lies ([layer][expert], in the order of expert_sources).
+[[nodiscard]] std::vector<std::vector<ExpertPieces>>
+host_expert_pieces(const artifact::Reader& reader, std::span<const PendingWeight> pending,
+                   ModelWeights& weights);
 
 [[nodiscard]] NativeExpertSources expert_sources(const artifact::Reader& reader,
                                                   std::span<const PendingWeight> pending,

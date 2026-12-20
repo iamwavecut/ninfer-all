@@ -145,6 +145,12 @@ const char* storage_name(KvCacheStorage s) {
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return "rk4v4-e8";
     case KvCacheStorage::RotatedE8RootKeyInt4Value: return "rk2v4-e8";
     case KvCacheStorage::Bf16Packed: return "bf16p";
+    case KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case KvCacheStorage::Mxfp8: return "mxfp8";
     }
     return "?";
@@ -418,9 +424,9 @@ void run(const Case& c, std::mt19937& rng) {
                     for (int i = 0; i < d / 2; ++i) {
                         float co = 1.0f, si = 0.0f;
                         if (inv_freq[i] != 0.0f) {
-                            const float angle = float(j) * inv_freq[i];
-                            co                = std::cos(angle);
-                            si                = std::sin(angle);
+                            const double angle = double(j) * double(inv_freq[i]);
+                            co                 = float(std::cos(angle));
+                            si                 = float(std::sin(angle));
                         }
                         const double v0 = __half2float(__float2half(float(v[i])));
                         const double v1 = __half2float(__float2half(float(v[i + d / 2])));

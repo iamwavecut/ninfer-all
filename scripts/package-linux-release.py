@@ -237,7 +237,9 @@ def main():
         (repo / 'LICENSE', 'LICENSE'),
         (repo / 'docs/release-archive-linux.md', 'README.md'),
         (repo / 'scripts/run.sh', 'run.sh'), (repo / 'scripts/download-model.sh', 'download-model.sh'),
+        (repo / 'scripts/chat.sh', 'chat.sh'), (repo / 'scripts/setup-chat.sh', 'setup-chat.sh'),
         (repo / 'scripts/model-catalog.txt', 'model-catalog.txt'),
+        (repo / 'scripts/chat-models.txt', 'chat-models.txt'),
         (repo / 'scripts/nvidia-application-profile.json', 'nvidia-application-profile.json'),
     ):
         shutil.copy2(source, package / destination)

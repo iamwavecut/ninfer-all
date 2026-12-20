@@ -20,6 +20,8 @@
 
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/elastic_buffer.h"
+#include "core/pinned_memory.h"
 #include "core/tensor.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
@@ -32,6 +34,7 @@
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
+#include "models/score_rows.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "runtime/contract/vision_embedding_cache.h"
 
@@ -89,16 +92,46 @@ struct ExecutorOptions {
     // How the sparse-attention layers store their paged KV: any storage kv_cache_append writes
     // for two heads of 256.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // The Gated DeltaNet layers' recurrent state between steps in FP16 instead of FP32
+    // (--gdn-state-fp16): half the bytes of a sequence's slot, its snapshots and its images. The
+    // recurrence computes in FP32 either way.
+    bool gdn_state_fp16 = false;
     // Sequence images start with the KV and pooled keys of their whole blocks of
     // kImageBlockTokens positions, block after block, so later images of a state can share them
     // (--host-cache-sharing); false keeps each layer's together.
     bool image_blocks = false;
+    // Positions of sparse-attention KV that all sequences share; 0 gives
+    // each sequence max_context positions of its own. Otherwise each layer keeps one store of
+    // that many positions (in pages of 64, rounded down; at least max_context) in device memory
+    // or, for a streamed layer, in pinned host memory, with the indexer's pooled keys of the same
+    // pages on the device. Each sequence addresses the pages it holds through its page table
+    // (KvPages), holds none until reserve_context(), and reads a prefix another sequence
+    // computed from the same pages. The Engine sets it where every sequence's own max_context
+    // does not fit.
+    std::uint32_t context_capacity = 0;
     // Positions of each sparse-attention layer's KV a sequence keeps in device memory; 0 keeps
     // all of them. Fewer than max_context streams those layers (ops/kv_stream.h): their paged KV
     // lives in pinned host memory, and the device keeps that many positions' blocks (at least
     // what one decode or verification call reads), the ones the indexer selected most recently.
     // A prompt chunk reads one layer's KV from a staging copy on the device.
     std::uint32_t kv_resident = 0;
+    // Snapshots (SequenceSnapshot: the recurrent state a prompt's turn closure, a hold or a read's
+    // branches keep) in pinned host memory instead of device memory: each sequence's snapshot and
+    // hold give their device bytes back (about 120 MiB a sequence for A3B with MTP), and a
+    // snapshot or a restore crosses the bus (a few milliseconds). The Engine leaves it off and
+    // turns it on (keep_snapshots_in_host) where a device lacks the room for them.
+    bool host_snapshots = false;
+    // A streamed layer's device pool (kv_resident) is one that every sequence shares, each with a
+    // residency table of its own (ops::kv_stream_shared_map), instead of one a sequence: one
+    // device. Calls of the sequences take one another's slots as they need them. The Engine
+    // leaves it off and builds the executor again with it where the sequences' own pools do not
+    // fit the device.
+    bool kv_resident_shared = false;
+    // The indexer's pooled keys' format (ops::qsa_indexer_select): FP32, BF16 (256 bytes a block
+    // instead of 512), INT8 with a scale a key (132) or E4M3 (128): half or about a quarter of
+    // their device memory and of the bytes a query's scoring reads. The selection follows the
+    // stored keys, so it can differ from FP32's near ties.
+    QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32;
     // With kv_resident 0 on one device (--kv-resident auto with device experts): every position's
     // KV stays on the device when, once everything else is allocated, it leaves room for the
     // sequences' snapshots and 320 MiB; else the layers stream, each keeping as many positions'
@@ -139,10 +172,12 @@ struct ExecutorOptions {
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
 };
 
-// One media item of a prompt for the Vision tower: its patches and the frontend's control.
+// One media item of a prompt for the Vision tower: its patches, the frontend's control and the name
+// of its embeddings in the cache set_media() takes.
 struct MediaItem {
     std::span<const std::uint16_t> patches;
     const qwen3_5::VisionItemControl* control = nullptr;
+    runtime::VisionEmbeddingKey key;
 };
 
 // One media round covers both encoded and cached items. Only an encoder miss
@@ -181,6 +216,8 @@ struct ExecutorMemory {
         std::uint64_t state_bytes        = 0; // the sequences' state of the rank's layers
         std::uint64_t workspace_bytes    = 0;
         std::uint64_t expert_cache_bytes = 0;
+        std::uint64_t elastic_bytes = 0, lent_bytes = 0, free_bytes = 0;
+        bool cache_planned = false, local_budget = false;
     };
     // Over every device.
     std::uint64_t state_bytes        = 0;
@@ -193,6 +230,13 @@ struct ExecutorMemory {
     bool streamed_kv            = false;
     // The positions whose blocks a streamed layer's pool holds.
     std::uint32_t kv_pool_positions = 0;
+    bool kv_pool_shared             = false; // one pool that the sequences share
+    // Device memory of the positions that no sequence had reached when startup ended, available to
+    // the expert cache until one does: in neither state_bytes nor workspace_bytes.
+    std::uint64_t growing_bytes = 0;
+    // With ExecutorOptions::context_capacity: the pages of 64 positions the shared store holds;
+    // 0 without one.
+    std::uint32_t context_pages = 0;
     // A prompt span's tokens (0 without spans) and its planes' bytes, in workspace_bytes, with
     // those of its expert groups of up to span_group_tokens tokens (0 without groups).
     std::uint32_t span_tokens       = 0;
@@ -210,16 +254,38 @@ struct ExecutorMemory {
 // of earlier positions are not copied, since a sequence only writes positions at or past its own.
 // Device buffers on each layer's device, sized at the first snapshot (or by size_snapshot) and
 // reused after.
+// One state region's copy in a snapshot: device memory, or pinned host memory with
+// ExecutorOptions::host_snapshots. `p` and `bytes` address it either way (copies to and from it
+// take cudaMemcpyDefault).
+struct SnapshotBuffer {
+    DeviceBuffer device;
+    std::unique_ptr<PinnedHostBuffer> host;
+    void* p           = nullptr;
+    std::size_t bytes = 0;
+};
+
+// One rank's device buffers of a snapshot whose backing holds experts while the snapshot keeps
+// nothing (Executor::release_snapshot).
+struct SnapshotRegion {
+    ElasticBuffer buffer;
+    std::size_t rank  = 0;
+    std::size_t taken = 0; // bytes given to its buffers
+    bool used         = false;
+};
+
 struct SequenceSnapshot {
     struct Layer {
-        std::vector<DeviceBuffer> buffers; // ssm, conv, tail, history; empty where absent
+        std::vector<SnapshotBuffer> buffers; // ssm, conv, tail, history; empty where absent
     };
     std::vector<Layer> layers;
     // The MTP block: its indexer tail and the stack its next cell starts from.
-    std::vector<DeviceBuffer> mtp;
+    std::vector<SnapshotBuffer> mtp;
     // The DFlash2 drafter: the sequence's context ring lane (every layer's K, then its V).
-    DeviceBuffer ring;
+    SnapshotBuffer ring;
     bool drafter_follows   = false;
+    // Where the context's memory grows (grow_expert_cache): the device buffers of each rank lie in
+    // one region.
+    std::vector<std::shared_ptr<SnapshotRegion>> regions;
     // The state was computed without the loop adapter's LoopCD-Hidden (Executor::set_loop_cd);
     // restore() sets the sequence so again.
     bool loop_cd_off       = false;
@@ -257,8 +323,31 @@ public:
     // tensor parallelism.
     [[nodiscard]] std::string tensor_parallel_routes() const;
 
-    // Empties the sequence: position zero, zero states, a fresh n-gram context.
+    // Empties the sequence: position zero, zero states, a fresh n-gram context. It keeps the
+    // context pages it holds.
     void reset(std::uint32_t sequence);
+    // The shared context store (ExecutorOptions::context_capacity): whether there is one, its
+    // pages of 64 positions, the free ones and those a sequence holds (a shared page counts for
+    // every sequence that reads it; max_context's pages without a store). A sequence's passes
+    // reach only the positions its pages cover from the first.
+    [[nodiscard]] bool shared_context() const noexcept;
+    [[nodiscard]] std::uint32_t context_pages() const noexcept;
+    [[nodiscard]] std::uint32_t free_context_pages() const noexcept;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    // The pages one of `sequences` can hold once the others have released theirs, whatever it
+    // shares with the sequences outside them.
+    [[nodiscard]] std::uint32_t attainable_pages(std::span<const std::uint32_t> sequences) const;
+    // Gives the sequence the pages of its first `tokens` positions that it lacks, or returns
+    // false, holding what it held, where the store has too few free; always true without a
+    // shared store. Outside capture, with no work of the sequence in flight.
+    [[nodiscard]] bool reserve_context(std::uint32_t sequence, std::uint32_t tokens);
+    // Returns the sequence's pages to the shared store (those another sequence reads stay its)
+    // and resets it.
+    void release_context(std::uint32_t sequence);
+    // Between passes: the sequence is about to run up to `tokens` positions, whose device memory
+    // the host experts' cache gives back in one step rather than as the prompt reaches it. No
+    // effect where the context's memory does not grow (grow_expert_cache).
+    void expect_context(std::uint32_t sequence, std::uint32_t tokens);
     // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass
     // on (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state
     // computed one way serves only prompts that run the same way: snapshots and images record it
@@ -281,7 +370,7 @@ public:
     // sequence a decode step of each batch size and, with drafts, a round of all of them.
     void warm_up();
     // After warm_up and every other allocation of startup (snapshot buffers among them): gives
-    // the automatic expert cache (host, disk or native host experts) what each device still has
+    // the GGUF cache up to its limit or the automatic native cache what each device has
     // free beyond `keep_free_bytes`, as more slots. No effect without one.
     void grow_expert_cache(std::uint64_t keep_free_bytes);
     // After warm_up and every other allocation of startup: with device experts and streamed KV,
@@ -293,8 +382,20 @@ public:
     [[nodiscard]] std::uint64_t graph_bytes() const;
     // Gives `out` the device buffers snapshot() fills for a sequence, unless it has them.
     void size_snapshot(SequenceSnapshot& out);
-    // The device bytes those buffers take, by device rank.
+    // The snapshot keeps nothing any more: where the context's memory grows, its device memory may
+    // hold experts until the next snapshot into it.
+    void release_snapshot(SequenceSnapshot& out);
+    // Whether the sequences' device memory holds experts until they reach it (grow_expert_cache),
+    // so that a sequence reset while it is idle gives its own to the others.
+    [[nodiscard]] bool context_grows() const noexcept;
+    // The device bytes those buffers take, by device rank (none with host_snapshots).
     [[nodiscard]] std::vector<std::uint64_t> snapshot_bytes() const;
+    // The device memory each rank's planes and workspace would take beyond the present, with prompt
+    // calls of up to `tokens` tokens instead of ExecutorOptions::prefill_chunk.
+    [[nodiscard]] std::vector<std::uint64_t> chunk_growth_bytes(std::uint32_t tokens) const;
+    // Snapshots sized from now on take pinned host memory (ExecutorOptions::host_snapshots). The
+    // Engine calls it before it sizes the sequences' snapshots, where a device lacks their room.
+    void keep_snapshots_in_host() noexcept;
     // The device bytes of one sequence's own state (recurrent state, indexer keys, KV or its
     // streamed pool, MTP state), by device rank: what one sequence fewer gives back.
     [[nodiscard]] std::vector<std::uint64_t> sequence_bytes() const;
@@ -321,6 +422,13 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::int32_t> next = {},
                  PromptCut cut = {}, std::uint32_t state_at = 0);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. With prompt spans the tokens run
+    // prompt_step() at a time, so that experts kept off the GPU cross the bus once for a step's
+    // rows; without them, and while an expert profile is recorded (a span counts its last chunk's
+    // routes alone), in chunks of up to 512.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Whether forward_pieces() runs: prompt steps are layer-major spans.
     [[nodiscard]] bool packs_prompts() const noexcept;
     // Called on the calling thread of forward() and forward_pieces() as a layer-major span has
@@ -366,8 +474,15 @@ public:
     [[nodiscard]] std::uint32_t plain_step_width() const noexcept;
     // Runs one token of each of `sequences` (distinct) at its next position in one pass, and
     // leaves their logits in logits(), one column per sequence in that order. The experts read
-    // their weights once for the whole batch; each sequence's mixers run on its own state.
-    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    // their weights once for the whole batch; each sequence's mixers run on its own state. With
+    // `widths`, the count of `tokens` each sequence takes, and a logits column per token.
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                std::span<const std::uint32_t> widths = {});
+    // The most columns of a pass of one sequence or several in which every column keeps the bits a
+    // decode step of its own gives it.
+    [[nodiscard]] std::uint32_t exact_columns() const noexcept;
+    // The most sequences of one verification.
+    [[nodiscard]] std::uint32_t speculative_rows() const noexcept;
     // Copies the sequence's recurrent state into `out`, and back; both wait for the copies.
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
@@ -413,6 +528,8 @@ public:
     // The most drafts a verification checks: the wider of draft_tokens() and the options'
     // lookup_tokens; 0 without drafts.
     [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
+    // The most tokens of one verification, over all its sequences.
+    [[nodiscard]] std::uint32_t verify_columns() const noexcept;
     // Whether the sequence's drafter follows its tokens (the MTP block's state, which a prompt
     // that ends in media breaks until the sequence is reset, or the DFlash2 context ring); a
     // sequence drafts only from a position past its first.
@@ -435,7 +552,8 @@ public:
     // the MTP block draws draft i of sequence j from its distribution under configs[j] with the key
     // (configs[j].seed, lengths[j] + i + 1, kSamplePurposeDecode), the key of the verification
     // column that draws the target's token at its place; a row at temperature 0 takes the argmax.
-    // The DFlash2 drafter ignores `configs` and proposes greedily.
+    // The DFlash2 drafter proposes greedily, except that under --gumbel-sampling a row whose
+    // config draws by Gumbel at a positive temperature takes its selector's draws under that key.
     std::uint32_t draft(std::span<const std::uint32_t> sequences,
                         std::span<const std::int32_t> anchors, std::span<std::int32_t> out,
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
@@ -451,13 +569,15 @@ public:
         double seconds      = 0;
     };
     [[nodiscard]] std::span<const BatchWidth> batch_widths(std::size_t batch) const noexcept;
-    // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
-    // positions without committing them, and leaves the logits of every token in logits(), one
-    // column per token, sequence after sequence. The sequences' positions and states stay where
-    // they were until commit(). `widths` gives each sequence's token count; without it every
-    // sequence has the same width, tokens.size() / sequences.
+    // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts), at most
+    // verify_columns() in all, at its next positions without committing them, and leaves the
+    // logits of every token in logits(), one column per token, sequence after sequence. The
+    // sequences' positions and states stay where they were until commit(). `widths` gives each
+    // sequence's token count; without it every sequence has the same width, tokens.size() /
+    // sequences. With `exact`, a verification of several sequences of up to exact_columns()
+    // columns keeps a decode step's bits in each, as one sequence's does.
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {});
+                std::span<const std::uint32_t> widths = {}, bool exact = false);
     // Chains the next round's drafts to the last verify(), of `sequence` alone, on the device: from
     // the run of tokens its acceptance licenses (`licensed`, device I32 [its width], of which the
     // first `count`, device I32 [1]; both written by work already queued on head_stream()) the MTP
@@ -496,6 +616,13 @@ public:
     // clears the borrow. No consumer thread mutates Program state through this method.
     void bind_cancellation(const std::atomic<bool>* cancelled) noexcept;
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
+    // The pipeline stages the layers run in, whose prompt chunks overlap: forward() queues a chunk
+    // while the later stages still run the ones before it.
+    [[nodiscard]] std::uint32_t pipeline_stages() const noexcept;
+    // Marks head_stream() behind the work queued so far; wait_prompt_mark() returns once the stream
+    // is past the mark.
+    [[nodiscard]] std::uint64_t mark_prompt();
+    void wait_prompt_mark(std::uint64_t mark);
 
 private:
     struct Impl;

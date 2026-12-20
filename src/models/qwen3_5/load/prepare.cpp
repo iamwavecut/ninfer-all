@@ -100,7 +100,7 @@ void apply_rank_policies(Bindings& bindings, std::span<const ops::DeviceTier> ra
     if (ada_fp8) {
         if (!kFp8A8Sm89Built) {
             throw std::invalid_argument(
-                "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");
+                "--ada-fp8 requires a build that includes CUDA architecture 89");
         }
         for (std::size_t rank = 0; rank < rank_tiers.size(); ++rank) {
             if (rank_tiers[rank] != ops::DeviceTier::Blackwell &&
@@ -394,8 +394,10 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
                                             const ParameterPiece& piece) {
     if (parts.empty()) { throw std::invalid_argument("a joint piece needs parameters"); }
     const bool rows_cut = piece.cut == ParameterPiece::Cut::Rows;
-    if (piece.ranges.empty() || (rows_cut && piece.ranges.size() != 1)) {
-        throw std::invalid_argument("a joint piece cuts one row range or some column ranges");
+    if (piece.ranges.empty() ||
+        (rows_cut && piece.ranges.size() != 1 && piece.ranges.size() != parts.size())) {
+        throw std::invalid_argument("a joint piece cuts one row range, one per part, or some "
+                                    "column ranges");
     }
     const auto& bindings = binder.reader().directory().bindings;
     const auto columns   = parts.front().shape.back();
@@ -406,6 +408,10 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
         }
         width += end - begin;
     }
+    // A row cut's range of part i: the one range, or the part's own.
+    const auto part_rows = [&](std::size_t i) {
+        return piece.ranges.size() == 1 ? piece.ranges.front() : piece.ranges[i];
+    };
     // Each part's first stored row in the object and its rows.
     std::optional<artifact::ObjectHandle> object;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
@@ -433,7 +439,7 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
         }
         const std::uint64_t first = stored.begin / columns;
         const std::uint64_t rows  = (stored.end - stored.begin) / columns;
-        if (rows_cut && piece.ranges.front().second > rows) {
+        if (rows_cut && part_rows(spans.size()).second > rows) {
             throw std::invalid_argument(part.name + ": a joint row piece leaves the parameter");
         }
         if (!spans.empty() && first < spans.back().first + spans.back().second) {
@@ -454,9 +460,9 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
     }
     artifact::ObjectSelection selection;
     if (rows_cut) {
-        const auto [begin, end] = piece.ranges.front();
-        for (const auto& [first, rows] : spans) {
-            selection.rows.emplace_back(first + begin, first + end);
+        for (std::size_t i = 0; i < spans.size(); ++i) {
+            const auto [begin, end] = part_rows(i);
+            selection.rows.emplace_back(spans[i].first + begin, spans[i].first + end);
         }
         selection.columns = {{0, columns}};
     } else {
@@ -478,7 +484,8 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
     std::uint64_t row = 0; // the part's first row in the selected object
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const JointPart& part     = parts[i];
-        const std::uint64_t rows  = rows_cut ? width : spans[i].second;
+        const std::uint64_t rows =
+            rows_cut ? part_rows(i).second - part_rows(i).first : spans[i].second;
         artifact::Binding binding;
         binding.elements = rows * piece_columns;
         binding.parts.push_back({handle, row * piece_columns, (row + rows) * piece_columns});

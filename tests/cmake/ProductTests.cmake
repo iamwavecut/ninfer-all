@@ -88,6 +88,10 @@ ninfer_add_test(ninfer_systemone_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_decide_http_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decide_http.cpp"
+  LIBRARIES ninfer_serve Threads::Threads)
+
 ninfer_add_test(ninfer_branch_memo_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_branch_memo.cpp"
   LIBRARIES ninfer_serve)
@@ -119,6 +123,10 @@ ninfer_add_test(ninfer_answer_now_test
 ninfer_add_test(ninfer_stop_control_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_stop_control.cpp"
   LIBRARIES ninfer_serve)
+
+ninfer_add_test(ninfer_dexter_protocol_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_dexter_protocol.cpp"
+  LIBRARIES ninfer_serve ninfer::json)
 
 ninfer_add_test(ninfer_http_error_handler_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_error_handler.cpp"

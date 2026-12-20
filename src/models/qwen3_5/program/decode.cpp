@@ -232,6 +232,7 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
             mtp_controller.has_value() || masked_controller.has_value() ? draft_window : 0U, 0),
     };
     request.mtp_signal.reset();
+    request.serial = ++request_serials;
     if (masked_controller) { request.masked_signal = masked_controller->pooled(); }
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
                            request.sampling_host.frequency_penalty != 0.0F;
@@ -1375,6 +1376,7 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
         if (lanes.size() > kMaximumSpeculativeRows) {
             return decode_ordinary_batch(lanes, budgets, failed_timing);
         }
+        if (lanes.size() == 1) { batch_gate.lone(requests[lanes[0]].serial); }
         runtime::BatchedGeneratedRound round =
             batch_gate.speculates(lanes.size()) ? decode_mtp_batch(lanes, budgets, failed_timing)
                                                 : decode_ordinary_batch(lanes, budgets, failed_timing);

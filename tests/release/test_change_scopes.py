@@ -46,13 +46,23 @@ class ChangeScopesTest(unittest.TestCase):
                 self.assertFalse(scopes['changed'])
                 self.assertFalse(SCOPES.object_shards([path], []))
 
+    def test_catalog_and_chat_updates_reach_the_release_and_launcher_checks(self):
+        for name in ('model-catalog.txt', 'chat-models.txt', 'chat.sh', 'chat.bat', 'setup-chat.sh', 'setup-chat.ps1'):
+            path = 'scripts/' + name
+            result = SCOPES.classify([path])
+            with self.subTest(path=path):
+                for key in ('native', 'linux_scripts', 'linux_runtime', 'release_tools'):
+                    self.assertTrue(result[key])
+                self.assertFalse(result['changed'])
+                self.assertEqual(SCOPES.object_shards([path], []), 0)
+
     def test_object_jobs_follow_the_include_graph(self):
         includes = [('src/ops/a/kernel.cu', 'ops/a/kernel.cuh'), ('src/ops/a/kernel.cuh', '../common/shape.h'),
                     ('src/serving/server.cpp', 'serving/server.h'), ('src/serving/server.h', 'ninfer/engine.h')]
         for paths, needed in [
                 (['src/serving/server.cpp'], False), (['include/ninfer/engine.h'], False),
                 (['src/runtime/engine/device_profiles.json', 'scripts/run.sh', 'docs/guide.md'], False),
-                (['src/ops/common/shape.h'], True), (['src/ops/a/kernel.cu'], True),
+                (['src/ops/common/shape.h'], False), (['src/ops/a/kernel.cu'], False),
                 (['src/ops/a/new.cuh'], True), (['src/ops/a/sources.cmake'], True),
                 (['cmake/runtime_dispatch.cpp.in'], True), (['CMakeLists.txt'], True),
                 (['third_party/ggml-quants/a.h'], True)]:
@@ -66,7 +76,17 @@ class ChangeScopesTest(unittest.TestCase):
             self.assertEqual(SCOPES.object_shards(['include/ninfer/engine.h'], includes), expected)
         heavy = sorted(SCOPES.HOST_WEIGHTS, key=SCOPES.HOST_WEIGHTS.get, reverse=True)
         self.assertEqual(SCOPES.object_shards(heavy, []), 2)
-        self.assertEqual(SCOPES.object_shards(heavy + ['src/ops/a.cu'], []), 8)
+        self.assertEqual(SCOPES.object_shards(heavy + ['CMakeLists.txt'], []), 8)
+
+    def test_cuda_cost_follows_includes_and_counts_each_unit_once(self):
+        paths = ['src/ops/common/shape.h', 'src/ops/a/kernel.cuh']
+        includes = [('src/ops/a/kernel.cuh', '../common/shape.h')]
+        for count, expected in ((1, 0), (5, 2), (9, 4), (17, 8)):
+            users = [(f'src/ops/a/unit_{i}.cu', 'kernel.cuh') for i in range(count)]
+            self.assertEqual(SCOPES.object_shards(paths, includes + users + users), expected)
+        slow = max(SCOPES.CUDA_WEIGHTS, key=SCOPES.CUDA_WEIGHTS.get)
+        self.assertGreater(SCOPES.object_shards([slow], []), 0)
+        self.assertEqual(SCOPES.object_shards(['src/ops/generated.cu.in'], []), 8)
 
     def test_repository_include_graph_reaches_cuda_units(self):
         includes = list(SCOPES.include_lines())
@@ -87,6 +107,18 @@ class ChangeScopesTest(unittest.TestCase):
         self.assertTrue(result['python'])
         self.assertFalse(result['changed'])
         self.assertFalse(result['native'])
+
+    def test_windows_scopes_keep_both_compilers_and_limit_test_only_changes(self):
+        for unit in ('tests/ops/test_a.cu', 'tests/models/test_b.cpp'):
+            scopes = SCOPES.classify([unit, 'docs/guide.md'])
+            self.assertTrue(scopes['host'] and scopes['changed'])
+            self.assertFalse(scopes['msvc_full'])
+            for other in ('src/kernel.cu', 'include/ninfer/model.h', 'tests/CMakeLists.txt',
+                          'tests/common/helpers.h', 'bench/ops/a.cu', 'scripts/check-host-compile.py'):
+                self.assertTrue(SCOPES.classify([unit, other])['msvc_full'])
+        fixtures = SCOPES.classify(['tests/fixtures/media/video.mp4'])
+        self.assertTrue(fixtures['changed'])
+        self.assertFalse(fixtures['host'])
 
     def test_runtime_and_calculator_changes_select_their_checks(self):
         result = SCOPES.classify(['scripts/run.sh'])
@@ -148,6 +180,32 @@ else:
         self.assertEqual(p.returncode, 0, p.stderr)
         return dict(line.split('=') for line in p.stdout.splitlines())
 
+    def test_forks_can_use_the_public_build_image_without_a_registry_login(self):
+        docker = self.root / 'bin/docker'
+        docker.write_text('#!/bin/bash\n[[ "$1 $2 $3" == "buildx imagetools inspect" && "$4" == *:cuda12.9.2-* ]]\n')
+        docker.chmod(0o755)
+        env = self.env | {'FORK': 'true'}
+        env.pop('GH_TOKEN', None)
+        output = subprocess.check_output(['bash', str(ROOT / '.github/scripts/linux-toolchain.sh'), 'resolve'],
+                                         cwd=self.root, env=env, text=True, stderr=subprocess.PIPE)
+        images = json.loads(output.removeprefix('images='))
+        self.assertEqual(list(images), ['12.9.2'])
+        self.assertTrue(images['12.9.2'].startswith('ghcr.io/test/ninfer-linux-build:cuda12.9.2-'))
+
+    def test_public_cache_key_follows_cuda_sources_headers_toolchain_and_toolkit(self):
+        def key(cuda='12.9.2'):
+            return subprocess.check_output(['bash', str(ROOT / '.github/scripts/linux-toolchain.sh'), 'cache-key'],
+                                           cwd=self.root, env=self.env | {'CUDA_VERSION': cuda}, text=True)
+
+        first = key()
+        self.commit('docs/guide.md')
+        self.assertEqual(key(), first)
+        keys = {first, key('13.4.3')}
+        for path in ('src/kernel.cu', 'src/common.h', '.github/linux-toolchain/Dockerfile'):
+            self.commit(path)
+            keys.add(key())
+        self.assertEqual(len(keys), 5)
+
     def test_empty_pr_and_documentation_skip_all_jobs(self):
         self.git('commit', '--allow-empty', '-qm', 'empty')
         self.env.update(GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/1/merge')
@@ -165,7 +223,7 @@ else:
         return result['ci'] == 'true', result['release'] == 'true', json.loads(result['scopes'])
 
     def test_guide_during_code_build_does_not_replace_it(self):
-        code = self.commit('src/kernel.cu')
+        code = self.commit('src/kernel.cu.in')
         guide = self.commit('docs/guide.md')
         self.assertEqual(self.route(self.base, code, {code: code}, head=guide)[:2], (False, True))
         self.assertEqual(self.route(code, guide)[:2], (False, False))
@@ -175,6 +233,14 @@ else:
         self.assertEqual(self.scopes(native=True)['objects'], 'true')
         self.env['TEST_BASE'] = code
         self.assertEqual(self.scopes(native=True)['objects'], 'false')
+
+    def test_catalog_update_admits_release_and_supersedes_older_catalog(self):
+        code = self.commit('src/kernel.cu')
+        catalog = self.commit('scripts/model-catalog.txt')
+        self.assertFalse(self.route(self.base, code, head=catalog)[1])
+        self.assertTrue(self.route(code, catalog)[1])
+        self.env['TEST_BASE'] = code
+        self.assertEqual(self.scopes(native=True)['shard_count'], '0')
 
     def test_direct_and_rebased_pr_in_one_push(self):
         direct = self.commit('tools/convert/model.py')

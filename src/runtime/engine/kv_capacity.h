@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/device_buffer.h"
 #include "ninfer/types_fwd.h"
 #include "runtime/contract/resources.h"
 
@@ -9,6 +10,13 @@
 #include <vector>
 
 namespace ninfer::runtime {
+
+// The device's memory after the weights does not hold the Engine's runtime reservation for the KV
+// capacity asked for. The device's memory runs short, so an Engine that chose drafts without
+// --spec loads again without them (Engine::Impl::construct).
+struct KvCapacityShortage : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
+};
 
 // `available_runtime_bytes` is the primary device's free memory after weights;
 // `extra_rank_available_bytes` is the same for each further device, in the order of

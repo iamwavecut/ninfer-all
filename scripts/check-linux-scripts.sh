@@ -39,13 +39,15 @@ fi
 # model-catalog.txt feeds both download scripts and both launchers. Each line has ten fields, none
 # empty (Windows' for /f merges empty fields), a unique key, a size and a sha256; it needs only keys
 # that exist (a model only tables, an adapter exactly one model), and its configuration is in
-# configs/. Every NInfer artifact the README links is a key, so the launchers follow the model list.
+# configs/. A WaveCut repository downloads main: its history is squashed, so a commit pinned there
+# stops resolving. The guide marks upstream artifacts without launcher keys as manual downloads.
 catalog_problems="$(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog" | awk -F'|' '
   NF != 10 { print $1 ": " NF " fields"; next }
   {
     for (i = 1; i <= 10; i++) if ($i == "") print $1 ": empty field " i
     if (seen[$1]++) print $1 ": listed twice"
     if ($2 !~ /^(model|table|adapter|drafter)$/) print $1 ": kind " $2
+    if ($3 ~ /^WaveCut\// && $4 != "main") print $1 ": revision " $4 " of a squashed WaveCut repository, not main"
     if ($6 !~ /^[0-9]+$/) print $1 ": size " $6
     if (length($7) != 64 || $7 ~ /[^0-9a-f]/) print $1 ": sha256 " $7
     kind[$1] = $2; needs[$1] = $8; keys[++n] = $1
@@ -70,8 +72,9 @@ while IFS='|' read -r key _ _ _ _ _ _ _ config _; do
 done < <(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog")
 while IFS= read -r repository; do
   grep -qF -- "|$repository|" "$catalog" ||
-    catalog_problems+=$'\n'"README links $repository, which model-catalog.txt lacks"
-done < <(grep -o 'huggingface\.co/[A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*NInfer[A-Za-z0-9_.-]*' "$repo_root/README.md" |
+    catalog_problems+=$'\n'"The download guide links $repository, which model-catalog.txt lacks"
+done < <(grep -vF '| Manual download |' "$repo_root/docs/models.md" |
+  grep -o 'huggingface\.co/[A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*NInfer[A-Za-z0-9_.-]*' |
   sed 's|^huggingface\.co/||' | sort -u)
 if [[ -n "${catalog_problems//$'\n'/}" ]]; then
   printf 'model-catalog.txt:\n%s\n' "$catalog_problems" >&2
@@ -289,9 +292,12 @@ expect_flags 'catalog adapter' "$recorded" "--ngram-table $tmp/$a3b_table" \
 expect_flags 'catalog options' "$(record a3b_extra -- qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072)" \
   '--max-context 131072'
 refuse_flag 'catalog model without a configuration' "$(record heretic -- gemma4-31b-heretic)" '--config'
+touch "$tmp/Ternary-Bonsai-2-27B-ninfer-v3.ninfer"
+expect_flags 'catalog model with another configuration' "$(record bonsai_8gb -- bonsai2-27b bonsai2-27b-8gb)" \
+  "--config $configs/bonsai2-27b-8gb.ini"
 expect_exit 2 'catalog table' clear_env "${serve_env[@]}" "$root/run.sh" qwen4-35b-a3b-ngram-bf16
 expect_exit 2 'catalog drafter' clear_env "${serve_env[@]}" "$root/run.sh" qwen38-27b-dspine
-expect_exit 2 'catalog model with a profile' clear_env "${serve_env[@]}" "$root/run.sh" qwen4-35b-a3b-ud-iq4_xs tuned
+expect_exit 2 'catalog model with an unknown configuration' clear_env "${serve_env[@]}" "$root/run.sh" qwen4-35b-a3b-ud-iq4_xs tuned
 expect_exit 2 'tuned model with the catalog profile' clear_env "${serve_env[@]}" "$root/run.sh" qwen38-27b catalog
 touch "$tmp/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-ninfer-v3.ninfer"
 expect_exit 1 'catalog model without its table' clear_env "${serve_env[@]}" "$root/run.sh" flash-next-q2_0
@@ -612,10 +618,11 @@ done
 # one that does not is refused, which is the property the staging and checksum work exists for and
 # the one a regression would silently remove. Without NINFER_TEST_FAKE_SIZE the fixture writes an
 # empty file, so every pinned model should be rejected, leave the real artifact path alone, and
-# keep the revision-scoped .part it was told to delete.
+# keep the digest-scoped .part it was told to delete.
 rm -f -- "$tmp/models"/*.ninfer
 for key in "${models[@]}"; do
   model="$(artifact_of "$key")"
+  digest="$(catalog_field "$key" 7)"
 
   if PATH="$tmp/bin:$PATH" NINFER_MODEL_DIR="$tmp/models" \
        "$downloader" "$key" >/dev/null 2>&1; then
@@ -626,8 +633,8 @@ for key in "${models[@]}"; do
     printf 'download-model.sh %s promoted an unverified payload to %s\n' "$key" "$model" >&2
     exit 1
   fi
-  if ! compgen -G "$tmp/models/$model."*".part" >/dev/null; then
-    printf 'download-model.sh %s did not stage its download under a revision-scoped name\n' "$key" >&2
+  if [[ ! -f "$tmp/models/$model.${digest:0:16}.part" ]]; then
+    printf 'download-model.sh %s did not stage its download under its sha256-scoped name\n' "$key" >&2
     exit 1
   fi
   rm -f -- "$tmp/models/$model."*".part"
@@ -670,5 +677,42 @@ if [[ "$(PATH="$tmp/bin:$PATH" "$downloader" --list | wc -l | tr -d '[:space:]')
   printf 'download-model.sh --list does not list every catalog key\n' >&2
   exit 1
 fi
+
+# setup-chat.sh offers what was measured on the card: the largest configuration of each model that
+# fits. A model given by name keeps the configuration measured on that card.
+chat="$tmp/chat"
+mkdir -- "$chat"
+cp -- "$root/setup-chat.sh" "$root/model-catalog.txt" "$root/chat-models.txt" "$chat/"
+printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "${0##*/}" "$*" >> "%s/calls"\n' "$chat" > "$chat/download-model.sh"
+cp -- "$chat/download-model.sh" "$chat/chat.sh"
+chmod +x "$chat/download-model.sh" "$chat/chat.sh"
+setup_calls() { : > "$chat/calls"; "$chat/setup-chat.sh" "$@" >/dev/null; tr '\n' ';' < "$chat/calls"; }
+expect_eq 'setup for 24 GiB' "$(setup_calls --gpu-memory-gib 23.99 --yes)" \
+  'download-model.sh qwen38-27b;chat.sh qwen38-27b;'
+expect_eq 'setup for 8 GiB' "$(setup_calls --gpu-memory-gib 7.99 --yes)" \
+  'download-model.sh bonsai2-27b;chat.sh bonsai2-27b bonsai2-27b-8gb;'
+expect_eq 'setup with a model' "$(setup_calls inkling2-mini-ud-iq4_xs --gpu-memory-gib 8)" \
+  'download-model.sh inkling2-mini-ud-iq4_xs;chat.sh inkling2-mini-ud-iq4_xs inkling2-mini-host;'
+expect_eq 'setup without starting' "$(setup_calls --gpu-memory-gib 16 --yes --no-start)" \
+  'download-model.sh gemma4-26b-a4b;'
+expect_exit 2 'setup with an unknown model' "$chat/setup-chat.sh" nope --gpu-memory-gib 8
+expect_exit 1 'setup for a card too small' "$chat/setup-chat.sh" --gpu-memory-gib 4 --yes
+
+# chat.sh opens the page once /health answers and passes its arguments to run.sh.
+cp -- "$root/chat.sh" "$chat/chat.sh"
+mkdir -- "$chat/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$chat/bin/curl"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$1" > "%s/opened"\n' "$chat" > "$chat/browser"
+cat > "$chat/run.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s ' "\$@" > "$chat/run-args"
+for ((i = 0; i < 100; i++)); do [[ -s "$chat/opened" ]] && exit 0; sleep 0.1; done
+exit 1
+EOF
+chmod +x "$chat/bin/curl" "$chat/browser" "$chat/run.sh"
+PATH="$chat/bin:$PATH" NINFER_HOST=0.0.0.0 NINFER_PORT=9123 NINFER_BROWSER="$chat/browser" \
+  "$chat/chat.sh" gemma4-26b-a4b -- --max-context 4096 >/dev/null
+expect_eq 'chat address' "$(cat -- "$chat/opened")" 'http://127.0.0.1:9123/'
+expect_eq 'chat arguments' "$(cat -- "$chat/run-args")" 'gemma4-26b-a4b -- --max-context 4096 '
 
 printf '%s\n' 'Linux script checks passed.'

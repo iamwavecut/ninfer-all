@@ -2,7 +2,13 @@
 
 Maintainer orchestration for the public `ninfer_bench` throughput tool, serving corpus/concurrency
 runners, and the external Serve TTFT client. Correctness is owned by the affected suites under
-[`tests/`](../../tests/README.md).
+[`tests/`](https://iamwavecut.github.io/ninfer-all/tests/).
+
+Use `compare_contexts.py` for the [single-GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+From a checkout with the source revision, run `python3.11 tools/bench/compare_contexts.py`
+against a server on port 18431. Use `--url` for another address. Each JSON line records a request,
+including the server timings and hashes of the input IDs and output text. Exclude `rep=0` for both
+lengths. The client rejects duplicate 32-token spans and any prefix cache hit.
 
 ## Interleaved A/B between two builds
 
@@ -43,7 +49,7 @@ number exits 1, because a comparison with a hole in it is not a comparison.
 
 ## External Serve TTFT
 
-[`ttft/README.md`](ttft/README.md) defines the black-box latency benchmark. The measurement runner
+[`ttft/README.md`](https://iamwavecut.github.io/ninfer-all/tools/bench/ttft/) defines the black-box latency benchmark. The measurement runner
 uses frozen text/media requests and public streaming protocols without calling Engine. A separate
 controller manages the fixed Qwen3.8-27B NVFP4/FP8 Serve profiles and fresh-process isolation.
 
@@ -70,6 +76,18 @@ edit visits; run the server with `--request-log-jsonl` for the reuse path and tr
 ```bash
 python3 tools/bench/run_agent_rotation.py --agents 4 --target-tokens 200000 \
     --out profiles/bench/agent-rotation/run.jsonl
+```
+
+## Dexter step latency
+
+`run_dexter_latency.py` measures a [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html) server as its client sees it,
+from the observation that asks to the actions: back to back and at the client's own pace, over new
+screens, a moving cursor and a still screen. It drives `ninfer-serve` and the release's
+`dexter-server` alike; `--post` takes the synchronous `POST /v1/step` of `ninfer-serve`. It needs
+`websockets` and `msgpack`, and a folder of screenshots as JPEG files:
+
+```bash
+python3 tools/bench/run_dexter_latency.py --url ws://127.0.0.1:8765/ws --frames screens
 ```
 
 ## Corpus baker
@@ -191,7 +209,7 @@ selected local inputs; it does not make repository state part of report validity
 
 ## Serving corpus benchmark
 
-The [serving corpus methodology](../../docs/performance/methodology.md) owns workload definitions,
+The [serving corpus methodology](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html) owns workload definitions,
 metric boundaries, aggregation and comparison rules. This section describes runner usage and output
 files.
 
@@ -202,7 +220,8 @@ Qwen3.6-35B-A3B DFlash K=7 and `dflash2_7` for Qwen3.8-27B DFlash2 K=7, with com
 in the selected artifact. `--sampling greedy` selects exact argmax; the default is stochastic.
 Run commands with a selected Python 3.11 interpreter.
 Both serving runners accept every `ninfer-serve --kv-dtype` value (`bf16`, `int8`, `fp8`, `rk8v4`,
-`rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `nvfp4`, `k8v4`; default `int8`). Specify it explicitly when
+`rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `nvfp4`, `k8v4`, `bf16p`, `sk4v4`, `sk4v2`, `sk2v2`; default
+`int8`). Specify it explicitly when
 recording a run; the launcher profiles choose `rk4v4` or `int8`. The runner verifies the loaded KV representation and records the selection in
 its results. A serial run cannot resume records collected with a different KV dtype.
 
@@ -220,7 +239,7 @@ not alter the measurement method.
 ## Reference measurements (`refbench.py`)
 
 `refbench.py` drives one running `ninfer-serve` through the suites behind
-[the September 2026 reference tables](../../docs/performance/reference-2026-09.md): idle device
+[the September 2026 reference tables](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html): idle device
 memory, short chat (five 512-token answers), cold documents of given depths with a ~400-word
 answer (`--depth-question long`), needles at 33/66/90 % of a document, and concurrent requests.
 Documents are cut by tokens from text files under `--corpus-dir`:
@@ -292,7 +311,7 @@ is that project's file and is not vendored here.
 
 `run_serve_concurrency.py` selects `--suite decode-saturation` or `--suite corpus-makespan`.
 Their distinct time boundaries and workload dispatch are defined in the
-[serving corpus methodology](../../docs/performance/methodology.md#workloads-and-measurement-boundaries).
+[serving corpus methodology](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#workloads-and-measurement-boundaries).
 Repeat `--concurrency` to select C points; each point starts a fresh server. The point report
 records the actual Engine configuration, automatic KV capacity, shuffle seed where applicable,
 dispatch method, and per-request positions.

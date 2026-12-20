@@ -175,6 +175,130 @@ struct Fixture {
     }
 };
 
+int resident_preload(DeviceContext& device, bool disk, const std::filesystem::path& path) {
+    ExpertDeliveryOptions options;
+    options.copy_kernel   = copy_kernel;
+    options.pair_capacity = kPairs;
+    options.cache_bytes   = 64ULL << 20;
+    options.staging_bytes = 512ULL << 10; // force reuse of both halves inside one layer
+    options.direct_bytes  = 512ULL << 10;
+    options.disk          = disk_reads;
+    options.suspendable   = !disk && vmm::granularity(device.device) != 0;
+    Fixture fixture(disk, path);
+    ExpertDelivery full(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+    Fixture small_fixture(false, path);
+    auto small_options        = options;
+    small_options.cache_bytes = 6ULL << 20;
+    small_options.suspendable = false;
+    ExpertDelivery small(device.rank(0), {}, std::move(small_fixture.layers), small_options);
+    std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts));
+    profile[0][0] = 1;
+    small.prime(&profile);
+    const auto partial = small.stats();
+    const void* held   = nullptr;
+    CUDA_CHECK(cudaMemcpy(&held, small.tables(0), sizeof(held), cudaMemcpyDeviceToHost));
+    std::array<ExpertDelivery*, 4> ranks{nullptr, &small, &full, &full};
+    ExpertDelivery::preload_ranks(ranks);
+    if (!full.fully_resident() || small.fully_resident() || small.preload_all()) { return 1; }
+    const void* after = nullptr;
+    CUDA_CHECK(cudaMemcpy(&after, small.tables(0), sizeof(after), cudaMemcpyDeviceToHost));
+    if (!held || held != after || partial.admissions != 1 || small.stats().admissions != 1) {
+        return 1;
+    }
+    std::uint64_t bytes = 0;
+    for (int l = 0; l < kLayers; ++l) { bytes += kExperts * (kGu + kDown - 256 * l); }
+    const auto before = full.stats();
+    if (before.admissions != kLayers * kExperts || before.copied_bytes != bytes ||
+        before.read_bytes != (disk ? bytes : 0) || !full.preload_all()) {
+        return 1;
+    }
+    full.prime(&profile);
+    full.prime(nullptr);
+    if (!full.fully_resident() || full.stats().admissions != before.admissions ||
+        full.stats().copied_bytes != bytes || full.stats().read_bytes != before.read_bytes) {
+        return 1;
+    }
+    std::array<std::int32_t, kExperts> indices{};
+    for (int i = 0; i < kExperts; ++i) { indices[i] = i; }
+    DeviceBuffer ids(sizeof(indices)), failures(8), visited(8);
+    ids.copy_from_host(indices.data(), sizeof(indices));
+    failures.fill();
+    visited.fill();
+    for (int l = 0; l < kLayers; ++l) {
+        inspect<<<kExperts, 128, 0, device.stream>>>(
+            full.tables(l), static_cast<const std::int32_t*>(ids.p), kExperts, l,
+            static_cast<unsigned long long*>(failures.p),
+            static_cast<unsigned long long*>(visited.p));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    unsigned long long bad = 0, count = 0;
+    failures.copy_to_host(&bad, sizeof(bad));
+    visited.copy_to_host(&count, sizeof(count));
+    std::printf("resident preload %s: visited=%llu errors=%llu\n", disk_label(disk), count, bad);
+    if (bad != 0 || count != kLayers * kExperts) { return 1; }
+    if (options.suspendable) {
+        full.release_device_backing();
+        if (full.fully_resident() || full.preload_all()) { return 1; }
+        full.restore_device_backing();
+    } else {
+        full.invalidate();
+    }
+    if (full.fully_resident() || !full.preload_all()) { return 1; }
+    return full.stats().admissions != 2 * before.admissions ||
+           full.stats().read_bytes != 2 * before.read_bytes;
+}
+
+int preload_error(DeviceContext& device, const std::filesystem::path& path) {
+    ExpertDeliveryOptions options;
+    options.copy_kernel   = copy_kernel;
+    options.pair_capacity = kPairs;
+    options.cache_bytes   = 64ULL << 20;
+    options.staging_bytes = 512ULL << 10;
+    options.disk.direct   = ExpertDirect::Off; // deterministic short read on every host
+    Fixture healthy(false, path);
+    ExpertDelivery other(device.rank(0), {}, std::move(healthy.layers), options);
+    bool caught = false;
+    {
+        Fixture truncated(true, path);
+        // Windows does not allow truncating a file held open by the delivery.
+        // Fail in the last layer, after earlier layers have already launched transfers.
+        const auto& file = truncated.paths.back();
+        std::filesystem::resize_file(file, std::filesystem::file_size(file) - 1);
+        ExpertDelivery broken(device.rank(0), truncated.paths, std::move(truncated.layers),
+                              options);
+        std::array<ExpertDelivery*, 2> ranks{&broken, &other};
+        try {
+            ExpertDelivery::preload_ranks(ranks);
+        } catch (const std::runtime_error& error) {
+            std::printf("preload error propagated: %s\n", error.what());
+            caught = true;
+        }
+        if (!caught || broken.fully_resident() || !other.fully_resident() ||
+            broken.stats().admissions || broken.stats().read_bytes) {
+            return 1;
+        }
+        // No partial table may be visible. A new read of a valid expert must not replay the
+        // stale final extent or reuse an occupied slot from the failed preload.
+        std::array<const void*, 4 * kExperts> table{};
+        for (int l = 0; l < kLayers; ++l) {
+            CUDA_CHECK(
+                cudaMemcpy(table.data(), broken.tables(l), sizeof(table), cudaMemcpyDeviceToHost));
+            for (const auto* entry : table) {
+                if (entry != nullptr) { return 1; }
+            }
+        }
+        std::vector<std::vector<std::uint64_t>> profile(kLayers,
+                                                        std::vector<std::uint64_t>(kExperts));
+        profile[0][0] = 1;
+        broken.prime(&profile);
+        if (broken.stats().admissions != 1 || broken.stats().read_bytes != kGu + kDown) {
+            return 1;
+        }
+    }
+    // Rebuild the failed delivery with a fresh, complete source, as on an executor restart.
+    return resident_preload(device, true, path);
+}
+
 int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesystem::path& path,
         bool shifting = false) {
     Fixture fixture(disk, path);
@@ -184,6 +308,7 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
     options.pair_capacity = kPairs;
     options.cache_bytes = cache;
     options.staging_bytes = 4096; // exercise repeated DMA half reuse inside one blob
+    options.direct_bytes  = 4096;
     options.suspendable = true;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
@@ -283,6 +408,7 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
     options.pair_capacity = kPairs;
     options.cache_bytes   = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer wide(kPairs * 4), narrow(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -422,6 +548,7 @@ int lent_landing(DeviceContext& device, bool disk, const std::filesystem::path& 
     options.pair_capacity = kPairs;
     options.cache_bytes   = 3 * kLayers * (kGu + kDown + 2 * kTail + 512);
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.tier.every    = 1; // a round at every pass
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     const int slots = int(delivery.memory().cache_slots) / kLayers;
@@ -499,6 +626,7 @@ int failure_control(DeviceContext& device, const std::filesystem::path& path, bo
     options.pair_capacity = kPairs;
     options.cache_bytes = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -547,13 +675,22 @@ int admission_boundaries(DeviceContext& device) {
         // Every miss needs a layer bank: with nothing available it is refused before allocation.
         options.keep_free_bytes = std::numeric_limits<std::uint64_t>::max();
         options.cache_bytes = 0;
+        options.residents   = expert_residents(3ULL << 30, 1ULL << 30);
         bool rejected = false;
         try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
-        catch (const std::invalid_argument& error) {
-            rejected = std::string(error.what()).find("expert delivery: a layer bank needs ") == 0;
+        catch (const DeviceMemoryExhausted& error) {
+            const std::string what = error.what();
+            // The error names the device it ran short on and what its owner placed there.
+            rejected = what.find("expert delivery: a layer bank") == 0 &&
+                       what.find("CUDA device " + std::to_string(device.device) + " (") !=
+                           std::string::npos &&
+                       what.find(", 3072 MiB of weights, 1024 MiB of attention caches and "
+                                 "states among them") != std::string::npos;
+            if (!rejected) { throw std::runtime_error(what); }
         }
         if (!rejected) { throw std::runtime_error("a layer bank consumed the reserved budget"); }
         // The exact zero-cache boundary remains valid, both explicitly and automatically.
+        options.residents.clear();
         options.keep_free_bytes = 0;
         std::uint64_t mandatory_backing = 0;
         {
@@ -590,7 +727,11 @@ int admission_boundaries(DeviceContext& device) {
                 rejected = false;
                 try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
                 catch (const std::invalid_argument& error) {
-                    rejected = std::string(error.what()).find("but only 256 remain") != std::string::npos;
+                    const std::string what = error.what();
+                    rejected = what.find("has only 256 bytes left") != std::string::npos &&
+                               what.find("for layer banks and ") != std::string::npos &&
+                               what.find("for metadata") != std::string::npos &&
+                               what.find("uses 0 bytes for layer banks") == std::string::npos;
                     if (!rejected) { throw std::runtime_error(error.what()); }
                 }
                 if (!rejected) { throw std::runtime_error("VMM cache rounding consumed the reserve"); }
@@ -817,10 +958,12 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
     options.pair_capacity = kPairs;
     options.cache_bytes   = 64ULL << 20; // every expert
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.suspendable   = true;
     options.elastic       = true;
     options.lend_banks    = false; // the banks serve every miss the cache's slots do not hold
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+    if (delivery.preload_all() || delivery.fully_resident()) { return 1; }
     constexpr std::uint64_t slot = 131584 + 98816; // each blob and its tail, 256-byte aligned
     const std::uint64_t granule  = vmm::granularity(device.device);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
@@ -928,6 +1071,7 @@ int lent_banks(DeviceContext& device, bool disk, const std::filesystem::path& pa
     options.pair_capacity = kPairs;
     options.cache_bytes   = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.suspendable   = true;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
@@ -1293,6 +1437,17 @@ int main(int argc, char** argv) {
         for (const auto copy : copies) {
             copy_kernel = copy;
             std::printf("-- %s\n", !copy ? "copies as forced" : *copy ? "copy kernel" : "copy engine");
+            failures += resident_preload(device, false, path);
+            failures += preload_error(device, path);
+            const auto mirror = path / "mirror";
+            for (const auto& reads : {ExpertDiskReads{{}, ExpertDirect::On, true},
+                                      ExpertDiskReads{mirror, ExpertDirect::Off, false},
+                                      ExpertDiskReads{mirror, ExpertDirect::On, true}}) {
+                disk_reads = reads;
+                failures += resident_preload(device, true, path);
+            }
+            disk_reads = {};
+            if (argc == 2 && std::string(argv[1]) == "--preload-only") { continue; }
             failures += admission_boundaries(device);
             failures += tier_policy(device);
             failures += slot_pools(device);
@@ -1314,7 +1469,6 @@ int main(int argc, char** argv) {
                 for (const std::uint32_t top_k : {0U, 8U}) { failures += prompt_settle(device, disk, top_k, path); }
             }
             // Disk experts read directly (into the host window), from a drive mirror, and both.
-            const auto mirror = path / "mirror";
             for (const auto& reads : {ExpertDiskReads{{}, ExpertDirect::On, true},
                                       ExpertDiskReads{mirror, ExpertDirect::Off, false},
                                       ExpertDiskReads{mirror, ExpertDirect::On, true}}) {

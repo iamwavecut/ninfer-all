@@ -5,6 +5,7 @@
 // to the Drafter a target builds over this Model (models/dspine/drafter.h).
 
 #include "artifact/materializer.h"
+#include "artifact/reader.h"
 #include "core/device.h"
 #include "core/startup.h"
 #include "core/tensor.h"
@@ -18,10 +19,6 @@
 #include <optional>
 #include <string>
 #include <vector>
-
-namespace ninfer::artifact {
-class Reader;
-}
 
 namespace ninfer::models::dspine {
 
@@ -75,7 +72,8 @@ public:
 private:
     friend std::unique_ptr<Model> load_model(const std::filesystem::path&, DeviceContext&,
                                              const StartupObserver*,
-                                             const artifact::MaterializeOptions&);
+                                             const artifact::MaterializeOptions&,
+                                             artifact::WeightValues);
     Model() = default;
 
     std::shared_ptr<const artifact::Reader> reader_;
@@ -90,11 +88,11 @@ private:
 
 // Materializes the drafter at `path` on rank 0 of `device` (the target's head device). A
 // suspendable load keeps the artifact's files open to upload the weights again on resume;
-// `materialize.retained_reader` is ignored.
-[[nodiscard]] std::unique_ptr<Model> load_model(const std::filesystem::path& path,
-                                                DeviceContext& device,
-                                                const StartupObserver* observer = nullptr,
-                                                const artifact::MaterializeOptions& materialize =
-                                                    {});
+// `materialize.retained_reader` is ignored. `weights` is the target's (Reader::weights).
+[[nodiscard]] std::unique_ptr<Model>
+load_model(const std::filesystem::path& path, DeviceContext& device,
+           const StartupObserver* observer                 = nullptr,
+           const artifact::MaterializeOptions& materialize = {},
+           artifact::WeightValues weights                  = artifact::WeightValues::Stored);
 
 } // namespace ninfer::models::dspine

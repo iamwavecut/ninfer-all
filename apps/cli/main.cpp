@@ -108,6 +108,12 @@ std::string format_kv_cache(ninfer::KvCacheStorage storage) {
         return "k8v4";
     case ninfer::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case ninfer::KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case ninfer::KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case ninfer::KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     }
     return "unknown";
 }
@@ -208,10 +214,12 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("prompt tokens", std::to_string(result.prompt.prompt_tokens));
     print_metric("reused prompt tokens", std::to_string(result.reused_prompt_tokens));
     print_metric("generated tokens", std::to_string(generated));
-    if (result.thinking.requested_budget) {
-        print_metric("thinking budget", std::to_string(*result.thinking.requested_budget));
+    if (result.thinking.requested_budget || result.thinking.effective_budget) {
+        if (result.thinking.requested_budget) {
+            print_metric("thinking budget", std::to_string(*result.thinking.requested_budget));
+        }
         if (result.thinking.effective_budget &&
-            *result.thinking.effective_budget != *result.thinking.requested_budget) {
+            result.thinking.effective_budget != result.thinking.requested_budget) {
             print_metric("effective thinking budget",
                          std::to_string(*result.thinking.effective_budget));
         }
@@ -389,6 +397,7 @@ int main(int argc, char** argv) {
                 : ninfer::product::prompt_from_messages(cli.messages_path, cli.enable_thinking,
                                                         cli.enable_vision);
         input.options.reasoning_effort = cli.reasoning_effort;
+        ninfer::product::apply_response_format(input, cli.structured_output);
         ninfer::product::apply_structured_output_instruction(input, cli.structured_output);
 
         ninfer::RequestOptions request;
@@ -399,6 +408,7 @@ int main(int argc, char** argv) {
         request.execution.banned_scripts          = cli.banned_scripts;
         request.execution.requested_output_tokens = cli.max_new;
         request.execution.thinking.budget         = cli.thinking_budget;
+        request.execution.thinking.answer_reserve = cli.thinking_answer_reserve;
         request.execution.thinking.loop           = cli.reasoning_loop;
         request.stop.token_ids                    = cli.stop_token_ids;
         request.stop.strings                      = cli.stop_strings;
@@ -464,6 +474,7 @@ int main(int argc, char** argv) {
         engine_options.nvfp4_w4a8_int           = cli.nvfp4_w4a8_int;
         engine_options.nvfp4_w4a16              = cli.nvfp4_w4a16;
         engine_options.prefill_cublas           = cli.prefill_cublas;
+        engine_options.fast_prefill             = cli.fast_prefill;
         engine_options.prefill_cublas_projections = cli.prefill_cublas_projections;
         // One CLI invocation owns exactly one request, so retained cross-request context has no
         // consumer and must not reserve an extra Device StateImage or run terminal capture.

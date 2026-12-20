@@ -200,6 +200,19 @@ int main() {
                           scheduler.choose_execution(true, false, 0, 0) == ExecutionAction::Decode,
                       "admission and GPU-unit fairness gates changed");
     scheduler.set_prefill_lane(0);
+    {
+        std::array<Scheduler::RequestPtr, 7> lanes{};
+        lanes[0] = std::make_shared<SchedulerRequest>();
+        failures += check(!Scheduler::yield_prefill_for_admission(false, true, false, lanes),
+                          "an empty queue interrupted a lone prompt with six free lanes");
+        failures += check(Scheduler::yield_prefill_for_admission(true, true, false, lanes),
+                          "a queued request missed the next free lane");
+        failures += check(!Scheduler::yield_prefill_for_admission(true, false, false, lanes) &&
+                              !Scheduler::yield_prefill_for_admission(true, true, true, lanes) &&
+                              !Scheduler::yield_prefill_for_admission(
+                                  true, true, false, std::span(lanes).first(1)),
+                          "a blocked admission interrupted overlapped prefill");
+    }
     failures += check(scheduler.should_attempt_admission(true, true, true, true, false),
                       "a staged prefill blocked admission by default");
     scheduler.allow_concurrent_prefill(false);

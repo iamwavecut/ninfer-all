@@ -15,4 +15,6 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/gemma_output.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/hy4_output.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/inkling_output.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/mistral5_output.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/muse_output.cpp"
 )

@@ -803,7 +803,8 @@ __device__ __forceinline__ void kv_post_block(const KvArgs& a, int t, int kh) {
         }
     } else {
         const std::int64_t at = std::int64_t(sequence) * a.seq_stride +
-                                std::int64_t(kh) * a.head_stride + std::int64_t(slot) * kD + d;
+                                std::int64_t(kh) * a.head_stride +
+                                std::int64_t(slot) * a.slot_stride + d;
         a.k_cache[at] = __float2half(k * kf);
         a.v_cache[at] = __float2half(v * vn);
     }
@@ -970,7 +971,8 @@ __device__ __forceinline__ bool split_keys(const AttentionArgs& a, int t0, int t
 // kFar: a prompt chunk whose far field far_attention_kernel computed (a.far): its rows start from
 // those states and read the keys after the far field. A separate instantiation keeps the other
 // calls' kernels free of that code.
-template <int kRows, bool kFar = false>
+// Wide: the planes of fp8, nvfp4, k8v4, rk4v4-e8 or rk2v4-e8 (kv_codec.cuh's plane_word).
+template <int kRows, bool kFar = false, bool Wide = false>
 __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
     attention_kernel(AttentionArgs a) {
     ninfer::pdl::arch_enter();
@@ -1086,7 +1088,8 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
                     const std::int64_t scales_row =
                         kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                         plane.scale_head, plane.scale_row, plane.scale_page);
-                    word = chunk_word(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                    word = plane_word<Wide>(plane, plane.codes + codes_row,
+                                            plane.scales + scales_row, c);
                 } else {
                     const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                     word = *reinterpret_cast<const uint4*>(cache + base + std::int64_t(slot) * kD + c * 8);
@@ -1284,7 +1287,7 @@ __device__ __forceinline__ unsigned half2_bits(float x, float y) {
 // Two groups: one block a multiprocessor, three warps to each scheduler; its 34 KiB of shared
 // memory fits Turing's 64 KiB too. One group (Volta's small calls, far_attention): two blocks a
 // multiprocessor.
-template <int Group, int Groups>
+template <int Group, int Groups, bool Wide = false>
 __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
     far_attention_kernel(AttentionArgs a) {
     static_assert(Groups == 1 || Groups == 2);
@@ -1331,7 +1334,7 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
                 const std::int64_t scales_row =
                     kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                     plane.scale_head, plane.scale_row, plane.scale_page);
-                words[i] = chunk_bits(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                words[i] = plane_bits<Wide>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                 words[i] = *reinterpret_cast<const uint4*>(cache + base +
@@ -1350,7 +1353,7 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &k_s[buffer][r][c * 8] : &v_s[buffer][r][c * 8];
             *reinterpret_cast<uint4*>(to) =
-                plane.coding != KvCoding::F16 ? chunk_decode(plane, words[i]) : words[i];
+                plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
         }
     };
 
@@ -1542,7 +1545,7 @@ __device__ __forceinline__ void near_range(const AttentionArgs& a, int g, int fr
     consecutive = __all_sync(0xFFFFFFFFu, p == p0 + lane);
 }
 
-template <int Group, bool kFar>
+template <int Group, bool kFar, bool Wide = false>
 __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArgs a) {
     ninfer::pdl::arch_enter();
     if constexpr (kVoltaImage) { return; } // Volta runs attention_kernel<8>
@@ -1590,7 +1593,7 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
                 const std::int64_t scales_row =
                     kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                     plane.scale_head, plane.scale_row, plane.scale_page);
-                words[i] = chunk_bits(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                words[i] = plane_bits<Wide>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                 words[i] = *reinterpret_cast<const uint4*>(cache + base +
@@ -1611,7 +1614,7 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &sm.k[r][c * 8] : &sm.v[r][c * 8];
             *reinterpret_cast<uint4*>(to) =
-                plane.coding != KvCoding::F16 ? chunk_decode(plane, words[i]) : words[i];
+                plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
         }
         const Rows& rows = a.rows;
         const int l0 = k0 >= rows.first ? rows.positions[k0 - rows.first] : k0;
@@ -2058,8 +2061,11 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
     if constexpr (kVoltaImage) { return; } // Volta runs attention_kernel<1>
     using KR = RowChunk<KC>;
     using VR = RowChunk<VC>;
-    // A lane's K chunks 4t..4t+3 share a scale, and so do its V chunks 2g, 2g + 1.
-    static_assert(KR::kPerGroup % 4 == 0 && VR::kPerGroup % 2 == 0, "scale groups of the chunks");
+    // A lane's K chunks 4t..4t+3 share a scale, or (NVFP4 keys) each pair of them does; its V
+    // chunks 2g, 2g + 1 share one.
+    constexpr int kKeyGroup  = KR::kPerGroup < 4 ? KR::kPerGroup : 4; // K chunks a scale
+    constexpr int kKeyScales = 4 / kKeyGroup;
+    static_assert(4 % kKeyGroup == 0 && VR::kPerGroup % 2 == 0, "scale groups of the chunks");
     extern __shared__ float fold[]; // [octet][warp 1..3][row][head][kD + 2]: O, then m and l
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int gid = lane >> 2, tid4 = lane & 3;
@@ -2139,7 +2145,7 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
     // stay unread and count as zeros.
     struct Codes {
         typename KR::Raw k[2][4];
-        typename KR::Scale ks[2];
+        typename KR::Scale ks[2][kKeyScales];
         typename VR::Raw v[4][2];
         typename VR::Scale vs[4];
     };
@@ -2159,7 +2165,10 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
                                             a.k_plane.scale_page),
                             a.ring != 0 ? p % a.ring : p, codes, scales);
                 KR::load(codes, 4 * tid4, c.k[i]);
-                c.ks[i] = KR::scale(scales, 4 * tid4);
+#pragma unroll
+                for (int j = 0; j < kKeyScales; ++j) {
+                    c.ks[i][j] = KR::scale(scales, 4 * tid4 + j * kKeyGroup);
+                }
             }
         }
 #pragma unroll
@@ -2204,8 +2213,8 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
         for (int r = 0; r < kRows; ++r) { sc[r][0] = sc[r][1] = sc[r][2] = sc[r][3] = 0.0f; }
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const uint4 k0 = kok[0] ? KR::halves(kraw[0][c], kscale[0]) : zero;
-            const uint4 k1 = kok[1] ? KR::halves(kraw[1][c], kscale[1]) : zero;
+            const uint4 k0 = kok[0] ? KR::halves(kraw[0][c], kscale[0][c / kKeyGroup]) : zero;
+            const uint4 k1 = kok[1] ? KR::halves(kraw[1][c], kscale[1][c / kKeyGroup]) : zero;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int ks = 2 * c + h;
@@ -3445,12 +3454,19 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     }
     const int t = args.rows.tokens;
     if (t <= 0) { return; }
+    // The planes of a format only the wide run-time reads cover (kv_codec.cuh).
+    const bool wide = wide_coding(args.k_plane.coding) || wide_coding(args.v_plane.coding);
     if (args.uniform) {
         if (args.rows.chunk || t > 8 || (args.splits > 1 && args.partial == nullptr)) {
             throw std::invalid_argument("inkling2 attention: a uniform block of 1..8 decode rows");
         }
-        ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
-                                 attention_kernel<8>, args);
+        if (wide) {
+            ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
+                                     attention_kernel<8, false, true>, args);
+        } else {
+            ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
+                                     attention_kernel<8>, args);
+        }
         check_launch("attention");
         if (args.splits > 1) {
             ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
@@ -3478,11 +3494,18 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
             const dim3 grid(blocks_for(t, groups * kFarRows), unsigned(args.kv_heads));
             const unsigned threads = unsigned(64 * group * groups);
+            const auto pick = [&]<int Groups, bool Wide>() {
+                void (*kernel)(AttentionArgs) = group == 1 ? far_attention_kernel<1, Groups, Wide>
+                                                : group == 2
+                                                    ? far_attention_kernel<2, Groups, Wide>
+                                                : group == 3
+                                                    ? far_attention_kernel<3, Groups, Wide>
+                                                    : far_attention_kernel<4, Groups, Wide>;
+                return kernel;
+            };
             const auto launch = [&]<int Groups>() {
-                void (*kernel)(AttentionArgs) = group == 1   ? far_attention_kernel<1, Groups>
-                                                : group == 2 ? far_attention_kernel<2, Groups>
-                                                : group == 3 ? far_attention_kernel<3, Groups>
-                                                             : far_attention_kernel<4, Groups>;
+                void (*kernel)(AttentionArgs) = wide ? pick.template operator()<Groups, true>()
+                                                     : pick.template operator()<Groups, false>();
                 ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
             };
 #if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
@@ -3504,23 +3527,21 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
         if (tensor) {
             const dim3 grid(blocks_for(t, kFarRows), unsigned(args.kv_heads));
-            if (args.far != nullptr) {
-                ninfer::pdl::launch_arch(grid, 192, 0, stream, near_attention_kernel<3, true>,
-                                         args);
-            } else {
-                ninfer::pdl::launch_arch(grid, 192, 0, stream, near_attention_kernel<3, false>,
-                                         args);
-            }
+            void (*kernel)(AttentionArgs) =
+                args.far != nullptr ? (wide ? near_attention_kernel<3, true, true>
+                                            : near_attention_kernel<3, true>)
+                                    : (wide ? near_attention_kernel<3, false, true>
+                                            : near_attention_kernel<3, false>);
+            ninfer::pdl::launch_arch(grid, 192, 0, stream, kernel, args);
             check_launch("near_attention");
             return;
         }
-        if (args.far != nullptr) {
-            ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream,
-                                     attention_kernel<8, true>, args);
-        } else {
-            ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream,
-                                     attention_kernel<8>, args);
-        }
+        void (*kernel)(AttentionArgs) =
+            args.far != nullptr
+                ? (wide ? attention_kernel<8, true, true> : attention_kernel<8, true>)
+                : (wide ? attention_kernel<8, false, true> : attention_kernel<8>);
+        ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream, kernel,
+                                 args);
         check_launch("attention");
         return;
     }
@@ -3532,7 +3553,9 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
     if (ops::current_device_pre_turing()) {
         ninfer::pdl::launch_arch(dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0,
-                                 stream, attention_kernel<1>, args);
+                                 stream,
+                                 wide ? attention_kernel<1, false, true> : attention_kernel<1>,
+                                 args);
         check_launch("attention");
         if (args.splits > 1) {
             ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
@@ -3570,6 +3593,16 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         launch(Codings<KvCoding::Int8G64, KvCoding::Int4G32>{});
     } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {
         launch(Codings<KvCoding::Lloyd4, KvCoding::Int4G32>{});
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Fp8Row) {
+        launch(Codings<KvCoding::Fp8Row, KvCoding::Fp8Row>{});
+    } else if (kc == KvCoding::Nvfp4G16 && vc == KvCoding::Nvfp4G16) {
+        launch(Codings<KvCoding::Nvfp4G16, KvCoding::Nvfp4G16>{});
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Nvfp4G16) {
+        launch(Codings<KvCoding::Fp8Row, KvCoding::Nvfp4G16>{});
+    } else if (kc == KvCoding::Int4E8 && vc == KvCoding::Int4G32) {
+        launch(Codings<KvCoding::Int4E8, KvCoding::Int4G32>{});
+    } else if (kc == KvCoding::RootE8 && vc == KvCoding::Int4G32) {
+        launch(Codings<KvCoding::RootE8, KvCoding::Int4G32>{});
     } else {
         throw std::invalid_argument("inkling2 attention: K and V planes of a --kv-dtype this family builds");
     }

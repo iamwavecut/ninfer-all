@@ -264,6 +264,9 @@ def test_narrow_fp8_rows_are_written_in_large_chunks():
     codes, scales = [], []
 
     class Output:
+        def note_error(self, source, stored):
+            pass
+
         def write_codes(self, begin, chunk_codes, chunk_scales):
             assert begin == sum(len(part) for part in codes)
             codes.append(chunk_codes)

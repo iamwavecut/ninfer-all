@@ -7,8 +7,8 @@
 
 #include "artifact/materializer.h"
 #include "core/device.h"
-#include "core/expert_delivery.h"
 #include "core/startup.h"
+#include "models/expert_banks.h"
 #include "models/expert_parallel.h"
 #include "models/hy4_flash/config.h"
 #include "models/hy4_flash/engram.h"
@@ -64,12 +64,6 @@ struct MoeWeights {
     std::vector<WeightId> gate_up_shares, down_shares;
 };
 
-struct ExpertBanks {
-    QType gate_up_type{}, down_type{};
-    std::uint64_t gate_up_row_bytes = 0, down_row_bytes = 0;
-    ExpertDeliveryLayer delivery;
-};
-
 struct LayerWeights {
     IhcSiteWeights hc_attn, hc_ffn;
     WeightId input_norm, post_attention_norm, ffn_norm, post_ffw_norm;
@@ -91,6 +85,11 @@ struct LoadOptions {
     std::optional<std::uint32_t> experts_per_token;
     ExpertResidency experts = ExpertResidency::Device;
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
+    ExpertPinning expert_pinning; // which experts those bytes hold
     std::vector<double> expert_split;
     std::vector<std::vector<std::uint64_t>> expert_counts;
     bool load_engram = true;

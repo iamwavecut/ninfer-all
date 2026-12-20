@@ -55,10 +55,23 @@ ninfer_add_test(ninfer_effective_thinking_budget_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_effective_thinking_budget.cpp")
 
+ninfer_add_test(ninfer_kv_page_admission_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_page_admission.cpp")
+
+ninfer_add_test(ninfer_shared_context_admission_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_shared_context_admission.cpp")
+
 ninfer_add_test(ninfer_engine_logprobs_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_logprobs_real.cpp"
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_engine_logprobs_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_prompt_scores_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prompt_scores.cpp"
+  LIBRARIES ninfer_runtime_support)
+set_tests_properties(ninfer_prompt_scores_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_engine_stop_string_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_stop_string_real.cpp"
@@ -79,6 +92,16 @@ ninfer_add_test(ninfer_engine_first_token_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_first_token_real.cpp"
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_engine_first_token_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_engine_auto_spec_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_auto_spec_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_engine_auto_spec_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_engine_kv_page_pool_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_kv_page_pool_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_engine_kv_page_pool_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_engine_bad_words_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_bad_words_real.cpp"

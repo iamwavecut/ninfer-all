@@ -358,6 +358,16 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     base->grammar                        = options.grammar;
     base->logprobs                       = options.logprobs;
     base->readout_tokens                 = options.readout_tokens;
+    base->prompt_logprobs                = options.prompt_logprobs;
+    if (base->prompt_logprobs) {
+        if (!prompt_scores) {
+            throw std::invalid_argument("this Program scores no prompts");
+        }
+        if (prompt.has_media() || options.branches || options.allow_prefix_reuse) {
+            throw std::invalid_argument(
+                "a scored prompt is text without branches or prefix reuse");
+        }
+    }
     if (options.penalized_prompt_tokens > base->summary.prompt_tokens) {
         throw std::invalid_argument("penalized prompt tokens exceed the prompt");
     }
@@ -644,6 +654,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     plan->sampling                    = base.sampling;
     plan->grammar                     = base.grammar;
     plan->logprobs                    = base.logprobs;
+    plan->prompt_logprobs             = base.prompt_logprobs;
     plan->readout_tokens              = base.readout_tokens;
     plan->penalized_prompt_tokens     = base.penalized_prompt_tokens;
     plan->branches                    = base.branches;
@@ -996,9 +1007,9 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                                plan->capture_groups, prompt.identity.rewrite_execution_frontiers);
     plan->transfer_requirements.reserve(4);
     const auto add_state_transfer = [&](runtime::ContextTransferDirection direction,
-                                        bool dflash_local_only = false) {
-        const TransferWork work = dflash_local_only
-                                      ? dflash_local_transfer_work(state_images->host_layout())
+                                        bool in_place_only = false) {
+        const TransferWork work = in_place_only
+                                      ? in_place_state_transfer_work(state_images->host_layout())
                                       : state_image_transfer_work(state_images->host_layout());
         plan->transfer_requirements.push_back(runtime::ContextTransferRequirement{
             .resource   = runtime::ContextResourceClass::State,
@@ -1084,12 +1095,12 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
              !splits_private_both) ||
             (plan->source_mode == runtime::PrivateSourceMode::ConsumeToActive &&
              plan->state_fork_required);
-        if (is_masked_draft_backend(speculative_backend) && forks_device_state &&
+        if (state_images->has_in_place_state() && forks_device_state &&
             selected_state_residency != StateReplicaResidency::HostOnly) {
-            // DFlash has lane-local recurrent state which is copied eagerly when a retained
-            // checkpoint forks. The copy completes on the compute stream in the publication
-            // boundary, so it contributes candidate cost without turning the plan into an
-            // asynchronous materialization.
+            // The state a pass writes in place, such as DFlash's lane-local recurrent state, is
+            // copied eagerly when a retained checkpoint forks. The copy completes on the compute
+            // stream in the publication boundary, so it contributes candidate cost without turning
+            // the plan into an asynchronous materialization.
             add_state_transfer(runtime::ContextTransferDirection::DeviceToDevice, true);
         }
         const SequenceKVBundle* source_kv =

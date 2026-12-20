@@ -12,8 +12,8 @@
 namespace ninfer::models::qwen4_exp {
 
 DmtpModel::DmtpModel(const std::filesystem::path& path, DeviceContext& device,
-                     const StartupObserver* observer) {
-    const artifact::Reader reader(path);
+                     const StartupObserver* observer, artifact::WeightValues weights) {
+    const artifact::Reader reader(path, {}, weights);
     const auto& components = reader.directory().components;
     if (components.size() != 1 || !components.contains("dmtp")) {
         throw std::invalid_argument("DMTP requires a standalone dmtp_bf16 artifact");
@@ -58,8 +58,14 @@ DmtpModel::DmtpModel(const std::filesystem::path& path, DeviceContext& device,
     matrix(condition_down, "mtp_prefix_conditioner/down_proj", 256, 2048);
     matrix(condition_up, "mtp_prefix_conditioner/proj", 2048, 256);
     matrix(selector, "candidate_selector/hidden_projection", 256, 2048);
-    direct(predecessor, "candidate_selector/predecessor_codebook", {248320, 256});
-    direct(successor, "candidate_selector/successor_codebook", {248320, 256});
+    // The selector reads a few codebook rows a round: they stay in mapped host memory.
+    const auto codebook = [&](Tensor& dst, const std::string& name) {
+        tensors.emplace_back(&dst, bindings.direct("dmtp/candidate_selector/" + name,
+                                                   {248320, 256}, QType::BF16,
+                                                   artifact::Residency::Mapped));
+    };
+    codebook(predecessor, "predecessor_codebook");
+    codebook(successor, "successor_codebook");
     mixer(final, "hc_mixer/", false);
     for (std::size_t i = 0; i < layers.size(); ++i) {
         auto& l             = layers[i];

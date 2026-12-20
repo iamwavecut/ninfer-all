@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "core/device_launch.h"
+#include "ninfer/ops/kv_cache_seal.h"
 
 #include <algorithm>
 #include <array>
@@ -956,7 +957,8 @@ ProgramImpl::shared_prefix_summary(const SharedPrefixState& shared) const {
 
 PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
                                              runtime::ExecutionTiming* failed_timing,
-                                             std::uint32_t max_tokens) {
+                                             std::uint32_t max_tokens,
+                                             const PrefillProceed& proceed) {
     if (pending_transaction_ || !valid_sequence(sequence)) {
         throw std::logic_error("prefill sequence capability is invalid");
     }
@@ -965,7 +967,8 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
         throw std::logic_error("prefill advance requires a prefilling sequence");
     }
     try {
-        runtime::PrefillStepResult step = advance_prefill_raw(lane, failed_timing, max_tokens);
+        runtime::PrefillStepResult step =
+            advance_prefill_raw(lane, failed_timing, max_tokens, proceed);
         if (failed_timing != nullptr) { *failed_timing += step.timing; }
         return wrap_prefill(lane, std::move(step));
     } catch (...) {
@@ -1767,11 +1770,57 @@ void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main
         (backend_tokens != 0 && !sequence.kv->backend)) {
         throw std::logic_error("KV commit request is outside the sequence bundle");
     }
+    const std::uint32_t committed = text_kv_addresses->committed_frontier(sequence.kv->text);
     text_kv_addresses->commit_frontier(sequence.kv->text, main_tokens);
+    if (kv_storage_sealed(kv_storage) && main_tokens > committed) {
+        seal_text_page(sequence.kv->text, state_selectors(sequence).destination, committed,
+                       main_tokens);
+    }
     if (sequence.kv->backend) {
         backend_kv_addresses->commit_frontier(*sequence.kv->backend, backend_tokens);
     }
     if (hybrid_) { hybrid_publish_blocks(sequence); }
+}
+
+void ProgramImpl::seal_text_page(KVAddressSpaceHandle address, std::int32_t state_slot,
+                                 std::uint32_t begin, std::uint32_t end) {
+    constexpr auto page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
+    const std::uint32_t page = begin / page_size;
+    // Every query reads a sequence's first page from the edge store.
+    if (!kv_storage_sealed(kv_storage) || end - begin > page_size || page == 0 ||
+        end < (page + 1U) * page_size) {
+        return;
+    }
+    const qwen3_5::PagedKVCache& cache = decoder->text_kv;
+    const DeviceKVPagePool& pool       = cache.page_pool();
+    const DeviceKVPageHandle physical  = text_kv_addresses->physical_page(address, page);
+    const auto head_dim            = dimension(parameters.model.config().text.attention->head_dim);
+    const std::int64_t edge_offset = std::int64_t{sealed_kv_edge_index(static_cast<int>(page))} *
+                                     sealed_kv_edge_page_bytes(head_dim);
+    const auto page_bytes = [&](std::size_t plane) {
+        return static_cast<std::uint8_t*>(pool.plane_page(plane, physical));
+    };
+    std::vector<std::vector<ops::SealedKVPage>> pages(device.size());
+    std::vector<std::int32_t> kv_heads(device.size(), 0);
+    for (std::uint32_t layer = 0; layer < cache.layers(); ++layer) {
+        for (std::size_t share = 0; share < cache.shares(); ++share) {
+            const PagedKVBatchLayerView view = cache.batch_layer_view(layer, share);
+            const std::size_t plane          = (layer * cache.shares() + share) * 2U;
+            const std::size_t rank           = pool.plane_rank(plane);
+            const std::int64_t slot          = view.edges.slot_bytes * state_slot + edge_offset;
+            kv_heads[rank]                   = view.num_kv_heads;
+            pages[rank].push_back(ops::SealedKVPage{.key_edges   = view.edges.keys + slot,
+                                                    .value_edges = view.edges.values + slot,
+                                                    .key_page    = page_bytes(plane),
+                                                    .value_page  = page_bytes(plane + 1U)});
+        }
+    }
+    for (std::size_t rank = 0; rank < pages.size(); ++rank) {
+        if (pages[rank].empty()) { continue; }
+        RankBinding bind(device, rank);
+        ops::kv_cache_seal(pages[rank], kv_storage, head_dim, kv_heads[rank],
+                           compute_streams[rank]);
+    }
 }
 
 void ProgramImpl::trim_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,

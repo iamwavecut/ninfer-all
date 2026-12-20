@@ -8,14 +8,11 @@ set -euo pipefail
 #                               adapter's base model)
 #   download-model.sh --list    every key with its size
 #
-# The keys, their pins and what each needs are in model-catalog.txt beside this script: every
-# model of the README's Supported Models and the official upstream artifacts. qwen38-27b is the
-# recommended 27B and the one every benchmark in this repository and docs/config-calculator.html's
-# "27b" rows are measured against: the official v3 artifact with the DFlash2 bundle, carrying the
-# MTP weights too, so one file serves both --spec mtp and --spec dflash2. qwen36-27b is a different
-# model family from it, which is why having qwen38-27b does not satisfy the four Qwen3.6-27B
-# real-model tests. To repin, edit the catalog line (its header says where the size and sha256 come
-# from); a changed pin makes the staging hazard below live rather than hypothetical.
+# The file model-catalog.txt lists the repositories, revisions, sizes, digests and dependencies.
+# See https://iamwavecut.github.io/ninfer-all/docs/models.html
+# The qwen38-27b file includes MTP and DFlash2. It also supplies the reference 27B weights
+# for the calculator at https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html
+# Tests that require qwen36-27b need that exact artifact.
 #
 # Environment: NINFER_MODEL_DIR (default: models/ beside this script), NINFER_SKIP_SHA256=1 to accept
 # a file on size alone.
@@ -107,21 +104,21 @@ fetch() {
   expected_size="$bytes"
   expected_sha256="$sha256"
   local model="$model_dir/$file"
-  # Staged under a revision-scoped name so that curl -C - can only ever resume the same artifact.
+  # Staged under a digest-scoped name so that curl -C - can only ever resume the same artifact.
   # curl -C - resumes by appending at the current file length, without checking what wrote those
-  # bytes, so a leftover partial from a different revision -- for instance the previous pin's, on
-  # any machine that ran an older script -- would be spliced onto the head of this one: a file of
-  # entirely plausible size that is corrupt throughout. A name that carries the revision means a
-  # resume can only ever continue the same artifact, and the checks below are what promote it to
-  # the final name.
-  local part="$model.$revision.part"
+  # bytes, so a leftover partial of another file under the same name -- for instance the one an
+  # older catalog listed, on any machine that ran an older script -- would be spliced onto the head
+  # of this one: a file of entirely plausible size that is corrupt throughout. A name that carries
+  # the catalog's sha256 means a resume can only ever continue the same artifact, and the checks
+  # below are what promote it to the final name.
+  local part="$model.${sha256:0:16}.part"
 
   if [ -f "$model" ]; then
     if verify "$model"; then
       printf 'Model already present: %s\n' "$model"
       return 0
     fi
-    printf '%s\n' "Existing $model did not verify against revision $revision; fetching the pinned one." >&2
+    printf '%s\n' "Existing $model does not match the catalog's size and sha256; fetching the listed file." >&2
     # A v2 file from an earlier release does not load any more, but it does not need to be fetched
     # again either: tools/upgrade_ninfer_v2_to_v3.py rewrites it locally in a couple of minutes.
     printf '%s\n' "If it is the v2 file from an earlier release, you can upgrade it instead of downloading:" \
@@ -133,7 +130,7 @@ fetch() {
   if command -v aria2c >/dev/null 2>&1; then
     # 16 parallel ranges over one file, not single-stream curl. On the Vast rental boxes this repo
     # downloads at ~98 MB/s over aria2c against the same throttled-to-~1MB/s (and once outright
-    # stalled at 11 of 21 GiB) single-stream curl -- see scripts/multi-gpu-testing/README.md. -c
+    # stalled at 11 of 21 GiB) single-stream curl -- see https://iamwavecut.github.io/ninfer-all/scripts/multi-gpu-testing/. -c
     # resumes into the same .part name curl would use, and HuggingFace serves ranges fine.
     aria2c -x16 -s16 -c --file-allocation=none -d "$model_dir" -o "$(basename -- "$part")" "$url" || status=$?
   else
@@ -145,8 +142,10 @@ fetch() {
   fi
 
   if ! verify "$part"; then
-    printf 'Downloaded file at %s failed verification against revision %s. Delete it and run this script again.\n' \
-      "$part" "$revision" >&2
+    printf 'Downloaded file at %s does not match the catalog (%s bytes, sha256 %s).\n' \
+      "$part" "$bytes" "$sha256" >&2
+    printf '%s\n' "Delete it and run this script again. If it fails again, $repository has published" \
+      'a newer file: download the latest NInfer-all release, whose catalog lists it.' >&2
     exit 1
   fi
   mv -f -- "$part" "$model"

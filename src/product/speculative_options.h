@@ -44,9 +44,8 @@ namespace ninfer::product {
 
 // Copy drafting rides along with every drafter but DMTP, DSpark and DSpine unless the command line sets
 // its width (a DSpine drafter serves models whose Engines have no copy proposals). Fifteen drafts
-// is the widest a multi-request batch verifies, so the default holds at any concurrency.
-inline constexpr std::uint32_t kDefaultNgramDraftTokens = 15;
-
+// (SpeculativeOptions::kDefaultNgramDraftTokens) is the widest a multi-request batch verifies, so
+// the default holds at any concurrency.
 inline void apply_default_draft_widths(SpeculativeOptions& options, bool draft_width_explicit,
                                        bool ngram_width_explicit) noexcept {
     if (!draft_width_explicit && options.backend == SpeculativeBackend::DMtp) {
@@ -56,7 +55,7 @@ inline void apply_default_draft_widths(SpeculativeOptions& options, bool draft_w
         options.backend != SpeculativeBackend::DMtp &&
         options.backend != SpeculativeBackend::DSpark &&
         options.backend != SpeculativeBackend::DSpine) {
-        options.ngram_draft_tokens = kDefaultNgramDraftTokens;
+        options.ngram_draft_tokens = SpeculativeOptions::kDefaultNgramDraftTokens;
     }
 }
 

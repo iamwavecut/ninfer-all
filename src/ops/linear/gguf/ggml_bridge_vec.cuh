@@ -188,8 +188,8 @@ __device__ __forceinline__ void scale_min_k4(const std::uint8_t* s, int j, int& 
 }
 
 // The product of one slice of a type the CPU also computes (Q2_0, Q4_0, Q5_0, Q8_0, IQ4_NL,
-// IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS; IQ2_S, IQ1_S, IQ1_M, the K-quants with a minimum and Q6_K spell
-// out their forms): the slice factor times the activation scale, rounded, times the integer dot,
+// IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS; IQ2_S, IQ2_XS, IQ1_S, IQ1_M, NVFP4 and the K-quants spell out
+// their forms): the slice factor times the activation scale, rounded, times the integer dot,
 // rounded, never fused with the sum it joins, so that gguf_expert_cpu reproduces every bit.
 __device__ __forceinline__ float cpu_product(float factor, float d, int dot) {
     return __fmul_rn(__fmul_rn(factor, d), float(dot));
@@ -706,8 +706,13 @@ struct Decoder<GGML_TYPE_Q2_K> {
         }
     }
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
-        return d * (s.f[0] * float(dot4(s.w, a, 0)) + s.f[1] * float(dot4(s.w + 4, a + 4, 0)) -
-                    s.f[2] * float(sum4(a)) - s.f[3] * float(sum4(a + 4)));
+        // Spelled out as the CPU's product computes it (gguf_expert_cpu): each half's scaled dot,
+        // then each half's minimum times its codes' sum off it.
+        float v = __fmul_rn(s.f[1], float(dot4(s.w + 4, a + 4, 0)));
+        v       = __fmaf_rn(s.f[0], float(dot4(s.w, a, 0)), v);
+        v       = __fmaf_rn(-s.f[2], float(sum4(a)), v);
+        v       = __fmaf_rn(-s.f[3], float(sum4(a + 4)), v);
+        return __fmul_rn(d, v);
     }
 };
 
@@ -945,10 +950,9 @@ struct Decoder<GGML_TYPE_IQ1_M> {
     }
 };
 
-// Q2_K, whose dot() leaves its products and sums to the compiler (which may contract them
-// differently where they are inlined), keeps every slice of a lane in one loop, and so does IQ2_XS,
-// whose loop form is the one the device profiles calibrate (no `spread` route keys); the others'
-// kernels spread a row's last slices over the lanes (vec_rows, moe_rows_kernel).
+// Q2_K and IQ2_XS keep every slice of a lane in one loop, the form the device profiles calibrate
+// (no `spread` route keys); the others' kernels spread a row's last slices over the lanes
+// (vec_rows, moe_rows_kernel).
 template <ggml_type type>
 inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ2_XS;
 
@@ -964,10 +968,15 @@ inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_
 // each group as a launch of T columns takes it (the last group's missing columns read the last
 // column and store nothing), so every column keeps the bits of a call of up to T columns and the
 // weight rows come from memory once.
+// Gather: output row r reads stored row p.row_map[r] (VecArgs::row_map). Only the gathering
+// kernels (launch_gathered) read the map: in the others it would cost registers (the static-K
+// IQ3_S kernel at K = 17408 and eight columns went from 183 to 250 a thread and ran 65% longer on
+// an RTX 3090).
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false>
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
 __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks,
                                          const std::uint32_t* table) {
+    static_assert(!(Gather && Fused), "a fused product takes no row map");
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kRows     = Fused ? 2 : Rows;
     const int warp   = threadIdx.x >> 5;
@@ -978,8 +987,7 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
     const std::int64_t lane_offset = std::int64_t(lane / kPerBlock) * D::kBlockBytes;
     const int sub                  = lane % kPerBlock;
 
-    for (int row0 = (block * kVecWarps + warp) * step; row0 < p.rows;
-         row0 += blocks * kVecWarps * step) {
+    for (int row0 = (block * Warps + warp) * step; row0 < p.rows; row0 += blocks * Warps * step) {
         const std::uint8_t* rowb[kRows];
         if constexpr (Fused) {
             rowb[0] = p.weight + std::int64_t(row0) * p.row_bytes;
@@ -987,7 +995,12 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
         } else {
 #pragma unroll
             for (int r = 0; r < kRows; ++r) {
-                rowb[r] = p.weight + std::int64_t(min(row0 + r, p.rows - 1)) * p.row_bytes;
+                const int row = min(row0 + r, p.rows - 1);
+                if constexpr (Gather) {
+                    rowb[r] = p.weight + std::int64_t(p.row_map[row]) * p.row_bytes;
+                } else {
+                    rowb[r] = p.weight + std::int64_t(row) * p.row_bytes;
+                }
             }
         }
         const int width = Wide ? p.columns : T;
@@ -1113,15 +1126,16 @@ inline bool prefetch_dependent(cudaStream_t stream) { return ninfer::pdl::arch_d
 
 // A dependent launch's weight lines before it waits (sm_90+): the rows the warp takes first, read
 // into L2 while the kernel before it finishes. The weight is immutable; the reads change nothing.
-template <bool Fused, int Rows>
+template <bool Fused, int Rows, int Warps = kVecWarps, bool Gather = false>
 __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = (block * kVecWarps + warp) * (Fused ? 1 : Rows);
+    const int row0 = (block * Warps + warp) * (Fused ? 1 : Rows);
     if (row0 >= p.rows) { return; }
 #    pragma unroll
     for (int r = 0; r < (Fused ? 2 : Rows); ++r) {
-        const int row = Fused ? (r == 0 ? row0 : p.rows + row0) : min(row0 + r, p.rows - 1);
+        int row = Fused ? (r == 0 ? row0 : p.rows + row0) : min(row0 + r, p.rows - 1);
+        if constexpr (Gather) { row = p.row_map[row]; }
         const std::uint8_t* base = p.weight + std::int64_t(row) * p.row_bytes;
         for (std::int64_t o = std::int64_t(lane) * 128; o < p.row_bytes; o += 32 * 128) {
             asm volatile("prefetch.global.L2 [%0];" ::"l"(base + o));
@@ -1131,18 +1145,19 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block)
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false>
-__launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
-    if (p.prefetch) { prefetch_first_rows<Fused, Rows>(p, int(blockIdx.x)); }
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
+__launch_bounds__(Warps * 32) __global__ void kernel(VecArgs p) {
+    if (p.prefetch) { prefetch_first_rows<Fused, Rows, Warps, Gather>(p, int(blockIdx.x)); }
     ninfer::pdl::arch_enter();
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
-        for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
+        for (int i = threadIdx.x; i < D::kTableWords; i += Warps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
-    vec_rows<type, T, Fused, KS, Cooperative, Rows, D, Wide>(p, blockIdx.x, gridDim.x, table);
+    vec_rows<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>(p, blockIdx.x,
+                                                                            gridDim.x, table);
 }
 
 // Up to kMaxVecJobs products of one K (KS, or the runtime K when KS is 0) in one launch: blocks
@@ -1180,24 +1195,56 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false>
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
 void launch(const VecArgs& args, cudaStream_t stream) {
     static const int resident = [] {
         int blocks = 0;
         check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide>, kVecWarps * 32,
-                  0),
+                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>,
+                  Warps * 32, 0),
               "vector occupancy");
         return std::max(blocks, 1);
     }();
-    const int per_block = kVecWarps * (Fused ? 1 : Rows);
+    const int per_block = Warps * (Fused ? 1 : Rows);
     const int groups    = (args.rows + per_block - 1) / per_block;
     const int blocks    = std::min(groups, resident * device_facts().sm_count);
     VecArgs a           = args;
     a.prefetch          = prefetch_dependent(stream);
-    ninfer::pdl::launch_arch(blocks, kVecWarps * 32, 0, stream,
-                             kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide>, a);
+    ninfer::pdl::launch_arch(
+        blocks, Warps * 32, 0, stream,
+        kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>, a);
     check(cudaGetLastError(), "vector product launch");
+}
+
+// A product with an output-row gather (VecArgs::row_map): the runtime-K kernel of the call's
+// columns up to eight, and the wide form of eight columns at a time for more, which leaves a short
+// group's missing columns out; each column keeps the bits of a call of that column alone. The wide
+// form computes the missing columns of a shorter call: Qwen4-35B-A3B's DFlash2 drafts read four
+// columns of a Q5_K head's 131,072 rows in 289.5 us a call that way on an RTX 3090, in 229.5 us with
+// the four-column kernel, and in 221.6 us from a contiguous copy of the rows.
+template <ggml_type type, bool Cooperative>
+void launch_gathered(const VecArgs& args, int columns, cudaStream_t stream) {
+    using D          = Decoder<type>;
+    const auto exact = [&]<int T>() {
+        launch<type, T, false, 0, Cooperative, 2, D, false, kVecWarps, true>(args, stream);
+    };
+    switch (columns) {
+    case 1: return exact.template operator()<1>();
+    case 2: return exact.template operator()<2>();
+    case 3: return exact.template operator()<3>();
+    case 4: return exact.template operator()<4>();
+    case 5: return exact.template operator()<5>();
+    case 6: return exact.template operator()<6>();
+    case 7: return exact.template operator()<7>();
+    case 8: return exact.template operator()<8>();
+    default: break;
+    }
+    if (columns < 1 || columns > kWideVectorColumns) {
+        throw std::invalid_argument("gguf vector product: columns must be 1..64");
+    }
+    VecArgs wide = args;
+    wide.columns = columns;
+    launch<type, 8, false, 0, Cooperative, 2, D, true, kVecWarps, true>(wide, stream);
 }
 
 // Whether a product of width k takes its static-K kernel on the current device: below sm_90 the
@@ -1258,6 +1305,20 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
                 break;
             }
             break;
+        }
+    }
+    // The format schedule covers single, unfused products of up to eight columns only.
+    if constexpr (type == GGML_TYPE_Q8_0 && !Fused && !Wide) {
+        if (device_facts().cc < 900) {
+            const auto schedule = device_route_schedule("gguf_vector/q8_0", T);
+            if (schedule == "w1") {
+                return launch<type, T, false, 0, Cooperative, 2, D, false, 1>(args, stream);
+            }
+            if (schedule == "aligned_w1" &&
+                (reinterpret_cast<std::uintptr_t>(args.weight) & 1) == 0 &&
+                (args.row_bytes & 1) == 0) {
+                return launch<type, T, false, 0, Cooperative, 2, AlignedQ8, false, 1>(args, stream);
+            }
         }
     }
     if constexpr (kVecStaticK<type>) {
@@ -3227,9 +3288,15 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
             job.rows <= 0 || job.k != args.job[0].k || job.row_bytes != args.job[0].row_bytes) {
             throw std::invalid_argument("gguf vector product: unsupported geometry");
         }
+        if (job.row_map != nullptr && (fused || args.count != 1)) {
+            throw std::invalid_argument(
+                "gguf vector product: a row map takes one unfused product a launch");
+        }
     }
     const auto launch = [&]<bool Cooperative>() {
-        if (args.count > 1) {
+        if (args.job[0].row_map != nullptr) {
+            vec::launch_gathered<type, Cooperative>(args.job[0], columns, stream);
+        } else if (args.count > 1) {
             vec::jobs_columns<type, Cooperative>(args, columns, stream);
         } else if (fused) {
             vec::launch_columns<type, true, Cooperative>(args.job[0], columns, stream);

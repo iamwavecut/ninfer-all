@@ -20,7 +20,8 @@ inline constexpr const char* kKvResidentHelp =
     "                                a longer context keeps that KV in pinned RAM and\n"
     "                                the GPU the blocks it reads, freeing memory for\n"
     "                                experts (auto: 32768 with host or disk experts,\n"
-    "                                all with TP, auto-fit for device experts)\n";
+    "                                all with TP or sealed KV, auto-fit for device\n"
+    "                                experts)\n";
 
 // Applies `option` when it is --kv-resident, taking its argument from `value()`; false leaves it
 // to the caller.

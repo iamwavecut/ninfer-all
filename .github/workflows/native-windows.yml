@@ -113,7 +113,7 @@ jobs:
         name: Install pinned object cache
         run: python .github/scripts/install-compiler-cache.py
       - name: Install HF bucket client
-        run: python -m pip install --disable-pip-version-check huggingface_hub==1.17.0
+        run: python -m pip install -qq --disable-pip-version-check huggingface_hub==1.17.0
       - name: Restore completed objects from HF
         id: object-cache
         timeout-minutes: 30
@@ -122,9 +122,10 @@ jobs:
           # the branch the head commit merged. A shard then adds its own snapshot and later saves
           # only what differs from the aggregate; the package job adds every shard's snapshot over
           # the aggregate's copies, which a hit in another build may have made newer. Without object
-          # jobs the aggregate holds every CUDA object, and the package job refuses to start without it.
+          # jobs the package job needs the aggregate and compiles any changed units itself.
           $restore = @('.github/scripts/hf-build-cache.py', 'restore', '--directory', '.cache/objects', '--merged-branch')
           if ('${{ inputs.phase }}' -eq 'objects') {
+            $restore += '--warm-start'
             python @restore --family $env:HF_CACHE_AGGREGATE --baseline build-cache-baseline.tsv
             if ($LASTEXITCODE -ne 0) { throw 'Aggregate cache restore failed' }
             "HF_CACHE_BASELINE=$pwd/build-cache-baseline.tsv" >> $env:GITHUB_ENV
@@ -146,11 +147,11 @@ jobs:
         env:
           ARCHS: ${{ inputs.archs }}
         run: |
-          python .github/scripts/check-compiler-cache.py
+          python .github/scripts/run-cached-build.py --checkpoint-family= --log build-release/cache-probe.log -- python .github/scripts/check-compiler-cache.py
           if ($LASTEXITCODE -ne 0) { throw 'Object cache probe failed' }
           if ('${{ inputs.phase }}' -eq 'package') {
             # Exercise a second invocation with every previous probe variant already cached.
-            python .github/scripts/check-compiler-cache.py
+            python .github/scripts/run-cached-build.py --checkpoint-family= --log build-release/cache-probe-repeat.log -- python .github/scripts/check-compiler-cache.py
             if ($LASTEXITCODE -ne 0) { throw 'Repeated object cache probe failed' }
           }
       - name: Resolve the pinned vcpkg revision
@@ -158,17 +159,40 @@ jobs:
         run: |
           $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
           "baseline=$baseline" >> $env:GITHUB_OUTPUT
+          "key=vcpkg-$env:ImageVersion-$env:VCToolsVersion-${{ inputs.cuda }}-${{ hashFiles('vcpkg.json') }}" >> $env:GITHUB_OUTPUT
       - uses: actions/checkout@v7
         with:
           repository: microsoft/vcpkg
           ref: ${{ steps.vcpkg.outputs.baseline }}
           path: .vcpkg
+      # Jobs in one matrix can land on different Windows images. A nonzero shard
+      # cannot update the shared HF snapshot, but can keep its own compatible packages.
+      - name: Restore vcpkg binaries for this Windows image
+        id: image-cache
+        uses: actions/cache/restore@v6
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: ~/AppData/Local/vcpkg/archives/**/*.zip
+          key: ${{ steps.vcpkg.outputs.key }}
+          restore-keys: ${{ steps.vcpkg.outputs.key }}-
       - name: Restore vcpkg packages from HF
         id: dependency-cache
+        # The writer always merges the existing snapshot before publishing it.
+        if: inputs.shard == 0 || !steps.image-cache.outputs.cache-matched-key
         run: >-
           python .github/scripts/hf-build-cache.py restore
           --directory ~/AppData/Local/vcpkg/archives
           --family vcpkg-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}-${{ inputs.cuda }}
+      # The packages serve llama.cpp's WebUI at the release fetch-webui.sh pins, as the Linux ones do.
+      - name: Fetch the WebUI
+        shell: bash
+        run: |
+          webui="$(scripts/fetch-webui.sh | sed -n 's/^configure with -DNINFER_WEBUI_DIR=//p')"
+          test -n "$webui"
+          echo "NINFER_WEBUI_DIR=$(cygpath -m "$webui")" >> "$GITHUB_ENV"
       - name: Configure with real FFmpeg libraries
         id: configure
         env:
@@ -203,7 +227,7 @@ jobs:
               -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
               -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
               -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PTX=OFF -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
-              -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
+              -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON "-DNINFER_WEBUI_DIR=$env:NINFER_WEBUI_DIR"
             if ($LASTEXITCODE -eq 0) { break }
             $download = Select-String -Path build-release/configure.log -Quiet `
               -Pattern 'curl operation failed|failed to download'
@@ -212,6 +236,17 @@ jobs:
             Write-Host "CMake configure failed on a download; retrying in $delay s"
             Start-Sleep -Seconds $delay
           }
+      - name: Keep the first successful vcpkg install on this Windows image
+        if: github.ref == 'refs/heads/master' && !steps.image-cache.outputs.cache-matched-key
+        uses: actions/cache/save@v6
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: ~/AppData/Local/vcpkg/archives/**/*.zip
+          # All shards for this image share one reservation per run attempt.
+          key: ${{ steps.vcpkg.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
       # Keep completed vcpkg packages even if configuration or NInfer compilation fails.
       - name: Save completed vcpkg packages to HF
         if: always() && inputs.shard == 0 && steps.configure.outcome != 'skipped' && steps.dependency-cache.outcome == 'success'
@@ -227,7 +262,6 @@ jobs:
           $kernelCommands = & ninja -C build-release -t commands ninfer_ggml_quants
           if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect CUDA kernel compile commands' }
           $kernelCommands | Set-Content build-release/ggml-commands.log
-          $kernelCommands | Select-Object -First 1
           if ('${{ inputs.phase }}' -eq 'objects') {
             $build = @('python', '.github/scripts/build-object-shard.py', '--shard', '${{ inputs.shard }}', '--count', '${{ inputs.count }}', '--jobs', '2')
           } else {
@@ -262,9 +296,9 @@ jobs:
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish != 'true' && 7 || 1 }}
       - name: Preserve build diagnostics
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
