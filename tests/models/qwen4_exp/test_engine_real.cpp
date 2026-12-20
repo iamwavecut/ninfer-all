@@ -2028,7 +2028,9 @@ void video_recovery_test(const char* artifact, const char* path) {
     o.vision_max_merged_tokens = 1024;
     o.vision_embedding_cache = false;
     // A temporal split needs multiple groups within one item. A wave needs several items.
-    const bool wave = std::getenv("NINFER_VIDEO_WAVE") != nullptr;
+    const auto* split = std::getenv("NINFER_VISION_DP");
+    const bool wave = !split || std::string_view(split) != "verify" ||
+                      std::getenv("NINFER_VIDEO_WAVE") != nullptr;
     o.vision_adaptive_video = wave;
     // Leave enough text workspace on the second rank for its share of the tower.
     o.prefill_chunk = 2048;

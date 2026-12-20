@@ -4,7 +4,6 @@
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/vision_parallel_plan.h"
-#include "models/qwen3_5/program/vision_parallel_history.h"
 #include "models/qwen3_5/program/vision_wave_plan.h"
 
 #include "models/qwen3_5/program/prefix_identity.h"
@@ -558,46 +557,6 @@ void test_vision_parallel_plan() {
     std::cout << "VISION_DP_PLAN_TEST cases=" << cases << std::endl;
 }
 
-void test_vision_schedule_history() {
-    using H = q36::VisionScheduleHistory;
-    for (const auto times :
-         {std::vector<double>{100, 80}, {100, 104}, {100, 97}, {100, 80, 60}, {100, 60, 62}}) {
-        H h(times.size());
-        for (std::size_t round = 0; round < 2; ++round) {
-            for (std::size_t arm = 0; arm < times.size(); ++arm) {
-                expect(h.choose() == arm, "Vision auto interleaved learning");
-                h.observe(arm, times[arm]);
-            }
-        }
-        std::size_t expected = 0;
-        for (std::size_t i = 1; i < times.size(); ++i)
-            if (times[i] < times[expected] * 0.95) expected = i;
-        expect(h.choose() == expected, "Vision auto chooses profitable arm");
-        while (h.completed() < 32) {
-            auto arm = h.choose();
-            h.observe(arm, times[arm]);
-        }
-        expect(h.choose() != expected || times.size() == 2,
-               "Vision auto periodically revisits stale measurements");
-    }
-    H small(2);
-    expect(small.choose() == 0, "Vision auto cold tail is serial");
-    q36::VisionScheduleCache cache;
-    auto& a = cache.get({17, 30, 2, 1, 1}, 2);
-    a.observe(a.choose(), 100);
-    expect(cache.get({17, 30, 2, 1, 1}, 2).choose() == 1, "Vision auto same geometry history");
-    expect(cache.get({16, 32, 2, 1, 1}, 2).choose() == 0,
-           "Vision auto distinct geometry isolation");
-    for (std::size_t i = 0; i < 64; ++i) cache.get({i}, 2);
-    expect(cache.size() == 64, "Vision auto bounded cache");
-    expect(cache.get({17, 30, 2, 1, 1}, 2).choose() == 0, "Vision auto evicts old profiles");
-    bool rejected = false;
-    try {
-        small.observe(0, 0);
-    } catch (const std::invalid_argument&) { rejected = true; }
-    expect(rejected, "Vision auto rejects invalid timing");
-    std::cout << "VISION_AUTO_TEST passed" << std::endl;
-}
 
 
 void test_vision_wave_plan() {
@@ -942,7 +901,6 @@ int main() {
     test_mtp_alignment();
     test_vision_control();
     test_vision_parallel_plan();
-    test_vision_schedule_history();
     test_vision_wave_plan();
     test_prefix_identity();
     test_rebuild_work_prompt_frontier_boundary();

@@ -429,38 +429,22 @@ IQ1_M with host experts kept 17,403 MiB of experts on the device against 15,785 
 resident. The request log's `overlay=` field counts the items and the bytes they uploaded. `cpu` is
 refused.
 
-### Experimental temporal Vision DP-N
+### Comparing temporal groups
 
-With overlay Vision on matching tensor-parallel CUDA devices, one physical
-sequence and device-resident experts, `NINFER_VISION_DP=1` partitions the
-independent temporal attention groups of one video item across eligible ranks.
-`auto` measures feasible partitions and the serial route on ordinary requests;
-it does not repeat encodes for calibration. `verify` compares the parallel
-embeddings with the canonical serial encoder and forwards only the serial
-reference. The default is off.
+For a diagnostic run, `NINFER_VISION_DP=verify` compares a video item split across matching
+tensor-parallel GPUs with the serial encoder. The text model always gets the serial result.
+Use overlay Vision, device experts, one physical sequence and direct peer access. Turn off
+the embedding cache and whole-item waves. The comparison borrows idle rank workspaces and
+the existing peer handoff buffer. If the item does not fit, the serial encoder runs alone.
+See the [video recovery test](https://iamwavecut.github.io/ninfer-all/tests/models.html)
+for the comparison counters.
 
-The planner respects each idle rank's existing workspace capacity and requires
-distinct physical devices and direct peer gather. It preserves the native
-temporal order, original geometry, merged-token handoff limit and text/KV
-configuration. If the partition is infeasible, the ordinary encoder runs.
-Images retain their original path. With the upstream embedding cache enabled,
-the canonical serial encoder/cache path takes precedence. No extra permanent
-VRAM or persistent cache is needed. The separate `NINFER_VIDEO_WAVE` mode for whole
-items takes precedence over temporal splits. Enable only one mode for measurements.
+A split changes the widths of BF16 projections. On two A100 SXM4 80 GB GPUs with CUDA 12.9,
+Qwen4-35B-A3B IQ4_XS, a 2,048-token prompt chunk and a 1,024-token Vision limit, a 23+22
+split of an 810-token item changed 1,483,352 of 1,658,880 BF16 elements (relative L2 0.04767).
+The first difference in the first group appeared at the first layer's 4,304 to 1,152
+projection. Ten paired encodes took 43.26–47.99 ms split and 36.64–36.79 ms serially.
 
-Use `verify` to qualify a device and video geometry. Splitting temporal groups
-changes the width of the BF16 matrix products. Their rounding can change the
-embeddings even on one device. The `1` and `auto` modes do not check for this
-difference. Leave them off for lossless inference.
-
-On two A100-SXM4 40 GB GPUs with direct peer access and CUDA 12.9, a 640×352
-test clip produced 10 temporal groups of 91 tokens. With Qwen4-35B-A3B IQ4_XS,
-a 2,048-token prompt chunk and a 1,024-token Vision limit, the 5+5 split changed
-1,680,488 of 1,863,680 BF16 elements (relative L2 0.07555). Five paired encodes
-took 48.47–53.93 ms in parallel and 40.95–41.34 ms serially. Repeating the split
-on one device gave the same discrepancy. Cancellation and request-local numerical
-failure recovery passed. A 512-token chunk left too little workspace on rank 1
-and selected the serial route. Planner coverage above two GPUs is CPU-only.
 ### Parallel video items
 
 For the Qwen4 family with a streamed tower, `NINFER_VIDEO_WAVE=1` lets matching physical

@@ -38,7 +38,6 @@
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_wave_plan.h"
 #include "models/qwen3_5/program/vision_parallel_plan.h"
-#include "models/qwen3_5/program/vision_parallel_history.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/cast.h"
@@ -1804,7 +1803,6 @@ struct Executor::Impl {
     qwen3_5::execution::VisionWorkspacePlan vision_plan;
     std::size_t vision_window = 0;
     DeviceBuffer vision_backing, vision_embeddings;
-    qwen3_5::VisionScheduleCache vision_schedule_history;
 
     [[nodiscard]] bool has_vision() const noexcept { return vision_parameters.has_value(); }
 
@@ -3853,19 +3851,13 @@ struct Executor::Impl {
         }
     };
 
-    std::uint64_t encode_streamed_parallel(const MediaItem& item, void* into) {
-        const auto* setting = std::getenv("NINFER_VISION_DP");
-        const auto mode     = std::string_view(setting ? setting : "");
-        const bool verify   = mode == "verify";
-        const std::size_t max_workers = ranks.size();
-        const auto& c                 = *item.control;
-        if ((!verify && mode != "1" && mode != "auto") || !vision_parallel_available() ||
-            c.modality != qwen3_5::PromptModality::Video || c.segment_count < 2 ||
-            c.grid.temporal != c.segment_count) {
-            return encode_streamed(item, into);
-        }
-        if (verify &&
-            (ranks.size() < 2 || !device.peer_access(0, 1) || !device.peer_access(1, 0))) {
+    // A temporal split changes BF16 projection widths. Compare it only on request,
+    // and always leave the serial result in the handoff buffer.
+    std::uint64_t verify_temporal_split(const MediaItem& item, void* into) {
+        const auto& c = *item.control;
+        if (c.modality != qwen3_5::PromptModality::Video || c.segment_count < 2 ||
+            c.grid.temporal != c.segment_count || !vision_parallel_available() ||
+            !device.peer_access(0, 1) || !device.peer_access(1, 0)) {
             return encode_streamed(item, into);
         }
         const std::size_t groups = c.segment_count;
@@ -3909,48 +3901,10 @@ struct Executor::Impl {
             }
             if (capacity) { capacities.push_back({r, capacity}); }
         }
-        using Clock                             = std::chrono::steady_clock;
-        qwen3_5::VisionScheduleHistory* history = nullptr;
-        std::size_t arm                         = 0;
-        auto slices = qwen3_5::plan_vision_parallel(capacities, groups, max_workers);
+        const auto slices = qwen3_5::plan_vision_parallel(capacities, groups, ranks.size());
         if (slices.empty()) { return encode_streamed(item, into); }
-        if (mode == "auto") {
-            std::vector<std::vector<qwen3_5::VisionWorkerSlice>> choices(1);
-            // Empty choice denotes the existing serial route. A different
-            // feasible partition receives a separate arm; never profile an
-            // infeasible or duplicate candidate.
-            for (std::size_t k = 2; k <= std::min(max_workers, groups); ++k) {
-                auto choice = qwen3_5::plan_vision_parallel(capacities, groups, k);
-                if (choice.empty()) { continue; }
-                if (choices.back().size() == choice.size()) { continue; }
-                choices.push_back(std::move(choice));
-            }
-            qwen3_5::VisionScheduleCache::Key key{static_cast<std::size_t>(c.grid.height),
-                                                  static_cast<std::size_t>(c.grid.width), groups, m,
-                                                  choices.size()};
-            for (const auto& choice : choices) {
-                key.push_back(choice.size());
-                for (const auto& slice : choice) {
-                    key.push_back(slice.rank);
-                    key.push_back(slice.count);
-                }
-            }
-            history = &vision_schedule_history.get(key, choices.size());
-            arm     = history->choose();
-            slices  = std::move(choices[arm]);
-        }
+        using Clock      = std::chrono::steady_clock;
         const auto start = Clock::now();
-        if (slices.empty()) {
-            const auto uploaded = encode_streamed(item, into);
-            const double ms =
-                std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            history->observe(arm, ms);
-            std::fprintf(
-                stderr,
-                "VISION_AUTO group_tokens=%zu groups=%zu workers=1 arm=%zu sample=%llu ms=%.3f\n",
-                m, groups, arm, static_cast<unsigned long long>(history->completed()), ms);
-            return uploaded;
-        }
         std::vector<qwen3_5::VisionItemControl> part(slices.size());
         for (std::size_t i = 0; i < slices.size(); ++i) {
             const auto& slice = slices[i];
@@ -4037,7 +3991,7 @@ struct Executor::Impl {
         }
         const double dp_ms =
             std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-        if (verify) {
+        {
             RankBinding bind(device, 0);
             // The peer handoff buffer is idle until the normal end-of-round
             // scatter. Keep the candidate there and compare in bounded chunks.
@@ -4083,18 +4037,6 @@ struct Executor::Impl {
                          "changed=%zu elements=%zu relative_l2=%.9g max_abs=%.9g nonfinite=%zu\n",
                          c.merged_count, max_bytes, dp_ms, single_ms, changed, result_bytes / 2,
                          std::sqrt(ss / std::max(norm, 1e-30)), max_abs, nonfinite);
-            // Verification always returns the reference result to the LLM.
-        } else {
-            std::fprintf(stderr, "VISION_DP tokens=%zu bytes_per_rank=%zu ms=%.3f\n",
-                         c.merged_count, max_bytes, dp_ms);
-        }
-        if (history) {
-            history->observe(arm, dp_ms);
-            std::fprintf(
-                stderr,
-                "VISION_AUTO group_tokens=%zu groups=%zu workers=%zu arm=%zu sample=%llu ms=%.3f\n",
-                m, groups, slices.size(), arm,
-                static_cast<unsigned long long>(history->completed()), dp_ms);
         }
         std::fprintf(stderr, "VISION_DP_PLAN groups=%zu workers=%zu", groups, slices.size());
         for (const auto& slice : slices) {
@@ -4343,10 +4285,11 @@ struct Executor::Impl {
                                            cudaMemcpyDeviceToDevice, ranks[0].stream));
             } else {
                 const auto start = std::chrono::steady_clock::now();
-                // Keep the cache and whole-item waves on the unpartitioned encoder.
-                round.streamed_bytes += cache || media_wave_workers() > 1
-                                            ? encode_streamed(item, into)
-                                            : encode_streamed_parallel(item, into);
+                const auto* mode = std::getenv("NINFER_VISION_DP");
+                const bool compare = mode && std::string_view(mode) == "verify" && !cache &&
+                                     media_wave_workers() <= 1;
+                round.streamed_bytes += compare ? verify_temporal_split(item, into)
+                                                : encode_streamed(item, into);
                 round.streamed_seconds +=
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             }
