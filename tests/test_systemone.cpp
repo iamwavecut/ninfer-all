@@ -435,6 +435,40 @@ void rotations() {
     body["adaptive_wave"] = 0;
     expect(systemone_refusal(body.dump().c_str()).param == "adaptive_wave", "reject a zero wave");
 
+    body.erase("adaptive_wave");
+    body["prior"] = "batch";
+    expect(systemone_refusal(body.dump().c_str()).param == "prior", "reject a singleton prior");
+    body["questions"]["another"] = body.at("questions").at("team");
+    expect(parse_systemone_request(body).rotations->strength() == 0.75, "batch default strength");
+    body["questions"]["another"]["criteria"]["billing"] = "a different class";
+    expect(systemone_refusal(body.dump().c_str()).param == "prior", "check descriptions too");
+    openai["prior"] = "content_free";
+    expect(parse_decisions_request(openai).rotations->strength() == 1, "probe default strength");
+    body["prior_strength"] = 1.01;
+    expect(systemone_refusal(body.dump().c_str()).param == "prior_strength", "reject bad strength");
+
+    std::array<DecisionAnswer, 3> sample;
+    sample[0].probabilities = {0.9, 0.1};
+    sample[1].probabilities = {0.6, 0.4};
+    sample[2].probabilities = {1, 0};
+    sample[0].shifts_used = 2;
+    sample[1].shifts_used = 1;
+    calibrate_choice_batch(sample, 1);
+    // Mean 3:1. The posterior odds become 9/3 and 1.5/3 respectively.
+    expect(close_to(sample[0].probabilities[0], 0.75) && close_to(sample[0].margin, 0.5) &&
+               close_to(sample[1].probabilities[0], 1.0 / 3) &&
+               close_to(sample[1].margin, 1.0 / 3) && sample[2].probabilities[0] == 1,
+           "correct from the original mean once per question, excluding non-choices");
+    const auto control = sample[0].probabilities;
+    correct_choice_prior(sample[0], sample[2].probabilities, 0);
+    expect(sample[0].probabilities == control, "strength zero preserves all bits");
+    const std::array<double, 2> biased{0.9, 0.1};
+    correct_choice_prior(sample[0], biased, 0.5);
+    expect(close_to(sample[0].probabilities[0], 0.5), "square root of 9:1 cancels 3:1");
+    correct_choice_prior(sample[0], sample[2].probabilities, 1);
+    expect(std::isfinite(sample[0].margin) && sample[0].probabilities[1] == 1,
+           "a zero probe probability stays finite");
+
     DecisionQuestion ties;
     ties.options = {{.value = "z", .text = "same", .description = "b"},
                     {.value = "a", .text = "same", .description = "a"}};

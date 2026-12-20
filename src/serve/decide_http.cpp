@@ -232,7 +232,8 @@ DecideItem parse_single_item(const Json& obj, const DecideItem& defaults,
     refuse_unknown(obj,
                    {"model", "state", "question", "options", "kind", "first_level", "level",
                     "debias", "canonical_order", "max_permutations", "adaptive_shifts",
-                    "adaptive_wave", "adaptive_min_shifts", "adaptive_margin", "adaptive", "tau", "recheck_margin", "reasoning_budget",
+                    "adaptive_wave", "adaptive_min_shifts", "adaptive_margin", "prior", "prior_strength",
+                    "adaptive", "tau", "recheck_margin", "reasoning_budget",
                     "cot_max_tokens", "images", "instructions", "audio", "videos"},
                    scope);
     DecideItem item = defaults;
@@ -306,7 +307,8 @@ DecideItem parse_single_item(const Json& obj, const DecideItem& defaults,
 bool same_prefix(const DecideItem& a, const DecideItem& b) {
     const auto same_text = [](const auto& x, const auto& y) { return x == y || *x == *y; };
     if (a.runoff != b.runoff || a.rotations != b.rotations || a.recheck_margin != b.recheck_margin ||
-        !same_text(a.model, b.model) || !same_text(a.state, b.state) ||
+        !same_text(a.model, b.model) ||
+        ((!a.rotations || a.rotations->prior != ChoicePrior::Batch) && !same_text(a.state, b.state)) ||
         !same_text(a.instructions, b.instructions)) {
         return false;
     }
@@ -356,7 +358,11 @@ OutJson serialize_decide_item(const DecideItem& item, const DecisionAnswer& answ
     OutJson diag        = {{"label_mass", answer.label_mass},
                            {"argmax_is_label", answer.argmax_is_label},
                            {"readout", answer.exact ? "exact" : "top_k"}};
-    if (answer.shifts_used) { diag["shifts_used"] = answer.shifts_used; }
+    if (answer.shifts_used && item.rotations) {
+        diag["shifts_used"] = answer.shifts_used;
+        diag["prior_method"] = item.rotations->method();
+        diag["prior_strength"] = item.rotations->strength();
+    }
     entry["diagnostics"] = std::move(diag);
     return entry;
 }
@@ -415,7 +421,8 @@ DecideBatchRequest parse_decide_request(const RequestJson& body) {
         refuse_unknown(body,
                        {"items", "model", "state", "instructions", "first_level", "level", "debias",
                         "canonical_order", "max_permutations", "adaptive_shifts", "adaptive_wave",
-                        "adaptive_min_shifts", "adaptive_margin", "adaptive", "tau", "recheck_margin", "reasoning_budget", "cot_max_tokens",
+                        "adaptive_min_shifts", "adaptive_margin", "prior", "prior_strength",
+                    "adaptive", "tau", "recheck_margin", "reasoning_budget", "cot_max_tokens",
                         "images", "audio", "videos"},
                        "");
         parse_shared_settings(body, defaults, "");
@@ -488,8 +495,12 @@ DecisionRequest build_decide_group_request(const DecideBatchRequest& request,
     for (const std::size_t idx : group.item_indices) {
         DecisionQuestion q = request.items[idx].question;
         q.id               = "item_" + std::to_string(idx);
+        if (rep.rotations && rep.rotations->prior == ChoicePrior::Batch) {
+            q.item_state = request.items[idx].state;
+        }
         dreq.questions.push_back(std::move(q));
     }
+    validate_choice_prior(dreq);
     return dreq;
 }
 

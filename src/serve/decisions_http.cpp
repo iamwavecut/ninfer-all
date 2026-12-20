@@ -388,8 +388,55 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
             const std::vector<ninfer::TokenLogprob> again = run_reads(alone);
             answers[q]                                    = answer_of(q, again, 0);
         }
+        const auto listing = [&](std::size_t q, const ChoiceRotations& state) {
+            auto listed = request.questions[q];
+            auto& opts = listed.options;
+            std::rotate(opts.begin(), opts.begin() + state.next(), opts.end());
+            return listed;
+        };
+        // Build probes from scratch. Never copy a conversation, media or an item state.
+        const auto content_free = [&] {
+            DecisionRequest probe;
+            probe.instructions = request.instructions;
+            probe.has_letter_digit = request.has_letter_digit;
+            constexpr std::array probes{"N/A", "", "[MASK]"};
+            std::vector<GenerationRequest> prompts;
+            prompts.reserve(rotations.size() * probes.size());
+            std::vector<BranchRead> pending;
+            for (const auto& [q, state] : rotations) {
+                const auto listed = listing(q, state);
+                for (auto text : probes) {
+                    probe.state = text;
+                    prompts.push_back(make_decision_read(probe, listed, nodes[q].front().readout));
+                    for (const auto& node : nodes[q]) {
+                        pending.push_back({.request = &prompts.back(),
+                                           .continuation = node.continuation,
+                                           .readout = node.readout});
+                    }
+                }
+            }
+            const auto records = run_reads(pending);
+            std::size_t pos = 0;
+            for (const auto& entry : rotations) {
+                const auto q = entry.first;
+                std::vector<double> mean(answers[q].probabilities.size());
+                for (std::size_t i = 0; i < probes.size(); ++i) {
+                    const auto read = answer_of(q, records, pos);
+                    pos += nodes[q].size();
+                    answers[q].exact = answers[q].exact && read.exact;
+                    for (std::size_t j = 0; j < mean.size(); ++j) {
+                        mean[j] += read.probabilities[j] / probes.size();
+                    }
+                }
+                correct_choice_prior(answers[q], mean, request.rotations->strength());
+            }
+        };
         // The direct read is shift zero. Preserve it exactly for a one-listing control.
         while (!rotations.empty()) {
+            if (request.rotations->prior == ChoicePrior::ContentFree &&
+                request.rotations->strength() > 0) {
+                content_free();
+            }
             for (auto it = rotations.begin(); it != rotations.end();) {
                 auto& [q, state] = *it;
                 if (!state.record(answers[q])) {
@@ -405,11 +452,8 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
             shifted.reserve(rotations.size());
             std::vector<BranchRead> pending;
             for (const auto& [q, state] : rotations) {
-                auto listed = request.questions[q];
-                auto& opts = listed.options;
-                std::rotate(opts.begin(), opts.begin() + state.next(), opts.end());
-                shifted.push_back(make_decision_read(request, listed, nodes[q].front().readout,
-                                                     conversation_read));
+                shifted.push_back(make_decision_read(request, listing(q, state),
+                                                     nodes[q].front().readout, conversation_read));
                 for (const auto& node : nodes[q]) {
                     pending.push_back({.request = &shifted.back(), .continuation = node.continuation,
                                        .readout = node.readout});
@@ -422,6 +466,9 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                 answers[q] = answer_of(q, results, position);
                 position += nodes[q].size();
             }
+        }
+        if (request.rotations && request.rotations->prior == ChoicePrior::Batch) {
+            calibrate_choice_batch(answers, request.rotations->strength());
         }
         // An answer still below reasoning_margin is asked again with thinking on: the model
         // reasons about the question, and its labels are read exactly at the first token after
