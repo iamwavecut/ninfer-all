@@ -457,6 +457,69 @@ On the 4,097-token input, [2026-12-19.11](https://github.com/iamwavecut/ninfer-a
 without drafting flags selected 7 on the 4090 (162.0 tok/s) and 4 on the Quadro (20.6 tok/s).
 Both used 8-token lookup and matched the output bytes of the respective explicit 7 runs.
 
+### Separate draft widths on an RTX 5090
+
+For edits that copy most of the input, try a wider context lookup while keeping the model
+drafter at seven tokens. An eight-token match then offers up to 15 tokens from the earlier
+text. Where no match exists, DFlash2 offers up to seven.
+
+```sh
+ninfer-serve "$MODEL" --max-context 65742 --max-concurrency 1 --kv-dtype int8 \
+  --spec dflash2 --draft-tokens 7 --lookup-ngram 8 --lookup-draft-tokens 15
+```
+
+[2026-12-20.1](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-20.1), Linux,
+CUDA 13.4, one 575 W RTX 5090, NVFP4 weights. Each configuration ran in its own process,
+from left to right, with one request per cell, `cache_prompt: false`, zero reported cache
+hits and no draft probability cutoff. Each column gives the maximum DFlash2 and lookup
+proposals. Cells give **generated tokens / decode tok/s** from the server timings.
+The token count includes reasoning. A single sample cannot resolve small differences.
+
+| Request | Input tokens | 7 / 7 (default) | 7 / 15 | 15 / 15 | 15 / off |
+|---|---:|---:|---:|---:|---:|
+| Conversation | 164 | 1,107 / 215.5 | 1,076 / 216.2 | 1,200 / 249.9 | 1,200 / 253.3 |
+| Generate 200 JSON records | 223 | 7,457 / 542.0 | 6,209 / 532.4 | 7,256 / 937.6 | 7,256 / 955.5 |
+| Prose | 148 | 1,120 / 161.6 | 1,120 / 161.3 | 1,178 / 152.4 | 1,178 / 152.2 |
+| Arithmetic | 362 | 1,181 / 459.9 | 1,181 / 459.5 | 1,160 / 543.3 | 1,160 / 545.1 |
+| Edit one of 52 JSON records | 936 | 808 / 633.0 | 808 / 1,056.7 | 797 / 1,155.8 | 797 / 1,004.1 |
+| Summary | 4,097 | 330 / 208.3 | 330 / 208.2 | 304 / 198.5 | 304 / 198.9 |
+
+The first three requests send the [Basalt benchmark token IDs](https://github.com/jesdga95/basalt/tree/a4cfc94f79/data/bench/museglimmer)
+directly to `/completion`. Conversation and prose use temperature 0.6 with a 1,200-token
+cap. JSON generation uses temperature zero and an 8,192-token cap. The other requests use
+`/v1/chat/completions`, low reasoning effort and temperature zero. Their output caps are
+3,500 for [arithmetic](#arithmetic-on-one-rtx-3090), 2,300 for the edit and 512 for the
+[summary](#document-summaries). All use seed 1, top-p 0.95 and top-k 20.
+
+The edit changes one zone in a compact JSON array. Widening only the lookup reduced decode
+rounds from 106 to 60 and request time from 1.40 to 0.89 s. The returned array matched the
+expected edit at all four settings. All four generated the same requested 200 records
+and returned the correct arithmetic result. Reasoning lengths varied even when the visible
+JSON was identical. The sampled replies and the greedy summaries also varied. Wider model
+drafts improved JSON generation but reduced prose throughput. The main workspace rose
+from 964 to 980 MiB with either width at 15.
+
+For the 200-record task, all four replies ended with the same 6,060 JSON token IDs and
+a stop token. The default generated 1,396 preceding tokens, against 148 with the wider
+lookup and 1,195 with 15 model drafts. The wider lookup alone brought decode time from
+13.76 to 11.66 seconds despite a lower token rate. With 15 model drafts, turning off lookup
+reduced the round count from 504 to 482 and decode time from 7.74 to 7.59 seconds.
+
+To reproduce the edit, send this text as a single user message.
+
+```python
+import json
+
+rows = [
+    dict(sku=f"T-{i:03d}", quantity=(37 * i + 9) % 73, zone="alpha" if i % 2 else "bravo")
+    for i in range(52)
+]
+text = (
+    "Replace the zone of T-025 with delta. Return the entire JSON array, in order, "
+    "as compact JSON. No commentary or Markdown.\n" + json.dumps(rows, separators=(",", ":"))
+)
+```
+
 ### Parallel requests
 
 **Total output tokens per second**, including prompt processing. Each column gives the number
