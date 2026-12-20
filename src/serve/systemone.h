@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -57,6 +58,7 @@ struct DecisionOption {
     // The value as the prompt shows it.
     std::string text;
     std::optional<std::string> description;
+    bool operator==(const DecisionOption&) const = default;
 };
 
 struct DecisionQuestion {
@@ -77,10 +79,14 @@ struct DecisionQuestion {
     int first_level = 0;
     // A question can override its batch's default without splitting the shared prompt.
     std::optional<std::uint32_t> reasoning_budget;
+    // AnyJev batch calibration can group different states under the same options.
+    std::shared_ptr<const std::string> item_state{};
 };
 
 // Cyclic listings apply only to unordered choices. The two margins have different units:
 // stopping uses log odds, while the subsequent reasoning gate uses a probability difference.
+enum class ChoicePrior { None, ContentFree, Batch };
+
 struct RotationOptions {
     bool canonical = false;
     bool adaptive = false;
@@ -88,6 +94,19 @@ struct RotationOptions {
     std::size_t wave = 2;
     std::size_t minimum = 2;
     double margin = 8.5;
+
+    ChoicePrior prior = ChoicePrior::None;
+    std::optional<double> prior_strength{};
+
+    [[nodiscard]] double strength() const {
+        return prior_strength.value_or(prior == ChoicePrior::Batch ? 0.75 :
+                                       prior == ChoicePrior::ContentFree ? 1.0 : 0.0);
+    }
+    [[nodiscard]] const char* method() const {
+        if (prior == ChoicePrior::Batch) { return "batch"; }
+        if (prior == ChoicePrior::ContentFree) { return "content_free"; }
+        return "none";
+    }
 
     bool operator==(const RotationOptions&) const = default;
 };
@@ -205,6 +224,11 @@ struct DecisionAnswer {
     double one_pass_margin = 0.0;
     std::size_t shifts_used = 0;
 };
+
+// Only choices with the same option identities can contribute to one batch prior.
+void validate_choice_prior(const DecisionRequest& request);
+void correct_choice_prior(DecisionAnswer& answer, std::span<const double> prior, double strength);
+void calibrate_choice_batch(std::span<DecisionAnswer> answers, double strength);
 
 // Order of original indices for a canonical listing. Equal display text is disambiguated
 // by its description and typed wire value, then by original index.

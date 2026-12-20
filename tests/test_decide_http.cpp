@@ -5,6 +5,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -240,6 +241,27 @@ int main() {
                           "clearing images must preserve inherited text and other items' images");
     }
 
+    {
+        const auto batch = parse_decide_request(Json{
+            {"level", "L0"}, {"prior", "batch"}, {"canonical_order", true},
+            {"items", {{{"state", "first"}, {"question", "Q?"}, {"options", {"a", "b"}}},
+                       {{"state", "second"}, {"question", "Q?"}, {"options", {"b", "a"}}}}}});
+        const auto groups = group_decide_items(batch);
+        failures += check(groups.size() == 1, "one prior across compatible states");
+        const auto grouped = build_decide_group_request(batch, groups.at(0));
+        const auto read = make_decision_read(grouped, grouped.questions.at(1), {1, 2});
+        const auto& text = read.messages.back().content.at(0).text;
+        failures += check(text.find("second") != std::string::npos &&
+                              text.find("first") == std::string::npos,
+                          "the second item must read only its own state");
+        auto a = make_answer({0.7, 0.3});
+        a.shifts_used = 2;
+        const auto result = Json::parse(make_decide_response(batch, std::array{a, a}));
+        const auto& diag = result.at("decisions").at(0).at("diagnostics");
+        failures += check(diag.at("prior_method") == "batch" && diag.at("prior_strength") == 0.75,
+                          "report the effective batch correction");
+    }
+
     // 5. Clear errors for unsupported AnyJev modes and malformed inputs.
     {
         auto rotated = parse_decide_request(
@@ -256,7 +278,7 @@ int main() {
                                    {"options", {"a", "b"}},
                                    {"prior", "batch"}},
                               400, "prior"),
-                          "prior='batch' must return 400");
+                          "prior without L0 must return 400");
         failures += check(expect_api_status(
                               Json{{"state", "S"},
                                    {"question", "Q?"},

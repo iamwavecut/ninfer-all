@@ -22,7 +22,7 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 | [OpenAI Chat Completions API](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html) | Send messages, use tools and control reasoning or token probabilities. |
 | [Images and video](https://iamwavecut.github.io/ninfer-all/docs/media.html) | Submit media, allow remote URLs and control image reuse. |
 | [Text completion and reranking](https://iamwavecut.github.io/ninfer-all/docs/completion.html) | Send a raw prompt, count tokens or rank documents. |
-| [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Read probabilities for up to 255 choices per question, rotate choices and limit the share that starts a reasoning pass. |
+| [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Read probabilities for up to 255 choices per question, rotate and calibrate choices and limit the share that starts a reasoning pass. |
 | [OpenAI Responses API](https://iamwavecut.github.io/ninfer-all/docs/responses.html) | Create a response, stream events and continue a conversation. |
 | [Anthropic Messages API](https://iamwavecut.github.io/ninfer-all/docs/messages.html) | Pass messages and tools to the Anthropic endpoint. |
 | [Grafts and adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html) | Load a prompt prefix or set per-request LoRA scales on Qwen3.5-core and Mistral 5. |

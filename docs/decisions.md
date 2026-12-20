@@ -130,6 +130,21 @@ Five settings change how the questions are asked, in both endpoints:
     every listing up to the cap.
   - A recheck applies to the first listing. The combined answer determines whether to reason.
     Reasoning uses the base ordering once.
+  - `prior` defaults to `"none"`. To counter a preference for a particular choice, set
+    `"content_free"` or `"batch"`. The server divides each probability by the corresponding
+    prior raised to `prior_strength` (0 to 1), then normalizes. Both operands have a floor
+    of `1e-300`. Strength 0 skips the correction and any probes. Diagnostics report
+    `prior_method` and `prior_strength`. Label mass still describes the original model reads.
+    - `"content_free"` (strength 1) uses the arithmetic mean of three reads of the same
+      listing with state `"N/A"`, `""` and `"[MASK]"`. These reads keep the instructions
+      and question, omit media and conversation, and run before the shift's stopping test.
+      This adds three label trees per listing, including the first one.
+    - `"batch"` (strength 0.75) takes the arithmetic mean of the uncorrected L0 distributions
+      after rotation stops and before reasoning. Each choice question contributes once,
+      including the question being corrected. The group must contain at least two choice
+      questions with identical typed options and descriptions in the same order after
+      any canonical sort. Other question types contribute nothing. A skewed batch can
+      suppress a genuinely common answer. No statistics persist across requests.
 - `runoff: true` answers each `choice` by Runoff, whose answer does not depend on the options'
   order: every option is first judged alone as a yes-or-no read, the options are kept by
   decreasing odds of yes until they hold 99% of the normalized odds and number at least three,
@@ -235,10 +250,13 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
     their Pass-1 reads in shared-prefix passes while preserving each item's own
     `reasoning_budget`, `adaptive`, and `tau`. Mixed-model batches execute one model lease at a time
     so they never hold two leases concurrently on a single-slot server.
+  - With `prior: "batch"`, the states may differ within a group. Each question keeps its own
+    state for reads and reasoning. Model, instructions, media, rotation settings and recheck
+    margin must still match. Each group needs two compatible choices or more (HTTP 400 otherwise).
   - `GET /v1/stats` returns cumulative AnyJev decision counters (`decisions`, `escalated`,
     `cot_share`), leaving the existing server-metrics `GET /stats` route untouched.
 - **Not yet supported (returns HTTP 400 with an explicit message):**
-  - Prior correction (`prior`, `prior_strength`) and `combine`.
+  - `combine` (L0 always uses the geometric mean).
   - Request overrides `max_cot_share` and `cot_window` (use the server settings above), and `thinking_mode`.
   - `audio` and `videos` fields return HTTP 501 (matching `/v1/systemone`).
 

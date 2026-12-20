@@ -565,13 +565,30 @@ void parse_decision_mode(const RequestJson& body, const std::string& scope, bool
         else if (!rotations) { rotations.emplace(); }
     }
     for (const char* key : {"canonical_order", "max_permutations", "adaptive_shifts",
-                            "adaptive_wave", "adaptive_min_shifts", "adaptive_margin"}) {
+                            "adaptive_wave", "adaptive_min_shifts", "adaptive_margin", "prior", "prior_strength"}) {
         if (present(body, key) && !rotations) {
-            bad_request("this option requires L0", scope + key);
+            bad_request(std::string(key) + " requires L0", scope + key);
         }
     }
     if (!rotations) { return; }
     auto& o = *rotations;
+    if (present(body, "prior")) {
+        const auto& value = body.at("prior");
+        if (value == "none") { o.prior = ChoicePrior::None; }
+        else if (value == "content_free") { o.prior = ChoicePrior::ContentFree; }
+        else if (value == "batch") { o.prior = ChoicePrior::Batch; }
+        else { bad_request("prior must be none, content_free or batch", scope + "prior"); }
+        if (o.prior == ChoicePrior::None) { o.prior_strength.reset(); }
+    }
+    if (present(body, "prior_strength")) {
+        const auto& value = body.at("prior_strength");
+        if (o.prior == ChoicePrior::None || !value.is_number() ||
+            !std::isfinite(value.get<double>()) || value < 0 || value > 1) {
+            bad_request("prior_strength requires a prior and a value from 0 to 1",
+                        scope + "prior_strength");
+        }
+        o.prior_strength = value.get<double>();
+    }
     const auto flag = [&](const char* key, bool& target) {
         if (!present(body, key)) { return; }
         if (!body.at(key).is_boolean()) { bad_request("expected a boolean", scope + key); }
@@ -623,6 +640,61 @@ std::size_t decision_winner(const DecisionQuestion& question,
     return static_cast<std::size_t>(best - probabilities.begin());
 }
 
+void validate_choice_prior(const DecisionRequest& request) {
+    if (!request.rotations || request.rotations->prior != ChoicePrior::Batch) { return; }
+    std::vector<DecisionOption> reference;
+    std::size_t count = 0;
+    for (const auto& q : request.questions) {
+        if (q.type != DecisionType::Choice) { continue; }
+        std::vector<DecisionOption> options;
+        if (request.rotations->canonical) {
+            for (auto i : canonical_choices(q)) { options.push_back(q.options[i]); }
+        } else {
+            options = q.options;
+        }
+        if (++count == 1) { reference = std::move(options); }
+        else if (options != reference) {
+            bad_request("batch prior requires matching choices in the same order", "prior");
+        }
+    }
+    if (count < 2) { bad_request("batch prior requires two or more choices per group", "prior"); }
+}
+
+void correct_choice_prior(DecisionAnswer& answer, std::span<const double> prior, double strength) {
+    if (strength == 0) { return; }
+    auto& p = answer.probabilities;
+    if (prior.size() != p.size() || p.empty()) { throw std::logic_error("wrong prior width"); }
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        p[i] = std::log(std::max(p[i], 1e-300)) - strength * std::log(std::max(prior[i], 1e-300));
+    }
+    const double peak = *std::max_element(p.begin(), p.end());
+    double total = 0;
+    for (double& value : p) {
+        value = std::exp(value - peak);
+        total += value;
+    }
+    for (double& value : p) { value /= total; }
+    answer.margin = probability_margin(p);
+}
+
+void calibrate_choice_batch(std::span<DecisionAnswer> answers, double strength) {
+    if (strength == 0) { return; }
+    std::vector<double> mean;
+    std::size_t count = 0;
+    for (const auto& answer : answers) {
+        if (!answer.shifts_used) { continue; }
+        const auto& p = answer.probabilities;
+        if (count++ == 0) { mean.resize(p.size()); }
+        if (p.size() != mean.size()) { throw std::logic_error("inconsistent batch prior"); }
+        for (std::size_t i = 0; i < p.size(); ++i) { mean[i] += p[i]; }
+    }
+    if (count < 2) { throw std::logic_error("missing batch prior observations"); }
+    for (auto& value : mean) { value /= static_cast<double>(count); }
+    for (auto& answer : answers) {
+        if (answer.shifts_used) { correct_choice_prior(answer, mean, strength); }
+    }
+}
+
 DecisionRequest parse_systemone_request(const Json& body) {
     if (!body.is_object()) { bad_request("request body must be a JSON object"); }
     refuse_media(body, {"audio", "videos"});
@@ -631,6 +703,7 @@ DecisionRequest parse_systemone_request(const Json& body) {
                            "chat_template_kwargs", "joint", "recheck_margin", "conversation",
                            "layout", "runoff", "debias", "canonical_order", "max_permutations",
                            "adaptive_shifts", "adaptive_wave", "adaptive_min_shifts", "adaptive_margin",
+                           "prior", "prior_strength",
                            "reasoning_margin", "reasoning_budget"},
                           "");
     if (present(body, "joint")) {
@@ -750,6 +823,7 @@ DecisionRequest parse_systemone_request(const Json& body) {
         out.questions.push_back(std::move(parsed));
     }
     require_question_count(out.questions.size(), "questions (four reads per box)");
+    validate_choice_prior(out);
     if (!out.conversation) { validate_decision_media(out); }
     return out;
 }
@@ -779,6 +853,7 @@ DecisionRequest parse_decisions_request(const Json& body) {
                           {"model", "input", "questions", "safety_identifier", "recheck_margin",
                            "conversation", "layout", "runoff", "debias", "canonical_order", "max_permutations",
                            "adaptive_shifts", "adaptive_wave", "adaptive_min_shifts", "adaptive_margin",
+                           "prior", "prior_strength",
                            "reasoning_margin",
                            "reasoning_budget"},
                           "");
@@ -830,6 +905,7 @@ DecisionRequest parse_decisions_request(const Json& body) {
         parsed.options      = parse_openai_options(question, parsed.type, param);
         out.questions.push_back(std::move(parsed));
     }
+    validate_choice_prior(out);
     return out;
 }
 
@@ -986,8 +1062,9 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
                                   : kSystem;
     if (conversation != nullptr) { shared += std::string(system_text) + "\n\n"; }
     if (!request.instructions.empty()) { shared += request.instructions + "\n\n"; }
-    if (!request.state.empty() || (conversation == nullptr && request.media.empty())) {
-        shared += "State:\n" + request.state + "\n\n";
+    const auto& state = question.item_state ? *question.item_state : request.state;
+    if (!state.empty() || (conversation == nullptr && request.media.empty())) {
+        shared += "State:\n" + state + "\n\n";
     }
     // Schema first: every question with its options ahead of the state, a part of its own that
     // requests asking the same questions share, and after the state only which one to answer.
@@ -1417,11 +1494,15 @@ std::string make_decision_response(const DecisionRequest& request,
     OutJson diagnostics = system_one ? OutJson::object() : OutJson::array();
     // A read's label mass, argmax and readout; after reasoning, also the tokens before the answer
     // and the answer read without reasoning (its probabilities in the question's option order).
-    const auto read_detail = [](const DecisionAnswer& read) {
+    const auto read_detail = [&request](const DecisionAnswer& read) {
         OutJson detail = {{"label_mass", read.label_mass},
                           {"argmax_is_label", read.argmax_is_label},
                           {"readout", read.exact ? "exact" : "top_k"}};
-        if (read.shifts_used) { detail["shifts_used"] = read.shifts_used; }
+        if (read.shifts_used && request.rotations) {
+            detail["shifts_used"] = read.shifts_used;
+            detail["prior_method"] = request.rotations->method();
+            detail["prior_strength"] = request.rotations->strength();
+        }
         if (read.reasoned) {
             detail["reasoning"] = {{"tokens", read.reasoning_tokens},
                                    {"one_pass_probabilities", read.one_pass_probabilities},
