@@ -24,8 +24,11 @@
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "../../ops/kv_row128_hadamard_oracle.h"
 #include "core/device_buffer.h"
+#include "core/qtype.h"
+#include "core/weight.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/kv_format.h"
+#include "ninfer/ops/linear.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -136,6 +139,93 @@ std::size_t scale_at(int row, int group, int k) {
     return tile * 512 + std::size_t(r % 32) * 16 + std::size_t(r / 32) * 4 + std::size_t(group % 4);
 }
 
+// Decode the source words independently of the GPU decoder. Use a ragged final block of
+// output rows and cross the warp, token and group boundaries of each execution path.
+void fractional_case() {
+    constexpr int n = 80, width = kHidden, groups = width / 256;
+    std::mt19937 rng(914);
+    std::vector<std::uint8_t> bytes(n * groups * 132);
+    std::vector<__nv_bfloat16> decoded(n * width);
+    for (int i = 0; i < n * groups; ++i) {
+        auto* raw = bytes.data() + i * 132;
+        for (int j = 0; j < 128; ++j) { raw[j] = std::uint8_t(rng()); }
+        const __half params[] = {__float2half(float(i % 23 + 1) / 93.f),
+                                 __float2half(float(i % 13) / 8.f - 8.5625f)};
+        std::memcpy(raw + 128, params, 4);
+        for (int j = 0; j < 256; ++j) {
+            const int code = (raw[j / 2] >> (4 * (j % 2))) & 15;
+            decoded[i * 256 + j] =
+                __float2bfloat16((float(code) + __half2float(params[1])) * __half2float(params[0]));
+        }
+    }
+    auto data = upload(bytes);
+    const std::vector<std::int32_t> ids{79, 0, 7};
+    auto indices = upload(ids);
+    DeviceBuffer rows(ids.size() * width * 2), norm(ids.size() * width * 4);
+    k::TokenRows table{.codes = ptr<std::uint8_t>(data), .rows = n, .k = width, .fractional = true};
+    k::embed(table, ptr<std::int32_t>(indices), int(ids.size()), 1e-5f, ptr<float>(norm),
+             ptr<__nv_bfloat16>(rows), nullptr);
+    const auto raw = download<__nv_bfloat16>(rows, ids.size() * width);
+    const auto h   = download<float>(norm, ids.size() * width);
+    bool exact     = true;
+    for (std::size_t t = 0; t < ids.size(); ++t) {
+        const auto* ref = decoded.data() + ids[t] * width;
+        exact &= std::memcmp(raw.data() + t * width, ref, width * 2) == 0;
+        double sq = 0;
+        for (int j = 0; j < width; ++j) { sq += bf(ref[j]) * bf(ref[j]); }
+        for (int j = 0; j < width; ++j) {
+            exact &= std::abs(h[t * width + j] - bf(ref[j]) / std::sqrt(sq / width + 1e-5)) < 2e-5;
+        }
+    }
+    report(exact, "fractional Q4 token rows and normalization");
+    Weight weight{};
+    weight.qtype  = QType::FRACTIONAL_Q4_G256;
+    weight.layout = QuantLayout::RowBlocks;
+    weight.qdata  = data.p;
+    weight.group  = 256;
+    weight.n      = n;
+    weight.k      = width;
+    for (auto [k_in, t] : std::vector<std::pair<int, int>>{{width, 1},
+                                                           {width, 2},
+                                                           {width, 8},
+                                                           {width, 9},
+                                                           {width, 16},
+                                                           {width, 17},
+                                                           {width, 65},
+                                                           {4096, 65},
+                                                           {19968, 16}}) {
+        weight.k          = k_in;
+        weight.n          = std::min(n, int(decoded.size()) / k_in / 16 * 16);
+        const int outputs = weight.n * t;
+        std::vector<__nv_bfloat16> values(t * k_in);
+        for (auto& v : values) { v = __float2bfloat16(float(int(rng() % 511) - 255) / 256.f); }
+        auto x = upload(values);
+        DeviceBuffer y(outputs * 4);
+        const Tensor input(x.p, DType::BF16, {k_in, t});
+        Tensor out(y.p, DType::FP32, {weight.n, t});
+        ops::linear(input, weight, out, nullptr);
+        const auto actual = download<float>(y, outputs);
+        Tensor rounded(y.p, DType::BF16, {weight.n, t});
+        ops::linear(input, weight, rounded, nullptr);
+        const auto half = download<__nv_bfloat16>(y, outputs);
+        bool rounded_ok = true;
+        double error = 0, power = 0;
+        for (int i = 0; i < outputs; ++i) {
+            double dot = 0;
+            for (int j = 0; j < k_in; ++j) {
+                dot +=
+                    bf(values[(i / weight.n) * k_in + j]) * bf(decoded[(i % weight.n) * k_in + j]);
+            }
+            rounded_ok &= bf(half[i]) == bf(__float2bfloat16(actual[i]));
+            error += (actual[i] - dot) * (actual[i] - dot);
+            power += dot * dot;
+        }
+        const double rms = std::sqrt(error / power);
+        report(rounded_ok && rms < 1e-4, "fractional Q4 K=" + std::to_string(k_in) +
+                                             " T=" + std::to_string(t) + " RMS " + num(rms));
+    }
+}
+
 void embed_case(bool exact, std::mt19937& rng) {
     const int rows = 200, k = kHidden, groups = k / 16;
     std::uniform_int_distribution<int> byte(0, 255), exponent(1, 14), mantissa(0, 7);
@@ -152,7 +242,7 @@ void embed_case(bool exact, std::mt19937& rng) {
     const int t                         = int(ids.size());
     DeviceBuffer d_codes = upload(codes), d_scales = upload(scales), d_ids = upload(ids),
                  d_h(std::size_t(t) * k * 4), d_raw(std::size_t(t) * k * 2);
-    k::Nvfp4Rows table{.codes           = ptr<std::uint8_t>(d_codes),
+    k::TokenRows table{.codes           = ptr<std::uint8_t>(d_codes),
                        .scales          = ptr<std::uint8_t>(d_scales),
                        .rows            = rows,
                        .k               = k,
@@ -1018,6 +1108,7 @@ int main() {
     }
     try {
         std::mt19937 rng(1218);
+        fractional_case();
         embed_case(true, rng);
         embed_case(false, rng);
         norm_case(true, rng);

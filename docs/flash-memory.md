@@ -445,7 +445,8 @@ temporal order, original geometry, merged-token handoff limit and text/KV
 configuration. If the partition is infeasible, the ordinary encoder runs.
 Images retain their original path. With the upstream embedding cache enabled,
 the canonical serial encoder/cache path takes precedence. No extra permanent
-VRAM, independent-item lookahead or persistent cache is introduced.
+VRAM or persistent cache is needed. The separate `NINFER_VIDEO_WAVE` mode for whole
+items takes precedence over temporal splits. Enable only one mode for measurements.
 
 Use `verify` to qualify a device and video geometry. Splitting temporal groups
 changes the width of the BF16 matrix products. Their rounding can change the
@@ -460,6 +461,19 @@ took 48.47–53.93 ms in parallel and 40.95–41.34 ms serially. Repeating the s
 on one device gave the same discrepancy. Cancellation and request-local numerical
 failure recovery passed. A 512-token chunk left too little workspace on rank 1
 and selected the serial route. Planner coverage above two GPUs is CPU-only.
+### Parallel video items
+
+For the Qwen4 family with a streamed tower, `NINFER_VIDEO_WAVE=1` lets matching physical
+GPUs encode consecutive complete items of one video concurrently. Use `--vision-adaptive-video`,
+tensor parallelism,
+one sequence, device experts and `--no-vision-embedding-cache`. The default remains serial.
+Each GPU needs a free window in its existing workspace. Items must have the same geometry
+and contiguous input slices. No item is split and the text model receives them in order.
+
+Temporary BF16 outputs use up to 64 MiB from the live media budget. A shorter group or serial
+execution takes over if memory is short. Transfers through host memory can outweigh the
+benefit of overlap. `NINFER_VIDEO_WAVE=verify` compares the outputs with serial encoding and
+forwards the serial result. See the [video test](https://github.com/iamwavecut/ninfer-all/blob/master/tests/models.md#parallel-video-items).
 
 ### Concurrent prefix reuse
 

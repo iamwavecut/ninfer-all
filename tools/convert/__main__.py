@@ -586,7 +586,7 @@ def main(argv=None):
                     or not set(wanted) <= {"text", "vision", "dflash2", "ablation"}
                     or set(paths) != set(wanted) - {"text", "vision"}):
                 raise ValueError("Muse Glimmer converts its text component from --model, Meta's "
-                                 "NVFP4 directory; --components text,vision adds its vision tower "
+                                 "NVFP4 or INT4 directory. --components text,vision adds its vision tower "
                                  "from the same directory, text,dflash2 its DFlash2 drafter from "
                                  "--source dflash2=DIR (the -assistant directory) and "
                                  "text,ablation a directional ablation from --source "

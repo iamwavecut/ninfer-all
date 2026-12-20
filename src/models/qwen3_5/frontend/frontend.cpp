@@ -2057,6 +2057,12 @@ void Frontend::clear_media_cache() const noexcept {
     if (impl_ && impl_->media_cache) { impl_->media_cache->clear(); }
 }
 
+std::shared_ptr<PreparedMediaPayload>
+Frontend::try_allocate_vision_output(std::size_t elements) const {
+    if (!impl_ || !impl_->media_cache) { return {}; }
+    return impl_->media_cache->try_allocate_payload(elements);
+}
+
 MediaCacheSummary Frontend::media_cache_summary() const {
     if (impl_ == nullptr || !impl_->media_cache) { return {}; }
     const fi::MediaCacheStats stats = impl_->media_cache->stats();

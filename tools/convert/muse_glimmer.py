@@ -1,4 +1,4 @@
-"""Muse Glimmer (MuseGlimmerForConditionalGeneration) from Meta's ModelOpt NVFP4 checkpoint.
+"""Muse Glimmer (MuseGlimmerForConditionalGeneration) from Meta's NVFP4 or packed INT4 checkpoint.
 
 Muse Glimmer 1.5 30B is a dense 52-layer transformer: grouped-query attention (32 query heads over
 2 KV heads of 128) with a weightless RMS norm of each query and key head (the query's then scaled
@@ -244,6 +244,57 @@ def nvfp4_source(store: SafetensorsSource, prefix: str, shape: tuple[int, int],
                          source.weight_divisor, source.input_divisor)
 
 
+def fractional_q4_source(store: SafetensorsSource, prefix: str, shape: tuple[int, int],
+                         rows: int | None = None) -> LogicalSource:
+    """Preserve each 256-code block and both FP16 words of the packed QAT checkpoint."""
+    n, k = shape
+    rows = n if rows is None else rows
+    if k % 256 or rows < n:
+        raise ValueError(f"{prefix}: expected whole fractional Q4 blocks and at least {n} rows")
+    groups = k // 256
+    weight, scale, offset = (prefix + suffix for suffix in
+                             (".weight_packed", ".weight_scale", ".weight_offset"))
+    for name, dtype, width in ((weight, "U8", k // 2), (scale, "F16", groups),
+                               (offset, "F16", groups)):
+        info = store.describe(name)
+        if info.dtype != dtype or info.shape != (n, width):
+            raise ValueError(f"{name}: expected {dtype}[{n},{width}]")
+
+    def encoded(first: int, last: int) -> EncodedRows:
+        data = torch.zeros((last - first, groups, 132), dtype=torch.uint8)
+        stop = min(n, last)
+        if first < stop:
+            target = data[:stop - first]
+            target[..., :128] = store.read_flat(weight, first * (k // 2),
+                                                 stop * (k // 2)).reshape(-1, groups, 128)
+            for name, start in ((scale, 128), (offset, 130)):
+                words = store.read_flat(name, first * groups, stop * groups)
+                if not bool(torch.isfinite(words).all()):
+                    raise ValueError(f"{name}: expected finite FP16 values")
+                target[..., start:start + 2] = words.view(torch.uint8).reshape(-1, groups, 2)
+        return EncodedRows("fractional_q4_g256", data.flatten(1), torch.empty(0, dtype=torch.float16))
+
+    def values(begin: int, end: int) -> torch.Tensor:
+        first, last = begin // k, -(-end // k)
+        data = encoded(first, last).codes.reshape(last - first, groups, 132)
+        codes = data[..., :128]
+        q = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(2).float()
+        params = data[..., 128:].view(torch.float16).float()
+        decoded = ((q + params[..., 1:]) * params[..., :1]).bfloat16()
+        return decoded.flatten()[begin - first * k:end - first * k]
+
+    return LogicalSource((rows, k), f"{store.path}:{prefix} (fractional Q4)", values, encoded)
+
+
+def _fractional(store: SafetensorsSource) -> bool:
+    spec = store.config.get("quantization_config") or {}
+    if spec.get("quant_method") != "fractional_q4":
+        return False
+    if (spec.get("bits"), spec.get("group_size"), spec.get("format")) != (4, 256, "packed"):
+        raise ValueError("Muse Glimmer INT4 requires packed fractional_q4 with 256 weights per group")
+    return True
+
+
 def mxfp8_source(store: SafetensorsSource, prefix: str, shape: tuple[int, int]) -> LogicalSource:
     """A ModelOpt MXFP8 matrix (E4M3 codes `weight`, an E8M0 exponent a row's 32 values
     `weight_scale_inv`) as stored: a weight is code * 2^(exponent - 127)."""
@@ -384,13 +435,18 @@ def _safetensors_metadata(path: Path) -> dict | None:
 def build_model(base: SafetensorsSource, *, vision: bool = False,
                 dflash2: SafetensorsSource | None = None,
                 ablation: SafetensorsSource | None = None, resource_overrides=None):
-    """Muse Glimmer's text component from the NVFP4 checkpoint `base`, with `vision` its vision
+    """Muse Glimmer's text component from checkpoint `base`, with `vision` its vision
     tower, with `dflash2` the release's drafter from its -assistant directory and with `ablation`
     the directional ablation of an edit file."""
 
     from .model import Model, Parameter
 
     config = text_config(base.config)
+    fractional = _fractional(base)
+    if dflash2 is not None and _fractional(dflash2) != fractional:
+        raise ValueError("Muse Glimmer text and DFlash2 must use the same release format")
+    if fractional and vision:
+        raise ValueError("The Muse Glimmer INT4 vision tower uses separate affine and INT8 weights")
     h, vocab, rows = config["hidden_size"], config["vocab_size"], config["padded_vocab_size"]
     overrides = dict(resource_overrides or {})
     references, payloads = _load_resources(base.root, vocab, overrides)
@@ -416,15 +472,16 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
         model.add(Parameter(name, shape, source, inputs=tuple(inputs), direct_format=direct,
                             residency=residency))
 
-    def nvfp4(name, prefix, shape, inputs=(), store=base, residency="text", padded=None):
-        add(name, (padded or shape[0], shape[1]), nvfp4_source(store, prefix, shape, padded),
-            inputs, residency, "nvfp4")
+    def matrix(name, prefix, shape, inputs=(), store=base, residency="text", padded=None):
+        source = fractional_q4_source if fractional else nvfp4_source
+        add(name, (padded or shape[0], shape[1]), source(store, prefix, shape, padded),
+            inputs, residency, "fractional_q4_g256" if fractional else "nvfp4")
 
     def gain(name, tensor, shape, centered, store=base, residency="text"):
         add(name, shape, _gain(store, tensor, shape, centered=centered), (), residency, "fp32")
 
-    nvfp4("text/token_embedding", TEXT + "embed_tokens", (vocab, h), padded=rows)
-    nvfp4("text/output_head", "lm_head", (vocab, h), ("text/final_hidden",), padded=rows)
+    matrix("text/token_embedding", TEXT + "embed_tokens", (vocab, h), padded=rows)
+    matrix("text/output_head", "lm_head", (vocab, h), ("text/final_hidden",), padded=rows)
     gain("text/final_norm", TEXT + "norm.weight", (h,), False)
     heads, kv_heads, d = (config["num_attention_heads"], config["num_key_value_heads"],
                           config["head_dim"])
@@ -434,19 +491,19 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
         a = p + "attention/"
         for role, source, n in (("query", "q_proj", heads * d), ("key", "k_proj", kv_heads * d),
                                 ("value", "v_proj", kv_heads * d), ("gate", "gate_proj", heads * d)):
-            nvfp4(a + role, g + "self_attn." + source, (n, h), (p + "attention_input",))
-        nvfp4(a + "output", g + "self_attn.o_proj", (h, heads * d), (a + "gated_output",))
+            matrix(a + role, g + "self_attn." + source, (n, h), (p + "attention_input",))
+        matrix(a + "output", g + "self_attn.o_proj", (h, heads * d), (a + "gated_output",))
         gain(p + "input_norm", g + "input_layernorm.weight", (h,), True)
         gain(p + "post_attention_norm", g + "post_attention_layernorm.weight", (h,), True)
         gain(p + "ffn_norm", g + "pre_feedforward_layernorm.weight", (h,), True)
         gain(p + "post_ffn_norm", g + "post_feedforward_layernorm.weight", (h,), True)
-        nvfp4(p + "mlp/gate", g + "mlp.gate_proj", (width, h), (p + "mlp_input",))
-        nvfp4(p + "mlp/up", g + "mlp.up_proj", (width, h), (p + "mlp_input",))
-        nvfp4(p + "mlp/down", g + "mlp.down_proj", (h, width), (p + "mlp_product",))
+        matrix(p + "mlp/gate", g + "mlp.gate_proj", (width, h), (p + "mlp_input",))
+        matrix(p + "mlp/up", g + "mlp.up_proj", (width, h), (p + "mlp_input",))
+        matrix(p + "mlp/down", g + "mlp.down_proj", (h, width), (p + "mlp_product",))
     if vision:
-        _vision(model, base, records["vision"]["config"], add, nvfp4)
+        _vision(model, base, records["vision"]["config"], add, matrix)
     if dflash2 is not None:
-        _dflash2(model, dflash2, records["dflash2"]["config"], add, nvfp4)
+        _dflash2(model, dflash2, records["dflash2"]["config"], add, matrix)
     if ablation is not None:
         for i in range(config["num_hidden_layers"]):
             for name, key in SUBLAYERS:
@@ -511,8 +568,8 @@ def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4) -> None:
          (v + "adapter/output",))
 
 
-def _dflash2(model, store: SafetensorsSource, drafter: dict, add, nvfp4) -> None:
-    """The release's drafter: NVFP4 matrices as stored (W4A16), the convolution and selector
+def _dflash2(model, store: SafetensorsSource, drafter: dict, add, project) -> None:
+    """The release's drafter: packed matrices as stored (W4A16), the convolution and selector
     projections, norms, convolution bases [side][tap][hidden] and the selector's codebooks
     [vocab][rank] BF16."""
 
@@ -526,7 +583,7 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict, add, nvfp4) -> None
         add(name, shape, _bf16(store, tensor, shape), inputs, "dflash2", "bf16")
 
     def matrix(name, prefix, shape, inputs):
-        nvfp4(name, prefix, shape, inputs, store=store, residency="dflash2")
+        project(name, prefix, shape, inputs, store=store, residency="dflash2")
 
     n = "dflash2/"
     matrix(n + "feature_projection", "fc", (h, taps * h), (n + "target_features",))
@@ -556,21 +613,14 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict, add, nvfp4) -> None
                  (coefficients, h), (p + norm,))
 
 
-def muse_glimmer_nvfp4(model, recipe, sources):
-    """Every matrix keeps the checkpoint's words: NVFP4 codes, block scales and FP32 divisor, the
-    tower's MXFP8 codes and exponents, BF16 matrices their values; norms, biases and the ablation
-    vectors are FP32, the drafter's norms, bases and codebooks BF16. The text MLPs read NVFP4
-    activations by their calibrated input_scale (AllowA4), every other matrix BF16 activations, as
-    the release computes them. A layer's query, key, value and gate projections share one parent,
-    as do its MLP's gate and up rows, the tower's Q, K and V, and the drafter's Q, K and V and its
-    MLP's gate and up rows."""
-
-    if model.config.get("architectures") != [TEXT_ARCHITECTURE]:
-        raise ValueError("the muse_glimmer_nvfp4 recipe requires a Muse Glimmer model")
+def _assign(model, recipe, fmt: str):
+    if (model.config.get("architectures") != [TEXT_ARCHITECTURE] or
+            model.parameters["text/token_embedding"].direct_format != fmt):
+        raise ValueError(f"expected a Muse Glimmer checkpoint with {fmt} text weights")
     for name, parameter in model.parameters.items():
         fmt = parameter.direct_format
-        if fmt in ("nvfp4", "mxfp8"):
-            a4 = name.startswith("text/layers/") and "/mlp/" in name
+        if fmt in ("nvfp4", "mxfp8", "fractional_q4_g256"):
+            a4 = fmt == "nvfp4" and name.startswith("text/layers/") and "/mlp/" in name
             recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
                           **({"activation_policy": "AllowA4" if a4 else "A16Only"}
                              if parameter.projection else {}))
@@ -594,4 +644,14 @@ def muse_glimmer_nvfp4(model, recipe, sources):
     # up one at a time, and an NVFP4 object cannot be read a slice at a time.
 
 
-RECIPES = {"muse_glimmer_nvfp4": muse_glimmer_nvfp4}
+def muse_glimmer_nvfp4(model, recipe, sources):
+    """Preserve ModelOpt words and calibrated A4 permissions for the text MLPs."""
+    _assign(model, recipe, "nvfp4")
+
+
+def muse_glimmer_int4(model, recipe, sources):
+    """Keep the original fractional INT4 words and BF16 inputs throughout."""
+    _assign(model, recipe, "fractional_q4_g256")
+
+
+RECIPES = {"muse_glimmer_nvfp4": muse_glimmer_nvfp4, "muse_glimmer_int4": muse_glimmer_int4}

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -786,6 +787,12 @@ std::string serve_usage_text(const char* argv0) {
            "  --usage-chunk-choice          give the streamed usage chunk a zero-delta\n"
            "                                choice, for strict parsers that reject\n"
            "                                choices:[]\n"
+           "  --decision-max-cot-share F    cap the share of recent decisions that may\n"
+           "                                escalate to reasoning (0..1, or off; default\n"
+           "                                uncapped)\n"
+           "  --decision-cot-window N       sliding window of decisions for\n"
+           "                                --decision-max-cot-share (0: all decisions\n"
+           "                                since start; default 1000)\n"
            "\n"
            "NETWORK & LIMITS\n"
            "  --host H                      listen address (default 127.0.0.1)\n"
@@ -2043,6 +2050,28 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "prompt-logprobs", [&](bool on) { options.prompt_logprobs = on; })) {
+            continue;
+        }
+        if (arg == "--decision-max-cot-share") {
+            const std::string value = require_value("--decision-max-cot-share");
+            if (value == "off") {
+                options.decision_max_cot_share.reset();
+            } else {
+                char* end          = nullptr;
+                const double share = std::strtod(value.c_str(), &end);
+                if (end == value.c_str() || *end != '\0' || !std::isfinite(share) ||
+                    share < 0.0 || share > 1.0) {
+                    throw std::invalid_argument(
+                        "--decision-max-cot-share must be between 0 and 1, or off");
+                }
+                options.decision_max_cot_share = share;
+            }
+            continue;
+        }
+        if (arg == "--decision-cot-window") {
+            const std::uint64_t window =
+                parse_u64(require_value("--decision-cot-window"), "decision-cot-window");
+            options.decision_cot_window = static_cast<std::size_t>(window);
             continue;
         }
         if (product::switch_option(arg, "unconstrained-response-format", [&](bool on) { options.unconstrained_response_format = on; })) {

@@ -39,7 +39,9 @@ struct MuseGlimmerInstance {
         return executor && executor->draft_tokens() > 0 ? "-dflash2" : std::string();
     }
 
-    std::uint64_t draft_bytes() const { return drafter_weight_bytes; }
+    // DFlash2 loads through the model binder. Its allocations already contribute
+    // to device_bytes(0), so there are no external drafter weights to add.
+    std::uint64_t draft_bytes() const { return 0; }
 
     std::unique_ptr<models::muse_glimmer::Model> model;
     models::qwen3_5::Frontend frontend;
@@ -47,7 +49,6 @@ struct MuseGlimmerInstance {
     std::uint32_t capacity             = 0;
     std::size_t free_after_weights     = 0;
     std::size_t free_after_startup     = 0;
-    std::uint64_t drafter_weight_bytes = 0;
     // No routed experts: no routing profile is ever written.
     std::filesystem::path record_profile;
 };

@@ -18,6 +18,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
+#include "models/qwen3_5/program/vision_wave_plan.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/streamed_kv_policy.h"
 #include "models/qwen4_exp/ngram_profile.h"
@@ -37,6 +38,7 @@
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "runtime/engine/effective_thinking_budget.h"
@@ -1104,6 +1106,10 @@ struct Qwen4ExpCore::Request {
     std::uint32_t media_ready = 0;
     // Geometry validation is cheap once; position arrays are needed only for a live round.
     std::optional<models::qwen3_5::VisionControlPlan> vision_control_plan;
+    // Request-owned lookahead, never retained across requests.
+    std::uint32_t vision_wave_begin = 0;
+    std::size_t vision_wave_count = 0, vision_wave_stride = 0;
+    std::shared_ptr<models::qwen3_5::PreparedMediaPayload> vision_wave;
     ResolvedRequestOptions options;
     OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
     GenerationObservationOptions observation;
@@ -1646,6 +1652,7 @@ struct Qwen4ExpCore::Impl {
     }
 
     void complete(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        request->vision_wave.reset();
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
@@ -1659,6 +1666,7 @@ struct Qwen4ExpCore::Impl {
     }
 
     void complete(const std::shared_ptr<Request>& request, GenerationResult result) {
+        request->vision_wave.reset();
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
@@ -1895,17 +1903,13 @@ struct Qwen4ExpCore::Impl {
     // its prompt wrong or resumed from a wrong prefix, and no later logits have vouched for the
     // images it stored on the way: every stored prefix of its prompt goes, so the same prompt
     // computes again. Later the prompt's logits were finite, and its images stay.
-    [[noreturn]] void throw_numerical_failure(const Request& r) {
-        const std::string where =
-            r.generated.empty() ? std::string("at the end of the prompt")
-                                : "after " + std::to_string(r.generated.size()) + " generated tokens";
+    [[noreturn]] void throw_numerical_failure(const Request& r, TokenId token) {
         if (r.generated.empty()) { drop_stored_prefixes(r); }
-        publish_diagnostic(diagnostics, DiagnosticLevel::Error,
-                           "request %llu: non-finite logits or a token outside the vocabulary %s - "
-                           "ending the request",
-                           static_cast<unsigned long long>(r.id), where.c_str());
-        throw RequestError(RequestErrorKind::NumericalFailure,
-                           "the model produced non-finite logits " + where);
+        const auto index = r.branch_results.size();
+        const bool reading = r.branches && index < r.branches->size();
+        const auto prompt = r.prompt_tokens.size() + (reading ? (*r.branches)[index].tokens.size() : 0);
+        fail_sample(diagnostics, r.id, token == ops::kSamplerNonFiniteToken, r.generated.size(),
+                    numerical_prompt_context(prompt, r.reused, r.reuse_path, reading ? index + 1 : 0));
     }
 
     // A request failed on its own: it completes with the error, and its sequence keeps nothing
@@ -2851,7 +2855,8 @@ struct Qwen4ExpCore::Impl {
             if (token < 0 || std::uint32_t(token) >= domain) {
                 // Non-finite logits (the sampler's marker) or an id outside the vocabulary: the
                 // row's request ends where it takes the token (throw_numerical_failure).
-                out[b] = ops::kSamplerNonFiniteToken;
+                // Keep invalid IDs distinct from the sampler's non-finite marker.
+                out[b] = token == ops::kSamplerNonFiniteToken ? token : kInvalidSampleId;
                 continue;
             }
             out[b] = token;
@@ -3019,29 +3024,100 @@ struct Qwen4ExpCore::Impl {
             const auto selection = models::qwen3_5::select_vision_round(
                 *r.vision_control_plan, executor.position(r.slot),
                 executor.options().vision_max_merged_tokens, prompt_n);
+            const auto vision_start = Clock::now();
+            const auto wave_workers = encoded_media.cache ? 0 : executor.media_wave_workers();
+            // The handoff remains the original selection, even if a wider wave
+            // can encode several full items ahead. Do not mix clips or images.
+            if (r.vision_wave && selection.begin >= r.vision_wave_begin + r.vision_wave_count) {
+                r.vision_wave.reset();
+            }
+            if (wave_workers > 1 && r.cancelled.load(std::memory_order_acquire)) {
+                r.vision_wave.reset();
+                finish_now(request, FinishReason::Cancelled);
+                return std::nullopt;
+            }
+            if (!r.vision_wave && selection.end == selection.begin + 1 && wave_workers > 1) {
+                const auto end = models::qwen3_5::select_vision_wave_end(
+                    data, *r.vision_control_plan, selection, wave_workers,
+                    instance.model->config().hidden_size);
+                if (end > selection.end) {
+                    const auto controls = models::qwen3_5::build_vision_control(
+                        data, *r.vision_control_plan, selection.begin, end);
+                    std::vector<models::qwen4_exp::MediaItem> wave;
+                    for (std::size_t i = 0; i < controls.items.size(); ++i) {
+                        wave.push_back(
+                            {.patches = data.media_payloads.at(selection.begin + i)->span(),
+                             .control = &controls.items[i]});
+                    }
+                    const auto stride = controls.items.front().merged_count *
+                                        std::size_t(instance.model->config().hidden_size);
+                    // The wave selector checked this multiplication against
+                    // the hard per-wave ceiling. Reserve the actual bytes
+                    // before launching any GPU work. Retry a smaller wave
+                    // only if it can still use at least two workers.
+                    auto payload =
+                        instance.frontend.try_allocate_vision_output(stride * wave.size());
+                    while (!payload && wave.size() > 2) {
+                        wave.pop_back();
+                        payload =
+                            instance.frontend.try_allocate_vision_output(stride * wave.size());
+                    }
+                    const auto wave_start = Clock::now();
+                    const auto bytes =
+                        payload ? executor.encode_media_wave(wave, payload->mutable_span()) : 0;
+                    if (bytes) {
+                        r.vision_wave        = std::move(payload);
+                        r.vision_wave_count  = wave.size();
+                        r.vision_wave_stride = stride;
+                        r.vision_wave_begin  = selection.begin;
+                        r.streamed_items += static_cast<std::uint32_t>(wave.size());
+                        r.streamed_bytes += bytes;
+                        r.streamed_seconds += seconds(wave_start, Clock::now());
+                    }
+                }
+            }
+            if ((wave_workers > 1 || r.vision_wave) &&
+                r.cancelled.load(std::memory_order_acquire)) {
+                r.vision_wave.reset();
+                finish_now(request, FinishReason::Cancelled);
+                return std::nullopt;
+            }
             const auto control = models::qwen3_5::build_vision_control(
                 data, *r.vision_control_plan, selection.begin, selection.end);
             std::vector<models::qwen4_exp::MediaItem> items;
             items.reserve(control.items.size());
             for (std::size_t i = 0; i < control.items.size(); ++i) {
-                const std::size_t item = selection.begin + i;
-                const auto& payload    = *data.media_payloads.at(item);
-                items.push_back({.patches = payload.span(),
+                const auto index = selection.begin + i;
+                std::span<const std::uint16_t> encoded;
+                if (r.vision_wave && index >= r.vision_wave_begin &&
+                    index - r.vision_wave_begin < r.vision_wave_count) {
+                    encoded = r.vision_wave->span().subspan(
+                        (index - r.vision_wave_begin) * r.vision_wave_stride, r.vision_wave_stride);
+                }
+                items.push_back({.patches = data.media_payloads.at(index)->span(),
                                  .control = &control.items[i],
-                                 .key = encoded_media.key(data.vision_items.at(item), payload, 0,
+                                 .key = encoded_media.key(data.vision_items.at(index),
+                                                          *data.media_payloads.at(index), 0,
                                                           control.items[i].merged_count,
-                                                          instance.model->config().hidden_size)});
+                                                          instance.model->config().hidden_size),
+                                 .encoded = encoded});
             }
-            const auto vision_start = Clock::now();
-            const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta,
-                                                  encoded_media.cache);
-            const double elapsed = seconds(vision_start, Clock::now());
-            if (round.encoded || round.cached) { r.vision_seconds += elapsed; }
+            const auto handoff_start = Clock::now();
+            const auto round =
+                executor.set_media(r.slot, items, data.positions, data.rope_delta, encoded_media.cache);
+            const auto handoff_end = Clock::now();
+            const double elapsed   = seconds(handoff_start, handoff_end);
+            if (round.encoded || round.cached || round.wave) {
+                r.vision_seconds += wave_workers > 1 ? seconds(vision_start, handoff_end) : elapsed;
+            }
             if (round.streamed_bytes > 0) {
                 r.streamed_items += static_cast<std::uint32_t>(round.encoded);
                 r.streamed_bytes += round.streamed_bytes;
                 // With reuse enabled, a round may also hash, capture or restore embeddings.
                 r.streamed_seconds += encoded_media.cache ? round.streamed_seconds : elapsed;
+            }
+            if (r.vision_wave && selection.end >= r.vision_wave_begin + r.vision_wave_count) {
+                r.vision_wave.reset();
             }
             r.media_ready = std::min(round.ready, selection.ready);
             // The caller can cancel while an overlay window owns the rank arenas.
@@ -3387,6 +3463,7 @@ struct Qwen4ExpCore::Impl {
         runtime::RawTokenLogprob record;
         sample(std::span(&row, 1), ops::kSamplePurposePrefill, std::span(&token, 1),
                std::span(&record, 1));
+        if (token < 0) { throw_numerical_failure(r, token); }
         if (r.branch_results.empty()) {
             r.branch_token  = token;
             r.branch_record = record;
@@ -3519,7 +3596,7 @@ struct Qwen4ExpCore::Impl {
                 logits.slice(1, static_cast<std::int32_t>(at), static_cast<std::int32_t>(n));
             sample(rows, ops::kSamplePurposePrefill, sampled, records, &source);
             for (std::size_t k = 0; k < n; ++k) {
-                if (sampled[k] < 0) { throw_numerical_failure(r); }
+                if (sampled[k] < 0) { throw_numerical_failure(r, sampled[k]); }
                 if (r.branch_results.empty()) {
                     r.branch_token  = sampled[k];
                     r.branch_record = records[k];
@@ -3655,7 +3732,7 @@ struct Qwen4ExpCore::Impl {
     // record when the request asked for logprobs.
     void accept(const std::shared_ptr<Request>& request, TokenId token,
                 const runtime::RawTokenLogprob* logprob, const Draws& draws) {
-        if (token < 0) { throw_numerical_failure(*request); }
+        if (token < 0) { throw_numerical_failure(*request, token); }
         (void)accept(request, std::span<const TokenId>(&token, 1),
                      logprob != nullptr ? std::span<const runtime::RawTokenLogprob>(logprob, 1)
                                         : std::span<const runtime::RawTokenLogprob>{},
@@ -4621,11 +4698,12 @@ struct Qwen4ExpCore::Impl {
             }
             // Non-finite logits (the sampler's marker) or an id outside the vocabulary in the run:
             // this request ends, the round's other rows commit.
-            if (std::any_of(run, run + licensed_n, [&](std::int32_t token) {
-                    return token < 0 || std::uint32_t(token) >= domain;
-                })) {
+            const auto bad = std::find_if(run, run + licensed_n, [&](std::int32_t token) {
+                return token < 0 || std::uint32_t(token) >= domain;
+            });
+            if (bad != run + licensed_n) {
                 try {
-                    throw_numerical_failure(r);
+                    throw_numerical_failure(r, *bad);
                 } catch (...) { fail(request, std::current_exception()); }
                 failed[j] = 1;
                 continue;

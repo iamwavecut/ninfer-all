@@ -1961,6 +1961,8 @@ int main() {
                                         "--top-p",
                                         "--unconstrained-response-format",
                                         "--usage-chunk-choice",
+                                        "--decision-max-cot-share",
+                                        "--decision-cot-window",
                                         "--use-alt-prefix-caching",
                                         "--use-original-prefix-caching",
                                         "--value-aware-demote",
@@ -2005,6 +2007,32 @@ int main() {
     failures += check(serve_usage_text("ninfer-serve").find("--usage-chunk-choice") !=
                           std::string::npos,
                       "serve help omits --usage-chunk-choice");
+    {
+        const ServeOptions def_dec = parse({"ninfer-serve", "model.ninfer"});
+        failures += check(!def_dec.decision_max_cot_share.has_value() &&
+                              def_dec.decision_cot_window == 1000,
+                          "decision CoT cap defaults did not match uncapped / window 1000");
+        const ServeOptions capped =
+            parse({"ninfer-serve", "model.ninfer", "--decision-max-cot-share", "0.2",
+                   "--decision-cot-window", "250"});
+        failures += check(capped.decision_max_cot_share.has_value() &&
+                              std::abs(*capped.decision_max_cot_share - 0.2) < 1e-9 &&
+                              capped.decision_cot_window == 250,
+                          "--decision-max-cot-share / --decision-cot-window did not parse");
+        const ServeOptions cleared =
+            parse({"ninfer-serve", "model.ninfer", "--decision-max-cot-share", "0.2",
+                   "--decision-max-cot-share", "off", "--decision-cot-window", "0"});
+        failures += check(!cleared.decision_max_cot_share.has_value() &&
+                              cleared.decision_cot_window == 0,
+                          "--decision-max-cot-share off / --decision-cot-window 0 did not work");
+        for (const char* bad : {"-0.1", "1.5", "nan", "abc"}) {
+            bool rejected = false;
+            try {
+                (void)parse({"ninfer-serve", "model.ninfer", "--decision-max-cot-share", bad});
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "invalid --decision-max-cot-share was accepted");
+        }
+    }
     failures +=
         check(serve_usage_text("ninfer-serve").find("--log-stats-interval-ms") != std::string::npos,
               "serve help omits --log-stats-interval-ms");

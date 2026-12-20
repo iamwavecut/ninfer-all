@@ -851,6 +851,18 @@ Keep a constrained request's messages as sent, without the format instruction; t
 
 Score the prompt of a `/v1/completions` request sent with `echo` and `logprobs`: each prompt token's log probability and top alternatives (see [Completion](https://iamwavecut.github.io/ninfer-all/docs/completion.html)). Reserves one 256-column logits tile; requests without prompt scoring run as without the option.
 
+#### `--decision-max-cot-share`
+
+`--decision-max-cot-share F|off` · **Default** uncapped
+
+Limit the share of [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#read-configuration-and-responses) that may start a reasoning pass. Set `F` from 0 to 1. All clients and models on this server share the limit. Use `off` to remove it.
+
+#### `--decision-cot-window`
+
+`--decision-cot-window N` · **Default** `1000`
+
+Count the last `N` questions, including the current question. Set `N` to 0 to count all questions since server startup. A finite window uses one byte per recent question plus queue overhead. The cumulative limit needs only counters.
+
 #### `--assistant-prefill`
 
 **Default** off

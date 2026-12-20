@@ -30,6 +30,7 @@ struct DecideItem {
         std::make_shared<const std::vector<ContentPart>>();
     DecisionQuestion question;
     bool runoff                    = false;
+    std::optional<RotationOptions> rotations;
     double recheck_margin          = 0.0;
     bool adaptive                  = false;
     double tau                     = 0.5;
@@ -41,7 +42,8 @@ struct DecideBatchRequest {
 };
 
 // Prefix-sharing execution group: items sharing identical (model, state, instructions, media,
-// runoff, recheck_margin) execute Pass 1 in one execute_decisions(...) call so
+// mode, rotation options, recheck_margin) execute together. A batch prior also groups
+// different states and retains each one on the corresponding question. In both cases
 // Engine::submit_branches shares their common prefix. Each item retains its own reasoning_budget,
 // adaptive flag, tau threshold, and question (including first_level).
 struct DecideGroup {

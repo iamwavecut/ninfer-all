@@ -3,6 +3,7 @@
 #include "serve/answer_now.h"
 #include "serve/console_stats.h"
 #include "serve/decide_http.h"
+#include "serve/decision_budget.h"
 #include "serve/generation_service.h"
 #include "serve/load_report.h"
 #include "serve/model_registry.h"
@@ -204,8 +205,8 @@ private:
     // POST /v1/systemone and /v1/decisions: typed questions about a state, one read each.
     struct DecisionExecutionResult {
         std::vector<DecisionAnswer> answers;
-        int input_tokens  = 0;
-        int output_tokens = 0;
+        std::uint64_t input_tokens  = 0;
+        std::uint64_t output_tokens = 0;
     };
     [[nodiscard]] DecisionExecutionResult execute_decisions(
         DecisionRequest& request, GenerationRequest* conversation, ModelRegistry::Lease& lease,
@@ -287,6 +288,7 @@ private:
     mutable JsonlRequestLog request_jsonl_;
     ServeMetrics metrics_;
     DecideStats decide_stats_;
+    DecisionBudget decision_budget_;
     std::unique_ptr<ConsoleStatsPanel> console_stats_;
     httplib::Server server_;
     // Present only with --stats-port.

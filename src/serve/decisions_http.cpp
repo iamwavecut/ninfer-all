@@ -7,6 +7,7 @@
 #include "serve/request_events.h"
 #include "serve/request_validation.h"
 #include "serve/systemone.h"
+#include "serve/decision_rotations.h"
 
 #include <algorithm>
 #include <array>
@@ -79,8 +80,29 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                 }
             }
         }
+        // L0 keeps one additional listing per active question at a time.
+        if (request.rotations) { copies += request.questions.size(); }
         lease.service().acquire_read_media(media, kMaximumDecisionMediaCopies / copies,
                                            [&req] { return client_disconnected(req); });
+    }
+    // Canonicalize first so the initial read, every shift and any later reasoning all see
+    // the same base order. Restore the caller's indices and typed values before serialization.
+    std::map<std::size_t, std::vector<std::size_t>> canonical;
+    std::map<std::size_t, ChoiceRotations> rotations;
+    if (request.rotations) {
+        for (std::size_t q = 0; q < request.questions.size(); ++q) {
+            auto& question = request.questions[q];
+            if (question.type != DecisionType::Choice) { continue; }
+            rotations.try_emplace(q, question.options.size(), *request.rotations);
+            if (request.rotations->canonical) {
+                auto& order = canonical[q];
+                order = canonical_choices(question);
+                auto original = question.options;
+                for (std::size_t i = 0; i < order.size(); ++i) {
+                    question.options[i] = std::move(original[order[i]]);
+                }
+            }
+        }
     }
     resolve_decision_labels(request, [&](const std::string& text) {
         return lease.service().tokenize(text, false);
@@ -100,14 +122,14 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
         .update_session_index = false,
     };
     const RequestLogMetadata metadata{.model = request.model};
-    int input_tokens  = 0;
-    int output_tokens = 0;
+    std::uint64_t input_tokens  = 0;
+    std::uint64_t output_tokens = 0;
     // Runs `reads` and returns their first tokens' records in order. With the Engine's branched
     // reads the state runs once, up to its cache boundary, and each read runs as a block over it in
     // shared passes. Otherwise (no branched reads, or media) the first read runs alone and leaves
     // the state in the context cache, and the rest resume from it a lane's worth at a time, each
     // window submitted as one group.
-    const auto run_reads = [&](std::span<const BranchRead> reads) {
+    const auto run_pass = [&](std::span<const BranchRead> reads) {
         std::vector<ninfer::TokenLogprob> records;
         records.reserve(reads.size());
         std::optional<PreparedRequest> branched;
@@ -137,7 +159,7 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                     "the branched read returned a record count unlike its reads");
             }
             for (ninfer::BranchResult& branch : outcome.branches) {
-                input_tokens += static_cast<int>(branch.prompt_tokens);
+                input_tokens += branch.prompt_tokens;
                 output_tokens += 1;
                 records.push_back(std::move(branch.first));
             }
@@ -177,6 +199,18 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                 records.push_back(std::move(outcome.content_logprobs.front()));
             }
             begin = end;
+        }
+        return records;
+    };
+    const auto run_reads = [&](std::span<const BranchRead> reads) {
+        constexpr auto limit = ninfer::kMaximumGenerationBranches;
+        if (reads.size() <= limit) { return run_pass(reads); }
+        std::vector<ninfer::TokenLogprob> records;
+        records.reserve(reads.size());
+        while (!reads.empty()) {
+            auto part = reads.first(std::min(limit, reads.size()));
+            for (auto& record : run_pass(part)) { records.push_back(std::move(record)); }
+            reads = reads.subspan(part.size());
         }
         return records;
     };
@@ -354,6 +388,88 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
             const std::vector<ninfer::TokenLogprob> again = run_reads(alone);
             answers[q]                                    = answer_of(q, again, 0);
         }
+        const auto listing = [&](std::size_t q, const ChoiceRotations& state) {
+            auto listed = request.questions[q];
+            auto& opts = listed.options;
+            std::rotate(opts.begin(), opts.begin() + state.next(), opts.end());
+            return listed;
+        };
+        // Build probes from scratch. Never copy a conversation, media or an item state.
+        const auto content_free = [&] {
+            DecisionRequest probe;
+            probe.instructions = request.instructions;
+            probe.has_letter_digit = request.has_letter_digit;
+            constexpr std::array probes{"N/A", "", "[MASK]"};
+            std::vector<GenerationRequest> prompts;
+            prompts.reserve(rotations.size() * probes.size());
+            std::vector<BranchRead> pending;
+            for (const auto& [q, state] : rotations) {
+                const auto listed = listing(q, state);
+                for (auto text : probes) {
+                    probe.state = text;
+                    prompts.push_back(make_decision_read(probe, listed, nodes[q].front().readout));
+                    for (const auto& node : nodes[q]) {
+                        pending.push_back({.request = &prompts.back(),
+                                           .continuation = node.continuation,
+                                           .readout = node.readout});
+                    }
+                }
+            }
+            const auto records = run_reads(pending);
+            std::size_t pos = 0;
+            for (const auto& entry : rotations) {
+                const auto q = entry.first;
+                std::vector<double> mean(answers[q].probabilities.size());
+                for (std::size_t i = 0; i < probes.size(); ++i) {
+                    const auto read = answer_of(q, records, pos);
+                    pos += nodes[q].size();
+                    answers[q].exact = answers[q].exact && read.exact;
+                    for (std::size_t j = 0; j < mean.size(); ++j) {
+                        mean[j] += read.probabilities[j] / probes.size();
+                    }
+                }
+                correct_choice_prior(answers[q], mean, request.rotations->strength());
+            }
+        };
+        // The direct read is shift zero. Preserve it exactly for a one-listing control.
+        while (!rotations.empty()) {
+            if (request.rotations->prior == ChoicePrior::ContentFree &&
+                request.rotations->strength() > 0) {
+                content_free();
+            }
+            for (auto it = rotations.begin(); it != rotations.end();) {
+                auto& [q, state] = *it;
+                if (!state.record(answers[q])) {
+                    ++it;
+                    continue;
+                }
+                if (state.used() == 1) { answers[q].shifts_used = 1; }
+                else { answers[q] = state.answer(); }
+                it = rotations.erase(it);
+            }
+            if (rotations.empty()) { break; }
+            std::vector<GenerationRequest> shifted;
+            shifted.reserve(rotations.size());
+            std::vector<BranchRead> pending;
+            for (const auto& [q, state] : rotations) {
+                shifted.push_back(make_decision_read(request, listing(q, state),
+                                                     nodes[q].front().readout, conversation_read));
+                for (const auto& node : nodes[q]) {
+                    pending.push_back({.request = &shifted.back(), .continuation = node.continuation,
+                                       .readout = node.readout});
+                }
+            }
+            const auto results = run_reads(pending);
+            std::size_t position = 0;
+            for (const auto& entry : rotations) {
+                const auto q = entry.first;
+                answers[q] = answer_of(q, results, position);
+                position += nodes[q].size();
+            }
+        }
+        if (request.rotations && request.rotations->prior == ChoicePrior::Batch) {
+            calibrate_choice_batch(answers, request.rotations->strength());
+        }
         // An answer still below reasoning_margin is asked again with thinking on: the model
         // reasons about the question, and its labels are read exactly at the first token after
         // the reasoning, a read that continues the question's prompt by the generated tokens up
@@ -365,6 +481,7 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                                       : (answers[q].margin < request.reasoning_margin);
             if (escalate) { uncertain.push_back(q); }
         }
+        decision_budget_.reserve(answers.size(), uncertain);
         if (!uncertain.empty()) {
             std::vector<GenerationRequest> reasoning;
             reasoning.reserve(uncertain.size());
@@ -408,6 +525,7 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                     const std::size_t k     = after_of[r];
                     const std::size_t q     = uncertain[k];
                     DecisionAnswer answer   = answer_of(q, read_after, after_first[r]);
+                    answer.shifts_used       = answers[q].shifts_used;
                     answer.reasoned         = true;
                     answer.reasoning_tokens = static_cast<std::uint32_t>(before_answer[r]);
                     answer.one_pass_probabilities = std::move(answers[q].probabilities);
@@ -416,6 +534,18 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
                 }
             }
         }
+    }
+    for (const auto& [q, order] : canonical) {
+        const auto restore = [&](auto& values) {
+            if (values.empty()) { return; }
+            auto sorted = values;
+            for (std::size_t i = 0; i < order.size(); ++i) {
+                values[order[i]] = std::move(sorted[i]);
+            }
+        };
+        restore(request.questions[q].options);
+        restore(answers[q].probabilities);
+        restore(answers[q].one_pass_probabilities);
     }
     return DecisionExecutionResult{
         .answers       = std::move(answers),

@@ -4,6 +4,7 @@
 
 #include "serve/generation_service.h"
 #include "serve/systemone.h"
+#include "serve/decision_rotations.h"
 #include "serve/translate.h"
 
 #include <nlohmann/json.hpp>
@@ -415,6 +416,106 @@ void prompts() {
     expect(user_text(wide).find("Reply with a single letter (A to E) and nothing else.") !=
                std::string::npos,
            "many options are spanned");
+}
+
+void rotations() {
+    RequestJson body = RequestJson::parse(kSystemOne);
+    body["debias"] = "l0";
+    body["canonical_order"] = true;
+    body["max_permutations"] = 1;
+    const auto request = parse_systemone_request(body);
+    expect(request.rotations && request.rotations->canonical && request.rotations->limit == 1,
+           "one canonical listing");
+    auto openai = RequestJson::parse(kOpenAI);
+    openai["debias"] = "l0";
+    expect(parse_decisions_request(openai).rotations.has_value(), "OpenAI choice rotation");
+    body["runoff"] = true;
+    expect(systemone_refusal(body.dump().c_str()).param == "debias", "mutually exclusive modes");
+    body.erase("runoff");
+    body["adaptive_wave"] = 0;
+    expect(systemone_refusal(body.dump().c_str()).param == "adaptive_wave", "reject a zero wave");
+
+    body.erase("adaptive_wave");
+    body["prior"] = "batch";
+    expect(systemone_refusal(body.dump().c_str()).param == "prior", "reject a singleton prior");
+    body["questions"]["another"] = body.at("questions").at("team");
+    expect(parse_systemone_request(body).rotations->strength() == 0.75, "batch default strength");
+    body["questions"]["another"]["criteria"]["billing"] = "a different class";
+    expect(systemone_refusal(body.dump().c_str()).param == "prior", "check descriptions too");
+    openai["prior"] = "content_free";
+    expect(parse_decisions_request(openai).rotations->strength() == 1, "probe default strength");
+    body["prior_strength"] = 1.01;
+    expect(systemone_refusal(body.dump().c_str()).param == "prior_strength", "reject bad strength");
+
+    std::array<DecisionAnswer, 3> sample;
+    sample[0].probabilities = {0.9, 0.1};
+    sample[1].probabilities = {0.6, 0.4};
+    sample[2].probabilities = {1, 0};
+    sample[0].shifts_used = 2;
+    sample[1].shifts_used = 1;
+    calibrate_choice_batch(sample, 1);
+    // Mean 3:1. The posterior odds become 9/3 and 1.5/3 respectively.
+    expect(close_to(sample[0].probabilities[0], 0.75) && close_to(sample[0].margin, 0.5) &&
+               close_to(sample[1].probabilities[0], 1.0 / 3) &&
+               close_to(sample[1].margin, 1.0 / 3) && sample[2].probabilities[0] == 1,
+           "correct from the original mean once per question, excluding non-choices");
+    const auto control = sample[0].probabilities;
+    correct_choice_prior(sample[0], sample[2].probabilities, 0);
+    expect(sample[0].probabilities == control, "strength zero preserves all bits");
+    const std::array<double, 2> biased{0.9, 0.1};
+    correct_choice_prior(sample[0], biased, 0.5);
+    expect(close_to(sample[0].probabilities[0], 0.5), "square root of 9:1 cancels 3:1");
+    correct_choice_prior(sample[0], sample[2].probabilities, 1);
+    expect(std::isfinite(sample[0].margin) && sample[0].probabilities[1] == 1,
+           "a zero probe probability stays finite");
+
+    DecisionQuestion ties;
+    ties.options = {{.value = "z", .text = "same", .description = "b"},
+                    {.value = "a", .text = "same", .description = "a"}};
+    const std::array<double, 2> equal{0.5, 0.5};
+    expect(decision_winner(ties, equal, true) == 1 &&
+               decision_winner(ties, equal, false) == 0,
+           "a canonical tie follows the displayed description and returns the original index");
+
+    // Option strengths 1:2:4 under a 10:1:1 position bias. Each option sees that bias once.
+    ChoiceRotations full(3, {});
+    for (std::size_t shift = 0; shift < 3; ++shift) {
+        expect(full.next() == shift, "full cyclic order");
+        DecisionAnswer read;
+        double total = 0;
+        for (std::size_t pos = 0; pos < 3; ++pos) {
+            const double value = double(1 << ((pos + shift) % 3)) * (pos ? 1 : 10);
+            read.probabilities.push_back(value);
+            total += value;
+        }
+        for (auto& p : read.probabilities) { p /= total; }
+        expect(full.record(read) == (shift == 2), "stop after a full cycle");
+    }
+    const auto answer = full.answer();
+    expect(close_to(answer.probabilities[2], 4.0 / 7) && close_to(answer.margin, 2.0 / 7) &&
+               answer.shifts_used == 3, "full L0 cancels the position effect");
+
+    RotationOptions o;
+    o.adaptive = true;
+    o.limit = 5;
+    o.margin = 4;
+    ChoiceRotations easy(4, o), hard(255, o);
+    std::vector<bool> used(255);
+    for (int step = 0; step < 5; ++step) {
+        if (step < 2) {
+            DecisionAnswer read;
+            read.probabilities.assign(4, 0.001);
+            read.probabilities[(4 - easy.next()) % 4] = 0.997;
+            expect(easy.record(read) == (step == 1), "only the easy question stops at two");
+        }
+        DecisionAnswer read;
+        read.probabilities.assign(255, 1.0 / 255);
+        expect(!used[hard.next()], "distinct shifts on wide choices");
+        used[hard.next()] = true;
+        expect(hard.record(read) == (step == 4), "hard cap inside a wave");
+    }
+    expect(hard.answer().shifts_used == 5 && easy.answer().shifts_used == 2,
+           "independent rotation counts");
 }
 
 void singleton_score() {
@@ -916,6 +1017,7 @@ int main() {
         media();
         boxes();
         singleton_score();
+        rotations();
         reading();
         responses();
         reasoning();
