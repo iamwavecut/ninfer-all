@@ -280,7 +280,8 @@ int main() {
     }
     {
         failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
-                                 "--draft-tree", "31"}).speculative.draft_tree == 31, "server lost tree");
+                                 "--draft-tree", "31", "--lookup-ngram", "8",
+                                 "--lookup-draft-tokens", "127"}).speculative.draft_tree == 31, "server lost tree");
         const auto fixed = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
                                   "--no-draft-probes", "--draft-min-joint-p", "0.2"}).speculative;
         failures += check(fixed.draft_min_joint_p == 0.2F, "server lost joint floor");

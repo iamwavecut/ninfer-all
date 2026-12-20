@@ -8,9 +8,9 @@
 // NVFP4 projections run ops::linear, the MLPs with NVFP4 activations (their calibrated input
 // scales) where it selects them.
 //
-// With draft_tokens or lookup_tokens, verify() runs a sequence's next token (its anchor) and up to
-// the wider of them proposed tokens after it (the DFlash2 drafter's or a context lookup's) as
-// decode rows, and commit() keeps the first ones. With the drafter (ExecutorOptions::dflash2)
+// Verification reserves one row for the anchor plus the largest of the chain, lookup and tree
+// limits. A copy extends only a chain. A tree compacts the accepted path before commit() keeps
+// the first rows. With the drafter (ExecutorOptions::dflash2)
 // every pass stores its taps of the rows it computes, the rows a sequence keeps go into the
 // drafter's context ring (a lane per sequence and one per checkpoint), and draft() proposes.
 //
@@ -194,7 +194,8 @@ public:
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
     [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
-    void draft_tree(std::int32_t anchor, std::uint32_t depth, dspine::ProposalTree& tree);
+    void draft_tree(std::int32_t anchor, std::uint32_t depth, dspine::ProposalTree& tree,
+                    std::span<std::int32_t> greedy);
     void verify_tree(std::span<const std::int32_t> tokens, const dspine::ProposalTree& tree);
     void compact_tree(std::span<const std::int32_t> path);
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,

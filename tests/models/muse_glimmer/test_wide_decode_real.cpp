@@ -31,6 +31,7 @@ int main() {
         opt.prefill_chunk = 512;
         opt.dflash2 = true;
         opt.draft_tree = 31;
+        opt.lookup_tokens = 127;
         opt.draft_tokens = 15;
         models::muse_glimmer::Executor e(*model, device, opt);
         const std::uint32_t slot = 0, keep = 4;
@@ -69,6 +70,13 @@ int main() {
             std::vector<std::int32_t> drafts(15);
             std::vector<float> confidence(15);
             e.draft(row, {&anchor, 1}, 15, drafts, confidence);
+            if (branch) {
+                models::dspine::ProposalTree next;
+                next.budget = 7;
+                std::vector<std::int32_t> greedy(15);
+                e.draft_tree(anchor, 15, next, greedy);
+                if (greedy != drafts) { throw std::runtime_error("tree changed the copy prefix"); }
+            }
             e.decode(row, {&anchor, 1});
             logits.push_back(test::shared_logits(e, 1).front());
             return std::tuple(logits, drafts, confidence);

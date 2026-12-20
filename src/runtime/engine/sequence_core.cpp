@@ -2574,9 +2574,9 @@ struct SequenceCore<Instance>::Impl {
                         !r.constrained && r.options.execution.bad_words.empty()) {
                         tree.emplace().budget = int(std::min(instance.executor->options().draft_tree,
                                                              max_context - r.position - 1));
-                        instance.executor->draft_tree(r.feed.front(), window, *tree);
-                        const auto first = tree->token.begin() + 1;
-                        drafted.emplace_back(first, first + tree->count);
+                        // Only the greedy path is a contiguous suffix for copy extension.
+                        auto& chain = drafted.emplace_back(lookup_steps > 15 ? window : 0);
+                        instance.executor->draft_tree(r.feed.front(), window, *tree, chain);
                     }
                 }
             }
@@ -2589,6 +2589,15 @@ struct SequenceCore<Instance>::Impl {
                     const auto room = std::min<std::uint32_t>(lookup_steps, max_context - r.position - 1);
                     runtime::extend_copy(slots[r.slot].fed, r.feed.front(), drafted[j],
                                          lookup_ngram, room);
+                }
+                if (tree) {
+                    if (drafted[j].size() > window) {
+                        tree.reset(); // Verify the extended chain with the ordinary causal mask.
+                    } else {
+                        const auto first = tree->token.begin() + 1;
+                        drafted[j].assign(first, first + tree->count);
+                        model_prefix.back() = tree->count;
+                    }
                 }
                 proposals.push_back(std::move(drafted[j]));
                 speculative.push_back(drafting[j]);

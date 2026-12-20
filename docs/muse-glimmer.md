@@ -572,10 +572,17 @@ The target selects the next token at each visited node. Only the selected path
 enters the KV cache and DFlash2 state. The final target token starts the next step.
 
 Use one GPU, one slot and unsealed F16 KV. The tree disables timed probes. Omit
-lookup, probability floors and adaptive drafting. Sampling, token penalties,
+probability floors and adaptive drafting. Sampling, token penalties,
 grammar, banned words and logprobs use ordinary chain verification. The target
 still selects every token. A different verification width can change its floating
 point reductions and therefore the generated text.
+
+For repeated passages, add `--lookup-ngram 8 --lookup-draft-tokens 127`. A match at
+the start of a round takes priority over DFlash2. With a lookup limit above 15,
+the engine also checks whether a passage continues the drafter's greedy chain.
+If so, the target verifies the chain and the copied suffix together, up to the
+lookup limit. Otherwise it verifies the tree. Tokens on separate branches never
+form a lookup key.
 
 On one RTX 5090 (575 W, Linux, CUDA 13.4.92), the **7-node tree** matched
 plain greedy decoding on all five requests below. Start with
@@ -615,6 +622,41 @@ At depth 15 the selector adds 15 KiB of device storage and 15.94 KiB of pinned
 host storage. The verification width also sizes the cache and workspace. On
 the story, KV payload was 140.3 MiB for the chain and the 15-node tree and
 140.9 MiB for 31 nodes. The planned device total rounded to 17.2 GiB for each.
+
+#### Trees with context lookup
+
+On one RTX 4090 (450 W, Linux, CUDA 13.1), the following runs used the same
+five inputs and token limits. Each cell gives decode tokens/s for one run.
+**Copy** adds `--lookup-ngram 8 --lookup-draft-tokens 127` to the chain.
+**Both** adds the same lookup to the tree. A dagger marks an answer that
+differs from plain greedy decoding on this card.
+
+| Prompt | Plain | Chain 7 | Tree 7 | Copy 7 | Both 7 | Chain 15 | Tree 15 | Copy 15 | Both 15 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Story | 56.2 | 148.2 | 159.7 | 145.3 | 156.7 | 149.9 | 167.8 | 148.2 | 165.7 |
+| QA | 56.3 | 146.1† | 153.9† | 132.7 | 145.7 | 134.4† | 163.8† | 126.8 | 149.1 |
+| Code edit | 55.9 | 356.7 | 367.3 | 1169.6 | 1166.4 | 674.6 | 667.8 | 1292.7 | 1297.3 |
+| Long context | 55.0 | 211.1 | 213.9 | 868.8 | 870.9 | 225.6 | 234.2 | 847.3 | 846.7 |
+| Document | 55.0 | 130.4 | 141.1 | 124.5 | 132.6 | 117.8 | 142.6 | 114.7 | 139.8 |
+| Total | 55.7 | 173.6 | 183.5 | 204.5 | 219.4 | 175.4 | 201.3 | 197.6 | 228.8 |
+
+With lookup, adding the tree increased aggregate throughput by 7.3% at depth 7
+and 15.8% at depth 15. The five request times including prefill summed to
+9.749 → 9.327 seconds and 9.968 → 9.087 seconds, respectively. Code at depth 7
+lost 0.27% and long context at depth 15 lost 0.07%. Most of the speed on these
+two requests came from copying. With 15 nodes, the target accepted 238 and 240
+copy tokens respectively. Adding lookup to that tree slowed the other three
+requests by 1.3–9.0%. The sum of times to first token was 3.5146 seconds
+without lookup and 3.5158 with it.
+
+Every tree matched its same-depth chain with the same lookup setting. Without
+lookup, QA diverged from plain decoding at token 148 with 7 drafts and 191
+with 15. With lookup all 1,280 IDs matched plain at each width on these inputs.
+This result does not guarantee agreement on other inputs.
+
+On the story, adding the 127-token lookup to the 15-node tree increased the KV
+payload from 140.3 to 144.6 MiB and the planned device total from 17.1 to
+17.4 GiB. With lookup, the tree and chain both rounded to 17.4 GiB.
 
 ### Cumulative confidence
 

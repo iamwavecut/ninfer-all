@@ -2654,9 +2654,10 @@ std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.dr
 
 std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
-void Executor::draft_tree(std::int32_t anchor, std::uint32_t depth, dspine::ProposalTree& tree) {
+void Executor::draft_tree(std::int32_t anchor, std::uint32_t depth, dspine::ProposalTree& tree,
+                          std::span<std::int32_t> greedy) {
     const std::uint32_t slot = 0;
-    impl_->draft({&slot, 1}, {&anchor, 1}, depth, {}, {}, {}, &tree);
+    impl_->draft({&slot, 1}, {&anchor, 1}, depth, greedy, {}, {}, &tree);
 }
 
 void Executor::verify_tree(std::span<const std::int32_t> tokens, const dspine::ProposalTree& tree) {
