@@ -411,8 +411,13 @@ operations only, and the middle is rounded to BF16 before it is quantized for th
 compiler fuses these steps on either side: the GPU kernels spell them with `_rn` intrinsics and the
 CPU sources build without floating-point contraction. Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K,
 Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 have CPU
-products, in AVX2 (with FMA and F16C) where the CPU has it and in portable C++ elsewhere, with the
-same bits. CPUs with AVX-VNNI (Intel 12th generation and later, AMD Zen 5) or AVX512-VNNI with
+products. The CPU selects AVX2 with FMA and F16C when available. On x86 machines with AVX
+and SSE4.1 but without that combination, including Ivy Bridge, it uses 128-bit integer operations.
+Each half of a 32-value slice widens signed bytes to 16 bits before the dot product.
+This route shares the portable scale arithmetic, explicit fused operations, reduction and
+activations. Other CPUs use portable C++ throughout. All routes produce the same bits.
+
+CPUs with AVX-VNNI (Intel 12th generation and later, AMD Zen 5) or AVX512-VNNI with
 AVX512VL (AMD Zen 4, Intel Xeon since Cascade Lake) run the AVX2 code with one `vpdpbusd` for each
 integer dot instead of `vpmaddubsw` and `vpmaddwd`: the codes are at most 128 and the activations at
 most 127 in magnitude, so the two instructions' 16-bit sums never saturate and both give the same

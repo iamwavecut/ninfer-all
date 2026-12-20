@@ -41,8 +41,8 @@ namespace ninfer::ops {
 // Avx512Vnni run the same AVX2 code with one vpdpbusd per dot instead, from AVX-VNNI or from
 // AVX512-VNNI with AVX512VL on 256-bit vectors, and the middles of AVX2; the formats whose VNNI
 // rows measured no faster run AVX2's rows (gguf_cpu_rows_backend). Automatic takes the first of
-// AvxVnni, Avx512Vnni, Avx2 and Scalar that the CPU (and this build) has; all give the same bits.
-enum class GgufCpuBackend { Automatic, Scalar, Avx2, AvxVnni, Avx512Vnni };
+// AvxVnni, Avx512Vnni, Avx2, Avx and Scalar that the CPU (and this build) has; all give the same bits.
+enum class GgufCpuBackend { Automatic, Scalar, Avx, Avx2, AvxVnni, Avx512Vnni };
 [[nodiscard]] bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept;
 [[nodiscard]] const char* gguf_cpu_backend_name(GgufCpuBackend backend) noexcept;
 [[nodiscard]] GgufCpuBackend gguf_cpu_backend_selected(GgufCpuBackend requested) noexcept;
@@ -146,6 +146,7 @@ void swiglu_scalar(const float*, const float*, std::size_t, std::uint16_t*);
 void geglu_scalar(const float*, const float*, std::size_t, std::uint16_t*);
 void clamped_swiglu_scalar(const float*, const float*, std::size_t, float, float, bool, std::uint16_t*);
 #if defined(NINFER_CPU_EXPERT_X86)
+void rows_avx(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
 void rows_avx2(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
 #    if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
 void rows_avx_vnni(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
