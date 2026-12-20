@@ -133,7 +133,7 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
         std::vector<ninfer::TokenLogprob> records;
         records.reserve(reads.size());
         std::optional<PreparedRequest> branched;
-        if (service.runs_branches() && !has_media) {
+        if (service.runs_branches() && text_only_reads(reads)) {
             try {
                 branched.emplace(
                     service.submit_branches(reads, {.phase_timings = true}, cancelled, read_cache));

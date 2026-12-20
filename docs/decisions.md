@@ -138,7 +138,9 @@ Five settings change how the questions are asked, in both endpoints:
     - `"content_free"` (strength 1) uses the arithmetic mean of three reads of the same
       listing with state `"N/A"`, `""` and `"[MASK]"`. These reads keep the instructions
       and question, omit media and conversation, and run before the shift's stopping test.
-      This adds three label trees per listing, including the first one.
+      This adds three label trees per listing, including the first one. When the model
+      supports branched reads, these text probes can reuse memoized results even when
+      the question includes images or video.
     - `"batch"` (strength 0.75) takes the arithmetic mean of the uncorrected L0 distributions
       after rotation stops and before reasoning. Each choice question contributes once,
       including the question being corrected. The group must contain at least two choice
@@ -232,7 +234,9 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
     both capitalizations), and `"score"` (`first_level` `1` by default for 2 to 9 levels numbered
     `1..K`, or `0` for 2 to 10 levels numbered `0..K-1`, reporting expected `score`).
   - `level`: `"raw"` (default, single forward read), `"tacit"` (enables `adaptive: true`)
-    or `"L0"` (enables cyclic shifts).
+    or `"L0"` (enables cyclic shifts). An explicit `"raw"` item clears inherited reasoning,
+    runoff, rotations and their prior. The server then applies the item's own `adaptive`
+    and `debias` settings. A `"tacit"` item keeps inherited rotations.
   - `adaptive` (boolean) and `tau` (non-negative log-odds threshold, default `0.5`): when `adaptive`
     is true and the Pass-1 log-odds margin `ln(p1 / p2)` falls below `tau`, that item escalates to
     thinking within its own `reasoning_budget` (or alias `cot_max_tokens`, `1..65536`, default
