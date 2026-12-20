@@ -3120,6 +3120,12 @@ struct Qwen4ExpCore::Impl {
                 r.vision_wave.reset();
             }
             r.media_ready = std::min(round.ready, selection.ready);
+            // The caller can cancel while an overlay window owns the rank arenas.
+            // End at this boundary, before a long text step consumes the window.
+            if (r.cancelled.load(std::memory_order_acquire)) {
+                finish_now(request, FinishReason::Cancelled);
+                return std::nullopt;
+            }
         }
         const PromptStep step = prompt_step(r, cuts);
         if (opens_branches(r, step.tokens)) {

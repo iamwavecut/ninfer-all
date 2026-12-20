@@ -2002,7 +2002,7 @@ void vision_residency_test(const char* artifact) {
     std::cout << "VISION_RESIDENCY failures=" << failures << '\n';
 }
 
-// Use a real clip with several temporal groups. Run with NINFER_VIDEO_WAVE=verify to
+// Use a real clip with several temporal groups. Select one verification mode to
 // compare the gathered embeddings with the serial tower before text consumes them.
 void video_recovery_test(const char* artifact, const char* path) {
     std::ifstream file(path, std::ios::binary);
@@ -2027,7 +2027,11 @@ void video_recovery_test(const char* artifact, const char* path) {
     o.vision_residency = ninfer::VisionResidency::Overlay;
     o.vision_max_merged_tokens = 1024;
     o.vision_embedding_cache = false;
-    o.vision_adaptive_video = true;
+    // A temporal split needs multiple groups within one item. A wave needs several items.
+    const auto* split = std::getenv("NINFER_VISION_DP");
+    const bool wave = !split || std::string_view(split) != "verify" ||
+                      std::getenv("NINFER_VIDEO_WAVE") != nullptr;
+    o.vision_adaptive_video = wave;
     // Leave enough text workspace on the second rank for its share of the tower.
     o.prefill_chunk = 2048;
     ninfer::Engine engine(o);
@@ -2035,8 +2039,8 @@ void video_recovery_test(const char* artifact, const char* path) {
     r.execution.logprobs = true;
     const auto run = [&] { return engine.generate(engine.prepare(input), r); };
     const auto reference = run();
-    check(reference.timings.overlay_windows >= 2 && !reference.content_logprobs.empty(),
-          "the video must stream multiple native items and produce text with log probabilities");
+    check(reference.timings.overlay_windows >= (wave ? 2U : 1U) && !reference.content_logprobs.empty(),
+          "the video must stream the requested windows and produce text with log probabilities");
 
     PromptSteps progress;
     auto handle = engine.submit(engine.prepare(input), r, ninfer::OutputConsumerMode::Streaming,
