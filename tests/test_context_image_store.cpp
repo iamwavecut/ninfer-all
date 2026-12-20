@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -29,9 +30,11 @@ using ninfer::PrefixReusePath;
 using ninfer::TokenId;
 using ninfer::runtime::prefix_cache::TapHint;
 using ninfer::runtime::prefix_cache::TapHintKind;
+using ninfer::runtime::ContextImageIdentity;
 using ninfer::runtime::ContextImageStore;
 using ninfer::runtime::ContextImageStoreOptions;
 using ninfer::runtime::ContextMediaMark;
+using ninfer::runtime::ImageAdmission;
 using ninfer::runtime::MessageCheckpoint;
 
 int failures = 0;
@@ -796,6 +799,99 @@ void check_message_checkpoint() {
 
 } // namespace
 
+// Images with an identity (ContextImageIdentity, from the header codec): one prompt's images of
+// other identities are other images, each found, loaded and kept on disk by its own.
+struct KeyedHeader {
+    std::uint32_t position = 0;
+    std::uint64_t key      = 0;
+};
+
+struct KeyedCodec {
+    static void write(const KeyedHeader& header, std::vector<std::byte>& extra) {
+        extra.resize(sizeof(header.key));
+        std::memcpy(extra.data(), &header.key, sizeof(header.key));
+    }
+
+    static bool read(std::span<const std::byte> extra, KeyedHeader& header) {
+        if (extra.size() != sizeof(header.key)) { return false; }
+        std::memcpy(&header.key, extra.data(), sizeof(header.key));
+        return true;
+    }
+
+    static ContextImageIdentity identity(const KeyedHeader& header) { return {header.key, 0}; }
+};
+
+using KeyedStore = ContextImageStore<KeyedHeader, KeyedCodec>;
+
+void check_identity(const std::filesystem::path& root) {
+    const auto dir = root / "keyed";
+    const auto a   = prompt(100);
+    const auto keyed_save = [](std::uint32_t position, std::uint32_t seed, std::uint64_t key) {
+        return [=](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+            for (std::uint64_t at = first * page_bytes; at < image_bytes(position); ++at) {
+                pages[at / page_bytes][at % page_bytes] = pattern(seed, at);
+            }
+            return KeyedHeader{.position = position, .key = key};
+        };
+    };
+    const auto keyed_loads = [](KeyedStore& store, const std::vector<TokenId>& tokens,
+                                std::uint32_t seed, std::uint64_t key) {
+        KeyedStore::Lineage lineage;
+        bool same        = true;
+        const auto bytes = store.load(
+            tokens, {}, lineage,
+            [&](const KeyedHeader& header, std::span<std::byte* const> pages, std::size_t pb) {
+                same = header.key == key;
+                for (std::uint64_t at = 0; same && at < image_bytes(100); ++at) {
+                    same = pages[at / pb][at % pb] == pattern(seed, at);
+                }
+            },
+            {key, 0});
+        return bytes.has_value() && same;
+    };
+    const auto configure_keyed = [&](KeyedStore& store, bool restore) {
+        ContextImageStoreOptions options;
+        options.host_budget  = 16 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        options.disk_restore = restore;
+        store.configure(options, "test-keyed-profile", image_bytes, {});
+        store.pin_reserve();
+    };
+    {
+        KeyedStore store;
+        configure_keyed(store, false);
+        KeyedStore::Lineage lineage;
+        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, lineage,
+                        keyed_save(100, 1, 0))
+                  .has_value(),
+              "an image without an identity is stored");
+        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, lineage,
+                        keyed_save(100, 2, 5), ImageAdmission::BestEffort, {5, 0})
+                  .has_value(),
+              "the same prompt's image of another identity is another image");
+        check(!store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, lineage,
+                         keyed_save(100, 3, 5), ImageAdmission::BestEffort, {5, 0})
+                   .has_value(),
+              "an image of a held prefix and identity is not stored twice");
+        check(store.images().size() == 2, "both identities' images are held");
+        check(keyed_loads(store, a, 1, 0) && keyed_loads(store, a, 2, 5),
+              "each identity loads its own image");
+        check(!store.index(a, {}, {7, 0}).has_value(), "an identity without an image finds none");
+        const auto [written, bytes] = store.spill_to_disk();
+        check(written == 2 && on_disk(dir) == 2, "both images go to the disk tier at a stop");
+    }
+    {
+        KeyedStore store;
+        configure_keyed(store, true);
+        check(store.images().size() == 2 && store.index(a, {}, {5, 0}).has_value() &&
+                  store.index(a, {}).has_value(),
+              "a restart indexes both images by their identities");
+        check(keyed_loads(store, a, 2, 5), "the scanned image of an identity reads back");
+    }
+}
+
 int main() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -816,6 +912,7 @@ int main() {
         check_records(root);
         check_cache_file(root);
         check_sharing(root);
+        check_identity(root);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;

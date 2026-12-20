@@ -25,7 +25,7 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 | [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Classify inputs and read probabilities for each available answer. |
 | [OpenAI Responses API](https://iamwavecut.github.io/ninfer-all/docs/responses.html) | Create a response, stream events and continue a conversation. |
 | [Anthropic Messages API](https://iamwavecut.github.io/ninfer-all/docs/messages.html) | Pass messages and tools to the Anthropic endpoint. |
-| [Grafts and adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html) | Load a prompt prefix, apply LoRA weights or steer a response. |
+| [Grafts and adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html) | Load a prompt prefix or set per-request LoRA scales on Qwen3.5-core and Mistral 5. |
 | [Server command reference](https://iamwavecut.github.io/ninfer-all/docs/server-options.html) | Set startup limits, storage, sampling and network options. |
 | [Server logs](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html) | Interpret startup memory, request timing and errors. |
 | [Server context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) | Select a cache tier and control prefix reuse. |

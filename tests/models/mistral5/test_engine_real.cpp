@@ -3,6 +3,8 @@
 //   NINFER_MISTRAL5_PLACEMENTS  the routed experts' places to compare, comma separated: device,
 //                               host, disk (host,disk by default; device needs about 53 GiB)
 //   NINFER_MISTRAL5_IMAGE       optional, an image file: the vision checks run with it
+//   NINFER_MISTRAL5_LORA        optional, a LoRA adapter of the artifact (llama.cpp GGUF): the
+//                               LoRA checks run with it
 // Placements: greedy tokens of a 2,600-token prompt and of a group of four short prompts are the
 // same bit for bit with every place of the experts, an automatic cache and none
 // (--expert-cache-mib 0, which keeps the two whole-layer banks only); experts off the device
@@ -15,6 +17,10 @@
 // [/THINK], and the model answers after it.
 // Vision: an image prompt gets a reply (reasoning or an answer), with the same greedy tokens with the
 // tower resident and streamed from pinned memory, and again from the prepared-image cache.
+// LoRA: at scale 0 and with `lora: []` a request gives the tokens and log probabilities of an
+// Engine without the adapter, bit for bit, and at scale 1 others; one prompt at alternating scales
+// resumes only from states computed at its own scale (none at a scale's first request, most of the
+// prompt at a repeat); two requests at scales 1 and 0 decoded together each give their reply alone.
 
 #include "ninfer/engine.h"
 
@@ -30,6 +36,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -347,6 +354,132 @@ void check_vision(const char* artifact, ExpertResidency place, const char* image
     }
 }
 
+// A greedy chat reply with log probabilities at the given `lora` (unset: the adapters' startup
+// scales); `reuse` lets it resume from cached prefixes, with the boundary that serving's default
+// automatic caching places after the prompt's last message.
+GenerationResult lora_reply(Engine& engine, const std::string& text,
+                            std::optional<std::vector<LoraScale>> lora, bool reuse) {
+    PromptInput input  = chat(text, false);
+    input.options.lora = std::move(lora);
+    if (reuse) {
+        input.context_cache.markers.push_back(
+            {.after_message_count = 1, .evidence = SharedCandidateEvidence::DefaultAutomatic});
+    }
+    RequestOptions request               = greedy(48, false);
+    request.execution.logprobs           = true;
+    request.execution.allow_prefix_reuse = reuse;
+    return engine.generate(engine.prepare(std::move(input)), request);
+}
+
+bool same_reply(const GenerationResult& a, const GenerationResult& b) {
+    if (a.generated_token_ids != b.generated_token_ids ||
+        a.content_logprobs.size() != b.content_logprobs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.content_logprobs.size(); ++i) {
+        if (a.content_logprobs[i].logprob != b.content_logprobs[i].logprob ||
+            a.content_logprobs[i].top_values != b.content_logprobs[i].top_values) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void check_lora(const char* artifact, ExpertResidency place, const char* adapter) {
+    const std::string question = "Explain how a refrigerator keeps food cold.";
+    const std::string other    = "Why is the sky blue?";
+    std::string long_question;
+    for (int i = 0; i < 220; ++i) {
+        long_question += "Item " + std::to_string(i) + ": the " +
+                         std::string(i % 2 ? "red" : "blue") + " crate holds " +
+                         std::to_string(i * 7 % 13) + " parts. ";
+    }
+    long_question += "\n\nHow many crates are red? Answer with one number.";
+    std::vector<GenerationResult> plain;
+    {
+        EngineOptions options                         = base(artifact, place, 1);
+        options.context_cache.enabled                 = true;
+        options.context_cache.host_cache_budget_bytes = 4ULL << 30;
+        Engine engine(options);
+        plain.push_back(lora_reply(engine, long_question, std::nullopt, true));
+        plain.push_back(lora_reply(engine, question, std::nullopt, false));
+    }
+    const auto at = [](float scale) { return std::vector<LoraScale>{{.id = 0, .scale = scale}}; };
+    EngineOptions options                         = base(artifact, place, 1);
+    options.context_cache.enabled                 = true;
+    options.context_cache.host_cache_budget_bytes = 4ULL << 30;
+    options.lora_adapters.push_back({.path = adapter, .scale = 1.0F});
+
+    // One prefix at alternating scales on one sequence and the host store. A prompt read whole
+    // keeps no checkpoint, the next request at its scale keeps one where it departs (rounded down
+    // to 256 tokens), and a later one resumes there (Prefix reuse). Each scale's first request
+    // resumes from no state another scale computed; the third in a row, and a return to a scale
+    // after the others, resume from that scale's own checkpoint.
+    {
+        const std::vector<std::pair<float, bool>> order = {
+            {0.0F, false}, {0.0F, false}, {0.0F, true},  {1.0F, false}, {1.0F, false},
+            {1.0F, true},  {0.5F, false}, {0.5F, false}, {0.5F, true},  {0.0F, true},
+            {1.0F, true}};
+        std::vector<float> seen;
+        Engine cached(options);
+        for (const auto& [scale, resumes] : order) {
+            const GenerationResult result = lora_reply(cached, long_question, at(scale), true);
+            const bool first        = std::find(seen.begin(), seen.end(), scale) == seen.end();
+            const std::string label = "LoRA cache at scale " + std::to_string(scale) + ": ";
+            std::cout << nlohmann::json{{"kind", "lora_cache"},
+                                        {"scale", scale},
+                                        {"prompt_tokens", result.prompt.prompt_tokens},
+                                        {"reused_prompt_tokens", result.reused_prompt_tokens}}
+                             .dump()
+                      << std::endl;
+            if (first) {
+                expect(result.reused_prompt_tokens == 0,
+                       label + "a scale's first request resumes from no other scale's state");
+                if (seen.empty()) {
+                    expect(same_reply(result, plain[0]),
+                           label + "the reply of an Engine without the adapter, bit for bit");
+                }
+                seen.push_back(scale);
+            }
+            if (resumes) {
+                expect(result.reused_prompt_tokens * 2 > result.prompt.prompt_tokens,
+                       label + "resumes from its own scale's checkpoint");
+            }
+        }
+        expect(!cached.has_failed(), "LoRA: the cached Engine has not failed");
+    }
+
+    options.max_concurrency = 2;
+    Engine engine(options);
+
+    expect(same_reply(lora_reply(engine, question, at(0.0F), false), plain[1]),
+           "LoRA: scale 0 gives the reply of an Engine without the adapter, bit for bit");
+    expect(same_reply(lora_reply(engine, question, std::vector<LoraScale>{}, false), plain[1]),
+           "LoRA: lora [] gives the reply of an Engine without the adapter, bit for bit");
+    const GenerationResult steered = lora_reply(engine, question, std::nullopt, false);
+    expect(!same_reply(steered, plain[1]), "LoRA: the startup scale 1 changes the reply");
+    expect(same_reply(lora_reply(engine, question, at(1.0F), false), steered),
+           "LoRA: scale 1 named gives the startup scale's reply");
+
+    // Two requests at different scales in one batch, each as alone.
+    const GenerationResult alone_off = lora_reply(engine, other, at(0.0F), false);
+    std::vector<GenerationSubmission> group;
+    for (const auto& [text, scale] : {std::pair{question, 1.0F}, std::pair{other, 0.0F}}) {
+        PromptInput input  = chat(text, false);
+        input.options.lora = at(scale);
+        RequestOptions request               = greedy(48, false);
+        request.execution.logprobs           = true;
+        request.execution.allow_prefix_reuse = false;
+        group.push_back({.prompt = engine.prepare(std::move(input)), .options = request});
+    }
+    auto handles = engine.submit_group(std::move(group));
+    expect(same_reply(handles[0].wait(), steered),
+           "LoRA: scale 1 beside scale 0 gives its reply alone");
+    expect(same_reply(handles[1].wait(), alone_off),
+           "LoRA: scale 0 beside scale 1 gives its reply alone");
+    expect(!engine.has_failed(), "LoRA: the Engine has not failed");
+}
+
 } // namespace
 
 int main() {
@@ -366,6 +499,9 @@ int main() {
         check_thinking_budget(artifact, first);
         if (const char* image = std::getenv("NINFER_MISTRAL5_IMAGE")) {
             check_vision(artifact, first, image);
+        }
+        if (const char* adapter = std::getenv("NINFER_MISTRAL5_LORA")) {
+            check_lora(artifact, first, adapter);
         }
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

@@ -475,6 +475,49 @@ DirectionAdapter load_adapter(const LoraAdapterSource& source, const TextConfig&
 
 } // namespace
 
+LoraFile read_lora_file(const std::filesystem::path& path) {
+    const SteeringError error("LoRA adapter", path);
+    const GgufFile file = read_gguf(path, error);
+    error.require(text_value(file, "general.type") == "adapter" &&
+                      text_value(file, "adapter.type") == "lora",
+                  "is not a LoRA adapter (general.type adapter, adapter.type lora)");
+    error.require(!file.types.contains("adapter.alora.invocation_tokens"),
+                  "is an activated LoRA, which this engine does not run");
+    LoraFile out;
+    out.architecture = text_value(file, "general.architecture");
+    if (const auto found = file.numbers.find("adapter.lora.alpha"); found != file.numbers.end()) {
+        error.require(file.types.at("adapter.lora.alpha") == kGgufF32,
+                      "adapter.lora.alpha is not an F32 value");
+        out.alpha = static_cast<float>(found->second);
+        error.require(finite(out.alpha), "adapter.lora.alpha is not finite");
+    }
+    std::map<std::string, std::pair<const GgufTensor*, const GgufTensor*>, std::less<>> pairs;
+    for (const GgufTensor& tensor : file.tensors) {
+        const std::string_view name = tensor.name;
+        if (name.ends_with(".lora_a")) {
+            pairs[std::string(name.substr(0, name.size() - 7))].first = &tensor;
+        } else if (name.ends_with(".lora_b")) {
+            pairs[std::string(name.substr(0, name.size() - 7))].second = &tensor;
+        } else {
+            error.fail("tensor '" + tensor.name + "' is neither a lora_a nor a lora_b");
+        }
+    }
+    error.require(!pairs.empty(), "holds no LoRA tensors");
+    for (const auto& [base, pair] : pairs) {
+        error.require(pair.first != nullptr && pair.second != nullptr,
+                      "'" + base + "' lacks its lora_a or its lora_b");
+        LoraTensors& site = out.sites[base];
+        site.a            = pair.first->ne;
+        site.b            = pair.second->ne;
+        site.b_values     = tensor_values(file, *pair.second);
+        for (const float value : site.b_values) {
+            error.require(finite(value), "'" + base + "' lora_b holds a value that is not finite");
+        }
+    }
+    out.digest = frontend::sha256(std::span<const std::uint8_t>(file.bytes));
+    return out;
+}
+
 Steering load_steering(const std::vector<LoraAdapterSource>& adapters,
                        const std::vector<ControlVectorSource>& vectors,
                        const std::optional<ControlVectorLayers>& layers, const TextConfig& text) {

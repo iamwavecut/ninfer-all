@@ -9,8 +9,11 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 // LoRA adapters that remove a residual direction and control vectors, both in llama.cpp's GGUF
@@ -51,6 +54,29 @@ struct Steering {
 
     [[nodiscard]] bool empty() const noexcept { return adapters.empty() && layer_vectors.empty(); }
 };
+
+// One site of a llama.cpp LoRA adapter file: the shapes of its lora_a and lora_b (ggml's ne, the
+// first extent the fastest) and lora_b's values as stored, the rank values of each hidden index
+// together.
+struct LoraTensors {
+    std::array<std::uint64_t, 4> a{1, 1, 1, 1}, b{1, 1, 1, 1};
+    std::vector<float> b_values;
+};
+
+// A llama.cpp LoRA adapter file read for a family's own checks: its architecture, its alpha (0
+// without adapter.lora.alpha), each site by its tensor name without .lora_a / .lora_b, and the
+// file's SHA-256 (DirectionAdapter::digest).
+struct LoraFile {
+    std::string architecture;
+    float alpha = 0.0F;
+    std::map<std::string, LoraTensors, std::less<>> sites;
+    std::array<std::uint8_t, 32> digest{};
+};
+
+// Reads a llama.cpp LoRA GGUF (general.type adapter, adapter.type lora, not an activated LoRA)
+// whose every tensor is a site's lora_a or lora_b with its partner, F32, F16 or BF16. Throws
+// std::invalid_argument naming the file and the first inconsistency found.
+[[nodiscard]] LoraFile read_lora_file(const std::filesystem::path& path);
 
 // Reads and validates every adapter and control vector against `text`. Throws
 // std::invalid_argument naming the file and the first inconsistency found.

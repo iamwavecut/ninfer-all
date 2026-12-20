@@ -96,6 +96,8 @@ struct Sequence {
     std::optional<CudaEventTimer> vision_timer;
     double prior_vision_ms = 0;
     bool timed             = false;
+    bool steered           = false; // a nonzero scale of Executor::set_lora
+    std::array<std::uint64_t, 2> lora{};
 };
 
 // A recurrent layer's state and convolution history in a sequence's recurrence buffer.
@@ -199,7 +201,11 @@ struct Core {
     // The first sequence's decode step (index 0) and verifications of two to kGraphTokens tokens,
     // and each of its draft steps.
     static constexpr std::uint32_t kGraphTokens = 4;
-    std::vector<DecodeGraphExecutable> graphs, draft_graphs;
+    std::vector<DecodeGraphExecutable> graphs, steered_graphs, draft_graphs;
+    // The LoRA adapters (Options::lora, kernels::Directions): their directions, factors and
+    // owners, each sequence's scales, the sequence numbers and the sequence of each row of a call
+    // of several sequences.
+    DeviceBuffer lora_units, lora_factors, lora_owners, lora_scales, lora_sequences, lora_rows;
     // Reads a narrow call's weights into the L2 cache beside the kernels before those that take
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
     std::unique_ptr<models::WeightReadAhead> ahead;
@@ -597,6 +603,43 @@ struct Core {
         if (ahead && !ahead->active()) { ahead.reset(); }
         if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
+        }
+        if (const auto& lora = options.lora) {
+            if (lora->sites.size() != model.layers.size() || lora->adapters == 0 ||
+                lora->adapters > kMaximumLoraAdapters ||
+                lora->directions.size() != lora->factors.size() * hidden ||
+                lora->owners.size() != lora->factors.size()) {
+                throw std::invalid_argument("Mistral 5: LoRA adapters of another model");
+            }
+            for (const auto& sites : lora->sites) {
+                for (const LoraSite& site : sites) {
+                    if (site.count > std::uint32_t(kernels::write_directions)) {
+                        throw std::invalid_argument("Mistral 5: a LoRA site removes more than " +
+                                                    std::to_string(kernels::write_directions) +
+                                                    " directions");
+                    }
+                }
+            }
+            const std::size_t directions = std::max<std::size_t>(lora->factors.size(), 1);
+            reserve(lora_units, directions * hidden * sizeof(float));
+            reserve(lora_factors, directions * sizeof(float));
+            reserve(lora_owners, directions * sizeof(std::int32_t));
+            reserve(lora_scales, sequences.size() * lora->adapters * sizeof(float));
+            reserve(lora_sequences, sequences.size() * sizeof(std::int32_t));
+            reserve(lora_rows, kernels::projection_tokens * sizeof(std::int32_t));
+            if (!lora->factors.empty()) {
+                lora_units.copy_from_host(lora->directions.data(),
+                                          lora->directions.size() * sizeof(float));
+                lora_factors.copy_from_host(lora->factors.data(),
+                                            lora->factors.size() * sizeof(float));
+                lora_owners.copy_from_host(lora->owners.data(),
+                                           lora->owners.size() * sizeof(std::int32_t));
+            }
+            const std::vector<float> none(sequences.size() * lora->adapters, 0.f);
+            lora_scales.copy_from_host(none.data(), none.size() * sizeof(float));
+            std::vector<std::int32_t> numbers(sequences.size());
+            std::iota(numbers.begin(), numbers.end(), 0);
+            lora_sequences.copy_from_host(numbers.data(), numbers.size() * sizeof(std::int32_t));
         }
         if (options.expert_parallel) { plan_ranges(); }
         span_tokens = plan_span();
@@ -1767,6 +1810,42 @@ struct Core {
         std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
     }
 
+    // The LoRA scales of a call whose rows come in chunks of up to `chunk` (Parts), each site's
+    // directions to be set by run(): none when no sequence of the call runs a nonzero scale, so
+    // that the call is the one without --lora. A call of several sequences (together()) holds
+    // projection_tokens rows at most.
+    std::optional<kernels::Directions> directions(Parts parts, int chunk) {
+        if (!options.lora || std::none_of(parts.begin(), parts.end(), [](const Part& p) {
+                return p.sequence->steered;
+            })) {
+            return std::nullopt;
+        }
+        kernels::Directions d;
+        d.unit     = static_cast<const float*>(lora_units.p);
+        d.factor   = static_cast<const float*>(lora_factors.p);
+        d.owner    = static_cast<const std::int32_t*>(lora_owners.p);
+        d.scales   = static_cast<const float*>(lora_scales.p);
+        d.adapters = int(options.lora->adapters);
+        if (parts.size() == 1) { // every row of a chunk is the sequence's
+            d.rows = static_cast<const std::int32_t*>(lora_sequences.p) +
+                     (parts.front().sequence - sequences.data());
+            d.row_width = chunk;
+            return d;
+        }
+        std::array<std::int32_t, kernels::projection_tokens> rows{};
+        int n = 0;
+        for (const Part& p : parts) {
+            for (int i = 0; i < p.n; ++i) {
+                rows.at(std::size_t(p.first + i)) = std::int32_t(p.sequence - sequences.data());
+            }
+            n = std::max(n, p.first + p.n);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(lora_rows.p, rows.data(), n * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        d.rows = static_cast<const std::int32_t*>(lora_rows.p);
+        return d;
+    }
+
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
     void run(Parts parts, int n, int limit, int rows, int first) {
@@ -1785,7 +1864,22 @@ struct Core {
         if (image && model.mtp) {
             kernels::save_embeddings<G>(residual, static_cast<B*>(image_input.p), n, stream);
         }
-        const bool forked = forks(n);
+        const bool forked   = forks(n);
+        const auto steering = directions(parts, chunk);
+        // The pending write's directions: its site's, where the call runs a nonzero scale.
+        kernels::Directions edit;
+        const auto edited = [&](const Layer& l, int write) -> const kernels::Directions* {
+            if (!steering) { return nullptr; }
+            const LoraSite& site =
+                options.lora->sites[std::size_t(&l - model.layers.data())][std::size_t(write)];
+            if (site.count == 0) { return nullptr; }
+            edit        = *steering;
+            edit.unit   = steering->unit + std::size_t(site.first) * hidden;
+            edit.factor = steering->factor + site.first;
+            edit.owner  = steering->owner + site.first;
+            edit.count  = int(site.count);
+            return &edit;
+        };
         // Beside the forked experts a verification's kernels leave the memory nothing to read ahead
         // with: two drafts on an RTX PRO 6000 ran 202 tok/s with it and 206 without.
         reads_ahead      = ahead && n <= (forked ? 1 : ahead->columns());
@@ -1822,7 +1916,7 @@ struct Core {
             }
             if (l.kind != '-') {
                 mixer(l, parts, x, y, tmp, n, at, limit);
-                pending = {&l.mixer, y, nullptr};
+                pending = {&l.mixer, y, nullptr, edited(l, 0)};
                 if (l.bank >= 0) { connect(residual, {ffn_input}, n); }
             }
             if (l.kind == '-' || l.bank >= 0) {
@@ -1834,7 +1928,7 @@ struct Core {
                         routed_experts(l, down, x, routed, tmp, n);
                     }
                 }
-                pending = {&l.ffn, y, l.bank >= 0 ? routed : nullptr};
+                pending = {&l.ffn, y, l.bank >= 0 ? routed : nullptr, edited(l, 1)};
             }
             if (!carries) { connect(residual, {}, n); }
         };
@@ -1956,7 +2050,7 @@ struct Core {
         const int n = int(input.size());
         if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
             (n == 1 || verifies) && seq.next_image == seq.items.size()) {
-            graphs[n - 1].launch(stream);
+            (seq.steered ? steered_graphs : graphs)[n - 1].launch(stream);
         } else {
             span_rows = static_cast<float*>(borrowed.p);
             if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
@@ -2245,12 +2339,21 @@ void Executor::warm_up() {
             const int limit          = int(options().max_context);
             const auto drafts        = std::max(options().lookup_tokens, options().mtp_tokens);
             const std::uint32_t most = std::min(drafts + 1, Run::kGraphTokens);
-            for (std::uint32_t n = 1; n <= most; ++n) {
-                const typename Run::Part part{&seq, 0, int(n),
-                                              n == 1 ? kernels::Trail{} : p.trail(0)};
-                p.graphs.push_back(record(
-                    [&] { p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0); }));
+            // With --lora a sequence's steered calls read its scales, which set_lora() writes:
+            // changing them captures nothing.
+            for (const bool steered : {false, true}) {
+                if (steered && !options().lora) { break; }
+                seq.steered = steered;
+                for (std::uint32_t n = 1; n <= most; ++n) {
+                    const typename Run::Part part{&seq, 0, int(n),
+                                                  n == 1 ? kernels::Trail{} : p.trail(0)};
+                    (steered ? p.steered_graphs : p.graphs)
+                        .push_back(record([&] {
+                            p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0);
+                        }));
+                }
             }
+            seq.steered = false;
             for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
                 p.draft_graphs.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
             }
@@ -2339,6 +2442,35 @@ void Executor::reset(std::uint32_t slot, bool keep_pages) {
 
 std::uint32_t Executor::position(std::uint32_t slot) const {
     return (*impl_)([&](auto& p) { return p.sequences.at(slot).position; });
+}
+
+void Executor::set_lora(std::uint32_t slot, std::span<const float> scales,
+                        const std::array<std::uint64_t, 2>& key) {
+    (*impl_)([&](auto& p) {
+        auto& s                    = p.sequences.at(slot);
+        const auto& lora           = p.options.lora;
+        const std::size_t adapters = lora ? lora->adapters : 0;
+        const auto nonzero         = [](float scale) { return scale != 0.f; };
+        const bool steers          = std::any_of(scales.begin(), scales.end(), nonzero);
+        if (scales.size() > adapters &&
+            std::any_of(scales.begin() + std::ptrdiff_t(adapters), scales.end(), nonzero)) {
+            throw std::invalid_argument("Mistral 5 was started without these LoRA adapters");
+        }
+        s.lora = key;
+        if (!lora) { return; }
+        std::array<float, kMaximumLoraAdapters> row{};
+        std::copy_n(scales.begin(), std::min<std::size_t>(scales.size(), lora->adapters),
+                    row.begin());
+        s.steered = steers;
+        // A copy from pageable memory is staged before the call returns.
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(p.lora_scales.p) + slot * lora->adapters,
+                                   row.data(), lora->adapters * sizeof(float),
+                                   cudaMemcpyHostToDevice, p.stream));
+    });
+}
+
+std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
+    return (*impl_)([&](auto& p) { return p.sequences.at(slot).lora; });
 }
 
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
@@ -2529,6 +2661,7 @@ void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
     (*impl_)([&](auto& p) {
         auto& s     = p.sequences.at(slot);
         at.position = s.position;
+        at.lora     = s.lora;
         p.copy(s.recurrence, s.checkpoint);
         if (p.sealed_kv) {
             p.copy(s.edges, s.checkpoint_edges);
@@ -2549,6 +2682,7 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
                                 std::min(s.sealed, at.position / std::uint32_t(kPagedKVPageSize)));
         }
         s.position = at.position;
+        s.lora     = at.lora;
         p.image_floors.lower(slot, at.position);
     });
 }
@@ -2583,7 +2717,7 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
             s.checkpoint_sealed = std::max(s.checkpoint_sealed, n / std::uint32_t(kPagedKVPageSize));
         }
         p.image(s, n, at != nullptr, pages, page_bytes, false, first);
-        return Snapshot{n};
+        return Snapshot{n, at ? at->lora : s.lora};
     });
 }
 
@@ -2595,6 +2729,7 @@ void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std:
         p.image(s, at.position, false, pages, page_bytes, true);
         s.position = at.position;
         s.sealed   = at.position / std::uint32_t(kPagedKVPageSize);
+        s.lora     = at.lora;
         p.image_floors.loaded(slot);
         s.held_at.reset();
         s.hold_wanted.reset();

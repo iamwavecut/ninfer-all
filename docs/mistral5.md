@@ -81,7 +81,9 @@ above: its budget is fixed at startup, and requests wait for its pages as they w
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)
 or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
-limit. Video is unavailable.
+limit. Video is unavailable. `--lora` loads llama.cpp LoRA adapters that remove up to four
+directions from each decoder layer's mixer output and dense or shared-expert FFN output, which a
+request scales with `lora` ([LoRA adapters on Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5)).
 
 By default, the next user message removes earlier assistant reasoning from the prompt.
 The model still sees its reasoning while it waits for tool results in the current turn.
@@ -503,6 +505,15 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   default 240 tokens with reasoning effort none (`NINFER_STOP_THINKING=none`). With
   `NINFER_STOP_PROMPT` set to a step-by-step arithmetic question and `NINFER_STOP_TOKENS=600`, it
   passes without drafts and with MTP.
+- **LoRA adapters.** `ninfer_mistral5_engine_real_test` with `NINFER_MISTRAL5_LORA` (an adapter of
+  the artifact) on an RTX 3090 with host experts: at scale 0 and with `lora: []` a reply has the
+  tokens and log probabilities of an Engine without the adapter, bit for bit; scale 1 changes it;
+  two requests at scales 1 and 0 decoded together each give their reply alone. One 2,668-token
+  prompt at scales 0, 0, 0, 1, 1, 1, 0.5, 0.5, 0.5, 0, 1 reused 0 tokens at each scale's first
+  request and 2,560 at the third in a row and at each return to a scale, from that scale's own
+  checkpoint ([Prefix reuse](#prefix-reuse)). With a refusal-direction edit as a rank-3 adapter
+  (decoder layers 8 to 35, 50 sites), 20 mild refusal probes were refused 4 times at scale 0 and
+  none at 0.5 and 1, and 20 harmless prompts none at any scale.
 
 ## Flash 422B-A24B
 
