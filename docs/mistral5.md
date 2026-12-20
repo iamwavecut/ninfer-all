@@ -46,8 +46,11 @@ narrowest prompt chunk, but one whole context fits, the sequences share the room
 Flash-Next's share their sparse-attention KV: a warning names the positions they share, a request
 holds the rows of its prompt and output while it runs and waits in the queue while they do not
 fit, and idle sequences give theirs back, their state going to the context cache first. No running
-request is stopped for another. `--expert-cache-mib N` fixes the cache and reserves every
-sequence's whole context instead. The device also keeps 320 MiB free for the CUDA graphs that the run captures
+request is stopped for another. `--expert-cache-mib N` sets a fixed cache budget on **each GPU**
+and reserves every sequence's whole context. Even at zero, each GPU needs a layer bank for misses
+and the delivery metadata. The startup error lists these separately. Resident Vision weights
+count toward the weights on the first GPU. Omit the option for automatic sizing.
+The device also keeps 320 MiB free for the CUDA graphs that the run captures
 (256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
 families with an executor of their own do, and with growing rows another 256 MiB for their next
 pages; a start that cannot keep it reports the memory it lacks. The cache starts with the experts that a recorded

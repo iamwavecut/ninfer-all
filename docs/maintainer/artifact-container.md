@@ -343,7 +343,10 @@ The binder checks parameter coverage and component dependencies. The Op checks a
 The converter and codec tests establish code, scale and padding correctness. A valid directory alone cannot establish kernel support.
 
 The [materializer](../../src/artifact/materializer.cpp) reads host data before device uploads.
-The direct I/O path combines aligned spans into 16 MiB blocks for eight workers. Register the populated host pages once.
+The direct I/O path combines aligned spans into 16 MiB blocks for eight workers. After all ranks finish
+uploading or clearing their arenas and release the staging slots, register the mapped and pinned
+blocks. Recheck the automatic pin budget before registering optional parts. Report completion
+only after the host and device weights are ready.
 For device spans over 8 MiB the staging ring uses up to four 8 MiB slots and at most two concurrent reads.
 Wait for the previous transfer before reusing a slot. Submit uploads in file order.
 Order padding, tail clears and uploads on the same rank transfer stream.

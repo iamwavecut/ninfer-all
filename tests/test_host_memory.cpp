@@ -27,6 +27,21 @@ void write(const std::filesystem::path& path, const std::string& text) {
     std::ofstream(path) << text;
 }
 
+int check_registration_budget() {
+    using ninfer::pinnable_prefix_bytes;
+    constexpr std::size_t ends[] = {64 * 1024, kGiB, 2 * kGiB};
+    int failures = 0;
+    failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB, 4 * kGiB) == 2 * kGiB,
+                      "an exact registration fit lost a part");
+    failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB - 1, 4 * kGiB) == kGiB,
+                      "a reduced budget admitted a partial registration");
+    failures += check(pinnable_prefix_bytes(ends, true, 0, 4 * kGiB) == ends[0],
+                      "a tight budget dropped the mandatory prefix");
+    failures += check(pinnable_prefix_bytes(ends, false, kGiB, 4 * kGiB) == 0,
+                      "optional registrations consumed the reserve");
+    return failures;
+}
+
 // A limit may sit on any ancestor of the process's cgroup, not the mount root, and the tightest
 // level decides. Each case is a fabricated tree under a scratch directory.
 int check_cgroup_probe() {
@@ -113,7 +128,7 @@ int check_budget() {
 } // namespace
 
 int main() {
-    const int failures = check_cgroup_probe() + check_budget();
+    const int failures = check_cgroup_probe() + check_budget() + check_registration_budget();
     if (failures == 0) { std::cout << "host memory tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }
