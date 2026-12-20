@@ -852,8 +852,9 @@ void vector_products(GgmlType type, std::int64_t row_bytes, int k,
     }
     detail::VecJobs jobs{};
     for (const VectorJob& p : products) {
-        jobs.job[jobs.count++] = detail::vector_args(p.weight, row_bytes, p.rows, k, p.activation,
-                                                     columns, vector_store(p.out));
+        jobs.job[jobs.count] = detail::vector_args(p.weight, row_bytes, p.rows, k, p.activation,
+                                                   columns, vector_store(p.out));
+        jobs.job[jobs.count++].row_map = p.row_map;
     }
     detail::vector_launch(type)(jobs, columns, false, stream);
 }

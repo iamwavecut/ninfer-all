@@ -249,7 +249,10 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
                 const int k0 = k00 + k01;
 
-                dA[n][l][k01/QI8_0] = x_df[i*sram_stride + k0/QI8_0];
+                // NInfer: all four PTQ1_0 slices use one scale. Keep (dot * dA) * dB
+                // per slice. Moving dA outside their sum changes FP32 rounding.
+                const int scale = type == GGML_TYPE_PTQ1_0 ? k00/MMQ_TILE_NE_K : k0/QI8_0;
+                dA[n][l][k01/QI8_0] = x_df[i*sram_stride + scale];
             }
         }
     }
@@ -287,105 +290,6 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
         }
     }
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-}
-
-// NInfer: Dedicated PTQ1_0 MMA vec_dot.
-//  1. Single dA scale per 128-element block (all 4 k01 slices share dA): reads 1 float per row per k00,
-//     accumulates part[l] = sum_{k01} c_f * dB, and applies dA ONCE via fmaf(dA, part, sum).
-//  2. Lossless IEEE-754 magic-bias int32->float conversion: |dot(qA, qB)| <= 32*128 = 4096 << 2^22, so
-//     seeding the MMA accumulator with 0x4B400000 (1.5 * 2^23 = 12582912.0f) and subtracting 12582912.0f
-//     via __fsub_rn is bit-for-bit identical to (float)C.x[l] while moving 100% of conversions off the
-//     16-wide XU pipe (I2F: 8 cyc/warp) onto the 128-wide FP32 pipe (1 cyc/warp on sm_86/89/120).
-//  3. Outer n loop halves live A (16 vs 32 regs), dA (2 vs 16 regs), and part (4 vs 8 regs), eliminating
-//     J=128 async=8/4 register spills while keeping SMEM BW, FP32, and issue counts below the TC roof.
-template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
-static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_ptq1_0_q8_1_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
-#if defined(TURING_MMA_AVAILABLE)
-    static_assert(QK_PTQ1_0 / 4 == MMQ_TILE_NE_K, "PTQ1_0 block must span MMQ_TILE_NE_K int32 words");
-
-    typedef tile<16, 8, int> tile_A;
-    typedef tile< 8, 8, int> tile_B;
-    typedef tile<16, 8, int> tile_C;
-
-    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
-    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
-    constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
-
-    constexpr int   f32_bias_bits = 0x4B400000;  // 1.5 * 2^23 in IEEE-754 float32
-    constexpr float f32_bias_val  = 12582912.0f; // Exact for all signed int32 |c| <= 4194303
-
-    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
-
-    const int   * x_qs = (const int   *) x;
-    const float * x_df = (const float *) x_qs + 2*MMQ_TILE_NE_K;
-    const int   * y_qs = (const int   *) y + 4;
-    const float * y_df = (const float *) y;
-
-    const int i0  = (threadIdx.y/ntx)*rows_per_warp;
-    const int kbx = k00/MMQ_TILE_NE_K;
-
-#pragma unroll
-    for (int n = 0; n < ntx; ++n) {
-        tile_A A[MMQ_TILE_NE_K/QI8_0];
-        float  dA[tile_C::ne/2];
-
-#pragma unroll
-        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
-            load_ldmatrix(A[k01/QI8_0], x_qs + (i0 + n*tile_A::I)*sram_stride + k00 + k01, sram_stride);
-        }
-
-#pragma unroll
-        for (int l = 0; l < tile_C::ne/2; ++l) {
-            const int i = i0 + n*tile_A::I + tile_C::get_i(2*l);
-            dA[l] = x_df[i*sram_stride + kbx];
-        }
-
-#pragma unroll
-        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            float part[tile_C::ne] = {};
-
-#pragma unroll
-            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
-                tile_B B;
-                load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
-
-                float dB[tile_C::ne/2];
-#pragma unroll
-                for (int l = 0; l < tile_C::ne/2; ++l) {
-                    const int j = j0 + tile_C::get_j(l);
-                    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-                        dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
-                    } else {
-                        const half2 * y_ds = (const half2 *) y;
-                        dB[l] = __low2float(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
-                    }
-                }
-
-                tile_C C;
-#pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
-                    C.x[l] = f32_bias_bits;
-                }
-                mma(C, A[k01/QI8_0], B);
-
-#pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
-                    const float c_f = __fsub_rn(__int_as_float(C.x[l]), f32_bias_val);
-                    part[l] = (k01 == 0) ? (c_f * dB[l % 2]) : fmaf(c_f, dB[l % 2], part[l]);
-                }
-            }
-
-#pragma unroll
-            for (int l = 0; l < tile_C::ne; ++l) {
-                sum[(j0/tile_C::J + n)*tile_C::ne + l] = fmaf(
-                    dA[l/2], part[l], sum[(j0/tile_C::J + n)*tile_C::ne + l]);
-            }
-        }
-    }
-#else
-    ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, ds_layout>(x, y, sum, k00);
-#endif // defined(TURING_MMA_AVAILABLE)
 }
 
 

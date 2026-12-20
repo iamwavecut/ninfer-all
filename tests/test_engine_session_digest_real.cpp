@@ -175,8 +175,28 @@ int run() {
                       ("ninfer-digest-" +
                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
                        ".slot");
-    ninfer::Engine engine(engine_options(artifact));
-    for (const auto& device : engine.memory_summary().devices) {
+    const auto options = engine_options(artifact);
+    ninfer::Engine engine(options);
+    const auto memory = engine.memory_summary();
+    const auto family = engine.load_summary().architecture;
+    if (family == "MuseGlimmerForCausalLM" || family == "FlintForCausalLM") {
+        check(memory.kv_cache == ninfer::KvCacheStorage::Float16,
+              "the default cache reports its physical FP16 storage");
+    }
+    if (options.tensor_parallel && (family == "MuseGlimmerForCausalLM" ||
+                                    family == "Mistral5ForCausalLM" || family == "FlintForCausalLM")) {
+        check(memory.devices.size() == options.devices.size(), "memory covers all tensor ranks");
+        std::uint64_t total = 0;
+        for (std::size_t r = 0; r < memory.devices.size(); ++r) {
+            const auto& rank = memory.devices[r];
+            check(r < options.devices.size() && rank.device == options.devices[r],
+                  "device order follows the requested split");
+            check(rank.workspace.capacity_bytes > 0, "each rank has its own workspace");
+            total += rank.sequence.capacity_bytes;
+        }
+        check(total == memory.kv_payload_bytes, "per-device state accounts for the whole cache");
+    }
+    for (const auto& device : memory.devices) {
         std::cout << "device " << device.device << " workspace "
                   << device.workspace.capacity_bytes << " bytes\n";
     }

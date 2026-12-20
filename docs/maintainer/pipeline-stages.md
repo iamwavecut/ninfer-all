@@ -127,7 +127,8 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
   slots of every tap's link.
 - **When a step ends.** The Engine asks after each chunk whether the step goes on
   (`overlapped_prefill_goes_on`). It does while its request is the only work, for up to 4 s. A
-  waiting request that a free lane can take, or a cancellation, ends it at the next chunk. Other
+  waiting request that a free lane can take, or a cancellation, ends it at the next chunk.
+  An admission check with an empty queue leaves the pipeline running even with free lanes. Other
   prompts and a full Engine's queue let it run four chunks a stage, which keeps about four fifths of
   the gain. While another request generates, a step stays one chunk, so that the stream waits for
   one chunk between its tokens as on one device. Where a checkpoint is captured, the stages drain.
@@ -257,6 +258,29 @@ tok/s for the 27B on one card and on every split. Qwen4-35B-A3B's chunk is 4,096
 shortest prompt is one chunk, which only crosses more cards as their number grows. With three MTP
 drafts two cards read the two long prompts at 2,337 and 2,433 tok/s (27B), 9,645 and 9,568
 (35B-A3B), and 8,499 and 8,539 (Qwen4-35B-A3B).
+
+## Measured with free slots on four RTX 3060s
+
+With one active request and six free slots, a pending admission check used to end the prompt
+step after its first chunk even when the queue was empty. Checking for a waiting request lets
+the stages overlap. With only one slot the same request already used the whole pipeline.
+
+Qwen3.8-27B on four 170 W RTX 3060s without peer access, Linux, CUDA 13.1. The two builds
+differ only in the admission check. Each cell is one request to `/v1/completions` with a fresh
+token prefix, no cache hits and 16 greedy output tokens. Both builds used `--devices 0,1,2,3`,
+`--max-context 131072`, `--kv-dtype int8`, `--spec none` and the slot count below as
+`--max-concurrency`. Rates are prompt tokens per second. Times cover the prompt.
+
+| Slots | Prompt tokens | Before (tok/s) | After (tok/s) | Before (s) | After (s) |
+|---:|---:|---:|---:|---:|---:|
+| 7 | 24,000 | 633 | 1,690 | 37.92 | 14.20 |
+| 7 | 43,000 | 606 | 1,727 | 70.93 | 24.91 |
+| 7 | 127,000 | 496 | 1,430 | 256.08 | 88.79 |
+| 1 | 24,000 | 1,670 | 1,672 | 14.37 | 14.35 |
+
+The response text matched byte for byte in all four pairs. With seven slots, generation
+rates for the three lengths were 19.37, 18.69 and 16.12 tok/s before the change and
+19.36, 18.69 and 16.11 tok/s after it.
 
 ## Measured on two real GPUs (2026-09-21)
 

@@ -413,7 +413,8 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
         // A product whose epilogue reads an output launches alone, in its place.
         if (products[begin].out.epilogue != gguf::Epilogue::Store) {
             const Weight& w = *products[begin].weight;
-            const gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out};
+            const gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out,
+                                      w.output_rows};
             launch(w, {&job, 1});
             ++begin;
             continue;
@@ -430,11 +431,17 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
         for (std::size_t first = begin; first < end; ++first) {
             if (taken[first]) { continue; }
             Group& group = groups.emplace_back(Group{products[first].weight, {}});
+            // An output-row gather takes a launch of its own (gguf::VectorJob::row_map).
+            const bool alone = group.weight->output_rows != nullptr;
             for (std::size_t i = first; i < end; ++i) {
                 const auto& p = products[i];
-                if (taken[i] || !same(*group.weight, *p.weight)) { continue; }
+                if (taken[i] || (i != first && (alone || p.weight->output_rows != nullptr)) ||
+                    !same(*group.weight, *p.weight)) {
+                    continue;
+                }
                 taken[i] = true;
-                group.jobs.push_back({p.weight->qdata, p.weight->n, p.activation, p.out});
+                group.jobs.push_back(
+                    {p.weight->qdata, p.weight->n, p.activation, p.out, p.weight->output_rows});
                 group.rows += p.weight->n;
             }
         }
@@ -468,9 +475,45 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     auto scope           = workspace.scope();
     std::vector<QType> types;
     for (const auto& p : products) { types.push_back(p.weight->qtype); }
-    const bool wide = wide_vector(t, vector_columns(products), types);
+    // An output-row gather (Weight::output_rows) reads its rows on the vector kernels only: such
+    // a call takes their wide form past the type's own columns.
+    const bool indexed = std::any_of(products.begin(), products.end(), [](const GgufProduct& p) {
+        return p.weight->output_rows != nullptr;
+    });
+    if (indexed && std::find(types.begin(), types.end(), QType::GGUF_PTQ1_0) != types.end()) {
+        throw std::invalid_argument("gguf product: PTQ1_0 takes no output-row gather");
+    }
+    if (indexed && t > gguf::kWideVectorColumns) {
+        // Calls of at most gguf::kWideVectorColumns columns: the vector kernels give each column
+        // the bits of a call of that column alone, so the split changes no value.
+        for (const auto& p : products) {
+            if (p.epilogue != GgufEpilogue::Store || p.branch != nullptr) {
+                throw std::invalid_argument("gguf product: an output-row gather of more than " +
+                                            std::to_string(gguf::kWideVectorColumns) +
+                                            " columns takes Store products off a branch only");
+            }
+        }
+        std::vector<GgufProduct> part(products.begin(), products.end());
+        std::vector<Tensor> outs(products.size());
+        for (std::int32_t c = 0; c < t; c += gguf::kWideVectorColumns) {
+            const std::int32_t n = std::min(gguf::kWideVectorColumns, t - c);
+            for (std::size_t i = 0; i < products.size(); ++i) {
+                part[i] = products[i];
+                if (part[i].f32 != nullptr) {
+                    part[i].f32 += std::int64_t(c) * part[i].f32_rows;
+                } else {
+                    outs[i]     = products[i].out->slice(1, c, n);
+                    part[i].out = &outs[i];
+                }
+            }
+            gguf_project(x.slice(1, c, n), part, workspace, stream, nullptr);
+        }
+        return;
+    }
+    const bool wide = wide_vector(t, vector_columns(products), types) ||
+                      (indexed && t > vector_columns(products));
 
-    if (!wide && current_device_volta() && detail::sm70::takes(t)) {
+    if (!wide && !indexed && current_device_volta() && detail::sm70::takes(t)) {
         sm70_project(x, products, workspace, stream);
         return;
     }
@@ -640,6 +683,9 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
                  gguf::GateActivation activation, const void* quantized_x) {
     require_activation(x, "gguf swiglu");
     require_gguf(gate, "gguf swiglu gate");
+    if (gate.output_rows != nullptr || (up != nullptr && up->output_rows != nullptr)) {
+        throw std::invalid_argument("gguf swiglu: an output-row gather is not supported");
+    }
     const std::int32_t t    = x.ne[1];
     const std::int32_t rows = out.ne[0];
     if (out.dtype != DType::BF16 || !out.is_contiguous() || out.ne[1] != t) {

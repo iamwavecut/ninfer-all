@@ -14,6 +14,7 @@
 #include "core/paged_kv_page.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "models/proposal_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
@@ -106,6 +107,7 @@ constexpr std::uint64_t kWideChunkMargin = 384ULL << 20;
 // weights leave room for the requests' whole context and for this much beside it at hidden 2048,
 // which the widest prompt step, the recurrent states with their snapshots, the graphs and the
 // margins take (Qwen4-35B-A3B with MTP and Vision: 2,223 MiB on an RTX 4090, and 384 of margin).
+// The shared-slot choice for partly pinned A3B experts keeps the same room beside the weights.
 constexpr std::uint64_t kVisionRoom = 2608ULL << 20;
 
 // Every position's sparse-attention KV and index keys of all the requests, the MTP block's with
@@ -437,11 +439,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.ranks        = device.size();
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
-    // A3B with part of its banks in files and an explicit all-GPU split decodes
-    // faster from shared slots. Keep per-layer staging for CPU products, explicit
-    // profiles and buffer policies. A small explicit cap may not hold a stream call.
+    // A3B with part of its banks in files and an explicit all-GPU split may take the shared slots
+    // (below). Keep per-layer staging for CPU products, explicit profiles and buffer policies. A
+    // small explicit cap may not hold a stream call.
     const auto& experts = options.hybrid_experts;
-    load.stream_partial =
+    const bool stream_candidate =
         load.experts == ExpertResidency::Host && text.hidden_size == 2048 &&
         text.num_experts == 256 && device.size() == 1 && options.max_concurrency == 1 &&
         experts.dma_share == 1.0F && !options.expert_cache_bytes && !experts.mapped_misses &&
@@ -457,6 +459,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                              options.vision_residency == VisionResidency::Overlay;
     load.mtp          = mtp;
     load.proposal     = proposal;
+    // A proposal head that is the head's own rows is read from the head: its copy stays in the file.
+    load.proposal_head_rows =
+        proposal && models::proposal_reads_head(reader,
+                                                dflash2 ? "dflash2/final_hidden" : "mtp/final_hidden",
+                                                models::ProposalRowCheck::Every);
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
     load.ada_fp8      = options.ada_fp8;
@@ -487,6 +494,23 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         load.vision_overlay = needed > free;
         options.vision_residency =
             load.vision_overlay ? VisionResidency::Overlay : VisionResidency::Resident;
+    }
+    // The shared slots copy each call's misses through the stream pool and replay the decode
+    // graphs as disk experts do. They read prompts more slowly than per-layer staging at every
+    // cache size; after answers of a few hundred tokens staging finishes first where the automatic
+    // cache holds half of the routed experts or more (docs/flash-experts.md). The cache's room is
+    // what the device has left beside the other weights, the requests' context and the step's
+    // buffers.
+    if (stream_candidate) {
+        std::uint64_t free = 0;
+        {
+            RankBinding bind(device, 0);
+            free = device.free_bytes();
+        }
+        const std::uint64_t routed = models::qwen4_exp::routed_expert_bytes(reader, load);
+        const std::uint64_t fixed  = models::qwen4_exp::weight_bytes(reader, load) - routed +
+                                    context_bytes(text, options, mtp) + kVisionRoom;
+        load.stream_partial = 2 * (free > fixed ? free - fixed : 0) < routed;
     }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = models::qwen4_exp::load_model(reader, load, device, &options.startup_observer,
@@ -576,7 +600,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.qsa_indexer_dtype = options.qsa_indexer_dtype;
     executor.kv_resident_when_short =
         !options.tensor_parallel && !kv_storage_sealed(options.kv_cache) &&
-        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
+        !options.kv_resident_positions && !options.kv_page_budget_mib &&
+        options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
@@ -610,7 +635,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     const bool may_pool = executor.sequences > 1 && !options.max_concurrency_auto &&
-                          device.size() == 1 && !chosen_drafts;
+                          device.size() == 1 && !chosen_drafts && !options.kv_page_budget_mib;
     const std::uint32_t context_positions =
         (executor.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     std::uint32_t pooled = executor.sequences;
@@ -637,7 +662,41 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             }
         }
     };
+    // --kv-page-budget: the shared context store holds the pages that many bytes keep (on the device,
+    // or a streamed layer's pinned host copies). A store of one sequence's max_context measures a
+    // page; where the budget keeps every sequence's own context, there is no store.
+    const std::uint64_t page_budget = std::uint64_t(options.kv_page_budget_mib) << 20;
+    if (page_budget != 0) {
+        if (executor.sequences < 2 || device.size() != 1) {
+            throw std::invalid_argument("--kv-page-budget: " + family +
+                                        " shares its context store among two or more sequences "
+                                        "on one device");
+        }
+        executor.context_capacity = context_positions;
+    }
     build_executor();
+    if (page_budget != 0) {
+        const auto memory = instance->executor->memory();
+        const std::uint64_t stored = memory.streamed_kv ? memory.host_kv_bytes : memory.kv_bytes;
+        const std::uint64_t page   = stored / std::max<std::uint32_t>(memory.context_pages, 1);
+        const std::uint64_t one    = context_positions / kPagedKVPageSize;
+        const std::uint64_t held   = page != 0 ? page_budget / page : 0;
+        if (held < one) {
+            throw std::invalid_argument(
+                "--kv-page-budget: one " + family + " sequence of --max-context positions needs " +
+                std::to_string(((one * page) + (1ULL << 20) - 1) >> 20) +
+                " MiB of the context store; the budget holds " +
+                std::to_string(held * kPagedKVPageSize) + " positions");
+        }
+        const std::uint32_t capacity =
+            held >= one * executor.sequences ? 0 : std::uint32_t(held * kPagedKVPageSize);
+        if (capacity != executor.context_capacity) {
+            instance->executor.reset();
+            device.synchronize();
+            executor.context_capacity = capacity;
+            build_executor();
+        }
+    }
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
     // workspace, beside the margin requests still allocate.

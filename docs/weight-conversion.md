@@ -113,7 +113,9 @@ directory when present. `--resource ngram.hot=PATH` selects a different profile 
 as `ngram.resources.hot_profile`; standalone table artifacts need no frontend resources.
 The profile changes residency selection, not table bytes or the table digest.
 `--proposal` adds the indexed proposal head used by speculative decoding; it uses the repository's
-token ranking and defaults to 131,072 rows. The ordinary full-vocabulary output head is retained.
+token ranking and defaults to 131,072 rows. The ordinary full-vocabulary output head is retained;
+a proposal head in that head's own GGUF blocks is read from it at run time and its copy stays in the
+file.
 
 The built-in recipes are ordinary Python functions in
 [`official_recipes.py`](../tools/convert/official_recipes.py):

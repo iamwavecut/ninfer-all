@@ -444,7 +444,12 @@ On a 24 GB card with host experts the GPU holds the 6.0 GiB of dense weights, tw
 (7.1 GiB), a 1.3 GiB workspace, the latent caches (40 MiB at 32,768 tokens of context) and an
 expert cache that takes the rest (7.9 GiB on an RTX 4090, of which a prompt span borrows up to
 1.3 GiB while it runs); the host pins 106.7 GiB of experts. With disk experts the host pins 138 MiB
-of transfer buffers and the experts' pages sit in the OS page cache.
+of transfer buffers and the experts' pages sit in the OS page cache. `ninfer-serve --kv-page-budget N`
+keeps every sequence's compressed rows in one pool of N MiB instead of one `--max-context` cache
+each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+Without it, sequences whose caches cannot all reach `--max-context` share the room there is: 32 or
+64 of 1,048,576 positions start on an RTX 4090 with host experts and the Engram table
+([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)).
 
 ## Expert residency
 

@@ -201,12 +201,10 @@ static __device__ __forceinline__ void ggml_cuda_mmq_unpack_ptq1_0_block(
     // Lanes 0..5 load qs[0..23]; lanes 6 and 7 both load word 6 ({qh0, qh1, half d}) via broadcast.
     const uint32_t packed = get_int_b4(bxi->qs, lane < 7 ? lane : 6);
 
-    // Emit the scale store immediately from lane 6 so F2F.F32.F16 overlaps the integer trit walk
-    // and `packed` dies right after the initial __byte_perm extractions.
     if (lane == 6) {
         const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(packed >> 16)));
         if constexpr (use_mma_layout) {
-            // Dedicated PTQ1_0 MMA vec_dot reads 1 float per 128-value block at offset kbx in {0, 1}.
+            // The MMA product reads one scale per 128 values.
             x_df[i*sram_stride + kbx] = d;
         } else {
             // Non-MMA dp4a path reuses Q8_0 vec_dot, which expects 4 identical scales per 128-value block.
@@ -279,7 +277,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     // Pair warps across stride-2 rows (e.g. warp 2k -> {0,2,4,6}, warp 2k+1 -> {1,3,5,7}) and iterate
     // kbx=0..1 inside. For any ldmatrix-aligned sram_stride % 8 == 4, row bases hit {0, 24, 16, 8} mod 32,
-    // eliminating the kbx=0 vs kbx=1 32-word bank collision and all 4-way STS bank conflicts.
+    // so adjacent blocks no longer write the same shared-memory banks in one instruction.
     if constexpr (nwarps % 2 == 0 && I >= nrows_single*nwarps && I % (nrows_single*nwarps) == 0) {
         const int sub            = threadIdx.x / threads_per_block;
         const int lane           = threadIdx.x % threads_per_block;

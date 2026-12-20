@@ -5,6 +5,7 @@
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/prefill_policy.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -250,6 +251,16 @@ public:
         return have_pending && admission_check_pending && !context_transaction &&
                (concurrent_prefill_ || prefill_lanes_ == 0 || staged_prefills_share) &&
                (!have_decode || decode_run != 0);
+    }
+
+    // Prefill progress re-arms the admission check even with an empty queue. Only a
+    // waiting request can use a free lane at the next chunk boundary.
+    [[nodiscard]] static bool yield_prefill_for_admission(bool have_pending,
+                                                          bool admission_check_pending,
+                                                          bool materializing,
+                                                          std::span<const RequestPtr> lanes) {
+        return have_pending && admission_check_pending && !materializing &&
+               std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return !lane; });
     }
 
     void allow_concurrent_prefill(bool allowed) noexcept { concurrent_prefill_ = allowed; }

@@ -632,6 +632,30 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   115.4-115.9 on the 5060 Ti. Without MTP the experts divide evenly, the runs stay even and
   decode is unchanged; prefill moves by -0.3% to +0.3%.
 
+### Tensor parallelism of Muse Glimmer
+
+Muse Glimmer 1.5 divides every block over the `--devices`: its 2 KV heads with their 16 query
+heads each (their query, gate, key and value rows, the matching input columns of the gated output
+projection and those heads' planes of the full blocks' KV cache and the sliding blocks' rings) and
+a range of the MLP's 19,968 gate and up rows with those input columns of down. With more ranks than
+KV heads the others hold no attention. Every rank holds the norms and the token table (one copy in
+mapped host memory with `--embedding-residency host`); rank 0 alone holds the head, the DFlash2
+drafter and the vision tower, whose image rows it copies to the other ranks before a prompt pass.
+`--tensor-split` sizes the MLP ranges (shares end on whole stored blocks); without it the shares
+follow each card's copy bandwidth within its free memory (`models::default_expert_split`). The
+shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its heads' planes from
+`budget * heads_r / 2` bytes.
+
+- **The ranks.** `RankTeam` (`models/muse_glimmer/rank_team.h`) runs each rank's work on a host
+  thread of its own (rank 0 on the caller's). A block's two sums meet at the exchange: the last rank
+  to arrive issues every rank's publish, reduce and completion (`TensorParallelSum`), alternating
+  between two sets of events. A pass exchanges twice a block, 104 times a decode step (102 when the
+  last block skips its MLP). The decode and verification graphs are captured once over every rank's
+  stream.
+- **Numerics.** A rank's partial is its own heads' or rows' FP32 sum; the exchange adds the
+  partials in rank order, so the result differs from one device's sum in the last bits and the
+  greedy text can differ from one card's. One device keeps its own path, bit for bit as before.
+
 ### Expert parallelism of the other MoE families
 
 Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano and Inkling 2 keep every layer on rank 0 and divide only the

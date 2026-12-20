@@ -218,7 +218,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   16,384th), as vLLM's top-k Markov sampling does when a drafter's config asks for it; a draft is
   the best candidate (with `--gumbel-sampling`, a sampled request's draw among the candidates under
   the target's keyed noise, [coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)) and its probability is
-  taken over the candidates. Without `--spec`, an artifact
+  taken over the candidates. The Markov embedding, of which a step reads its predecessor's row,
+  stays in pinned host memory that the GPU reads (98 MiB less device memory); the output table,
+  which a step reads for every candidate, stays on the GPU. Without `--spec`, an artifact
   that carries the drafter drafts with it while the Engine serves one request at a time: 3 drafts a
   round, the round's width adapting from 1 to 3 by how far the drafts survive and how long the
   rounds take (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
@@ -233,8 +235,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   `dflash2` component, `--spec dflash2`, 7 drafts unless `--draft-tokens` sets 1 to 6) drafts
   the same way for one request, with `--adaptive-mtp` and `--draft-min-p` too: five
   sliding-window layers over the anchor and 7 masks, from the same taps, then the target's head
-  and a conditional selector over each row's 16 best tokens. It sees the last 2,048 positions
-  only. Its drafts survive further than DSpark's in greedy answers that draw on those, and it
+  and a conditional selector over each row's 16 best tokens (with `--gumbel-sampling`, a sampled
+  request's draw among those the request's top-k, top-p and min-p keep, under the target's keyed
+  noise). It sees the last 2,048 positions only. Its drafts survive further than DSpark's in greedy answers that draw on those, and it
   loses to DSpark at temperature 1 and on answers that copy older text, so the default stays
   DSpark; the published artifacts carry it ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#dflash2)).
 - **Images.** The release's vision tower (the artifact's `vision` component, `--vision`): a ViT
@@ -481,7 +484,8 @@ and 4.9 KiB, and a sequence state holds 4 MiB of INT8 rows beside them.
 
 `ninfer-serve --kv-page-budget N` reserves up to N MiB of device memory for the full-attention
 keys, values and scales of all Inkling 2 sequences together. The default, zero, keeps separate
-caches. Use the pool with a quantized format: MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
+caches; with host or disk experts they grow with the sequences, and sequences whose whole contexts
+do not all fit share the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)). The other families' pools are in [Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool). Use the pool with a quantized format: MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
 `nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`. F16 requires separate caches. The pool uses the same quantization and attention arithmetic as the separate caches.
 
 ```sh

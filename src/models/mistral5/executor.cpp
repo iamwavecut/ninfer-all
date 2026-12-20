@@ -12,6 +12,7 @@
 #include "core/tensor_parallel.h"
 #include "core/tensor_split.h"
 #include "core/vmm.h"
+#include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
 
@@ -140,6 +141,9 @@ struct Core {
     }
     std::uint64_t kv_fixed = 0; // the bytes that do not grow
     std::atomic<std::uint64_t> kv_backed{0};
+    // The shared KV page pool (Options::kv_page_budget_bytes) behind the sequences' caches, which
+    // give their granules back to it before it goes.
+    std::unique_ptr<KvPagePool> pages;
     std::vector<Sequence> sequences;
     ImageFloors image_floors;
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
@@ -160,6 +164,9 @@ struct Core {
     std::int64_t rounded_end = 0;
     int q8_band              = 0;
     bool integer_layers      = false;
+    // --fast-prefill: a prompt's grouped expert calls in E4M3 where the card has its tensor cores,
+    // in int8 on the other cards of the Ampere tier.
+    bool fast_experts = false;
     static constexpr std::size_t kPlaneBytes = std::size_t(64) << 20;
     static constexpr std::int64_t rounded_bytes(std::int64_t values) {
         return (values / 32 * 34 + 255) / 256 * 256;
@@ -404,7 +411,7 @@ struct Core {
         : model(m), device(context), options(std::move(opt)), stream(context.entry().stream),
           tensor_cores(device.entry().compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()),
-          growing(!m.banks.empty() && !options.expert_cache_bytes &&
+          growing(!m.banks.empty() && !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
                   vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
         sealed_kv    = options.kv_form == KvForm::Index;
@@ -437,10 +444,25 @@ struct Core {
             replays    = trail_rows < drafts;
         }
         image_floors.assign(options.sequences);
+        if (options.kv_page_budget_bytes) {
+            pages = std::make_unique<KvPagePool>(options.kv_page_budget_bytes,
+                                                 device.rank(0).device, options.sequences, 256);
+        }
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
             s.kv.bytes   = position_bytes() * context_rows;
-            if (growing) {
+            if (pages) {
+                // The pool's granules, as far as the sequence's grant reaches in every layer.
+                s.kv.region     = GrowableRegion(s.kv.bytes, pages->region_options());
+                s.kv.p          = s.kv.region.data();
+                const auto slot = std::uint32_t(&s - sequences.data());
+                for (int i = 0; i < model.attention; ++i) {
+                    each_plane(i, [&](std::size_t plane, std::size_t row) {
+                        pages->add(slot, s.kv.region, position_bytes(i) * context_rows + plane, 1,
+                                   0, row, context_rows);
+                    });
+                }
+            } else if (growing) {
                 s.kv.region = GrowableRegion(s.kv.bytes, {.device = device.rank(0).device});
                 s.kv.p      = s.kv.region.data();
             } else {
@@ -460,8 +482,17 @@ struct Core {
             const std::size_t fixed = s.recurrence.bytes + s.checkpoint.bytes + s.trail.bytes +
                                       s.held.bytes + s.edges.bytes + s.checkpoint_edges.bytes +
                                       s.held_edges.bytes;
-            memory.kv_bytes += fixed + s.kv.bytes;
-            kv_fixed += fixed + (growing ? 0 : s.kv.bytes);
+            memory.kv_bytes += fixed + (pages ? 0 : s.kv.bytes);
+            kv_fixed += fixed + (growing || pages ? 0 : s.kv.bytes);
+        }
+        if (pages) {
+            pages->require_sequence("Mistral 5");
+            const std::uint64_t pool = std::uint64_t(pages->pages()) * pages->page_bytes();
+            memory.kv_bytes += pool;
+            kv_fixed += pool;
+            memory.kv_pages          = pages->pages();
+            memory.kv_page_bytes     = pages->page_bytes();
+            memory.kv_page_positions = pages->positions(0);
         }
         memory.kv_grows = growing;
         kv_backed       = kv_fixed;
@@ -728,6 +759,7 @@ struct Core {
 
     // Device bytes the growing caches may still take.
     std::size_t unbacked() const {
+        if (pages) { return 0; } // the pool's granules exist already
         std::size_t bytes = 0;
         for (const Sequence& s : sequences) {
             if (s.kv.region) { bytes += s.kv.region.bytes() - s.kv.region.mapped_bytes(); }
@@ -753,6 +785,10 @@ struct Core {
 
     void count_backed() {
         std::uint64_t bytes = kv_fixed;
+        if (pages) {
+            kv_backed.store(bytes, std::memory_order_relaxed);
+            return;
+        }
         for (const Sequence& s : sequences) { bytes += s.kv.region.mapped_bytes(); }
         kv_backed.store(bytes, std::memory_order_relaxed);
     }
@@ -762,6 +798,15 @@ struct Core {
     // the device keeps less than its headroom beside them. Outside capture.
     void back(Sequence& s, std::uint32_t end) {
         if (sealed_kv) { seal(s); }
+        if (pages) {
+            const auto slot = std::uint32_t(&s - sequences.data());
+            if (!pages->reserve(slot, end, stream)) {
+                throw DeviceMemoryExhausted("Mistral 5: the KV page pool has no pages left for " +
+                                            std::to_string(end) + " positions of sequence " +
+                                            std::to_string(slot) + "; raise --kv-page-budget");
+            }
+            return;
+        }
         if (!growing) { return; }
         const auto positions =
             std::min<std::uint32_t>(options.max_context, (end + 255) / 256 * 256);
@@ -802,12 +847,24 @@ struct Core {
     // A reset sequence's rows go back to the device, and the expert cache takes what is free beyond
     // its headroom.
     void release(Sequence& s) {
+        if (pages) {
+            trim_pages(std::uint32_t(&s - sequences.data()), 0);
+            return;
+        }
         if (!growing || !s.kv.backed) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         s.kv.region.unmap(0, s.kv.bytes);
         s.kv.backed = 0;
         count_backed();
         delivery->grow_cache();
+    }
+
+    // The pages of sequence `slot` past `tokens` (never past its position) go back to the pool once
+    // the stream has finished with them.
+    void trim_pages(std::uint32_t slot, std::uint32_t tokens) {
+        if (!pages) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        pages->trim(slot, std::max(tokens, sequences.at(slot).position));
     }
 
     // An expert's bytes in a device slot.
@@ -1479,7 +1536,7 @@ struct Core {
         } else {
             from.await(on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
-                                        n, routes, on);
+                                        n, routes, on, fast_experts);
         }
     }
 
@@ -1511,7 +1568,7 @@ struct Core {
                                          reinterpret_cast<const B*>(input),
                                          static_cast<B*>(peer.intermediate.p),
                                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n,
-                                         routes, peer.stream);
+                                         routes, peer.stream, fast_experts);
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
                 continue;
             }
@@ -1537,13 +1594,13 @@ struct Core {
         B* products       = tmp + n * routes * width;
         if (!delivery && ranges.empty()) {
             kernels::moe<G>(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, routes,
-                            stream);
+                            stream, fast_experts);
         } else {
             if (!delivery) {
                 // Rank 0's piece of the banks (the layer's own w1 and w2).
                 kernels::expert_products<G>(l, nullptr, int(ranges[0].second),
                                          static_cast<const int*>(local.p), down, tmp, products,
-                                         routing.p, n, routes, stream);
+                                         routing.p, n, routes, stream, fast_experts);
             } else {
                 // A narrow call's experts at hand run while the others arrive or the CPU computes
                 // them.
@@ -1783,6 +1840,7 @@ struct Core {
         };
         keeps_decoded  = model.coded && n > chunk;
         integer_layers = options.fast_prefill && prompting && q8_weights.p;
+        fast_experts   = options.fast_prefill && prompting;
         for (const Layer& l : model.layers) {
             decoded.clear();
             decoded_end = 0;
@@ -1796,6 +1854,7 @@ struct Core {
         }
         keeps_decoded  = false;
         integer_layers = false;
+        fast_experts   = false;
         for (int row = 0; row < n; row += chunk) {
             const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;
@@ -1834,6 +1893,8 @@ struct Core {
         const int n = int(std::min(options.prefill_chunk, options.max_context - 1));
         if (!delivery) {
             const int from = std::min(int(options.max_context) - n, 2 * index_top);
+            // Warmup starts past position zero, before any request has been granted KV pages.
+            if (pages) { back(sequences.front(), std::uint32_t(from + n)); }
             CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -2077,14 +2138,30 @@ std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
     return (*impl_)([&](auto& p) { return p.sequences.at(sequence).kv.backed; });
 }
 
+Memory Executor::rank_memory(std::size_t rank) const {
+    return (*impl_)([rank](auto& p) {
+        Memory out;
+        if (rank == 0) {
+            out = p.memory;
+            out.kv_backed_bytes = p.kv_backed.load(std::memory_order_relaxed);
+            if (p.delivery) { out.experts = p.delivery->memory(); }
+        } else {
+            const auto& peer = p.peers.at(rank);
+            out.workspace_bytes = peer.local.bytes + peer.intermediate.bytes + peer.workspace.bytes;
+            if (peer.delivery) { out.experts = peer.delivery->memory(); }
+        }
+        if (p.exchange) { out.workspace_bytes += p.exchange->device_bytes(rank); }
+        return out;
+    });
+}
+
 Memory Executor::memory() const {
-    return (*impl_)([](auto& p) {
-        auto out            = p.memory;
-        out.kv_backed_bytes = p.kv_backed.load(std::memory_order_relaxed);
-        if (p.delivery) { out.experts = p.delivery->memory(); }
+    return (*impl_)([this](auto& p) {
+        auto out = rank_memory(0);
         for (std::size_t r = 1; r < p.peers.size(); ++r) {
-            if (!p.peers[r].delivery) { continue; }
-            const auto m = p.peers[r].delivery->memory();
+            const auto peer = rank_memory(r);
+            out.workspace_bytes += peer.workspace_bytes;
+            const auto& m = peer.experts;
             out.experts.cache_bytes += m.cache_bytes;
             out.experts.bank_bytes += m.bank_bytes;
             out.experts.metadata_bytes += m.metadata_bytes;
@@ -2201,6 +2278,30 @@ void Executor::warm_up() {
     });
 }
 
+bool Executor::paged_kv() const noexcept {
+    return (*impl_)([](auto& p) { return p.pages != nullptr; });
+}
+
+std::uint32_t Executor::kv_pool_pages() const noexcept {
+    return (*impl_)([](auto& p) { return p.pages ? p.pages->pages() : 0U; });
+}
+
+std::uint32_t Executor::pages_for(std::uint32_t slot, std::uint32_t tokens) const {
+    return (*impl_)([&](auto& p) { return p.pages->pages_for(slot, tokens); });
+}
+
+std::uint32_t Executor::held_pages(std::uint32_t slot) const {
+    return (*impl_)([&](auto& p) { return p.pages ? p.pages->held(slot) : 0U; });
+}
+
+bool Executor::reserve_pages(std::uint32_t slot, std::uint32_t tokens) {
+    return (*impl_)([&](auto& p) { return p.pages->reserve(slot, tokens, p.stream); });
+}
+
+void Executor::trim_pages(std::uint32_t slot, std::uint32_t tokens) {
+    (*impl_)([&](auto& p) { p.trim_pages(slot, tokens); });
+}
+
 void Executor::set_media(std::uint32_t slot, const qwen3_5::PreparedPromptData& prompt) {
     (*impl_)([&](auto& p) {
         auto& seq           = p.sequences.at(slot);
@@ -2220,10 +2321,10 @@ double Executor::vision_seconds(std::uint32_t slot) const {
     });
 }
 
-void Executor::reset(std::uint32_t slot) {
+void Executor::reset(std::uint32_t slot, bool keep_pages) {
     (*impl_)([&](auto& p) {
         auto& s = p.sequences.at(slot);
-        p.release(s);
+        if (!keep_pages) { p.release(s); }
         s.position = 0;
         s.sealed   = 0;
         s.items.clear();
