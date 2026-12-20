@@ -48,6 +48,8 @@ from .inkling2 import RECIPES as INKLING2_RECIPES
 from .inkling2 import build_model as build_inkling2
 from .muse_glimmer import ARCHITECTURES as MUSE_GLIMMER_ARCHITECTURES
 from .muse_glimmer import RECIPES as MUSE_GLIMMER_RECIPES
+from .methods import cast_direct
+from .muse_glimmer import build_ablation_overlay
 from .muse_glimmer import build_model as build_muse_glimmer
 from .hy4_flash import ARCHITECTURES as HY4_FLASH_ARCHITECTURES
 from .hy4_flash import RECIPES as HY4_FLASH_RECIPES
@@ -238,7 +240,7 @@ def main(argv=None):
         "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
         "from --source dflash=DIR and --source dspark=DIR) beside text; for Muse Glimmer vision, "
         "dflash2 (from --source dflash2=DIR, the -assistant directory) and ablation (from --source "
-        "ablation=EDIT.safetensors) beside text",
+        "ablation=EDIT.safetensors) beside text, or ablation alone with --recipe muse_glimmer_ablation",
     )
     parser.add_argument(
         "--resource",
@@ -357,6 +359,21 @@ def main(argv=None):
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
             print(describe(report), flush=True)
+            return
+        if args.components == "ablation" or args.recipe == "muse_glimmer_ablation":
+            if (args.components != "ablation" or args.recipe != "muse_glimmer_ablation"
+                    or set(paths) != {"ablation"} or args.override or args.layers):
+                raise ValueError("use --recipe muse_glimmer_ablation --components ablation "
+                                 "--source ablation=EDIT.safetensors without overrides")
+            config = json.loads((Path(args.model) / "config.json").read_text(encoding="utf-8"))
+            edit = stack.enter_context(SafetensorsSource(paths["ablation"]))
+            model = build_ablation_overlay(config, edit)
+            recipe = Recipe(model)
+            for name, parameter in model.parameters.items():
+                recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
+            print(describe(convert(model, recipe, args.out, name=args.name, device=args.device,
+                                   artifact_version=args.artifact_version,
+                                   provenance={"recipe": args.recipe})), flush=True)
             return
         base = stack.enter_context(SafetensorsSource(args.model))
         architectures = base.config.get("architectures") or [None]

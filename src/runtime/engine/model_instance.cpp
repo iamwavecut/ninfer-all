@@ -240,6 +240,12 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
            std::to_string(options.rope_scaling_original_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
+    if (!options.ablation_adapter.empty()) {
+        const auto& path = options.ablation_adapter;
+        out += ";ablation=" + std::filesystem::absolute(path).string() + "," +
+               std::to_string(std::filesystem::file_size(path)) + "," +
+               std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count());
+    }
     if (!options.loop_depth.adapter.empty()) {
         const auto& adapter     = options.loop_depth.adapter;
         const auto adapter_size = std::filesystem::file_size(adapter, error);

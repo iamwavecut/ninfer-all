@@ -902,6 +902,8 @@ struct EngineOptions {
     // row-form kernel under either chain. On a native-FP4 card it replaces the A4 permission.
     // Where both this and nvfp4_w4a16 are set, nvfp4_w4a16 wins.
     bool nvfp4_w4a8_int                    = false;
+    // Optional Muse Glimmer ablation overlay for the text model.
+    std::filesystem::path ablation_adapter;
     // Fold the producer-side RMSNorm into the FP8 A8 activation quantizer (the post-attention norm
     // feeding the MLP gate_up, and the attention input norm feeding the QKV projection): the
     // normalized row is quantized without being materialized. Opt in to the fused kernel for registered shapes.

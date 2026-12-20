@@ -118,7 +118,12 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("--draft-tree requires one GPU and unsealed F16 KV");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    std::vector<std::filesystem::path> overlays;
+    if (!options.ablation_adapter.empty()) { overlays.push_back(options.ablation_adapter); }
+    const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
+    if (!overlays.empty() && !mg::has_ablation(reader)) {
+        throw std::invalid_argument("--ablation-adapter requires a Muse Glimmer ablation overlay");
+    }
     inspect.complete();
     if (dflash2 && !mg::has_dflash2(reader)) {
         throw std::invalid_argument("--spec dflash2: the artifact carries no DFlash2 drafter");
@@ -277,7 +282,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                        double(memory.kv_bytes) / 1048576.0,
                        double(memory.workspace_bytes) / 1048576.0,
                        load.host_embedding ? ", token table in mapped host memory" : "",
-                       model->ablation() ? ", the artifact's ablation applied" : "");
+                       model->ablation() ? ", directional ablation applied" : "");
     if (model->ranks() > 1) {
         std::string shares;
         for (std::size_t r = 0; r < model->ranks(); ++r) {

@@ -857,6 +857,7 @@ std::string format_server_start_json(
         {"fp8_fuse_gated_norm", engine_options.fp8_fuse_gated_norm},
         {"ada_fp8", engine_options.ada_fp8},
         {"nvfp4_w4a8_int", engine_options.nvfp4_w4a8_int},
+        {"ablation_adapter", engine_options.ablation_adapter.string()},
         {"nvfp4_w4a16", engine_options.nvfp4_w4a16},
         {"fast_prefill", engine_options.fast_prefill},
         {"prefix_reuse", options.allow_prefix_reuse},

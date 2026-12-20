@@ -81,6 +81,8 @@ struct Options {
     bool mlp_a8_decode  = false;
     bool prefill_a8     = true;
     bool nvfp4_w4a8_int = false;
+    // Optional Muse Glimmer ablation overlay for the text model.
+    std::filesystem::path ablation_adapter;
     bool nvfp4_w4a16    = false;
     bool fp8_fuse_rmsnorm = false;
     bool fp8_fuse_gated_norm = false;

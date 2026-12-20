@@ -251,6 +251,10 @@ EngineOptions with_family_attention(EngineOptions options) {
         throw std::invalid_argument("--kv-dtype mxfp8 applies to Inkling 2, Mistral 5 Nano, Flint "
                                     "and Muse Glimmer artifacts");
     }
+    if (!options.ablation_adapter.empty() &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--ablation-adapter requires Muse Glimmer");
+    }
     // Only Inkling 2 runs layers more than once a token.
     if (options.loop_kv != LoopKvCache::PerPass && !inkling2) {
         throw std::invalid_argument("--loop-kv applies to Inkling2ForCausalLM artifacts, the one "

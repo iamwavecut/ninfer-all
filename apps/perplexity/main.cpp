@@ -118,6 +118,8 @@ struct Options {
     // one the CLI exposes. Without it scoring silently runs the A16 route, which is a different
     // numerical path and cannot answer a route-quality question.
     bool nvfp4_w4a8_int                 = false;
+    // Optional Muse Glimmer ablation overlay for the text model.
+    std::filesystem::path ablation_adapter;
     // NVFP4 weights on the dequantising A16 routes of a native-FP4 card, as the CLI's flag.
     bool nvfp4_w4a16                    = false;
     // FP8 A8 on sm_89 cards where the shape is registered; the same flag the CLI exposes. Without
@@ -169,6 +171,7 @@ std::string usage_text() {
            "       [--prefill-cublas [--no-prefill-cublas-projections]] [--fast-prefill-kernel]\n"
            "       [--fast-prefill]    (the lossy prompt routes past the defaults; scoring runs\n"
            "        the prompt phase, so this is how their perplexity cost is measured)\n"
+           "       [--ablation-adapter FILE] (Muse Glimmer directional ablation overlay)\n"
            "       [--nvfp4-w4a8-int]   (NVFP4 weights on the int8 tensor cores; --linear-routes\n"
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
            "       [--nvfp4-w4a16]     (NVFP4 weights on the A16 routes of a native-FP4 card\n"
@@ -239,6 +242,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             out.device = parse_integer<int>(value("--device"), "device");
         } else if (ninfer::product::switch_option(option, "fast-prefill-kernel",
                                                    [&](bool on) { out.fast_prefill_kernel = on; })) {
+        } else if (option == "--ablation-adapter") {
+            out.ablation_adapter = value("--ablation-adapter");
         } else if (ninfer::product::switch_option(option, "nvfp4-w4a8-int",
                                                    [&](bool on) { out.nvfp4_w4a8_int = on; })) {
         } else if (ninfer::product::switch_option(option, "nvfp4-w4a16",
@@ -592,6 +597,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
     engine_options.nvfp4_w4a8_int             = options.nvfp4_w4a8_int;
+    engine_options.ablation_adapter           = options.ablation_adapter;
     engine_options.nvfp4_w4a16                = options.nvfp4_w4a16;
     engine_options.ada_fp8                    = options.ada_fp8;
     engine_options.startup_observer = startup_log.observer();

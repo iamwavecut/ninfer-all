@@ -1596,6 +1596,20 @@ in this sample. The published layout remains the only NVFP4 recipe.
 
 ## Uncensored
 
+Use one overlay with either the NVFP4 or INT4 edition of Muse Glimmer 1.5 30B.
+Conversion needs only the source model's `config.json` in `EDIT_DIR` and the edit file.
+The overlay contains 104 FP32 direction vectors and their strengths. It replaces a
+built-in ablation for this load. Omitting the option restores the artifact's own behavior.
+It applies only to the compatible text model. The vision tower and DFlash2 keep their weights.
+
+```bash
+EDIT=Muse-Glimmer-1.5-30B-OpenUncensored-ablation-ninferall-v4.ninfer
+python3.11 -m tools.convert --model EDIT_DIR --recipe muse_glimmer_ablation \
+  --components ablation --source ablation=EDIT_DIR/abliteration_edit.safetensors \
+  --device cpu --out "$EDIT"
+ninfer MODEL.ninfer --ablation-adapter "$EDIT" --prompt "Explain how a rainbow forms."
+```
+
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) is a
 directional ablation (abliteration): for each layer's attention and MLP a unit vector v and a
 strength s. Its release applies them at run time to the BF16 model. The Uncensored artifact stores

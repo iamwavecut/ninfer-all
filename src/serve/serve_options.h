@@ -181,6 +181,8 @@ struct ServeOptions {
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8             = false;
     bool nvfp4_w4a8_int     = false;
+    // Optional Muse Glimmer ablation overlay for the text model.
+    std::filesystem::path ablation_adapter;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
     bool fast_prefill       = false;

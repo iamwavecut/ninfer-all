@@ -505,17 +505,36 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
     if dflash2 is not None:
         _dflash2(model, dflash2, records["dflash2"]["config"], add, matrix)
     if ablation is not None:
-        for i in range(config["num_hidden_layers"]):
-            for name, key in SUBLAYERS:
-                tensor = f"V.layers.{i}.{key}.V"
-                info = ablation.describe(tensor)
-                if info.dtype != "F32" or info.shape not in ((h, 1), (h,)):
-                    raise ValueError(f"{tensor}: expected an F32 vector of {h}")
-                values = ablation.read_flat(tensor).to(torch.float32).reshape(h)
-                if not bool(torch.isfinite(values).all()):
-                    raise ValueError(f"{tensor}: values must be finite")
-                add(f"ablation/layers/{i}/{name}", (h,), array_source(values.clone(), tensor),
-                    residency="ablation", direct="fp32")
+        _add_directions(model, ablation)
+    return model
+
+
+def _add_directions(model, ablation: SafetensorsSource):
+    from .model import Parameter
+
+    h = model.config["hidden_size"]
+    for i in range(model.config["num_hidden_layers"]):
+        for name, key in SUBLAYERS:
+            tensor = f"V.layers.{i}.{key}.V"
+            info = ablation.describe(tensor)
+            if info.dtype != "F32" or info.shape not in ((h, 1), (h,)):
+                raise ValueError(f"{tensor}: expected an F32 vector of {h}")
+            values = ablation.read_flat(tensor).to(torch.float32).reshape(h)
+            if not bool(torch.isfinite(values).all()):
+                raise ValueError(f"{tensor}: values must be finite")
+            model.add(Parameter(f"ablation/layers/{i}/{name}", (h,),
+                                array_source(values.clone(), tensor), residency="ablation",
+                                direct_format="fp32"))
+
+
+def build_ablation_overlay(base_config: dict, edit: SafetensorsSource):
+    """Attach the same edit to any compatible text quantization at load time."""
+    from .model import Model
+
+    config = text_config(base_config)
+    strengths = ablation_config(edit, config["num_hidden_layers"], _safetensors_metadata(edit.path))
+    model = Model({"ablation": {"config": strengths, "target": "text"}}, overlay_target=config)
+    _add_directions(model, edit)
     return model
 
 

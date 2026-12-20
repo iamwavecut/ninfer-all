@@ -327,6 +327,36 @@ def test_the_release_converts_with_its_words_and_padded_vocabulary_tiles(tmp_pat
                               edit["V.layers.1.mlp.V"].reshape(-1).numpy())
 
 
+def test_standalone_ablation_needs_only_config_and_edit(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.methods import cast_direct
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    path = tmp_path / "edit.safetensors"
+    edit = _write_edit(path)
+    out = tmp_path / "overlay.ninfer"
+    with SafetensorsSource(path) as source:
+        model = muse_glimmer.build_ablation_overlay(_config(), source)
+        recipe = Recipe(model)
+        for name, parameter in model.parameters.items():
+            recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
+        convert(model, recipe, out, device="cpu", artifact_version=4)
+    with Artifact(out) as artifact:
+        assert artifact.directory.metadata["overlay"]
+        assert set(artifact.directory.components) == {"ablation"}
+        component = artifact.directory.components["ablation"]
+        assert component["target"] == "text"
+        for layer in range(LAYERS):
+            for name, role in (("attention", "attn"), ("mlp", "mlp")):
+                key = f"V.layers.{layer}.{role}"
+                assert component["config"][name + "_strength"][layer] == edit[key + ".s"].item()
+                parent, start, end = _parts(artifact, f"ablation/layers/{layer}/{name}")
+                actual = np.frombuffer(artifact.read_object(parent), "<f4")[start:end]
+                assert actual.tobytes() == edit[key + ".V"].numpy().tobytes()
+
+
 def test_the_config_refuses_rotated_full_attention_layers():
     config = _config()
     config["text_config"]["layer_rope_theta"] = [500000.0, 500000.0]

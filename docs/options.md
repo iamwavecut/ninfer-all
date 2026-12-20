@@ -495,6 +495,14 @@ Run the lossy prompt routes a family offers beyond its defaults; decode is uncha
 
 Hand wide prefill GEMMs to cuBLAS: a large prefill speedup for a small perplexity cost, and it wants a larger `--prefill-chunk` to pay (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html)).
 
+#### `--ablation-adapter FILE`
+
+**Default** use the model's own ablation if present.
+
+Apply a [Muse Glimmer ablation overlay](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#uncensored)
+to the text model. The file replaces any embedded ablation for this load. It must match
+the model's layer count and hidden width.
+
 #### `--nvfp4-w4a8-int`
 
 **Default** off: BF16 activations (W4A16) before Blackwell, W4A4 on it

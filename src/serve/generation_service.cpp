@@ -345,6 +345,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.fp8_fuse_gated_norm      = options.fp8_fuse_gated_norm;
     engine_options.ada_fp8                  = options.ada_fp8;
     engine_options.nvfp4_w4a8_int           = options.nvfp4_w4a8_int;
+    engine_options.ablation_adapter         = options.ablation_adapter;
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;
     engine_options.fast_prefill             = options.fast_prefill;

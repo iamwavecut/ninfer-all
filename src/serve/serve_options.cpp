@@ -334,6 +334,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                (requires a build with sm_89). Qwen3.5 requires\n"
            "                                Ada or Blackwell on every rank. Qwen4Exp uses\n"
            "                                A16 on older ranks. Off by default.\n"
+           "  --ablation-adapter FILE       Apply a Muse Glimmer directional ablation overlay\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
@@ -1992,6 +1993,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
+            continue;
+        }
+        if (arg == "--ablation-adapter") {
+            options.ablation_adapter = require_value("--ablation-adapter");
             continue;
         }
         if (product::switch_option(arg, "nvfp4-w4a8-int", [&](bool on) { options.nvfp4_w4a8_int = on; })) {
