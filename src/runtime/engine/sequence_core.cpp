@@ -2454,7 +2454,7 @@ struct SequenceCore<Instance>::Impl {
         std::vector<std::shared_ptr<Request>> alone, batch, speculative, drafting;
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
-        std::vector<char> looked_up;
+        std::vector<std::uint32_t> model_prefix;
         std::size_t decoding = 0;
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
@@ -2489,7 +2489,7 @@ struct SequenceCore<Instance>::Impl {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
-                    looked_up.push_back(1);
+                    model_prefix.push_back(0);
                     continue;
                 }
                 if (steps > 0 && request->position + steps + 1 <= max_context) {
@@ -2514,7 +2514,7 @@ struct SequenceCore<Instance>::Impl {
             drafting.clear();
             speculative.clear();
             proposals.clear();
-            looked_up.clear();
+            model_prefix.clear();
         }
         std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
         if (batch_gated) {
@@ -2551,9 +2551,16 @@ struct SequenceCore<Instance>::Impl {
         if (!drafting.empty()) {
             auto drafted = drafter_proposals(drafting, window);
             for (std::size_t j = 0; j < drafting.size(); ++j) {
+                const auto& r = *drafting[j];
+                model_prefix.push_back(static_cast<std::uint32_t>(drafted[j].size()));
+                // Only a lone request can ask for more than a DFlash2 block.
+                if (lookup_steps > 15 && drafted[j].size() == window) {
+                    const auto room = std::min<std::uint32_t>(lookup_steps, max_context - r.position - 1);
+                    runtime::extend_copy(slots[r.slot].fed, r.feed.front(), drafted[j],
+                                         lookup_ngram, room);
+                }
                 proposals.push_back(std::move(drafted[j]));
                 speculative.push_back(drafting[j]);
-                looked_up.push_back(0);
             }
         }
         if (!deferred.empty()) { sample_deferred(deferred); }
@@ -2583,13 +2590,14 @@ struct SequenceCore<Instance>::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up, window); }
+        if (!speculative.empty()) { speculative_round(speculative, proposals, model_prefix, window); }
         const double step_seconds = seconds(start, Clock::now());
         // The controller times rounds of the drafter's proposals alone: a step that ran nothing
         // else and looked nothing up.
         if (mtp_controller && !drafting.empty() && alone.empty() && batch.empty() &&
             deferred.empty() &&
-            std::none_of(looked_up.begin(), looked_up.end(), [](char l) { return l != 0; })) {
+            std::equal(model_prefix.begin(), model_prefix.end(), proposals.begin(),
+                       [](auto prefix, const auto& row) { return prefix == row.size(); })) {
             mtp_controller->observe_execution(static_cast<std::uint32_t>(speculative.size()), window,
                                               step_seconds);
         }
@@ -2717,7 +2725,7 @@ struct SequenceCore<Instance>::Impl {
     // the last of them. `window`: the drafts the drafter proposed this round.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
                            const std::vector<std::vector<TokenId>>& proposals,
-                           const std::vector<char>& looked_up, std::uint32_t window) {
+                           const std::vector<std::uint32_t>& model_prefix, std::uint32_t window) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -2953,12 +2961,13 @@ struct SequenceCore<Instance>::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
-            if (looked_up[j] != 0) {
-                // Reported with the n-gram proposals as well: the context, not a model, proposed
-                // them.
+            if (model_prefix[j] == 0 || draft_extents[j] > model_prefix[j]) {
+                // A mixed round counts only the verified suffix as lookup drafts.
                 ++r.speculative.ngram_rounds;
-                r.speculative.ngram_drafted_tokens += draft_extents[j];
-                r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
+                r.speculative.ngram_drafted_tokens += draft_extents[j] - model_prefix[j];
+                if (std::uint32_t(drafts_n) > model_prefix[j]) {
+                    r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n) - model_prefix[j];
+                }
             } else if (mtp_controller) {
                 r.mtp_signal.observe(draft_extents[j], std::uint32_t(drafts_n));
                 ++r.speculative.rounds_per_window[window - 1];

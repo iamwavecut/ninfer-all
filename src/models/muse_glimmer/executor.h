@@ -134,8 +134,9 @@ struct SequenceImage {
 class Executor {
 public:
     static constexpr std::uint32_t kMaxLogitRows = 256;
-    // Drafts a verification takes per sequence, at most.
-    static constexpr std::uint32_t kMaxDrafts = 15;
+    // The DFlash2 block includes its anchor. A lookup can use up to 128 verification rows.
+    static constexpr std::uint32_t kMaxDrafts       = 15;
+    static constexpr std::uint32_t kMaxLookupDrafts = 127;
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();

@@ -74,7 +74,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                     "or by context lookup (--lookup-ngram)");
     }
     const std::uint32_t lookup_drafts =
-        runtime::lookup_round_width(speculative, mg::Executor::kMaxDrafts,
+        runtime::lookup_round_width(speculative, mg::Executor::kMaxLookupDrafts,
                                     SpeculativeOptions::kAutomaticLookupDraftTokens, "Muse Glimmer");
     if (!dflash2 && speculative.draft_tokens != 0) {
         throw std::invalid_argument("Muse Glimmer: --draft-tokens sizes the DFlash2 drafter's "
