@@ -507,7 +507,8 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
     using Backend = ops::GgufCpuBackend;
     for (auto backend : {Backend::Scalar, Backend::Avx2, Backend::Avx512Vnni}) {
         if (!ops::gguf_cpu_backend_available(backend)) { continue; }
-        for (unsigned threads : {1U, 5U}) {
+        for (unsigned threads : {1U, 5U, 12U, 16U}) {
+            if (threads > 5 && ids.host.size() != std::size_t(routes)) { continue; }
             CpuSpinPool pool(threads, false);
             CpuExperts cpu(G::latent, G::width, routes, backend);
             std::vector<B> out(rows.host.size());

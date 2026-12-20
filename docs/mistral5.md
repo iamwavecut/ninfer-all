@@ -274,6 +274,37 @@ gets alone:
 | | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
 | RTX 3090 | RAM, automatic GPU cache | 63.2 | 103.7 | 140.1 | 166.4 |
 
+### CPU work distribution for one token
+
+With 12 or 16 CPU threads and a single token, the CPU divides the rows of all
+selected experts together. A task may finish one expert and start the next.
+Every row stays on one thread. Each projection has a barrier before the next
+phase. Other thread counts and calls with several tokens divide each expert
+separately, with about three tasks per thread across all experts.
+
+The table gives the median percentage reduction in CPU product time against
+the separate division. The two numbers in a cell give the first and second
+series. The first ran alongside the GPU kernel test. The second ran after that
+test. Each series used 16 alternating pairs per cell, four calls per sample,
+on an AMD EPYC 7B13 with pinned threads, Linux and the AVX2 backend. The test
+used synthetic MXFP4 weights and BF16 inputs at the model shapes. The same
+weights served repeated calls. Each call processed the CPU share of ten routed
+experts, including both projections, the activation and BF16 stores.
+
+| Model | Threads | 1 expert | 3 experts | 7 experts | 10 experts |
+|---|---:|---:|---:|---:|---:|
+| Nano | 12 | 12.9 / 19.9 | 4.3 / 6.5 | 5.4 / 5.0 | 16.5 / 9.4 |
+| Nano | 16 | 10.4 / 12.9 | 5.7 / 7.0 | 20.8 / 21.5 | 20.7 / 15.5 |
+| Flash | 12 | 7.3 / 8.0 | 2.6 / 2.9 | 5.2 / 5.9 | 16.4 / 9.0 |
+| Flash | 16 | 5.6 / 7.3 | 1.7 / 3.3 | 22.5 / 22.6 | 13.8 / 13.0 |
+
+The combined division took less time in 248 and 243 of 256 pairs respectively.
+The largest individual increases were 86.8% on Flash and 54.0% on Nano.
+All output bytes matched the separate division, including untouched GPU pairs.
+The Nano and Flash kernel tests also compared the CPU products bit for bit
+with the RTX 4090 at 12 and 16 threads. These timings exclude transfers,
+routing and the rest of the model. Other CPUs can have different costs.
+
 ### AVX2 host experts
 
 For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
