@@ -77,6 +77,38 @@ rose from 65.44 to 66.09 ms. The median span took 275.00 instead of 287.50 ms an
 6,845 instead of 6,828 MB. The cold span took 275.71 instead of 275.35 ms. This test
 checks transferred data and excludes model arithmetic.
 
+On a full Nano model (RTX 3090, 350 W, PCIe 4 ×16, Linux, CUDA 13.1), each
+request read the same 8,239 tokens without prompt reuse and decoded 32 tokens
+with greedy sampling and no drafts. The test used two banks, no persistent
+cache and `--expert-dma-share 1`. The two settings differ only in whether
+a full layer takes the second bank back early. This happened once per
+repeated request and raised the number of prefetched layers from 26 to 27.
+
+After one initial request per placement, four pairs alternated the order of
+the two settings. Each cell gives separate medians before → after. Transfers
+count bytes sent to the GPU. Model time includes the prompt and decode.
+
+| Experts | First token (s) | Decode (s) | Model time (s) | Transfer (GB) |
+| --- | ---: | ---: | ---: | ---: |
+| Host | 2.571 → 2.411 | 0.852 → 0.825 | 3.464 → 3.236 | 57.05 → 57.14 |
+| Disk | 4.071 → 4.108 | 1.387 → 1.426 | 5.475 → 5.567 | 56.84 → 56.90 |
+
+With host experts all four first tokens arrived sooner. Model time fell in
+three pairs and rose by 2.0% in one. Decode alone took up to 13.2% longer.
+With disk experts the first token arrived sooner in two pairs and later in
+two. Model time fell in three pairs but rose by 4.4% in one. The median of
+the paired changes was −0.7%, while the separate medians above increased.
+Decode alone took up to 8.2% longer. The first request took 3.34 seconds on
+host and 19.00 on disk. The repeated disk reads could use the OS page cache.
+These timings do not cover the automatic GPU cache or a CPU share of misses.
+
+All 18 runs returned identical token IDs. Those 32 tokens contained no
+user text. A separate check on the same document used low effort, a
+four-token thinking budget and a 96-token limit. Across three runs per
+placement, including each setting after decode, all 96 IDs matched. All
+67 content tokens had identical log probabilities and top alternatives,
+including the FP32 bits of each alternative's log probability.
+
 The start log names the span. Free memory bounds it, because the span's residual
 streams take 36 KB a token. Beside the automatic cache, the span's streams and the workspace of a
 chunk wider than 2048 tokens come from the expert cache while the prompt runs, and go back to it
@@ -276,10 +308,11 @@ gets alone:
 
 ### CPU work distribution for one token
 
-With 12 or 16 CPU threads and a single token, the CPU divides the rows of all
-selected experts together. A task may finish one expert and start the next.
-Every row stays on one thread. Each projection has a barrier before the next
-phase. Other thread counts and calls with several tokens divide each expert
+With 12 or 16 CPU threads and a single token, the CPU normally divides the
+rows of all selected experts together. Flash has an AVX-512 exception below.
+A task may finish one expert and start the next. Every row stays on one thread.
+Each projection has a barrier before the next phase. Other thread counts
+and calls with several tokens divide each expert
 separately, with about three tasks per thread across all experts.
 
 The table gives the median percentage reduction in CPU product time against
@@ -304,6 +337,25 @@ All output bytes matched the separate division, including untouched GPU pairs.
 The Nano and Flash kernel tests also compared the CPU products bit for bit
 with the RTX 4090 at 12 and 16 threads. These timings exclude transfers,
 routing and the rest of the model. Other CPUs can have different costs.
+
+On a second host (EPYC 9654, AVX-512 VNNI), the combined division reduced
+median product time by 3.3–20.4% on the eight Nano cases. A single Nano
+sample took 195.5% longer. The larger Flash experts showed a crossover.
+The table gives the median percentage change in time for each CPU share
+of the ten experts, with the same 16 alternating pairs. Negative is faster.
+
+| Threads | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 | −8.7 | −4.6 | −2.7 | −12.8 | −6.6 | +2.3 | +3.9 | +22.9 | +20.6 | +13.5 |
+| 16 | −6.3 | −1.8 | −2.4 | −8.8 | −4.7 | −14.0 | +9.4 | +8.8 | −0.3 | +4.4 |
+
+Flash keeps the per-expert division on this backend starting at six experts
+for 12 threads and seven for 16. At nine experts and 16 threads the combined
+division won eight pairs and lost eight. The largest Flash increase in a
+single pair was 56.3% at eight experts and 12 threads. The selected paths
+matched the separate division byte for byte at every count from one
+through ten for both models and both thread counts. These measurements
+do not establish a speed change for a full generation.
 
 ### AVX2 host experts
 
