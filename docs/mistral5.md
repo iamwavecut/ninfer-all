@@ -164,8 +164,12 @@ and verifies every draft the floor keeps. It is not faster than the default: on 
 host experts, 512 greedy tokens of code, prose, arithmetic and a file edit decoded 86.0, 78.2, 103.8
 and 101.4 tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 with three,
 against 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them with the target's
-BF16 matrix. A verification keeps the recurrent state after every token, so a round that rejects
-drafts continues from the last accepted one without another pass. `--lookup-ngram N` sets the
+BF16 matrix. A verification keeps the recurrent state after each token, so a round that rejects
+drafts continues from the last accepted one without another pass. The startup log gives the size
+of the verification trail. All slots share it. One decoding request can use the full draft width,
+two or three use at most one draft each, and four or more decode without drafts. With seven lookup
+drafts and two MTP drafts, the engine therefore reserves seven intermediate states in total,
+including at `--max-concurrency 8`. `--lookup-ngram N` sets the
 lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this drafter.
 
 ## Measurements

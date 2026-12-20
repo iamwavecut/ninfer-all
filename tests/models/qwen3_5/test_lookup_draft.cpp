@@ -4,6 +4,7 @@
 // occurrence is the one continued unless the sequence is already copying another, that a stale copy
 // source falls back to the scan, and that a proposal never runs off the end of the ledger.
 
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 
 #include <cstddef>
@@ -276,10 +277,24 @@ void indexed_proposals_match_the_scan() {
     }
 }
 
+void verification_fits_one_round() {
+    for (unsigned slots = 1; slots <= 64; ++slots) {
+        for (unsigned width = 0; width <= 15; ++width) {
+            const auto rows = verification_rows(slots, width);
+            const auto peak = width ? std::max(width, std::min(slots, 3U)) : 0U;
+            require(rows == peak, "verification storage must follow active requests");
+            for (unsigned n = 1; n <= slots; ++n) {
+                require(n * round_drafts(n, width) <= rows, "a verification round must fit");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        verification_fits_one_round();
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();
         replacement_and_rewind_drop_old_links();

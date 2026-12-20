@@ -4,6 +4,7 @@
 #include "core/tensor_parallel.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
@@ -219,6 +220,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.mtp_tokens    = spec.draft_tokens;
     run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                            "Mistral 5");
+    run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
@@ -297,6 +299,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (run.trail_rows) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 verification trail, %u rows shared across slots, %.1f MiB",
+                           run.trail_rows, double(memory.trail_bytes) / 1048576);
+    }
     if (instance->executor->shared_bytes()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                            "Mistral 5: %u sequences of %u positions do not fit (%s); they share "
