@@ -260,6 +260,47 @@ gets alone:
 | | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
 | RTX 3090 | RAM, automatic GPU cache | 63.2 | 103.7 | 140.1 | 166.4 |
 
+### AVX2 host experts
+
+For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
+codes. F16C widens the exact half values to FP32 before the scale multiplication. Two to
+four inputs share a scaled lookup table as before. Both paths use the same FP32 sums,
+activation and BF16 rounding as the GPU. The AVX2 backend already requires F16C.
+
+Reduction in median time for one matrix on one CPU core. Each of twelve alternating pairs
+uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
+matrices from the Nano artifact. The remaining weights are synthetic, including all Flash
+weights.
+
+| CPU | Nano up | Nano down | Flash up | Flash down |
+|---|---:|---:|---:|---:|
+| EPYC 7V13 | 10.8% | 9.7% | 10.1% | 10.6% |
+| Ryzen 9 5900 | 11.3% | 12.1% | 11.6% | 11.9% |
+
+The new path took less time in 95 of 96 pairs. One Flash up pair on the EPYC took 1.16%
+longer.
+
+For the CLI comparison, Nano used host experts on the EPYC and an RTX 4090 at 450 W
+(Linux, CUDA 13.4.92, context 8,192, FP8 KV, 12.1 GiB expert cache, 15 CPU workers).
+Each cell compares two runs per build in ABBA order on a greedy arithmetic request
+with 192 generated tokens and default drafting. Times exclude loading. A DMA share of zero
+assigns eligible misses to the CPU. All four runs per setting returned identical
+token IDs and text.
+
+| DMA share | Input tokens | First token, s | Prefill tok/s | Decode tok/s | Total request, s |
+|---|---:|---:|---:|---:|---:|
+| auto | 223 | 0.856 → 0.842 | 261 → 265 | 130.7 → 136.0 | 2.318 → 2.247 |
+| 0 | 223 | 0.837 → 0.841 | 267 → 266 | 108.9 → 115.0 | 2.590 → 2.502 |
+
+With `--expert-dma-share auto`, the CPU handled 4.7% to 5.0% of expert routes.
+Decode throughput changed by +8.33% and −0.02% in the two pairs. The automatic split
+depends on measured CPU and transfer speeds.
+
+With `--expert-dma-share 0`, the CPU handled 11.8% of expert routes.
+Decode throughput changed by +5.62% and +5.42% in the two pairs.
+Time to first token increased by 0.50% on average. Two pairs on one prompt cannot
+predict a gain across prompts and hosts.
+
 ## Expert parallelism
 
 `--tensor-parallel` divides the 512 routed experts of every layer, the MTP block's included, over
