@@ -776,7 +776,9 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
         }
         break;
     case DecisionType::Score:
-        for (std::size_t k = 0; k < question.options.size(); ++k) { add(std::to_string(k), k); }
+        for (std::size_t k = 0; k < question.options.size(); ++k) {
+            add(std::to_string(k + static_cast<std::size_t>(question.first_level)), k);
+        }
         break;
     case DecisionType::Noul:
         // Both cases: a model that answers "Yes" is answering yes.
@@ -980,9 +982,10 @@ GenerationRequest make_decision_reasoning(const DecisionRequest& request,
             out.chat_template_kwargs_json = kwargs.dump();
         }
     }
+    const auto budget     = question.reasoning_budget.value_or(request.reasoning_budget);
     out.enable_thinking   = true;
-    out.thinking_budget   = request.reasoning_budget;
-    out.max_tokens        = static_cast<int>(request.reasoning_budget + kDecisionReasoningSlack);
+    out.thinking_budget   = budget;
+    out.max_tokens        = static_cast<int>(budget + kDecisionReasoningSlack);
     out.top_logprobs      = 0;
     out.readout_tokens.clear();
     // The model writes its reasoning, and on Inkling 2 the answer block's header, itself.

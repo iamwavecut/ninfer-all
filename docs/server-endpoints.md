@@ -31,6 +31,8 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `POST /v1/rerank`, `POST /rerank` (and `/reranking`) | documents ranked by relevance to a query, scored by the model (see [Rerank](https://iamwavecut.github.io/ninfer-all/docs/completion.html#rerank)) |
 | `POST /v1/systemone` | typed questions about a state answered by the model, TypeSafe's System One API (see [Typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)) |
 | `POST /v1/decisions` | the same reads in OpenAI's Decisions API shape |
+| `POST /v1/decide` | AnyJev single and batch typed decisions with shared-prefix batching (see [AnyJev compatibility](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#anyjev-compatibility)) |
+| `GET /v1/stats` | AnyJev decision escalation counters (`decisions`, `escalated`, `cot_share`; `GET /stats` unchanged) |
 | `GET /models`, `POST /models/load\|unload\|sleep`, `GET /models/sse` | llama.cpp's router API: the catalog and its lifecycle (see [Several models](https://iamwavecut.github.io/ninfer-all/docs/routing.html#several-models-router)) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
