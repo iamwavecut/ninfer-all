@@ -53,4 +53,5 @@ int main() {
     for (auto& thread : threads) { thread.join(); }
     if (admitted != 7) { return 1; }
     std::cout << "Decision budget tests passed.\n";
+    return 0;
 }
