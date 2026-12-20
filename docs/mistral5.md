@@ -470,6 +470,14 @@ answers (128 new tokens, one run each):
 
 ## Prefix reuse
 
+Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
+splits. A client or template can also change the bytes of a tool call when it serializes JSON.
+If the replay diverges inside a reply, the recurrent state at its end cannot serve that prefix.
+Without a saved state at the divergence the Engine can resume at the previous turn closure,
+which can leave the entire reply to prefill. Use the
+[continuation trace](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log)
+to locate the first difference.
+
 A text checkpoint includes the recurrent matrices, convolution history and the occupied
 rows of each attention and indexer cache. With MTP it also includes the previous hidden
 state and the draft cache. With `--host-cache-sharing` (the default) a checkpoint starts with the
