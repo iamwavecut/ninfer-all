@@ -83,6 +83,11 @@ or `max`. The model can emit a reasoning block even at low effort. `--no-thinkin
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
 limit. Video is unavailable.
 
+By default, the next user message removes earlier assistant reasoning from the prompt.
+The model still sees its reasoning while it waits for tool results in the current turn.
+Use `--preserve-thinking` or set `preserve_thinking` to true on a request to keep earlier
+reasoning. The engine also applies this rule to files with older embedded templates.
+
 Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
 Ordinary chat at low effort still lets the model open a thought.
 
@@ -96,8 +101,11 @@ the calls with a grammar; a response format leaves no room for a reasoning block
 Completions runs strict tools non-strict and refuses a response format
 ([structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
 
-A JSON Schema response format goes into the model settings before the reasoning effort,
-`[MODEL_SETTINGS]{"json_schema": SCHEMA, "reasoning_effort": "high"}[/MODEL_SETTINGS]`, as
+A structured response defaults to final content only. Without a reasoning setting or budget
+on the request, the server selects low effort even with `--default-reasoning-effort high`.
+An explicit request can set high effort in the prompt, but the grammar still requires final
+content from the first token. The default JSON Schema settings are
+`[MODEL_SETTINGS]{"json_schema": SCHEMA, "reasoning_effort": "low"}[/MODEL_SETTINGS]`, as
 mistral-common and Mistral's vLLM fork write it; a JSON object format puts
 `{"anyOf": [{"type": "object"}, {"type": "array"}]}` there. Serving's format instruction is added
 to the system prompt as for the other families; `--no-structured-output-instruction` leaves the

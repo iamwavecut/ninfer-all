@@ -366,7 +366,9 @@ record the effort the client asked for.
 
 `--default-reasoning-effort` sets the effort for requests that name none. It yields to everything
 the request decides: a request effort replaces it, and a request that disables thinking, forces a
-tool call or prefills the assistant turn is served as if it were unset. `none` turns thinking off
+tool call or prefills the assistant turn is served as if it were unset. A structured response
+without a request-level thinking mode, effort or budget also skips the server default.
+On Mistral 5 this selects low effort, and the response grammar starts at the answer. `none` turns thinking off
 by default; any other value conflicts with `--no-thinking` and fails startup. Request logs record
 only the effort a request named itself: one the server default filled in is logged as `null`, and
 `server_start` records the default as `default_reasoning_effort`.

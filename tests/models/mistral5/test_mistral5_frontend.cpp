@@ -21,6 +21,7 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/registry.h"
 #include "text/structured_output.h"
@@ -271,6 +272,55 @@ ninfer::PromptInput two_call_chat(bool reversed) {
 
 void test_prompt() {
     const auto frontend        = mistral_frontend();
+    for (const bool merged : {false, true}) {
+        auto input = two_call_chat(false);
+        input.messages[2].reasoning_content = "old plan";
+        if (merged) {
+            input.messages.insert(input.messages.begin() + 2,
+                                  text_message(ninfer::ChatRole::Assistant, "intro"));
+        }
+        for (const bool keep : {false, true}) {
+            input.options.preserve_thinking = keep;
+            const auto prompt = frontend.prepare(input);
+            expect((decoded(prompt.token_ids()).find("[THINK]old plan[/THINK]") !=
+                    std::string::npos) == keep,
+                   "closed reasoning follows preserve_thinking");
+        }
+    }
+    {
+        using ninfer::models::qwen3_5::RewriteCheckpointKind;
+        const auto chat = fi::CompiledChatTemplate::resolve(
+            read_source("tools/chat_templates/mistral5.jinja"));
+        std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("question")}},
+            {.role = ninfer::ChatRole::Assistant,
+             .parts = {fi::ChatPart::text_part("answer")},
+             .reasoning_content = "ongoing",
+             .tool_calls = {{.id = "aaaaaaaaa", .name = "F1", .arguments_json = "{}"}}},
+            {.role = ninfer::ChatRole::Tool,
+             .parts = {fi::ChatPart::text_part("result")},
+             .tool_call_id = "aaaaaaaaa"}};
+        const auto embedded = fi::CompiledChatTemplate::resolve(
+            "{% for m in messages %}{{ m.reasoning_content | default('') }}{{ m.content }}{% endfor %}");
+        auto closed = messages;
+        closed.push_back(messages.front());
+        fi::ChatRenderOptions legacy;
+        legacy.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+        expect(embedded.render(closed, legacy).text.find("ongoing") == std::string::npos,
+               "embedded templates omit prior reasoning by default");
+        for (const bool keep : {false, true}) {
+            fi::ChatRenderOptions options;
+            options.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+            options.preserve_thinking = keep;
+            const auto open = chat.render(messages, options);
+            expect(open.text.find("[THINK]ongoing[/THINK]") != std::string::npos,
+                   "keep reasoning through tool results");
+            expect(open.rewrite_checkpoint &&
+                       open.rewrite_checkpoint->kind == (keep ? RewriteCheckpointKind::ResponseReplay
+                                                             : RewriteCheckpointKind::TurnClosure),
+                   "checkpoint reflects reasoning at the next user turn");
+        }
+    }
     const std::string expected = "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + kMathTools + kHigh +
                                  "[INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>"
                                  "[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2"

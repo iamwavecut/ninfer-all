@@ -50,7 +50,10 @@ Changes to the file take effect after restarting NInfer:
   --chat-template tools/chat_templates/qwen3_8.jinja --prompt "Hello"
 ```
 
-Omitted thinking and effort options use the selected template's defaults. `--no-thinking` or
+For ordinary chat, omitted thinking and effort options use the template's defaults.
+For [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html),
+the CLI selects final content only unless you set an effort or thinking budget. On Mistral 5
+that default selects low effort. `--no-thinking` or
 `--reasoning-effort none` (alias `off`) requests disabled thinking; other effort values cannot be combined with
 `--no-thinking`. The template interprets the selected effort; a value the template rejects renders
 as the nearest one it accepts, and `none`/`off` maps to whichever disable keyword the template expects (see [serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)). `--greedy` selects exact argmax
