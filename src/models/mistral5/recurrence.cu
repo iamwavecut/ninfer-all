@@ -11,6 +11,7 @@
 
 #include "core/device_launch.h"
 #include "ops/common/device_multiprocessors.h"
+#include "ops/common/memory.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -117,8 +118,9 @@ __global__ void record_kernel(Delta d, Weight a_log, Weight dt, Record* records,
 
 // Block (head, Rows rows of its state): kLanes lanes a row, lane l keeping keys 4 (l + kLanes j)
 // + e. kStage tokens at a time wait in shared memory as FP32 (their keys, query, the block's
-// targets and their record) while the next kStage arrive in registers. A token's output is reduced
-// with the next token's dot products.
+// targets and their record). The next stage arrives in registers, or directly in shared
+// memory for 16 rows on SM120. Each thread consumes its own copies before reusing its slots.
+// A token's output is reduced with the next token's dot products.
 constexpr int kLanes = 8, kStage = 8, kKeys = key / kLanes;
 
 template <int Rows>
@@ -144,13 +146,21 @@ __global__ void __launch_bounds__(Rows* kLanes)
         const float4 f = own[l + kLanes * j];
         s[4 * j] = f.x, s[4 * j + 1] = f.y, s[4 * j + 2] = f.z, s[4 * j + 3] = f.w;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    constexpr bool kAsync = Rows == 16;
+#else
+    constexpr bool kAsync = false;
+#endif
+    constexpr int kSlots = kAsync ? kStage * kUnits : 1;
+    static_assert(sizeof(Stage<Rows>) * 2 + sizeof(uint4) * kSlots <= 48 * 1024);
+    __shared__ uint4 pending[kSlots];
     uint4 loads[kLoads];
     const auto fetch = [&](int stage) {
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
             const int unit = i * kThreads + tid, j = unit / kUnits, u = unit % kUnits;
             const int t    = stage * kStage + j;
-            loads[i]       = make_uint4(0, 0, 0, 0);
+            if constexpr (!kAsync) { loads[i] = make_uint4(0, 0, 0, 0); }
             if (unit >= kStage * kUnits || t >= n) { continue; }
             const std::int64_t th = std::int64_t(t) * heads + h;
             const uint4* from;
@@ -164,15 +174,26 @@ __global__ void __launch_bounds__(Rows* kLanes)
             } else {
                 from = reinterpret_cast<const uint4*>(records + th) + (x - 3 * kTargets);
             }
-            loads[i] = *from;
+            if constexpr (kAsync) {
+                ops::cp_async<16, ops::Cache::cg>(pending + unit, from);
+            } else {
+                loads[i] = *from;
+            }
         }
     };
-    const auto put = [&](Stage<Rows>& z) {
+    const auto put = [&](Stage<Rows>& z, int stage) {
+        if constexpr (kAsync) {
+            ops::cp_commit();
+            ops::cp_wait<0>();
+        }
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
             const int unit = i * kThreads + tid, j = unit / kUnits, u = unit % kUnits;
             if (unit >= kStage * kUnits) { continue; }
-            const uint4 w = loads[i];
+            if constexpr (kAsync) {
+                if (stage * kStage + j >= n) { continue; }
+            }
+            const uint4 w = kAsync ? pending[unit] : loads[i];
             float* to;
             if (u < 3 * key / 8) {
                 to = &z.k[j][0][0] + 8 * u;
@@ -236,14 +257,14 @@ __global__ void __launch_bounds__(Rows* kLanes)
         factor = r.qn;
     };
     fetch(0);
-    put(stages[0]);
+    put(stages[0], 0);
     __syncthreads();
     for (int stage = 0; stage * kStage < n; ++stage) {
         fetch(stage + 1);
         const auto& z = stages[stage & 1];
 #pragma unroll 1
         for (int j = 0, t = stage * kStage; j < kStage && t < n; ++j, ++t) { step(z, j, t); }
-        put(stages[(stage + 1) & 1]); // read by the stage before, which every warp has left
+        put(stages[(stage + 1) & 1], stage + 1);
         __syncthreads();
     }
 #pragma unroll

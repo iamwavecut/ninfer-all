@@ -500,7 +500,27 @@ prompt read whole.
 The 72 entries in `hybrid_layer_pattern` describe sublayers. A mixer followed by an expert
 sublayer shares a checkpoint index with it. Three residual streams carry activations between
 sublayers. A gated delta product with three Householder updates per head retains a recurrent
-matrix and three samples of each causal convolution. A NoPE attention layer has 16 query
+matrix and three samples of each causal convolution.
+
+For spans of at least 96 tokens the recurrent kernel processes eight tokens
+at a time. When the 16-row blocks fit in one wave on SM120, the kernel
+copies the next group directly to shared memory while it updates the
+current state. This takes 9,344 extra bytes of shared memory per block.
+The 32-row kernel and other GPU architectures stage the inputs in registers.
+
+On a 600 W RTX PRO 6000 Blackwell Workstation Edition (Linux, CUDA 13.4.3,
+SM120a), the 16-row kernel took 0.34–0.89% less time for Nano and
+0.36–0.85% less for Flash. The medians cover ten paired samples at
+96, 256, 257, 512, 1,024, 2,048 and 4,096 tokens. All 140 pairs favored
+direct copies. All output and state bytes matched after two calls.
+The effect on a complete prompt is smaller. On the same card with
+resident Nano experts and a 4,013-token prompt, six reads in each of two
+processes per setting took 3.908 s of prefill with direct copies and
+3.912 s with registers. Individual changes ranged from 0.30% less to
+0.21% more time. The first read in each process took 0.03–0.11% longer
+with direct copies. All generated IDs matched at a 48-token greedy limit.
+
+A NoPE attention layer has 16 query
 heads and one shared key/value head. It reads all keys through position 2048, then uses
 a four-head indexer to select 2048 causal keys. The KV cache and index use E4M3 rounding
 in groups of 128. The eight attention layers store the E4M3 codes of a position's keys, values and
