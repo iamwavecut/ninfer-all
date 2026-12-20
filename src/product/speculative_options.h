@@ -129,10 +129,10 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     if (options.draft_tree && (options.backend != SpeculativeBackend::DFlash2 ||
                                options.mtp_policy != MtpDraftPolicy::Fixed ||
-                               options.draft_min_p || options.draft_min_joint_p || options.lookup_ngram)) {
+                               options.draft_min_p || options.draft_min_joint_p)) {
         throw OptionConflict({"draft-tree", "spec", "adaptive-mtp", "draft-min-p",
-                              "draft-min-joint-p", "lookup-ngram"},
-                             "--draft-tree requires fixed --spec dflash2 without a floor or lookup");
+                              "draft-min-joint-p"},
+                             "--draft-tree requires fixed --spec dflash2 without a probability floor");
     }
     if (options.draft_min_joint_p) {
         if (options.draft_min_p) {

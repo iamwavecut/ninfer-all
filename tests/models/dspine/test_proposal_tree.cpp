@@ -79,4 +79,5 @@ int main() {
         }
     }
     std::cout << "PASS exhaustive binary proposal trees and clipped paths\n";
+    return 0;
 }

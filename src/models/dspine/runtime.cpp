@@ -504,7 +504,7 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
             "a proposal tree needs one greedy DFlash2 row");
     require(b >= 1 && b <= options_.draft_rows && anchors.size() == b && positions.size() == b &&
                 k >= 1 && k <= options_.draft_tokens &&
-                (tree ? drafts.empty() && confidence.empty()
+                (tree ? (drafts.empty() || drafts.size() == k) && confidence.empty()
                       : drafts.size() == b * k && confidence.size() == b * k) &&
                 (samplers.empty() || samplers.size() == b),
             "a draft names 1..draft_rows rows of 1..draft_tokens drafts");
@@ -593,17 +593,20 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
         }
         work_->reset();
     });
+    auto* back = host + 4 * kMaxRows;
+    if (!drafts.empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
+    }
     if (tree) {
         auto* ids = static_cast<std::int32_t*>(tree_staging_->data());
         auto* edges = reinterpret_cast<float*>(ids + 16 * k);
         CUDA_CHECK(cudaMemcpyAsync(ids, candidates.data, 16 * k * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(edges, call.edges.data, 256 * k * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        if (!drafts.empty()) { std::memcpy(drafts.data(), back, k * 4); }
         tree->build(anchors.front(), static_cast<int>(k), ids, edges);
         return;
     }
-    auto* back = host + 4 * kMaxRows;
-    CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(back + b * k, out_confidence.data, b * k * 4,
                                cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(ninfer::wait_for_stream(stream));

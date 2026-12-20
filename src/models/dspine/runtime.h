@@ -127,8 +127,9 @@ public:
     // host. With `samplers` (one a row, runtime/contract/draft_sampling.h), a DFlash2, DFlash or
     // DSpark drafter draws a Gumbel row's drafts instead: its own draws under the noise of the
     // target's decode keys at the positions they fill (candidate_selector_path's `coupled`). A
-    // DSpine drafter's drafts stay greedy. For a single greedy DFlash2 tree, pass
-    // empty output spans. The tree receives the proposal instead of the chain.
+    // DSpine drafter's drafts stay greedy. For a single greedy DFlash2 tree, leave
+    // confidence empty. Pass k draft slots for a copy lookup on the greedy chain,
+    // or an empty span if only the tree is needed.
     void draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
                std::span<const std::uint32_t> positions, std::uint32_t k,
                std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream,

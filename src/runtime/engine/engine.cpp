@@ -367,8 +367,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
     SpeculativeOptions& speculative = options.speculative;
     if (speculative.draft_tree > 31) { throw std::invalid_argument("--draft-tree needs 1..31 nodes"); }
     if (speculative.draft_tree) {
-        if (speculative.draft_min_p || speculative.draft_min_joint_p || speculative.lookup_ngram) {
-            throw std::invalid_argument("--draft-tree conflicts with a draft floor or lookup");
+        if (speculative.draft_min_p || speculative.draft_min_joint_p) {
+            throw std::invalid_argument("--draft-tree conflicts with a draft floor");
         }
         speculative.draft_probes = false;
     }
