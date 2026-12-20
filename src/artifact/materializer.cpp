@@ -41,10 +41,26 @@ constexpr std::size_t kMaximumSlotCount = 4;
 constexpr std::size_t kReadsInFlight    = 2;
 
 void check_cuda(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess) {
-        throw ArtifactError(std::string(operation) + ": " + cudaGetErrorName(status) + ": " +
-                            cudaGetErrorString(status));
+    if (status == cudaSuccess) { return; }
+    std::string message = std::string(operation) + ": " + cudaGetErrorName(status) + ": " +
+                          cudaGetErrorString(status);
+    if (status == cudaErrorMemoryAllocation) {
+        // A transfer can fail on host or device memory. Query this rank before it unbinds
+        // and the arenas unwind. A failed query must not replace the original error.
+        int device = 0;
+        if (cudaGetDevice(&device) == cudaSuccess) {
+            message += ", CUDA device " + std::to_string(device);
+            std::size_t free = 0, total = 0;
+            if (cudaMemGetInfo(&free, &total) == cudaSuccess) {
+                message += " (" + std::to_string(free) + " of " + std::to_string(total) +
+                           " bytes free)";
+            }
+        }
+        if (const auto host = available_host_memory_bytes()) {
+            message += ", " + std::to_string(*host) + " host bytes available";
+        }
     }
+    throw ArtifactError(message);
 }
 
 class Slot {

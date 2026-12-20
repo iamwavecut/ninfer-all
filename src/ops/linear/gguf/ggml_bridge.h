@@ -106,12 +106,15 @@ void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
                     const void* activation, int columns, const VectorOutput& out,
                     cudaStream_t stream);
 
-// One of vector_products' products: `rows` rows of `weight` times `activation` into `out`.
+// One of vector_products' products: `rows` rows of `weight` times `activation` into `out`. With
+// `row_map` (INT32 [rows], Weight::output_rows) output row r reads stored row row_map[r]: such a
+// product takes a call of its own, unfused; PTQ1_0 refuses it.
 struct VectorJob {
     const void* weight     = nullptr;
     int rows               = 0;
     const void* activation = nullptr;
     VectorOutput out;
+    const std::int32_t* row_map = nullptr;
 };
 inline constexpr int kMaxVectorJobs = 4;
 

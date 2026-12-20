@@ -156,8 +156,9 @@ reasoning in `self` messages, ATEM tool calls, reasoning efforts), runs one to 6
 prompt chunks of 2048 tokens with its full-attention blocks' KV in F16 or `int8`, `rk8v4` or
 `rk4v4` planes or sealed pages, the sliding rings F16, drafts with the release's DFlash2 drafter
 (the `dflash2` component) or by context lookup, encodes images and video with the release's vision
-tower (the `vision` component, resident), applies OpenUncensored's runtime ablation where the
-artifact carries it (the `ablation` component), and runs on one GPU without rotation scaling.
+tower (the `vision` component, resident or streamed from pinned memory), applies OpenUncensored's
+runtime ablation where the artifact carries it (the `ablation` component), and runs without rotation
+scaling on one GPU or with attention heads, KV and MLP rows split over several GPUs.
 Dexter-1 0.8B (`DexterPolicy`; `src/models/dexter`, `docs/dexter.md`) is Steelman Labs'
 vision-language-action model: one forward pass a step answers with cursor rows, and nothing is
 generated. It has an Engine route of its own (`ninfer::ActionEngine`, `include/ninfer/action.h`),

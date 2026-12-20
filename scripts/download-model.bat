@@ -134,7 +134,8 @@ if not defined E_KIND (
 )
 set "ORDER=!ORDER!%~1 "
 if "!E_NEEDS!"=="-" exit /b 0
-for %%N in (!E_NEEDS:,= !) do (
+rem Expand before FOR splits its list. A delayed substitution would split at the comma.
+for %%N in (%E_NEEDS:,= %) do (
   call :add "%%N" "%~1"
   if errorlevel 1 exit /b 1
 )

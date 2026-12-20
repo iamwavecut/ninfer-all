@@ -13,7 +13,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <new>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -129,6 +131,33 @@ int main() {
             ++failures;
         }
         std::filesystem::remove_all(root);
+    }
+    // Behind an identity IOMMU a pinned block asks for huge pages only over the free huge blocks:
+    // per NUMA node, every zone's blocks of at least the huge size.
+    {
+        std::istringstream text("Node 0, zone      DMA      1      1      1      1      1      1      "
+                                "1      1      1      1      2\n"
+                                "Node 0, zone   Normal    100      0      0      0      0      0      "
+                                "0      0      0      3      5\n"
+                                "Node 1, zone   Normal      7      7      7      7      7      7      "
+                                "7      7      7      0      0\n");
+        const auto nodes = ninfer::free_huge_block_bytes(text, 4096, 2ULL << 20U);
+        const std::map<int, std::uint64_t> expected{{0, 36ULL << 20U}, {1, 0}};
+        if (nodes != expected) {
+            std::cerr << "free huge blocks per node read wrong\n";
+            ++failures;
+        }
+        std::istringstream wide("Node 0, zone   Normal  0 0 0 0 0 0 0 0 0 3 5\n");
+        if (ninfer::free_huge_block_bytes(wide, 4096, 4ULL << 20U) !=
+            std::map<int, std::uint64_t>{{0, 20ULL << 20U}}) {
+            std::cerr << "free blocks smaller than the huge size counted\n";
+            ++failures;
+        }
+        std::istringstream other("no zones here\n");
+        if (!ninfer::free_huge_block_bytes(other, 4096, 2ULL << 20U).empty()) {
+            std::cerr << "a text without zone lines reads as free blocks\n";
+            ++failures;
+        }
     }
     CUDA_CHECK(cudaSetDevice(0));
 

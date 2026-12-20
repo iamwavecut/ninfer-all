@@ -15,7 +15,7 @@ measurements are Qwen3.8-27B (`groupwise-int`) on one RTX 3090, perplexity from
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: the MTP layer's routed experts in the text layers' formats | none scored (drafts are verified); acceptance 61.2% → 60.6% | about −350 MiB, two rungs of context |
 | `--gdn-state-fp16` | GDN recurrent state stored as FP16 between steps, computed in FP32 | no perplexity change; per-step state drift at most 0.34% | halves every StateImage (27B: 147 → 74.5 MiB); +2% aggregate decode at eight lanes |
 | `--prefill-cublas` | wide prefill GEMMs as int8 weights with one scale per row through cuBLAS | +0.156% (+0.072% with `--no-prefill-cublas-projections`) | prefill 43-83% faster; workspace 155.6 → 661.2 MiB at chunk 4096 |
-| `--fast-prefill` | Qwen3.5 core: `--prefill-cublas`. Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels. Muse Glimmer on Ada: a prompt's NVFP4 blocks on the int8 tensor cores | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise). Muse, RTX 4090: 1.795575 → 1.795883 (+0.017%) | Nano: 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, 22% on a Tesla P40, none at 4,096; workspace +0.19 GiB. Muse: 21% less time to the first token of 64,000 tokens on an RTX 4090; workspace +44 MiB |
+| `--fast-prefill` | Qwen3.5 core: `--prefill-cublas`. Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels, its routed experts in E4M3 on E4M3 cards and in int8 on the RTX 30 series and the A100 class. Muse Glimmer on Ada: a prompt's NVFP4 blocks on the int8 tensor cores | Nano, RAM experts: RTX 5090 4.361330 → 4.364957 (+0.083%), RTX 3090 4.361083 → 4.359522 (−0.036%). Muse, RTX 4090: 1.795575 → 1.795883 (+0.017%) | Nano: first token of a 64,000-token prompt 19% sooner on an RTX 5090, 18% on an RTX 4090, 18% on an RTX 3090, 22% on a Tesla P40, about the same at 4,096; workspace +0.19 GiB. Muse: 21% less time to the first token of 64,000 tokens on an RTX 4090; workspace +44 MiB |
 | `--mlp-a8-decode` | MLP gate/up at 16-32 verify columns with int8 activations | oracle bound 0.008-0.037 relative L2; perplexity cannot see it | +1.3% aggregate decode at eight lanes |
 | `--no-prefill-a8` | returns full prefill tiles to their A16 routes | the integer routes cost +0.004% | the integer routes prefill 49-67% faster |
 
@@ -115,26 +115,72 @@ at their full rate; on each the integer kernels were not faster (table below). T
 of one layer, the Q8_1 inputs and an FP32 plane of 64 MiB take 0.19 GiB more workspace (4.57 → 4.76
 GiB), which an elastic expert cache gives up.
 
-One `ninfer` request with 16 new tokens, RAM experts, a 65,536-token context and the card's default
-power limit, the first token from the CLI's prompt rate:
+On a card with E4M3 tensor cores (sm_89 and Blackwell) a prompt call's routed experts run as plain
+m16n8k32 E4M3 products that sum in FP32 as well (`experts_e4m3.cu`). A weight block enters as its
+E2M1 codes times 2^(its E8M0 exponent − its row's largest + 6) in E4M3, exact while the block lies
+within 11 binades of the row's largest scale and rounded to E4M3 subnormals below; the row's factor
+joins its sums at the end. A token's inputs enter as E4M3 values of one FP32 scale, their largest
+magnitude over 448, and the squared ReLU's middle, rounded to BF16 as the default route stores it,
+as E4M3 values without a scale. The codes and the scales take the place of the BF16 middle, so the
+workspace does not grow. In a lab microbenchmark on random MXFP4 banks (2,048 and 8,192 tokens,
+uniform routes and two recorded layers' routes) the up and down products took 0.59-0.69x the
+default route's time on an RTX 4090 and 0.68-0.74x on an RTX 5090, 4.1% from the BF16 route's
+products in relative RMS. Blackwell's block-scaled form (kind::mxf8f6f4: the stored codes with their
+E8M0 scales, the inputs and the middle in E4M3 with a scale every 32 values) came as close and was
+0-7% slower.
+
+On the RTX 30 series and the A100 class (sm_86, sm_80) a prompt call's routed experts run as
+m16n8k32 int8 products that sum exactly in int32 (`experts_i8.cu`). A weight block enters as its
+E2M1 codes doubled, -12 to 12, times 2^(its E8M0 exponent − its group's largest + 3): exact while
+the block lies within three binades of its group's largest scale, rounded half up four to seven
+binades below and zero further down. A group is a whole up row (768 values) or 128 columns of a
+down row; its int32 sums join FP32 sums times its factor and the input's scale. A token's inputs
+enter as int8 values of one FP32 scale, their largest magnitude over 127, and the squared ReLU's
+middle, rounded to BF16 as the default route stores it, as u8 values with an FP32 scale a pair
+and 128 rows, their largest over 255. In the release's routed experts (layers 3, 14 and 30) every
+block of an up row and 99.99% of the down groups' blocks lie within three binades of their
+group's largest. The codes and the scales take the place of the BF16 middle, so the workspace
+does not grow. In the lab microbenchmark the up and down products took 0.74-0.78x the default
+route's time at 8,192 tokens and 0.93-0.97x at 2,048 on an RTX 3090, and 0.83-0.87x and
+0.74-0.91x on an A100 PCIe engineering board with 126 SMs (a retail card has 108), 1.1-1.5% from
+the BF16 route's products in relative RMS. A factor a 128 up columns came 1.0-1.3% off and took
+0.80-0.82x; staging the factors with cp.async, a magic-number fold into FP32, byte-selector codes
+and sixteen warps a block (1.03-1.11x at 2,048 tokens) were slower. On the RTX 4090 the int8
+route took 0.68-0.75x and the E4M3 one 0.60-0.69x, so the cards with E4M3 tensor cores keep
+E4M3. Volta, Turing and Pascal keep their routes.
+
+One `ninfer-serve` request at a time, RAM experts, drafts off (`--spec none`), a 65,536-token
+context, 256 new tokens, the same prompts in every run and the card's default power limit; the
+first token as the client saw it:
 
 | Card | Input tokens | Default | `--fast-prefill` |
 |---|---:|---:|---:|
-| RTX 3090, 350 W | 4,096 | 1.48 s, 2,770 tok/s | 1.47 s, 2,780 tok/s |
-| | 64,000 | 19.3 s, 3,310 tok/s | 17.5 s, 3,650 tok/s |
-| RTX 5090, 575 W | 4,096 | 0.55 s, 7,400 tok/s | 0.55 s, 7,440 tok/s |
-| | 64,000 | 6.6 s, 9,700 tok/s | 6.2 s, 10,300 tok/s |
+| RTX 3090, 350 W | 4,096 | 1.45 s | 1.44 s |
+| | 64,000 | 17.84 s | 14.64 s |
+| RTX 4090, 450 W | 4,096 | 1.42 s | 1.41 s |
+| | 64,000 | 8.77 s | 7.20 s |
+| RTX 5090, 575 W | 4,096 | 0.53 s | 0.52 s |
+| | 64,000 | 5.80 s | 4.69 s |
 
-Two runs of each with an earlier build of the change, whose workspace was 0.33 GiB larger, gave
-the same 64,000-token rates within 1.5% and 0.4% lower ones at 4,096 tokens.
+With the integer text layers alone the RTX 3090 reached the first token of the 64,000-token prompt
+in 15.73 and 16.22 s (two runs around the two with the int8 experts), the RTX 4090 in 8.18 s and
+the RTX 5090 in 5.36 s (1.45, 1.42 and 0.53 s at 4,096 tokens). Decode after the prompt moved by
+less than 1.5% either way (76.9-79.2 tok/s on the RTX 3090, 99.4-101.4 on the RTX 4090,
+166.4-169.7 on the RTX 5090); the lossy prompt changes the text that follows.
 
-A Tesla P40 (250 W), which multiplies a prompt's matrices in FP32 by default, ran the same request
-twice each with disk experts (its host had 31 GB of RAM) and a lab build of the change: a
+On the A100 PCIe engineering board (126 SMs, 250 W), where the option changes only the routed
+experts, the first token of the 64,000-token prompt came after 9.35 and 9.39 s with the int8
+experts against 9.68 and 10.15 s with BF16 ones, and of the 4,096-token prompt after 0.82 and 0.84
+s against 0.84 and 1.69 s, in the order BF16, int8, int8, BF16 (the last run was the slow one at
+both lengths).
+
+A Tesla P40 (250 W), which multiplies a prompt's matrices in FP32 by default, ran one `ninfer`
+request with 16 new tokens twice each with disk experts (its host had 31 GB of RAM) and a lab build of the change: a
 64,000-token prompt read at 537 tok/s both times instead of 440 and 439, the first token after 119
 s instead of 146 s, and a 4,096-token prompt at 336 and 309 tok/s instead of 292 and 313, with 4.82
 GiB of workspace instead of 4.64.
 
-The cards that keep their routes, measured with the integer kernels forced on (the same request,
+The cards that keep their text layers' routes, measured with the integer kernels forced on (the same `ninfer` request,
 every answer the same). The A100 and the V100 ran a lab build with CUDA 12.9 twice each, and the
 runs agreed within 1%:
 
@@ -152,19 +198,33 @@ still took the integer kernels on Turing (CUDA 13.4), four of each at 64,000 in 
 integer, integer, default, twice, with the lab build. That card slowed itself as it heated to 82 °C: the 64,000-token runs went from 2,080 to
 1,390 tok/s whatever their route, and the rates of neighbouring runs differed by 1 to 3%.
 
-`ninfer-perplexity --quick` on the RTX 5090 with RAM experts gives 4.361188 without the option and
-4.359620 with it; each domain is 0.03-0.04% lower (`english_reference` 5.9019 → 5.8998, the long
-English text 7.1673 → 7.1648, `chinese_reference` 4.5416 → 4.5396, `ninfer_code` 1.75423 →
-1.75372). Its 4,096-token windows round each layer's weights again for every window: it scored 607
-tok/s against 623.
+`ninfer-perplexity --quick` on the RTX 5090 with RAM experts gives 4.361330 without the option and
+4.364957 with it (+0.083%): `english_reference` 5.9022 → 5.9100, the long English text 7.1690 →
+7.1760, `chinese_reference` 4.5411 → 4.5476, `ninfer_code` 1.75413 → 1.75319; it scored 635 tok/s
+against 627. Its 4,096-token windows round each layer's weights again for every
+window. The integer text layers alone, with an earlier build, gave 4.359620 against 4.361188. On the RTX 3090 with RAM experts it gives 4.361083 without the option and 4.359522 with it
+(−0.036%): `english_reference` 5.8999 → 5.8993, the long English text 7.1683 → 7.1674,
+`chinese_reference` 4.5416 → 4.5393, `ninfer_code` 1.75434 → 1.75313; the integer text layers with
+the BF16 experts gave 4.360495.
 
-The routed experts keep BF16 inputs. Int8 inputs through the GGUF MXFP4 kernels took a 64,000-token
+Earlier int8 forms were slower. Int8 inputs through the GGUF MXFP4 kernels took a 64,000-token
 prompt 23.1 s against 19.6 on the RTX 3090, and an int8 form of the grouped expert kernel took
 21.1 ms against 23.5 for one layer's 8,192 tokens on the RTX 3090, but 7.8 against 7.3 on the RTX
-5090 and 24.5 against 23.4 on the RTX 5070.
+5090 and 24.5 against 23.4 on the RTX 5070. In the lab microbenchmark above, FP16 products with
+FP16 sums took 0.88-1.02x the default route's time on an RTX 3090, 4090 and 5090, and int8 ones with
+a scale every 32 columns 0.88-1.03x: the FP32 sum of every 32 columns took a third of the up
+products' time (without it 7.06 instead of 10.59 ms on the RTX 3090), which the larger groups
+above save.
 
 Qualification: `q8_rows` in `ninfer_mistral5_kernels_test` checks the Q8_0 rounding byte for byte
-against ggml's reference rounding; the integer products are the GGUF families' qualified MMQ
+against ggml's reference rounding; on an E4M3 card its grouped expert calls check the E4M3 route
+against an FP64 oracle of the same input and middle roundings (each middle code between the codes
+of the oracle's sum plus and minus 1e-3 of its magnitudes' sum, the down products within that
+bound or 0.8%), and on the RTX 30 series and the A100 class the int8 route against an exact
+oracle of the same codes: every token's scale and input code exactly, each middle scale and code
+within the codes of the oracle's sum plus and minus 1e-6 after the activation, and the down
+products byte for byte against the FP32 sum of the exact integer group sums in the kernel's order
+(a test case spreads its blocks' scales over twelve binades, so the route rounds and drops some); the integer products are the GGUF families' qualified MMQ
 kernels; the perplexity A/B above covers the composition.
 
 In Muse Glimmer on Ada cards (`sm_89`), a prompt pass multiplies the blocks' NVFP4 matrices (whole

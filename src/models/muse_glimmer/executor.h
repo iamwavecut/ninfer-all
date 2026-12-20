@@ -17,6 +17,11 @@
 // With the model's vision tower and image_cells or frame_cells, a prompt's images and video frames
 // (set_media()) are encoded as its prompt chunks reach them: one image or pair of frames at a time
 // (vision.h), its rows in place of the embeddings of its placeholder tokens.
+//
+// Over several devices (a Model loaded with LoadOptions::tensor_split) each rank computes its KV
+// heads' attention and its run of the MLP rows on a thread of its own, and the ranks sum the o- and
+// down-projections' partials in FP32 (core/tensor_parallel.h); the head, the drafter and the vision
+// tower run on rank 0, whose stream is head_stream().
 
 #include "core/device.h"
 #include "core/device_buffer.h"
@@ -28,6 +33,8 @@
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/model_enums.h"
+#include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
 
@@ -72,12 +79,17 @@ struct ExecutorOptions {
     bool fast_prefill = false;
     // The full-attention blocks' KV storage (kv_format.h).
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // full-attention rows (0: each sequence owns rows for its whole context; --kv-page-budget).
+    std::uint64_t kv_page_budget_bytes = 0;
     // Prompt rows of the largest image and of a video's largest pair of frames (0: none); with
     // either, the model's vision tower encodes the prompts' media.
     std::uint32_t image_cells = 0;
     std::uint32_t frame_cells = 0;
     // The Engine's cache of encoded media, which the encodes read and fill.
     qwen3_5::VisionEmbeddings embeddings;
+    // Tensor parallelism: how the ranks exchange their partial sums (--tensor-transport).
+    TensorParallelTransport tensor_transport = TensorParallelTransport::Auto;
 };
 
 // One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
@@ -91,11 +103,17 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes        = 0;
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages          = 0;
+    std::uint64_t kv_page_bytes     = 0;
+    std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;
     // The DFlash2 drafter's ring, features and workspace (its weights are the model's).
     std::uint64_t drafter_bytes = 0;
-    // The vision tower's workspace, one group's patches and rows (0: no media); its weights stay
-    // resident, never streamed.
+    // The vision tower's workspace, one group's patches and rows (0: no media); overlaid
+    // (Model::vision_overlay), its window's two slots on the device and its block matrices in
+    // pinned host memory.
     std::uint64_t vision_encode_bytes = 0;
     std::uint64_t vision_window_bytes = 0;
     std::uint64_t vision_pinned_bytes = 0;
@@ -126,7 +144,19 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
-    void reset(std::uint32_t sequence);
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
+    // The sequence holds nothing; with the shared KV page pool its pages go back unless
+    // `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
     // The sequence's prompt media: its items and their patches, encoded as its prompt chunks reach
     // their placeholder tokens (items wholly before the sequence's position are in its state).
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
@@ -153,8 +183,6 @@ public:
                                  std::span<const std::uint32_t> lengths);
     // Prompt tokens of several sequences in one pass.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Not with the drafter, whose pass keeps one sequence's rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
@@ -164,9 +192,12 @@ public:
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
-    // The drafter's greedy drafts of the k positions after each sequence's anchor.
+    // The drafter's greedy drafts of the k positions after each sequence's anchor; with
+    // `samplers` (one a sequence, runtime/contract/draft_sampling.h) a Gumbel row's DFlash2 drafts
+    // are the drafter's own draws under the noise of the target's decode keys there.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {});
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
@@ -183,7 +214,19 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    // Tensor parallelism: the ranks' threads and exchange (none: one device), declared first so it
+    // outlives the ranks' Impls.
+    std::unique_ptr<class RankTeam> team_;
+    std::unique_ptr<Impl> impl_;               // rank 0's
+    std::vector<std::unique_ptr<Impl>> peers_; // ranks 1, 2, ...
+
+    // `work(impl)` for every rank: at once, each on its own thread (`parallel`), or one after
+    // another with the rank's device current; then rank 0's stream waits for the other ranks'.
+    template <typename Work>
+    void each_rank(Work&& work, bool parallel);
+    void copy_team_image(std::uint32_t sequence, std::uint32_t position,
+                         std::span<std::byte* const> pages, std::size_t page_bytes, bool save,
+                         bool checkpoint, std::size_t first_page);
 };
 
 } // namespace ninfer::models::muse_glimmer

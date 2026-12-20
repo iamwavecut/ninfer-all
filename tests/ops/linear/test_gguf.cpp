@@ -1,7 +1,7 @@
 // GGUF block matrices through the public linear, linear_add and linear_swiglu Ops and the embedding
 // gather, against an FP64 product of the exactly dequantized weights. The products quantize the
 // activation to q8_1 as llama.cpp does, so they are held to that arithmetic's error, not to A16's.
-// Q4_K, Q6_K and Q8_0 cover each vector schedule a device profile can name.
+// Q4_K, Q6_K, PTQ1_0 and Q8_0 cover each vector schedule a device profile can name.
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -32,6 +32,7 @@
 #include <exception>
 #include <iostream>
 #include <iterator>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
@@ -300,12 +301,37 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
     Weight gathered        = gate;
     gathered.input_columns = static_cast<const std::int32_t*>(columns_device.p);
 
-    const auto product = [&](std::int32_t row0, std::int32_t t, bool permuted) {
+    // An output-row gather (Weight::output_rows): kRows of the 2 kRows stored rows in a scattered
+    // order, and the same rows stored apart. A generator of its own keeps the other draws as they
+    // were.
+    std::mt19937 map_rng(seed ^ 0x5eedu);
+    std::vector<std::int32_t> row_map(2 * kRows);
+    std::iota(row_map.begin(), row_map.end(), 0);
+    std::shuffle(row_map.begin(), row_map.end(), map_rng);
+    row_map.resize(kRows);
+    DeviceBuffer row_map_device(row_map.size() * sizeof(std::int32_t));
+    row_map_device.copy_from_host(row_map.data(), row_map.size() * sizeof(std::int32_t));
+    Weight indexed      = both;
+    indexed.n           = kRows;
+    indexed.output_rows = static_cast<const std::int32_t*>(row_map_device.p);
+    std::vector<std::uint8_t> apart_host(std::size_t(kRows) * row_bytes);
+    for (std::int32_t r = 0; r < kRows; ++r) {
+        std::memcpy(apart_host.data() + std::size_t(r) * row_bytes,
+                    host_blocks.data() + std::size_t(row_map[r]) * row_bytes, row_bytes);
+    }
+    DeviceBuffer apart_device(apart_host.size() + 4096);
+    apart_device.fill(0);
+    apart_device.copy_from_host(apart_host.data(), apart_host.size());
+    const Weight apart = gguf_weight(c.qtype, apart_device.p, kRows, kK);
+
+    const auto product = [&](std::int32_t row0, std::int32_t t, bool permuted,
+                             const std::vector<std::int32_t>* rows = nullptr) {
         std::vector<double> out(std::size_t(kRows) * t);
         for (std::int32_t col = 0; col < t; ++col) {
             for (std::int32_t r = 0; r < kRows; ++r) {
                 double acc = 0;
-                const float* w = exact.data() + std::size_t(row0 + r) * kK;
+                const std::int32_t row = rows != nullptr ? (*rows)[r] : row0 + r;
+                const float* w         = exact.data() + std::size_t(row) * kK;
                 const float* x = x_float.data() + std::size_t(col) * kK;
                 for (std::int32_t i = 0; i < kK; ++i) {
                     acc += double(w[i]) * x[permuted ? columns[i] : i];
@@ -393,6 +419,40 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
         out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
         failures += run_check("gathered T=" + std::to_string(t), to_float(host),
                               product(0, t, true));
+
+        // The output-row gather reads its rows on the vector kernels at every width, in calls of
+        // at most 64 columns: the products of those rows, and where the rows stored apart take
+        // the same kernels (one call's columns each computed as alone) their bits. PTQ1_0 refuses.
+        if (c.qtype == QType::GGUF_PTQ1_0) {
+            bool refused = false;
+            try {
+                ops::linear(x, indexed, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+            } catch (const std::invalid_argument&) { refused = true; }
+            if (!refused) {
+                std::cerr << "FAIL " << c.name << " took an output-row gather T=" << t << '\n';
+                ++failures;
+            }
+        } else {
+            ops::linear(x, indexed, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+            check(cudaDeviceSynchronize(), "indexed linear");
+            out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
+            failures += run_check("indexed T=" + std::to_string(t), to_float(host),
+                                  product(0, t, false, &row_map));
+            if (t <= ops::gguf::kWideVectorColumns) {
+                std::vector<__nv_bfloat16> stored(host.size());
+                {
+                    ops::detail::GgufColumnsAlone alone(true);
+                    ops::linear(x, apart, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+                }
+                check(cudaDeviceSynchronize(), "rows stored apart");
+                out_device.copy_to_host(stored.data(), stored.size() * sizeof(__nv_bfloat16));
+                if (std::memcmp(stored.data(), host.data(), host.size() * sizeof(host[0])) != 0) {
+                    std::cerr << "FAIL " << c.name << " indexed T=" << t
+                              << ": the gathered rows differ from the rows stored apart\n";
+                    ++failures;
+                }
+            }
+        }
 
         std::vector<__nv_bfloat16> residual(std::size_t(kRows) * t);
         for (auto& v : residual) { v = __float2bfloat16(normal(rng)); }
@@ -925,6 +985,49 @@ int run_branched_project(std::uint32_t seed) {
     return failures;
 }
 
+// A single 127 in each column has unit q8 scale. The matrix product then exposes every
+// decoded trit and its scale exactly, including both halves of a 256-value weight step.
+int ptq1_matrix_digits() {
+    constexpr int rows = 256, k = 512;
+    constexpr auto type = QType::GGUF_PTQ1_0;
+    std::vector<std::uint8_t> bytes(rows * (k / 128) * 28);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < k / 128; ++b) {
+            auto* block = bytes.data() + (r * (k / 128) + b) * 28;
+            for (int i = 0; i < 26; ++i) {
+                block[i] = static_cast<std::uint8_t>(r + 37 * i + 71 * b);
+            }
+            const __half scale = __float2half(float(1 + b + 4 * (r % 31)) / 128.0f);
+            std::memcpy(block + 26, &scale, sizeof(scale));
+        }
+    }
+    const auto decoded = host_decode(type, bytes);
+    std::vector<__nv_bfloat16> input(k * k, __float2bfloat16(0.0f));
+    for (int i = 0; i < k; ++i) { input[i * k + i] = __float2bfloat16(127.0f); }
+    DeviceBuffer weights(bytes.size()), x(input.size() * sizeof(input[0]));
+    weights.copy_from_host(bytes.data(), bytes.size());
+    x.copy_from_host(input.data(), x.bytes);
+    std::vector<float> output(rows * k);
+    DeviceBuffer y(output.size() * sizeof(float));
+    const Weight w = gguf_weight(type, weights.p, rows, k);
+    Tensor in(x.p, DType::BF16, {k, k});
+    Tensor out(y.p, DType::FP32, {rows, k});
+    WorkspaceArena workspace(ops::linear_workspace_capacity_bytes(
+        type, rows, k, ops::LinearPolicy::A16Only, 1, k));
+    ops::linear(in, w, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+    check(cudaDeviceSynchronize(), "PTQ1_0 matrix digits");
+    y.copy_to_host(output.data(), y.bytes);
+    for (int c = 0; c < k; ++c) {
+        for (int r = 0; r < rows; ++r) {
+            if (output[c * rows + r] != 127.0f * decoded[r * k + c]) {
+                std::cerr << "FAIL PTQ1_0 matrix digit at row " << r << " column " << c << '\n';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 // Column j of a PTQ1_0 vector product is the same at every width one kernel takes: a column's
 // arithmetic does not depend on the other columns. K = 5120 and 17408 at 96 rows, every width from
 // the kernel's first (2 where the tensor cores take 2 to 20 columns and one column the lane kernel,
@@ -969,6 +1072,21 @@ int run_column_widths(const TypeCase& c, std::uint32_t seed) {
                 std::cerr << "FAIL " << c.name << " K=" << kK << " T=" << t
                           << " columns differ from the same columns at T=" << most << '\n';
                 ++failures;
+            }
+        }
+        int device = 0;
+        cudaDeviceProp properties{};
+        check(cudaGetDevice(&device), "PTQ1_0 device");
+        check(cudaGetDeviceProperties(&properties, device), "PTQ1_0 device properties");
+        if (properties.major == 8 && properties.minor == 6) {
+            for (int t = 1; t <= most; ++t) {
+                const auto reference = run(t);
+                const ops::DeviceRouteForce force("gguf_vector/ptq1_0", "staged");
+                const auto staged = run(t);
+                if (std::memcmp(reference.data(), staged.data(), staged.size() * sizeof(float))) {
+                    std::cerr << "FAIL PTQ1_0 staged K=" << kK << " T=" << t << '\n';
+                    ++failures;
+                }
             }
         }
     }
@@ -1312,6 +1430,7 @@ int main() {
         // asynchronous tile loops.
         for (const std::string_view schedule : {"", "async"}) {
             ops::DeviceRouteForce force("gguf_matrix/ptq1_0", std::string(schedule));
+            failures += ptq1_matrix_digits();
             for (const auto& c : cases()) {
                 if (c.qtype != QType::GGUF_PTQ1_0) { continue; }
                 for (const std::int32_t k : {5120, 6144, 4096}) {

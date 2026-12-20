@@ -76,6 +76,13 @@ struct ExecutorOptions {
     std::uint32_t vision_max_patches = 0;
     // The caches' storage (kv_format.h); BFloat16 and Float16 select the F16 cache.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // full-attention rows (0: none; --kv-page-budget).
+    std::uint64_t kv_page_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' full-attention value planes cannot all
+    // reach max_context, they share the room the device has (Executor::shared_bytes) when it holds
+    // one whole context; otherwise such a run does not start.
+    bool share_context = false;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     std::optional<std::uint64_t> expert_cache_bytes;
@@ -135,6 +142,11 @@ struct ExecutorMemory {
     // bytes backed now, of kv_bytes at most.
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages          = 0;
+    std::uint64_t kv_page_bytes     = 0;
+    std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;
     // A device vision tower: the scratch of one encode within workspace_bytes, and the device bytes
     // the tower owns beside the model's weights (the streamed window and its resident copies).
@@ -172,8 +184,29 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
-    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows).
-    void reset(std::uint32_t sequence);
+    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows), and
+    // the shared KV page pool takes the sequence's pages back unless `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' full-attention value planes share
+    // (ExecutorOptions::share_context): a request holds context_bytes() of its prompt and output in
+    // them while it runs (runtime/engine/shared_context.h). 0 where every sequence has room for
+    // max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's full-attention value planes take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s full-attention value planes are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();
@@ -222,9 +255,6 @@ public:
     // a piece without logits the assistant drafts after the sequence's next chunk, as after
     // forward() without logit rows.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine drafter, whose pass keeps one sequence's
-    // rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // Whether prompt chunks may carry media.
     [[nodiscard]] bool vision() const noexcept;
     // The device time the last forward() spent on its media (encoding and placing its soft
@@ -259,9 +289,12 @@ public:
     // (distinct), the k (1..draft_tokens) greedy drafts after its anchor, the token its next
     // position takes, and each draft's probability under the drafter's refined law;
     // drafts[j * k + i] and confidence[j * k + i] are sequence j's i-th. Returns once both are on
-    // the host.
+    // the host. With `samplers` (one a sequence, runtime/contract/draft_sampling.h) a Gumbel row's
+    // DSpark drafts are the drafter's own draws under the noise of the target's decode keys there;
+    // a DFlash drafter without a Markov head and a DSpine drafter stay greedy.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {});
     // widths[j] (1..verify_tokens() + 1) tokens of sequence j (its anchor, then its drafts; without
     // widths, tokens.size() / sequences.size() each) at its next positions, as decode rows: logits
     // one column each, sequence by sequence. The positions advance only with commit().

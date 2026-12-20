@@ -85,6 +85,19 @@ WindowLayout window_layout(int grid_h, int grid_w, int window_h, int window_w) {
     return out;
 }
 
+// Points `pointer`, which addresses the stored object `parent` in pinned host memory, at the same
+// byte of the object's copy at `target` instead; null stays null.
+template <class T>
+void relocate(T*& pointer, const WeightParent& parent, std::byte* target) {
+    if (pointer == nullptr) { return; }
+    const auto* byte  = static_cast<const std::byte*>(static_cast<const void*>(pointer));
+    const auto* begin = static_cast<const std::byte*>(static_cast<const void*>(parent.data));
+    if (byte < begin || byte >= begin + parent.geometry.bytes) {
+        throw std::logic_error("muse_glimmer vision: a block matrix addresses another object");
+    }
+    pointer = static_cast<T*>(static_cast<void*>(target + (byte - begin)));
+}
+
 } // namespace
 
 VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvfp4_a4,
@@ -188,6 +201,52 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
         layer.fc2_bias     = fp32(model, lw.fc2_bias, h);
         layers_.push_back(layer);
     }
+    if (model.vision_overlay()) {
+        // Each block matrix's stored object goes whole to its place in the slot, and the block's
+        // pointers move from the pinned copy to the slot's.
+        std::vector<std::vector<const WeightParent*>> parents(w.layers.size());
+        copies_.resize(w.layers.size());
+        for (std::size_t i = 0; i < w.layers.size(); ++i) {
+            const VisionLayerWeights& lw = w.layers[i];
+            std::size_t offset           = 0;
+            for (const WeightId id : {lw.query, lw.key, lw.value, lw.output, lw.fc1, lw.fc2}) {
+                const WeightParent* parent = contiguous_weight_region(model.weight(id).view).parent;
+                parents[i].push_back(parent);
+                copies_[i].push_back({parent->data, offset, std::size_t(parent->geometry.bytes)});
+                pinned_bytes_ += std::size_t(parent->geometry.bytes);
+                offset += round_up(std::size_t(parent->geometry.bytes));
+            }
+            slot_bytes_ = std::max(slot_bytes_, offset);
+        }
+        for (DeviceBuffer& slot : slots_) { slot = DeviceBuffer(slot_bytes_); }
+        for (std::size_t i = 0; i < layers_.size(); ++i) {
+            auto* slot   = static_cast<std::byte*>(slots_[i % 2].p);
+            Layer& layer = layers_[i];
+            const auto at = [&](std::size_t m) { return slot + copies_[i][m].offset; };
+            std::size_t m = 0;
+            for (Mxfp8* x : {&layer.query, &layer.key, &layer.value, &layer.output}) {
+                relocate(x->codes, *parents[i][m], at(m));
+                relocate(x->scales, *parents[i][m], at(m));
+                ++m;
+            }
+            Weight& fc1 = layer.fc1.weight;
+            for (const void** p : {&fc1.payload, &fc1.qdata, &fc1.qhigh, &fc1.scales,
+                                   &fc1.weight_divisors}) {
+                relocate(*p, *parents[i][m], at(m));
+            }
+            if (fc1.input_columns != nullptr || fc1.output_rows != nullptr) {
+                throw std::logic_error("muse_glimmer vision: fc1 carries a gather");
+            }
+            ++m;
+            relocate(layer.fc2.codes, *parents[i][m], at(m));
+            relocate(layer.fc2.scales, *parents[i][m], at(m));
+        }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+        for (int s = 0; s < 2; ++s) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&copied_[s], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&used_[s], cudaEventDisableTiming));
+        }
+    }
     text_eps_ = model.config().rms_norm_eps;
     // The axial RoPE frequencies: theta^(-2i / (D/2)), i < D/4, as the release computes them.
     const int quarter = int(config_.head_dim() / 4);
@@ -199,6 +258,25 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
     }
     inv_freq_ = DeviceBuffer(freq.size() * sizeof(float));
     inv_freq_.copy_from_host(freq.data(), freq.size() * sizeof(float));
+}
+
+VisionTower::~VisionTower() {
+    for (int s = 0; s < 2; ++s) {
+        if (copied_[s] != nullptr) { (void)cudaEventDestroy(copied_[s]); }
+        if (used_[s] != nullptr) { (void)cudaEventDestroy(used_[s]); }
+    }
+    if (copy_stream_ != nullptr) { (void)cudaStreamDestroy(copy_stream_); }
+}
+
+void VisionTower::upload(std::size_t i) const {
+    const int s = int(i % 2);
+    CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, used_[s], 0));
+    auto* slot = static_cast<std::byte*>(slots_[s].p);
+    for (const Copy& c : copies_[i]) {
+        CUDA_CHECK(cudaMemcpyAsync(slot + c.offset, c.source, c.bytes, cudaMemcpyHostToDevice,
+                                   copy_stream_));
+    }
+    CUDA_CHECK(cudaEventRecord(copied_[s], copy_stream_));
 }
 
 std::size_t VisionTower::workspace_bytes() const {
@@ -313,7 +391,15 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, i
                   stream);
     }
     const auto* inv_freq = static_cast<const float*>(inv_freq_.p);
-    for (const Layer& layer : layers_) {
+    const bool streamed  = copy_stream_ != nullptr;
+    if (streamed) { upload(0); }
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        const Layer& layer = layers_[i];
+        if (streamed) {
+            // The next block goes to the other slot while this one computes.
+            if (i + 1 < layers_.size()) { upload(i + 1); }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, copied_[i % 2], 0));
+        }
         {
             auto attention_scope = workspace.scope();
             vk::layer_norm(residual, layer.norm1_weight, layer.norm1_bias, n, h, eps, x, nullptr,
@@ -371,6 +457,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, i
                 vk::residual(residual + std::int64_t(at) * h, down, layer.fc2_bias, m, h, stream);
             }
         }
+        if (streamed) { CUDA_CHECK(cudaEventRecord(used_[i % 2], stream)); }
     }
     // Back to raster order through the post-norm, then the pooled 2 x 2 cells, the adapter and the
     // projection with its weightless norm.

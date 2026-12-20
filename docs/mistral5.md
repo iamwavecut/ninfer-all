@@ -71,12 +71,20 @@ for text, text with three MTP drafts, and images with up to 128 cells. The GPU w
 took 9.31, 9.46 and 12.4 GiB respectively. The server also ran an image request with
 disk experts and a 2048-token context on this card.
 
+`ninfer-serve --kv-page-budget N` keeps the attention layers' rows of every sequence in one pool of
+N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+With host or disk experts the pool takes the place of the growing rows and of the shared room
+above: its budget is fixed at startup, and requests wait for its pages as they wait for that room.
+
 ## Prompts and generation
 
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)
 or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
 limit. Video is unavailable.
+
+Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
+Ordinary chat at low effort still lets the model open a thought.
 
 Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
@@ -153,8 +161,8 @@ lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-token
 ## Measurements
 
 Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens, on
-the MXFP4 file with 12-bit dense matrices and release 2026-12-19.3. The context is 65,536 tokens,
-and 1,048,576 for the million-token document. The CLI summary gives both rates. Every card ran at
+the MXFP4 file with 12-bit dense matrices. The context is 65,536 tokens, and 1,048,576 for the
+million-token document. The CLI summary gives both rates. Every card ran at
 its default power limit.
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
@@ -166,22 +174,22 @@ its default power limit.
 | | | 64,000 | 5.7 s | 11,200 | 174.8 | 272.7 |
 | | Disk | 4,096 | 0.42 s | 9,790 | 182.9 | — |
 | | | 64,000 | 5.7 s | 11,200 | 178.5 | — |
-| RTX 5090, 575 W | RAM | 4,096 | 0.54 s | 7,650 | 169.0 | 210.9 |
-| | | 64,000 | 6.6 s | 9,760 | 167.8 | 218.9 |
-| | Disk | 4,096 | 1.4 s | 3,010 | 107.6 | — |
-| | | 64,000 | 6.7 s | 9,520 | 113.8 | — |
-| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,970 | 88.7 | 107.0 |
-| | | 64,000 | 9.7 s | 6,590 | 87.0 | 107.5 |
-| | Disk | 4,096 | 2.3 s | 1,750 | 48.5 | — |
-| | | 64,000 | 10.4 s | 6,150 | 50.6 | — |
+| RTX 5090, 575 W | RAM | 4,096 | 0.53 s | 7,770 | 175.0 | 225.9 |
+| | | 64,000 | 5.6 s | 11,400 | 169.7 | 214.5 |
+| | Disk | 4,096 | 0.96 s | 4,280 | 127.2 | — |
+| | | 64,000 | 5.6 s | 11,400 | 131.0 | — |
+| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,910 | 101.9 | 119.7 |
+| | | 64,000 | 7.8 s | 8,200 | 100.8 | 114.6 |
+| | Disk | 4,096 | 1.9 s | 2,210 | 70.9 | — |
+| | | 64,000 | 7.9 s | 8,150 | 72.4 | — |
 | A100 PCIe 40 GB, 250 W | RAM | 4,096 | 0.84 s | 4,850 | 103.1 | 126.5 |
 | | | 64,000 | 11.5 s | 5,560 | 99.8 | 142.4 |
 | | Disk | 4,096 | 1.1 s | 3,770 | 86.8 | — |
 | | | 64,000 | 11.6 s | 5,540 | 89.0 | — |
-| RTX 3090, 350 W | RAM | 4,096 | 1.5 s | 2,740 | 77.3 | 89.5 |
-| | | 64,000 | 19.3 s | 3,310 | 76.4 | 97.8 |
-| | Disk | 4,096 | 2.7 s | 1,530 | 44.3 | — |
-| | | 64,000 | 20.1 s | 3,190 | 43.4 | — |
+| RTX 3090, 350 W | RAM | 4,096 | 1.6 s | 2,610 | 81.0 | 95.3 |
+| | | 64,000 | 16.5 s | 3,880 | 79.1 | 95.4 |
+| | Disk | 4,096 | 2.3 s | 1,750 | 48.5 | — |
+| | | 64,000 | 17.0 s | 3,760 | 47.2 | — |
 | Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.4 s | 1,690 | 64.8 | 78.7 |
 | | | 64,000 | 24.5 s | 2,610 | 63.7 | 80.4 |
 | | Disk | 4,096 | 2.4 s | 1,740 | 52.6 | — |
@@ -195,17 +203,18 @@ its default power limit.
 | | Disk | 4,096 | 8.9 s | 462 | 21.1 | — |
 | | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
-The V100 and Quadro RTX 6000 rows are from release 2026-12-19.6, the P40 rows from release
-2026-12-18.8. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
+The RTX 5090, RTX 4090 and RTX 3090 rows are from release 2026-12-19.10, the RTX PRO 6000 and A100
+rows from release 2026-12-19.3, the V100 and Quadro RTX 6000 rows from release 2026-12-19.6 and the
+P40 rows from release 2026-12-18.8. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
 FP16 tensor cores score E4M3 index keys and attend over E4M3 rows: with `--kv-dtype bf16` a
 64,000-token prompt reads at 1,920 tok/s on the V100 against 2,610 with E4M3, and at 1,630 tok/s on
 the Quadro RTX 6000 against 2,410; at 4,096 tokens and in decode the two formats differ by less than
 4%. The time to the first token and the prompt rate are from the request without drafts. With RAM
 experts they depend on the bus, with disk experts on the drive and the system's page cache; a file
 that has to come from the drive reads at the drive's speed. Disk rows vary between runs. The
-4,096-token disk rows are medians of three runs: 1.4 to 1.9 s to the first token and 106.0 to 108.4
-tok/s on the RTX 5090, 2.3 to 2.4 s and 45.3 to 49.3 tok/s on the RTX 4090, 1.1 s and 85.7 to 89.3
-tok/s on the A100, 2.5 to 6.4 s and 42.9 to 45.3 tok/s on the RTX 3090, 2.4 s and 51.7 to 52.7 tok/s
+4,096-token disk rows are medians of three runs: 0.94 to 1.01 s to the first token and 126.9 to
+128.7 tok/s on the RTX 5090, 1.8 to 2.0 s and 65.5 to 71.0 tok/s on the RTX 4090, 1.1 s and 85.7 to
+89.3 tok/s on the A100, 2.3 to 2.5 s and 47.9 to 49.6 tok/s on the RTX 3090, 2.4 s and 51.7 to 52.7 tok/s
 on the V100, 3.1 to 3.2 s and 34.6 to 36.7 tok/s on the Quadro RTX 6000; the PRO 6000's three runs
 differed by less than 2%. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0
 tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor
@@ -419,7 +428,9 @@ multiplies them as FP32 ones in cuBLAS. With
 [`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill), lossy
 and off by default, a prompt's products of the text layers' matrices round the weights to Q8_0 and
 the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
-which keep their FP16 tensor cores, and the A100 class (sm_80), which keeps its BF16 ones
+which keep their FP16 tensor cores, and the A100 class (sm_80), which keeps its BF16 ones; the
+routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
+int8 products on the RTX 30 series and the A100 class (sm_86, sm_80)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card

@@ -140,7 +140,9 @@ DeepSeek-V4.1 (the 1017 Coder, IQ2_XXS) ran with host experts and without its En
 Mistral 5 Nano ran with host experts; its tower encodes the 1,280x960 image to 1,610 tokens. Its
 replies, 24 tokens of reasoning, were the same with the cache off and on; its responses carried
 no log probabilities. Muse Glimmer's tower encodes the 1,280x960 image to 1,530 tokens in 50
-blocks of width 1,536.
+blocks of width 1,536. With `--vision-residency overlay`, its block matrices occupy
+2,206 MiB of pinned memory and an 88 MiB device window. On an RTX 5090, encoding a 486-row
+image took 82.1 ms with the overlay and 82.5 ms with the resident tower.
 
 On CPU threads an image costs seconds, and a repeated one nothing: 4.46 s against 0.00 s for
 Qwen3.6-35B-A3B's 256-token one.

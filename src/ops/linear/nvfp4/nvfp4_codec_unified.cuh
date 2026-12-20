@@ -77,6 +77,7 @@ __device__ __forceinline__ float2 decode_nvfp4_e2m1x2(std::uint8_t storage) {
 }
 #endif
 
+template <bool MultiTile>
 __device__ __forceinline__ unsigned nvfp4_scaled_pair_bf16(std::uint8_t code, std::uint8_t scale) {
 #if NINFER_NATIVE_FP8_FP4_PAIR_CVT
     // E2M1 times a finite E4M3 scale needs at most six significand bits, so the BF16 product is
@@ -94,6 +95,25 @@ __device__ __forceinline__ unsigned nvfp4_scaled_pair_bf16(std::uint8_t code, st
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(values), "r"(multiplier));
     return result;
 #else
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
+    if constexpr (MultiTile) {
+        // Align the significands with BF16's. The bias differences make these bit patterns
+        // E2M1 * 2^-126 and E4M3 * 2^-120, including subnormals. Restore both exponents with
+        // packed BF16 arithmetic. FMA with -0 preserves signed zero on sm_86 and sm_89.
+        const auto multiply = [](unsigned a, unsigned b) {
+            unsigned result;
+            asm("fma.rn.bf16x2 %0, %1, %2, %3;"
+                : "=r"(result)
+                : "r"(a), "r"(b), "r"(0x80008000u));
+            return result;
+        };
+        const unsigned pair = code | (static_cast<unsigned>(code) << 12);
+        const unsigned raw  = ((pair << 6) & 0x01c001c0u) | ((pair << 12) & 0x80008000u);
+        const unsigned magnitude = scale & 0x7fu;
+        const unsigned both = (magnitude == 0x7fu ? 0u : magnitude) * 0x00100010u;
+        return multiply(multiply(raw, 0x7e807e80u), multiply(both, 0x7b807b80u));
+    }
+#endif
     // E2M1 * E4M3 scale to a BF16 pair without either vendor conversion: the code side is the
     // raw bit-trick expansion (e2m1 * 2^-14), the scale side is the ue4m3 table (exactly
     // e4m3fn / 2 over the reachable domain) raised back by 2^15.  Both factors are power-of-two
@@ -113,10 +133,8 @@ __device__ __forceinline__ unsigned nvfp4_scaled_pair_bf16(std::uint8_t code, st
 }
 
 // Eight elements at once: four code bytes under the one scale byte they share. The widening pass
-// reads a 32-bit code word and one scale byte per sixteen columns anyway, so the scale expansion
-// and its table lookup are hoisted out of four pairs here. Each pair still does exactly the
-// arithmetic nvfp4_scaled_pair_bf16 does on the same inputs -- same inputs, same operations, same
-// rounding -- so the output is bit-identical; the saving is the redundancy, not a change of math.
+// reads a 32-bit code word and one scale byte per sixteen columns, so one scale expansion
+// serves four pairs. Each product is exact in BF16.
 __device__ __forceinline__ void nvfp4_scaled_quad_bf16(unsigned codes, std::uint8_t scale,
                                                        unsigned out[4]) {
 #if NINFER_NATIVE_FP8_FP4_PAIR_CVT

@@ -976,6 +976,16 @@ Parameters::Parameters(const Model& source) : model(source) {
         proposal = ProposalParameters{prepare.head(w.proposal->head), std::nullopt,
                                       w.proposal->rows, prepare.head_shares(w.proposal->head_shares)};
         if (w.proposal->token_ids) { proposal->token_ids = prepare.tensor(*w.proposal->token_ids); }
+        if (w.proposal->head_rows) {
+            // The head's rows: every head the drafts project through reads them by token ID.
+            const auto* rows = static_cast<const std::int32_t*>(proposal->token_ids->data);
+            for (LinearParameters* head : {&proposal->head, mtp ? &mtp->output_head : nullptr,
+                                           draft ? &draft->output_head : nullptr}) {
+                if (head == nullptr) { continue; }
+                head->weight.n           = static_cast<std::int32_t>(w.proposal->rows);
+                head->weight.output_rows = rows;
+            }
+        }
     }
     dspine = model.dspine();
 }

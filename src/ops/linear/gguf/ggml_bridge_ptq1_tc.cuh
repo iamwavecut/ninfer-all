@@ -2,9 +2,8 @@
 
 // PTQ1_0's products of 2 to 20 q8 activation columns on the integer tensor cores (sm_80 and newer;
 // ggml_bridge_ptq1.cuh's lane-per-block kernel takes one column, and up to eight on the older
-// targets). Low-SM Ampere GPUs (sm_86, <= 48 SMs such as RTX 3060) take the sm_86-tuned D=2/Tiles=2
-// register-ring (NT=1) and 2-CTA/SM SMEM-ring (NT>=2) specializations; Ada (sm_89), Blackwell
-// (sm_120), RTX 3090, and sm_80 keep the original specializations with identical encoded SASS.
+// targets). On sm_86 a measured profile can select a register ring for one tile
+// or a shared-memory ring for two or three tiles. The reduction order stays the same.
 
 #include "ggml_bridge_ptq1.cuh"
 
@@ -82,7 +81,7 @@ __device__ __forceinline__ float block_scale_tail(std::uint32_t tail) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(tail >> 16)));
 }
 
-// Fast algebraic decode helpers for sm_86 specializations (-22% INT32 ops, bit-identical).
+// Fast algebraic decode helpers for sm_86 specializations.
 template <bool Last = false>
 __device__ __forceinline__ std::uint32_t next_signed(Walk& w) {
     const std::uint32_t lo = w.lo * 3u + 0x7F007F00u;
@@ -419,7 +418,7 @@ __device__ __forceinline__ void product(const VecArgs& p, int group, int columns
     }
 }
 
-// Low-SM sm_86 NT=1 register-ring path (D=2, Tiles=2, fast algebraic decode, 128 regs = 2 CTAs/SM).
+// sm_86 NT=1 register-ring path (D=2, Tiles=2, fast algebraic decode, 128 regs = 2 CTAs/SM).
 template <bool Fused>
 __device__ __forceinline__ void product_reg_sm86(const VecArgs& p, int group, int columns) {
     constexpr int kTiles = 2;
@@ -562,7 +561,7 @@ __device__ __forceinline__ void product_reg_sm86(const VecArgs& p, int group, in
     }
 }
 
-// Low-SM sm_86 NT>=2 SMEM-staged path (126 regs = 2 CTAs/SM at NT=2, 0 spills).
+// sm_86 NT>=2 SMEM-staged path.
 template <int NT, bool Fused>
 __device__ __forceinline__ void product_smem_sm86(const VecArgs& p, int group, int columns) {
     constexpr int kTiles = 2;
@@ -727,7 +726,8 @@ __launch_bounds__(kThreads, NT == 1 && D <= 2 ? 2 : 1) __global__ void kernel(Ve
 
 template <int NT, bool Fused>
 __launch_bounds__(kThreads, NT <= 2 ? 2 : 1) __global__ void kernel_sm86(VecJobs p, int columns) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+// The runtime selects by device. An sm_80 image also serves sm_86.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     const int b = blockIdx.x;
     int j       = 0;
 #pragma unroll
@@ -782,7 +782,7 @@ void launch_sm86(const VecJobs& args, int columns, cudaStream_t stream) {
 
 template <int NT>
 void launch_form(const VecJobs& args, int columns, bool fused, cudaStream_t stream) {
-    if (use_sm86_staged()) {
+    if (use_sm86_staged(columns)) {
         if (fused) { return launch_sm86<NT, true>(args, columns, stream); }
         if constexpr (NT == 1) {
             int total_t2 = 0;

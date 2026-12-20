@@ -70,6 +70,10 @@ struct ExecutorOptions {
     std::uint32_t sequences     = 1;
     // A nonzero limit pools the full visits' quantized KV in groups of 64 positions.
     std::uint64_t paged_kv_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' full-attention visits' caches cannot all
+    // reach max_context, they share the room the device has (Executor::shared_bytes) when it holds
+    // one whole context; otherwise such a run does not start.
+    bool share_context = false;
     bool cuda_graphs            = true;
     // The KV cache's storage (kv_format.h): F16 (bf16, the default, or fp16), or the quantized
     // full-attention visits of rk8v4 / rk4v4 — the windowed visits' rings stay F16 whatever this
@@ -199,8 +203,23 @@ public:
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     // Retain the live prefix and its checkpoint when a shorter request replaces a long one.
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' full-attention visits' caches share
+    // (ExecutorOptions::share_context): a request holds context_bytes() of its prompt and output in
+    // them while it runs (runtime/engine/shared_context.h). 0 where every sequence has room for
+    // max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's full-attention visits' caches take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s full-attention visits' caches are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     [[nodiscard]] bool paged_kv() const noexcept;
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    // The pool's pages, and those a sequence's first `tokens` positions take
+    // (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
     // Logit rows of a column: the unpadded vocabulary.
     [[nodiscard]] std::uint32_t vocab() const noexcept;
     void reset(std::uint32_t sequence, bool keep_pages = false);
@@ -246,9 +265,6 @@ public:
     // follows the call's width, as in a decode step of several sequences. Leaves one logit column
     // per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine or DFlash2 drafter, whose pass keeps one
-    // sequence's rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
@@ -264,7 +280,9 @@ public:
     // draft's probability under it, sequence-major; returns once they are on the host. DSpark runs
     // one block per sequence. A block needs a committed token before it. With sampled_drafts and
     // `configs`, a DSpark row whose config samples draws its draft i among its candidates with
-    // that config at the key lengths[j] + i + 1 instead.
+    // that config at the key lengths[j] + i + 1 instead. With `configs`, a DFlash2 row whose config
+    // draws by Gumbel takes the drafter's own draws under the noise of the target's decode keys at
+    // the positions they fill; a DSpine drafter's drafts stay greedy.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> configs = {},

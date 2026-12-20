@@ -48,6 +48,26 @@ struct TextWeights {
     std::vector<LayerWeights> layers;
 };
 
+// Tensor parallelism (LoadOptions::tensor_split): what one rank computes of every block. Its query
+// heads with the KV heads they read (the rows of the [Q; K; V; gate] parent and the input columns
+// of O), and its run of the MLP's middle rows (the rows of [gate; up] and the input columns of
+// down). With more ranks than KV heads the ranks past them hold no attention.
+struct TensorShare {
+    std::uint32_t kv_head_begin = 0, kv_head_end = 0;
+    std::uint64_t mlp_begin = 0, mlp_end = 0;
+
+    [[nodiscard]] bool attends() const noexcept { return kv_head_end > kv_head_begin; }
+};
+
+// One rank's block weights and replicas: its pieces of the block matrices, its copies of the
+// norms and the ablation's directions, and the token table it gathers from (rank 0's when mapped
+// host memory holds it). The head stays on rank 0.
+struct RankWeights {
+    WeightId token_embedding, final_norm;
+    std::vector<LayerWeights> layers;
+    std::optional<std::vector<WeightId>> attention_ablation, mlp_ablation;
+};
+
 struct VisionLayerWeights {
     WeightId norm1_weight, norm1_bias, norm2_weight, norm2_bias;
     WeightId query, key, value, output;                     // MXFP8
@@ -71,6 +91,9 @@ struct LoadOptions {
     std::filesystem::path artifact;
     // Binds the artifact's vision tower (its `vision` component).
     bool vision = false;
+    // Keeps the tower's block matrices (attention, fc1 and fc2) in pinned host memory, which the
+    // tower copies to a device window a block at a time (--vision-residency overlay).
+    bool vision_overlay = false;
     // Binds the artifact's DFlash2 drafter (its `dflash2` component).
     bool dflash2 = false;
     // Applies the artifact's ablation (its `ablation` component) when it has one; false runs the
@@ -79,6 +102,10 @@ struct LoadOptions {
     // Keeps the NVFP4 token table in pinned host memory mapped into the device, which the gathers
     // read in place over the bus (--embedding-residency host), instead of in device memory.
     bool host_embedding = false;
+    // Tensor parallelism over the device context's ranks: each rank's relative share, one positive
+    // weight per device (empty: one device). The drafter, the vision tower and the head stay on
+    // rank 0.
+    std::vector<double> tensor_split;
 };
 
 class Model {
@@ -97,6 +124,14 @@ public:
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
     }
+    // Tensor parallelism: the ranks and each one's share and weights (rank 0's layers are
+    // weights().layers). One rank holds every block whole.
+    [[nodiscard]] std::size_t ranks() const noexcept { return shares_.size(); }
+    [[nodiscard]] const TensorShare& share(std::size_t rank) const { return shares_.at(rank); }
+    [[nodiscard]] const RankWeights& rank_weights(std::size_t rank) const {
+        return rank_weights_.at(rank);
+    }
+
     // A dense model: every weight is resident on the device.
     [[nodiscard]] static constexpr ExpertResidency expert_residency() noexcept {
         return ExpertResidency::Device;
@@ -107,6 +142,8 @@ public:
         return vision_config_;
     }
     [[nodiscard]] const std::optional<VisionWeights>& vision() const noexcept { return vision_; }
+    // The tower's block matrices are in pinned host memory (LoadOptions::vision_overlay).
+    [[nodiscard]] bool vision_overlay() const noexcept { return vision_overlay_; }
 
     // The DFlash2 drafter's config and device operands (LoadOptions::dflash2).
     [[nodiscard]] const std::optional<dflash2::Config>& dflash2_config() const noexcept {
@@ -138,10 +175,13 @@ private:
     InstanceInfo info_;
     std::optional<VisionConfig> vision_config_;
     std::optional<VisionWeights> vision_;
+    bool vision_overlay_ = false;
     std::optional<dflash2::Config> dflash2_config_;
     std::optional<dflash2::Operands> dflash2_;
     std::optional<AblationConfig> ablation_config_;
     std::optional<AblationWeights> ablation_;
+    std::vector<TensorShare> shares_;
+    std::vector<RankWeights> rank_weights_;
 };
 
 // Whether the artifact's text component is Muse Glimmer's, and which of its other components it

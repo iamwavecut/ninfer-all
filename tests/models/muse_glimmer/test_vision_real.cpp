@@ -11,6 +11,10 @@
 //                                (video_patches.bin, video_grid.json, video_device.bin,
 //                                video_reference.bin and video_probe.bin, the reference run with
 //                                --pool 2)
+//   NINFER_MUSE_VISION_OVERLAY   optional, 1: the tower's block matrices in pinned host memory
+//                                through its two-slot window (--vision-residency overlay); the
+//                                rows go to overlay_device.bin (video_overlay_device.bin) and must
+//                                equal a resident run's device.bin there bit for bit
 // The frontend prepares a user turn holding the media: an image's rows are (W / 2) x (H / 2)
 // <|patch|> placeholders for a W x H patch grid, a video group's (W / 4) x (H / 4) <|video|> ones
 // after the 2 x 2 pool, and each item's patches are its grid's. The device tower rounds its
@@ -167,6 +171,7 @@ struct Case {
 
 void run(const Case& c, const std::filesystem::path& media, const std::filesystem::path& dir,
          const mg::Model& model, qwen::Frontend& frontend, DeviceContext& device) {
+    const bool overlay = model.vision_overlay();
     const mg::VisionConfig& vc = *model.vision_config();
     PromptInput input;
     ChatMessage user;
@@ -182,7 +187,8 @@ void run(const Case& c, const std::filesystem::path& media, const std::filesyste
     input.messages.push_back(std::move(user));
     const auto prompt = frontend.prepare(std::move(input));
     const auto& data  = qwen::PreparedPromptAccess::view(prompt);
-    const std::string label = c.kind == MediaKind::Image ? "image" : "video group 0";
+    const std::string label = std::string(c.kind == MediaKind::Image ? "image" : "video group 0") +
+                              (overlay ? " (overlay)" : "");
 
     expect(data.vision_items.size() == 1, label + ": one vision item");
     if (data.vision_items.size() != 1) { return; }
@@ -234,8 +240,17 @@ void run(const Case& c, const std::filesystem::path& media, const std::filesyste
         finite &= std::isfinite(got[i]);
     }
     expect(finite, label + ": finite rows");
-    std::ofstream(dir / (prefix + "device.bin"), std::ios::binary)
+    std::ofstream(dir / (prefix + (overlay ? "overlay_device.bin" : "device.bin")),
+                  std::ios::binary)
         .write(reinterpret_cast<const char*>(got.data()), std::streamsize(got.size() * 4));
+    // The overlay window changes where the matrices are read from, not the arithmetic.
+    if (const auto resident = dir / (prefix + "device.bin");
+        overlay && std::filesystem::exists(resident)) {
+        const auto bytes = read_bytes(resident);
+        expect(bytes.size() == got.size() * 4 &&
+                   std::memcmp(bytes.data(), got.data(), bytes.size()) == 0,
+               label + ": the rows equal the resident tower's bit for bit");
+    }
 
     // The same patches again give the same rows bit for bit.
     tower.encode(static_cast<const __nv_bfloat16*>(d_patches.p), gh, gw, c.pool,
@@ -270,7 +285,13 @@ int main() {
     const std::filesystem::path dir(dir_value);
     DeviceContext device(0);
     const artifact::Reader reader(artifact_path);
-    const auto model = mg::load_model(reader, {.artifact = artifact_path, .vision = true}, device);
+    const char* overlay = std::getenv("NINFER_MUSE_VISION_OVERLAY");
+    const auto model    = mg::load_model(reader,
+                                         {.artifact       = artifact_path,
+                                          .vision         = true,
+                                          .vision_overlay = overlay != nullptr &&
+                                                            std::string(overlay) == "1"},
+                                         device);
     expect(model->vision_config().has_value(), "the artifact's vision tower is bound");
     if (!model->vision_config()) { return 1; }
     const auto cells = qwen::muse_media_cells(model->resources(), 0);

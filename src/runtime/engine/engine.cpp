@@ -33,6 +33,7 @@
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
 #include "core/snapshot_file.h"
+#include "core/sealed_kv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -373,19 +374,24 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
-        // Muse Glimmer drafts with the DFlash2 drafter its artifact carries while it serves one
-        // request at a time, and verifies a context lookup beside it; without the drafter it drafts
-        // by context lookup alone.
-        if (options.max_concurrency != 1) { return options; }
-        if (speculative.lookup_ngram == 0) {
+        // A single request already reserves seven lookup drafts. On Ampere and newer,
+        // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
+        // Two requests share their prompt passes with the drafter and keep four drafts each.
+        if (options.max_concurrency > 2) { return options; }
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
-        if (artifact::Reader(options.artifact_path).directory().components.contains("dflash2")) {
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        if (const auto it = components.find("dflash2"); it != components.end()) {
+            const bool wide  = options.max_concurrency == 1 && options.devices.size() <= 1 &&
+                               !options.tensor_parallel && head_compute_major(options) >= 8;
+            const auto width = wide ? SpeculativeOptions::kAutomaticMuseDFlash2Tokens
+                                    : SpeculativeOptions::kAutomaticDFlash2Tokens;
+            // Leave malformed blocks to the model's config validation.
+            const auto block         = it->second.config.value("block_size", 0U);
             speculative.backend      = SpeculativeBackend::DFlash2;
-            speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;
-            if (!speculative.draft_min_p) {
-                speculative.draft_min_p = SpeculativeOptions::kAutomaticDFlash2MinP;
-            }
+            speculative.draft_tokens = block > 1 ? std::min(width, block - 1) : width;
         }
         return options;
     }
@@ -939,8 +945,15 @@ public:
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
         }
-        if (options.kv_page_budget_mib && !runtime::is_inkling2_artifact(options.artifact_path)) {
-            throw std::invalid_argument("--kv-page-budget requires Inkling 2");
+        if (options.kv_page_budget_mib && !own_family_artifact(options.artifact_path)) {
+            throw std::invalid_argument(
+                "--kv-page-budget pools the KV of the families with a core of their own; "
+                "Qwen3.5-family models size their paged KV with --kv-capacity");
+        }
+        if (options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
+            !runtime::is_inkling2_artifact(options.artifact_path)) {
+            throw std::invalid_argument(
+                "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
         }
         if (options.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {

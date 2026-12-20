@@ -6,12 +6,11 @@
 // values 80 + 8 t + 4 g ..), so walking a word's five base-3 digits in turn yields the words of the
 // activation's four 32-value slices in turn, and no lane ever decodes a digit it does not use.
 //
-// On low-SM Ampere GPUs (sm_86, <= 48 SMs, 3-4 MiB L2 such as RTX 3060), T = 1 stages each warp's
-// group chunks through a 7 KiB/CTA shared-memory buffer via coalesced 16-byte cp.async.cg
-// (bypassing L1 to avoid gate/up L1 set aliasing and 7x strided 4-byte LSU sector inflation). On
-// larger-L2 / high-SM targets (Ada sm_89, Blackwell sm_120, RTX 3090, and pre-sm_80), direct __ldg
-// into registers avoids SMEM/syncwarp latency and preserves 0% regression.
+// The staged sm_86 schedule copies single-column weights to shared memory with cp.async.cg.
+// Both schedules use the same reduction groups and sum the same slices in the same order.
 
+#include "../../common/device_route_lookup.h"
+#include "../../common/device_tier.h"
 #include "ggml_bridge_vec_launch.cuh"
 #include "../../../core/pdl_arch.cuh"
 
@@ -31,9 +30,10 @@ inline constexpr int kBlockWords      = kBlockBytes / 4;
 // Columns this kernel takes in one launch.
 inline constexpr int kMaxColumns      = 8;
 
-[[nodiscard]] inline bool use_sm86_staged() {
-    const auto& dev = device_facts();
-    return dev.cc == 860 && dev.sm_count <= 48;
+[[nodiscard]] inline bool use_sm86_staged(int columns) {
+    // A driver can JIT older PTX on an sm_86 card. That image has no cp.async.
+    return device_facts().cc == 860 && current_device_tier() == DeviceTier::Ampere &&
+           device_route_schedule("gguf_vector/ptq1_0", columns) == "staged";
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
@@ -329,26 +329,26 @@ __device__ __forceinline__ void compute_block_pair1(const VecArgs& p, int nb, in
     }
 }
 
-// Warps an SM below which a product's row sets take more lanes each.
+// Warps an SM below which a product's row sets take more lanes each: a lane's blocks follow one
+// another, and too few warps leave the SM waiting on them (RTX 5090, the untransposed activation:
+// K = 17408 over 5120 rows took 14.9 us at 16 lanes a row set, 20.9 us at 8, 16.1 us at 32; 10240
+// rows over K = 5120, 9.9 us at 8 and 10.1 us at 16).
 inline constexpr int kMinWarpsPerSm = 6;
-// Blocks a lane takes in turn above which a row set takes more lanes when the GPU is not already
-// saturated with warps (RTX 3090: 7.8 warps/SM at g=8 still doubles to g=16; RTX 3060 already has
-// 22.9 warps/SM at g=8 and keeps 100% lane efficiency).
-inline constexpr int kMaxLaneBlocks       = 12;
-inline constexpr int kSaturatedWarpsPerSm = 16;
+// Blocks a lane takes in turn above which a row set takes more lanes, whatever the warps (RTX 3090:
+// K = 17408 over 5120 rows, 17 blocks a lane at 8 lanes and 7.8 warps an SM, takes 41.0 us against
+// 35.8 at 16 lanes).
+inline constexpr int kMaxLaneBlocks = 12;
 
-// Lanes a row set takes: 8, doubled up to 32 (and at most the row's blocks). A product takes the
-// same lanes alone and in a launch of several (jobs_launch), so its sums keep their bits.
+// Lanes a row set takes: 8, doubled up to 32 (and at most the row's blocks) while the product's row
+// sets would fill fewer than kMinWarpsPerSm warps an SM or a lane would take more than
+// kMaxLaneBlocks blocks. A product takes the same lanes alone and in a launch of several
+// (jobs_launch), so its sums keep their bits.
 [[nodiscard]] inline int group_lanes(int k, std::int64_t sets) {
-    const int blocks          = k / kBlockValues;
-    const std::int64_t sm     = device_facts().sm_count;
-    const std::int64_t want   = std::int64_t(kMinWarpsPerSm) * sm;
-    const std::int64_t filled = std::int64_t(kSaturatedWarpsPerSm) * sm;
-    int group                 = 8;
+    const int blocks        = k / kBlockValues;
+    const std::int64_t want = std::int64_t(kMinWarpsPerSm) * device_facts().sm_count;
+    int group               = 8;
     while (group < 32 && 2 * group <= blocks &&
-           (sets * group / 32 < want ||
-            (blocks > kMaxLaneBlocks * group &&
-             (sets * group / 32 < filled || blocks % (2 * group) == 0)))) {
+           (sets * group / 32 < want || blocks > kMaxLaneBlocks * group)) {
         group *= 2;
     }
     return group;
@@ -358,6 +358,8 @@ inline constexpr int kSaturatedWarpsPerSm = 16;
     return fused ? rows : (rows + 1) / 2;
 }
 
+// The two weight rows of row set `set`: a fused product's gate row and up row, else rows 2 set and
+// 2 set + 1 (the last row twice when the rows are odd).
 template <bool Fused>
 __device__ __forceinline__ void set_rows(const VecArgs& p, int set, int (&row)[2]) {
     if constexpr (Fused) {
@@ -516,10 +518,11 @@ __device__ __forceinline__ void issue_chunk_sm86(std::uint32_t (&smem_warp)[2][3
     cp_async_commit();
 }
 
-// Low-SM Ampere (sm_86) T=1 cp.async.cg 7 KiB SMEM-staged kernel (compiled for sm_86 only).
+// sm_86 T=1 cp.async.cg kernel with 7 KiB of shared memory.
 template <bool Fused, int Group>
 __launch_bounds__(kWarps * 32, 6) __global__ void kernel_sm86(VecArgs p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+// An sm_86 device can load the sm_80 image. Both implement cp.async.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
     const int warp       = threadIdx.x >> 5;
     const int lane       = threadIdx.x & 31;
     constexpr int per    = 32 / Group;
@@ -662,7 +665,7 @@ template <int T, bool Fused>
 void launch(const VecArgs& args, cudaStream_t stream) {
     const int group = group_lanes(args.k, row_sets(args.rows, Fused));
     if constexpr (T == 1) {
-        if (use_sm86_staged()) {
+        if (use_sm86_staged(T)) {
             switch (group) {
             case 8: return launch_sm86_group<Fused, 8>(args, stream);
             case 16: return launch_sm86_group<Fused, 16>(args, stream);

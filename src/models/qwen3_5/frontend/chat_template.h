@@ -142,7 +142,7 @@ struct ChatRenderOptions {
     std::string response_format_json;
     // Function whose call the generation prompt opens; the opener is written in `tool_call_syntax`.
     std::string forced_tool_name;
-    // PromptOptions::open_answer: Inkling's generation prompt ends with a text block's opener.
+    // PromptOptions::open_answer: place the read at the first answer token.
     bool open_answer                = false;
     ToolCallSyntax tool_call_syntax = ToolCallSyntax::Qwen;
     std::vector<PromptCacheMarker> cache_markers;
