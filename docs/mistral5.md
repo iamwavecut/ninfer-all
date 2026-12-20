@@ -306,6 +306,40 @@ gets alone:
 | | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
 | RTX 3090 | RAM, automatic GPU cache | 63.2 | 103.7 | 140.1 | 166.4 |
 
+### Expert activation precision
+
+A Linux CUDA 13.4 experiment on an RTX 5090 at 575 W used two signed
+bytes per activation and two integer dot products per group of four.
+For each block of 32 BF16 inputs it divided the largest absolute value
+by 32,639, rounded each scaled input to the nearest integer and split
+that integer into a signed high byte and a signed remainder. The MXFP4
+codes and scales stayed intact. The down projection quantized the BF16
+output of the capped squared ReLU the same way.
+
+The table gives median times in microseconds for both projections together.
+Each request row selects ten experts. Three rows either reuse the same
+ten experts or select 30 distinct experts. The test used the first 30 Nano
+experts from one layer and synthetic weights at Flash dimensions, with
+synthetic inputs in both cases. Twelve rotating triples of 16 calls reused
+the same weights. Compilation and model downloads ran concurrently.
+
+| Shape | Rows | Experts | BF16 | Separate quantization | Quantization inside each tile |
+|---|---:|---:|---:|---:|---:|
+| Nano | 1 | 10 | 23.30 | 23.04 | 30.85 |
+| Nano | 3 | 10 | 48.51 | 45.82 | 76.67 |
+| Nano | 3 | 30 | 51.39 | 47.74 | 66.94 |
+| Flash | 1 | 10 | 86.78 | 83.58 | 117.38 |
+| Flash | 3 | 10 | 161.92 | 143.49 | 262.75 |
+| Flash | 3 | 30 | 240.74 | 232.16 | 330.34 |
+
+Separate quantization shortened all 72 paired times, by 0.55–11.54%.
+Quantizing inside each tile increased all 72 by 29.85–62.93%. The two
+variants agreed exactly. Against a double-precision reference for each
+representation, the largest relative L2 error over 64 sampled rows per
+projection and pair was 3.8 × 10⁻⁷. Against BF16, the down outputs
+differed by 0.066–0.144% in relative L2. The engine retains BF16.
+These operation times exclude routing, transfers and the rest of the model.
+
 ### CPU work distribution for one token
 
 With 12 or 16 CPU threads and a single token, the CPU normally divides the

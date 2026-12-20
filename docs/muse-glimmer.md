@@ -754,11 +754,11 @@ The four rate columns divide the number of generated tokens after the
 first by the sum of decode times in seconds. The last two columns count
 generated sequences that matched the plain NInfer-all token IDs. **Tree 7**
 uses seven drafts and seven nodes. **Both 15** uses 15 drafts,
-15 nodes and the 127-token context lookup above. The published Loopy rate
+15 nodes and the 127-token context lookup above. The published Loopy Wave 4.5 rate
 includes the first token of each request (411.9 tokens/s). The table applies
 the same exclusion to both engines.
 
-| Set | Plain | Tree 7 | Both 15 | Loopy | Tree 7 = plain | Both 15 = plain |
+| Set | Plain | Tree 7 | Both 15 | Loopy 4.5 | Tree 7 = plain | Both 15 = plain |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | MT-Bench | 96.15 | 267.65 | 301.65 | 357.62 | 10/80 | 0/80 |
 | CanItEdit | 95.42 | 335.01 | 414.04 | 507.35 | 3/20 | 0/20 |
@@ -805,6 +805,22 @@ the median first differing token was 416 for Tree 7 and 80.5 for Both 15.
 Only the four repeated prefixes above matched plain in Both 15. The Loopy
 log marks all 120 outputs as matching its own plain route. It does not
 include the plain ID sequences for an independent check.
+
+The later [Loopy Wave 5.6 log](https://github.com/itsthecsguy/loopy/blob/a08324df2dafb5c5fad9bf020375484bc1e57c27/bench/results/glimmer_loopy_5090_eval_w56.json)
+has the same prompt lengths and all 114,403 output IDs as Wave 4.5. Excluding
+first tokens, it reached **433.30 tokens/s** in 263.75 seconds (377.86 on
+MT-Bench, 529.53 on CanItEdit and 693.09 on CNN/DailyMail). Its published
+433.8 includes first tokens. Five prompts slowed down from Wave 4.5, by up
+to 7.5% on `sum_013`. The number of verifications fell from 20,400 to
+20,072. Reported target time per verification fell from 12.24 to 11.78 ms
+and draft time from 1.35 to 1.33 ms. The number of accepted lookup tokens
+fell from 17,758 to 17,595.
+
+Against Wave 5.6, the same Both 15 run trailed by 18.7% overall and won
+six comparisons, all summaries. Changes ranged from −40.2% on `sum_015`
+to +610.2% on `sum_017`, with the answer completion difference above.
+The seven-node run with single-token projection order below trailed by
+57.1% overall and was slower on all 120 prompts.
 
 #### Matching the verification arithmetic
 
