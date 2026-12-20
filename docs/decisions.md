@@ -188,9 +188,13 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   - `adaptive` (boolean) and `tau` (non-negative log-odds threshold, default `0.5`): when `adaptive`
     is true and the Pass-1 log-odds margin `ln(p1 / p2)` falls below `tau`, that item escalates to
     thinking within its own `reasoning_budget` (or alias `cot_max_tokens`, `1..65536`, default
-    `1024`) and returns `route: "cot"`, `reasoning_tokens`, and `first_pass`.
+    `1024`) and returns `route: "cot"`, `reasoning_tokens`, and `first_pass` if
+    the model reaches its answer. Otherwise the server keeps the first read and reports
+    `route: "one_forward"`. Only completed second reads count toward `escalated`.
   - `debias`: `"none"` (default) or `"runoff"`, plus optional `recheck_margin`, `model`,
     `instructions`, and `images` (image/video data URLs or HTTP(S) URLs with `--media-urls`).
+  - Each item inherits the batch defaults independently. For example, `"images": []` removes
+    inherited images from that item while keeping its state and instructions.
   - Batch items sharing identical `(model, state, instructions, media, debias, recheck_margin)` run
     their Pass-1 reads in one shared-prefix branched pass while preserving each item's own
     `reasoning_budget`, `adaptive`, and `tau`. Mixed-model batches execute one model lease at a time

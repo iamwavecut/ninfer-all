@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -20,16 +21,18 @@
 namespace ninfer::serve {
 
 struct DecideItem {
-    std::string model;
-    std::string state;
-    std::string instructions;
-    std::vector<ContentPart> media;
+    // A batch can have hundreds of questions over the same document or encoded media.
+    // Inherit each field independently, including when a question replaces just one of them.
+    std::shared_ptr<const std::string> model = std::make_shared<const std::string>();
+    std::shared_ptr<const std::string> state = std::make_shared<const std::string>();
+    std::shared_ptr<const std::string> instructions = std::make_shared<const std::string>();
+    std::shared_ptr<const std::vector<ContentPart>> media =
+        std::make_shared<const std::vector<ContentPart>>();
     DecisionQuestion question;
     bool runoff                    = false;
     double recheck_margin          = 0.0;
     bool adaptive                  = false;
     double tau                     = 0.5;
-    std::uint32_t reasoning_budget = kDefaultDecisionReasoningBudget;
 };
 
 struct DecideBatchRequest {
@@ -88,11 +91,9 @@ private:
 // Partitions prefix groups into per-model buckets in first-seen model order.
 [[nodiscard]] std::vector<DecideModelBucket> plan_decide_models(const DecideBatchRequest& request);
 
-// Builds the DecisionRequest and aligned per-question reasoning_budget vector for one group.
+// Each question carries its own reasoning budget into the shared read.
 [[nodiscard]] DecisionRequest build_decide_group_request(const DecideBatchRequest& request,
                                                          const DecideGroup& group);
-[[nodiscard]] std::vector<std::uint32_t>
-decide_group_reasoning_budgets(const DecideBatchRequest& request, const DecideGroup& group);
 
 // Orchestrates execution one model bucket at a time, preserving input order and updating `stats`
 // only after every bucket succeeds.

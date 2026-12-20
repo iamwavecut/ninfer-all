@@ -210,8 +210,7 @@ private:
     [[nodiscard]] DecisionExecutionResult execute_decisions(
         DecisionRequest& request, GenerationRequest* conversation, ModelRegistry::Lease& lease,
         const httplib::Request& req, const char* protocol,
-        std::function<bool(std::size_t, const DecisionAnswer&)> should_escalate = {},
-        std::span<const std::uint32_t> question_reasoning_budgets               = {});
+        std::function<bool(std::size_t, const DecisionAnswer&)> should_escalate = {});
     void handle_decisions(const httplib::Request& req, httplib::Response& res,
                           DecisionDialect dialect);
     // POST /v1/decide and GET /v1/stats: AnyJev compatibility adapter over execute_decisions.

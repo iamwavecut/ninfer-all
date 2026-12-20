@@ -13,6 +13,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -140,10 +141,26 @@ void parse_shared_settings(const Json& object, DecideItem& target, const std::st
         if (!object.at("model").is_string()) {
             bad_request(scope + "model must be a string", scope + "model");
         }
-        target.model = object.at("model").get<std::string>();
+        target.model = std::make_shared<const std::string>(
+            object.at("model").get_ref<const std::string&>());
     }
     if (present(object, "instructions")) {
-        target.instructions = json_text(object.at("instructions"));
+        target.instructions = std::make_shared<const std::string>(json_text(object.at("instructions")));
+    }
+    if (present(object, "state")) {
+        target.state = std::make_shared<const std::string>(json_text(object.at("state")));
+    }
+    if (present(object, "images")) {
+        const Json& images = object.at("images");
+        if (!images.is_array()) {
+            bad_request(scope + "images must be an array of media sources", scope + "images");
+        }
+        auto media = std::make_shared<std::vector<ContentPart>>();
+        for (std::size_t i = 0; i < images.size(); ++i) {
+            media->push_back(
+                parse_media_entry(images[i], scope + "images[" + std::to_string(i) + "]"));
+        }
+        target.media = std::move(media);
     }
     if (present(object, "first_level")) {
         const Json& val = object.at("first_level");
@@ -232,12 +249,12 @@ void parse_shared_settings(const Json& object, DecideItem& target, const std::st
             bad_request(scope + "reasoning_budget and cot_max_tokens must match when both are set",
                         scope + "reasoning_budget");
         }
-        target.reasoning_budget = rb;
+        target.question.reasoning_budget = rb;
     } else if (has_rb) {
-        target.reasoning_budget =
+        target.question.reasoning_budget =
             parse_budget_value(object.at("reasoning_budget"), scope + "reasoning_budget");
     } else if (has_cot) {
-        target.reasoning_budget =
+        target.question.reasoning_budget =
             parse_budget_value(object.at("cot_max_tokens"), scope + "cot_max_tokens");
     }
 }
@@ -253,18 +270,6 @@ DecideItem parse_single_item(const Json& obj, const DecideItem& defaults,
                    scope);
     DecideItem item = defaults;
     parse_shared_settings(obj, item, scope);
-    if (present(obj, "images")) {
-        const Json& imgs = obj.at("images");
-        if (!imgs.is_array()) {
-            bad_request(scope + "images must be an array of media sources", scope + "images");
-        }
-        item.media.clear();
-        for (std::size_t i = 0; i < imgs.size(); ++i) {
-            item.media.push_back(
-                parse_media_entry(imgs[i], scope + "images[" + std::to_string(i) + "]"));
-        }
-    }
-    if (present(obj, "state")) { item.state = json_text(obj.at("state")); }
     if (!present(obj, "question")) {
         bad_request(scope + "question is required", scope + "question");
     }
@@ -331,21 +336,19 @@ DecideItem parse_single_item(const Json& obj, const DecideItem& defaults,
     return item;
 }
 
-std::string group_key_of(const DecideItem& item) {
-    OutJson key = {
-        {"model", item.model},
-        {"state", item.state},
-        {"instructions", item.instructions},
-        {"runoff", item.runoff},
-        {"recheck_margin", item.recheck_margin},
-    };
-    OutJson media = OutJson::array();
-    for (const ContentPart& part : item.media) {
-        media.push_back({static_cast<int>(part.kind), static_cast<int>(part.source.kind),
-                         part.source.value});
+bool same_prefix(const DecideItem& a, const DecideItem& b) {
+    const auto same_text = [](const auto& x, const auto& y) { return x == y || *x == *y; };
+    if (a.runoff != b.runoff || a.recheck_margin != b.recheck_margin ||
+        !same_text(a.model, b.model) || !same_text(a.state, b.state) ||
+        !same_text(a.instructions, b.instructions)) {
+        return false;
     }
-    key["media"] = std::move(media);
-    return key.dump();
+    return a.media == b.media ||
+           std::equal(a.media->begin(), a.media->end(), b.media->begin(), b.media->end(),
+                      [](const ContentPart& x, const ContentPart& y) {
+                          return x.kind == y.kind && x.source.kind == y.source.kind &&
+                                 x.source.value == y.source.value;
+                      });
 }
 
 OutJson serialize_single_pass(const DecideItem& item, std::span<const double> probs,
@@ -449,17 +452,6 @@ DecideBatchRequest parse_decide_request(const RequestJson& body) {
                         "images", "audio", "videos"},
                        "");
         parse_shared_settings(body, defaults, "");
-        if (present(body, "state")) { defaults.state = json_text(body.at("state")); }
-        if (present(body, "images")) {
-            const Json& imgs = body.at("images");
-            if (!imgs.is_array()) {
-                bad_request("images must be an array of media sources", "images");
-            }
-            for (std::size_t i = 0; i < imgs.size(); ++i) {
-                defaults.media.push_back(
-                    parse_media_entry(imgs[i], "images[" + std::to_string(i) + "]"));
-            }
-        }
         if (!body.at("items").is_array() || body.at("items").empty()) {
             bad_request("items must be a non-empty array", "items");
         }
@@ -484,12 +476,17 @@ DecideBatchRequest parse_decide_request(const RequestJson& body) {
 
 std::vector<DecideGroup> group_decide_items(const DecideBatchRequest& request) {
     std::vector<DecideGroup> groups;
-    std::map<std::string, std::size_t> by_key;
+    // At most 200 items. Compare the shared fields directly instead of serializing each
+    // inherited document and media payload as a separate group key.
     for (std::size_t i = 0; i < request.items.size(); ++i) {
-        const std::string key = group_key_of(request.items[i]);
-        auto [it, inserted]   = by_key.emplace(key, groups.size());
-        if (inserted) { groups.push_back(DecideGroup{}); }
-        groups[it->second].item_indices.push_back(i);
+        const auto group = std::find_if(groups.begin(), groups.end(), [&](const DecideGroup& g) {
+            return same_prefix(request.items[g.item_indices.front()], request.items[i]);
+        });
+        if (group == groups.end()) {
+            groups.push_back(DecideGroup{{i}});
+        } else {
+            group->item_indices.push_back(i);
+        }
     }
     return groups;
 }
@@ -499,7 +496,7 @@ std::vector<DecideModelBucket> plan_decide_models(const DecideBatchRequest& requ
     std::vector<DecideModelBucket> buckets;
     std::map<std::string, std::size_t> by_model;
     for (DecideGroup& group : groups) {
-        const std::string& model = request.items[group.item_indices.front()].model;
+        const std::string& model = *request.items[group.item_indices.front()].model;
         auto [it, inserted]      = by_model.emplace(model, buckets.size());
         if (inserted) { buckets.push_back(DecideModelBucket{.model = model, .groups = {}}); }
         buckets[it->second].groups.push_back(std::move(group));
@@ -512,14 +509,13 @@ DecisionRequest build_decide_group_request(const DecideBatchRequest& request,
     const DecideItem& rep = request.items[group.item_indices.front()];
     DecisionRequest dreq;
     dreq.dialect          = DecisionDialect::SystemOne;
-    dreq.model            = rep.model;
-    dreq.state            = rep.state;
-    dreq.instructions     = rep.instructions;
-    dreq.media            = rep.media;
+    dreq.model            = *rep.model;
+    dreq.state            = *rep.state;
+    dreq.instructions     = *rep.instructions;
+    dreq.media            = *rep.media;
     dreq.runoff           = rep.runoff;
     dreq.recheck_margin   = rep.recheck_margin;
     dreq.reasoning_margin = 0.0;
-    dreq.reasoning_budget = rep.reasoning_budget;
     dreq.questions.reserve(group.item_indices.size());
     for (const std::size_t idx : group.item_indices) {
         DecisionQuestion q = request.items[idx].question;
@@ -527,16 +523,6 @@ DecisionRequest build_decide_group_request(const DecideBatchRequest& request,
         dreq.questions.push_back(std::move(q));
     }
     return dreq;
-}
-
-std::vector<std::uint32_t> decide_group_reasoning_budgets(const DecideBatchRequest& request,
-                                                          const DecideGroup& group) {
-    std::vector<std::uint32_t> budgets;
-    budgets.reserve(group.item_indices.size());
-    for (const std::size_t idx : group.item_indices) {
-        budgets.push_back(request.items[idx].reasoning_budget);
-    }
-    return budgets;
 }
 
 std::vector<DecisionAnswer> run_decide_batch(
@@ -591,14 +577,12 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
                 for (const DecideGroup& group : bucket.groups) {
                     DecisionRequest dreq = build_decide_group_request(batch, group);
                     dreq.model           = lease.model();
-                    const std::vector<std::uint32_t> budgets =
-                        decide_group_reasoning_budgets(batch, group);
                     const auto should_escalate = [&](std::size_t pos,
                                                      const DecisionAnswer& answer) {
                         return decide_should_escalate(batch.items[group.item_indices[pos]], answer);
                     };
                     DecisionExecutionResult part = execute_decisions(
-                        dreq, nullptr, lease, req, "anyjev_decide", should_escalate, budgets);
+                        dreq, nullptr, lease, req, "anyjev_decide", should_escalate);
                     for (std::size_t pos = 0; pos < group.item_indices.size(); ++pos) {
                         out[group.item_indices[pos]] = std::move(part.answers[pos]);
                     }

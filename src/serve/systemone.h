@@ -75,6 +75,8 @@ struct DecisionQuestion {
     bool letter_digit = false;
     // Lowest displayed numeric label for DecisionType::Score (0 by default: 0..K-1; 1 for 1..K).
     int first_level = 0;
+    // A question can override its batch's default without splitting the shared prompt.
+    std::optional<std::uint32_t> reasoning_budget;
 };
 
 struct DecisionRequest {

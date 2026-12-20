@@ -982,9 +982,10 @@ GenerationRequest make_decision_reasoning(const DecisionRequest& request,
             out.chat_template_kwargs_json = kwargs.dump();
         }
     }
+    const auto budget     = question.reasoning_budget.value_or(request.reasoning_budget);
     out.enable_thinking   = true;
-    out.thinking_budget   = request.reasoning_budget;
-    out.max_tokens        = static_cast<int>(request.reasoning_budget + kDecisionReasoningSlack);
+    out.thinking_budget   = budget;
+    out.max_tokens        = static_cast<int>(budget + kDecisionReasoningSlack);
     out.top_logprobs      = 0;
     out.readout_tokens.clear();
     // The model writes its reasoning, and on Inkling 2 the answer block's header, itself.

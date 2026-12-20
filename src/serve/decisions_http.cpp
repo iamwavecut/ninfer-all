@@ -26,8 +26,7 @@ namespace ninfer::serve {
 HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
     DecisionRequest& request, GenerationRequest* conversation, ModelRegistry::Lease& lease,
     const httplib::Request& req, const char* protocol,
-    std::function<bool(std::size_t, const DecisionAnswer&)> should_escalate,
-    std::span<const std::uint32_t> question_reasoning_budgets) {
+    std::function<bool(std::size_t, const DecisionAnswer&)> should_escalate) {
     std::vector<DecisionLabels> labels;
     // Each question's reads (decision_read_nodes): its label characters as the model's tokens,
     // each one token.
@@ -370,12 +369,8 @@ HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
             std::vector<GenerationRequest> reasoning;
             reasoning.reserve(uncertain.size());
             for (const std::size_t q : uncertain) {
-                DecisionRequest item_request = request;
-                if (!question_reasoning_budgets.empty()) {
-                    item_request.reasoning_budget = question_reasoning_budgets[q];
-                }
                 reasoning.push_back(
-                    make_decision_reasoning(item_request, request.questions[q], conversation_read));
+                    make_decision_reasoning(request, request.questions[q], conversation_read));
             }
             const std::vector<GenerationOutcome> thought = run_generations(reasoning);
             std::vector<GenerationRequest> reasoned;

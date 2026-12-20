@@ -134,20 +134,13 @@ int main() {
         failures += check(groups.size() == 1 && groups.front().item_indices.size() == 2,
                           "items with identical state but different reasoning_budget must still "
                           "share one Pass-1 prefix group");
-        const std::vector<std::uint32_t> budgets =
-            decide_group_reasoning_budgets(batch, groups.front());
-        failures += check(budgets == std::vector<std::uint32_t>({32, 1024}),
-                          "per-item reasoning budgets must remain [32, 1024]");
-
         // Verify the exact GenerationRequest built for each escalated item respects its own limit.
         const DecisionRequest group_req = build_decide_group_request(batch, groups.front());
         std::vector<std::uint32_t> observed_thinking_budgets;
         std::vector<int> observed_max_tokens;
         for (std::size_t q = 0; q < group_req.questions.size(); ++q) {
-            DecisionRequest item_req  = group_req;
-            item_req.reasoning_budget = budgets[q];
             const GenerationRequest gen =
-                make_decision_reasoning(item_req, group_req.questions[q]);
+                make_decision_reasoning(group_req, group_req.questions[q]);
             observed_thinking_budgets.push_back(gen.thinking_budget.value_or(0));
             observed_max_tokens.push_back(gen.max_tokens);
         }
@@ -222,6 +215,29 @@ int main() {
         const DecideStatsSnapshot snap = stats.snapshot();
         failures += check(snap.decisions == 3 && snap.escalated == 0 && snap.cot_share == 0.0,
                           "stats must record 3 decisions and 0 escalations");
+    }
+
+    // Inherit, override and explicitly clear shared fields independently.
+    {
+        const Json question = {{"question", "Is it ready?"}, {"kind", "yes_no"}};
+        const Json images   = Json::array({"data:image/png;base64,AAAA"});
+        Json items = Json::array({question, question, question, question, question});
+        items[1]["images"]       = images;
+        items[2]["images"]       = Json::array();
+        items[3]["state"]        = "different";
+        items[4]["instructions"] = "different";
+        const auto batch = parse_decide_request(Json{{"state", "ready"}, {"images", images},
+                                                     {"instructions", "use the image"},
+                                                     {"items", items}});
+        const auto groups = group_decide_items(batch);
+        failures += check(groups.size() == 4 &&
+                              groups[0].item_indices == std::vector<std::size_t>({0, 1}),
+                          "equal images share a read, distinct prefixes do not");
+        const auto cleared = build_decide_group_request(batch, groups.at(1));
+        failures += check(cleared.media.empty() && cleared.state == "ready" &&
+                              cleared.instructions == "use the image" &&
+                              build_decide_group_request(batch, groups.front()).media.size() == 1,
+                          "clearing images must preserve inherited text and other items' images");
     }
 
     // 5. Clear errors for unsupported AnyJev modes and malformed inputs.
@@ -315,7 +331,7 @@ int main() {
                           "wide choices (>26 options) must parse cleanly on /v1/decide");
     }
 
-    // 6. Unmodified AnyJev HTTP client compatibility test (single + batch POST /v1/decide,
+    // 6. Loopback HTTP test with synthetic answers (single + batch POST /v1/decide,
     //    GET /v1/stats counters, and existing GET /stats unchanged).
     {
         DecideStats stats;
@@ -345,7 +361,7 @@ int main() {
                                             // Match AnyJev's FakeEngine: "unsure" -> log-odds ~0.1,
                                             // otherwise ~3.0; escalated -> log-odds ~5.0, 7 tokens.
                                             const double p0 =
-                                                item.state == "unsure"
+                                                *item.state == "unsure"
                                                     ? (std::exp(0.1) / (std::exp(0.1) + 1.0))
                                                     : (std::exp(3.0) / (std::exp(3.0) + 1.0));
                                             DecisionAnswer ans = make_answer({p0, 1.0 - p0});
