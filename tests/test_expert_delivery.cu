@@ -396,8 +396,8 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
     return ok ? 0 : 1;
 }
 
-// Prompt spans (each layer's wide calls one after another, layer by layer) with a decode pass of
-// narrow calls between them, no cache: the second span prefetches every layer after the first
+// Prompt spans (each layer's wide calls one after another, layer by layer) with four decode passes
+// between them to lend the banks, no cache: the second span prefetches every layer after the first
 // while the layer before it runs, through the decode pass, and a layer's repeated calls and its
 // prefetched bank serve every miss.
 int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path& path) {
@@ -437,7 +437,7 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
         for (int l = 0; l < kLayers; ++l) { call(l, narrow); }
     };
     span();
-    decode();
+    for (int pass = 0; pass < 4; ++pass) { decode(); }
     delivery.drain();
     const auto before = delivery.stats();
     span();
@@ -448,7 +448,7 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
     visited.copy_to_host(&count, 8);
     const auto prefetched = after.prefetched_layers - before.prefetched_layers;
     const auto reuses     = after.bank_reuses - before.bank_reuses;
-    const bool ok = !bad && count == std::uint64_t(5) * kLayers * kPairs &&
+    const bool ok = !bad && before.lent_admissions != 0 && count == std::uint64_t(8) * kLayers * kPairs &&
                     prefetched == kLayers - 1 && reuses == std::uint64_t(2 * kLayers - 1) * kExperts;
     std::printf("%s span prefetch bad=%llu pairs=%llu prefetched=%llu bank_reuses=%llu %s\n",
                 disk_label(disk), bad, count, (unsigned long long)prefetched,

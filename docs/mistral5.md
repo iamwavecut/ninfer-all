@@ -63,7 +63,21 @@ when a decode or verification call picks a layer's ten experts
 stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
-their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
+their own while the previous layer's chunks compute. After decode borrows the two layer
+banks for cache slots, a call that routes all 512 experts without CPU operands can reclaim
+both banks. It does this when a previous pass identified the next layer, so its transfer can
+start during the first layer.
+
+A transfer test on a 350 W RTX 3090 (PCIe 4 ×16, Linux, CUDA 13.4) used four synthetic
+layers with Nano's two 1,671,168-byte arrays per expert. Each layer routed all 512 experts
+twice. Between spans, four decode passes routed five experts per layer. With pinned RAM
+and no persistent cache, prefetch covered three layers instead of two. Across five
+resumed spans, the median wait for layer two fell from 65.16 to 51.79 ms. The first wait
+rose from 65.44 to 66.09 ms. The median span took 275.00 instead of 287.50 ms and copied
+6,845 instead of 6,828 MB. The cold span took 275.71 instead of 275.35 ms. This test
+checks transferred data and excludes model arithmetic.
+
+The start log names the span. Free memory bounds it, because the span's residual
 streams take 36 KB a token. Beside the automatic cache, the span's streams and the workspace of a
 chunk wider than 2048 tokens come from the expert cache while the prompt runs, and go back to it
 for decoding. On an RTX 5090 a 64,000-token prompt got its first token after 5.8 s instead of 6.8 s
