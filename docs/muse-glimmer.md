@@ -517,6 +517,63 @@ A separate test forced the same sequence of draft rounds and plain steps as the
 original run. With paired reads, all 256 IDs and the text then matched the original.
 The RTX 3090 therefore keeps the original path for 16 rows.
 
+### Longer copies
+
+With one decoding request, `--lookup-draft-tokens` takes 1 to 127 (default 7).
+Sealed KV supports up to 63 because longer calls seal pages before verification ends.
+`--draft-tokens` still limits DFlash2 to 15. A match in the context takes priority.
+At lookup widths above 15, when the lookup misses and the drafter proposes a full
+window, the engine also checks the end of that proposal against the committed
+context. A match of at least 12 tokens or the requested n-gram length, whichever
+is longer, can extend the proposal. The target checks the combined sequence
+within the lookup width and commits only the accepted prefix and its own next token.
+A miss or an early rejection can make a wider round slower.
+
+The table uses [Loopy's four formatted prompts](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/bench/prompts_glimmer.json),
+with one `<|begin_of_text|>` before each. Each row gives decode tok/s. The column
+headings give **DFlash2 drafts / lookup limit**. Each process generated 256 greedy
+tokens, including reasoning, with F16 KV on one RTX 5090 (575 W, Linux, CUDA 13.4).
+For each artifact the plain column uses `--spec none`. The aggregate divides the
+1,020 tokens after the four first tokens by total decode time. These are single runs.
+
+
+| Weights | Prompt | Input | Plain | 7 / 7 | 15 / 15 | 15 / 63 | 7 / 127 | 15 / 127 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVFP4 | Short QA | 166 | 97.5 | 231.6 | 249.1 | 221.0 | 215.2 | 221.0 |
+| NVFP4 | Code | 669 | 96.5 | 596.7 | 1307.1 | 2934.2 | 3253.6 | 3838.0 |
+| NVFP4 | Postmortem | 2870 | 93.9 | 553.8 | 816.7 | 1637.6 | 1986.3 | 1900.5 |
+| NVFP4 | Story | 178 | 97.4 | 219.1 | 237.6 | 230.0 | 206.0 | 230.0 |
+| NVFP4 | **All four** | — | 96.3 | 323.5 | 391.7 | 407.2 | 388.0 | 414.1 |
+| INT4 | Short QA | 166 | 85.4 | 126.9 | 72.2 | 83.8 | 133.7 | 83.8 |
+| INT4 | Code | 669 | 85.2 | 387.7 | 442.1 | 895.5 | 1130.4 | 1215.0 |
+| INT4 | Postmortem | 2870 | 83.1 | 355.8 | 338.3 | 596.9 | 879.3 | 726.1 |
+| INT4 | Story | 178 | 85.1 | 121.2 | 70.0 | 73.0 | 120.3 | 72.9 |
+| INT4 | **All four** | — | 84.7 | 185.9 | 119.9 | 140.7 | 224.5 | 143.6 |
+
+For the 669-token prompt, 15 / 127 accepted 238 copied tokens in two passes.
+The output repeats the prompt in the reasoning channel. This measures copying speed.
+It does not measure a completed refactor. The 2,870-token postmortem also generated
+a long copy. On these two tasks every column matched the plain output and the
+[published token IDs](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/bench/results/glimmer_loopy_5090_v2.json).
+The other two tasks are slower with 15 / 127 than 15 / 15 on NVFP4. Verification
+width can change floating-point rounding. With 15 / 127, greedy output first
+differed from plain decoding at token 39 (QA) and 8 (story) for NVFP4, and 54
+and 9 for INT4. The earlier 15 / 15 setting also differed on those two tasks.
+For token-for-token reproduction of the plain path use `--spec none`.
+
+The CLI normally reserves part of the output for the final answer. With that
+reserve and a limit of 256, the same prompts tested at 15 / 15 and 15 / 63 gave
+353.2 and 348.9 tok/s overall on NVFP4, and 127.5 and 137.3 on INT4.
+The command below disables the reserve for comparison with the published test.
+Set `TEMPLATE` to a file containing the beginning token and the literal
+`prompt` field, without a trailing newline.
+
+```sh
+ninfer "$MODEL" --max-context 4096 --prompt . --chat-template "$TEMPLATE" \
+  --print-token-ids --temperature 0 --max-new 256 --thinking-answer-reserve 0 \
+  --spec dflash2 --draft-tokens 15 --draft-min-p 0 --lookup-ngram 8 --lookup-draft-tokens 127
+```
+
 ### Separate draft widths on an RTX 5090
 
 For edits that copy most of the input, try a wider context lookup while keeping the model

@@ -8,7 +8,7 @@ namespace ninfer::runtime {
 
 // Extra verification rows per decoding request. On Gemma 4 (RTX 3090), two requests gain
 // with one draft each and lose with three. Four lose even with one. Both proposers use
-// these limits and only one of them supplies the drafts of a request in a round.
+// these limits. A copy after a model proposal counts against the same limit.
 constexpr std::uint32_t round_drafts(std::size_t decoding, std::uint32_t widest) noexcept {
     return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
 }

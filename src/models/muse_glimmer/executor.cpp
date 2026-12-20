@@ -289,9 +289,11 @@ struct Executor::Impl {
                                         std::to_string(config.max_position_embeddings) +
                                         " positions");
         }
-        if (options.draft_tokens > kMaxDrafts || options.lookup_tokens > kMaxDrafts) {
+        static_assert(kMaxLookupDrafts + 1 <= kMaxLogitRows);
+        if (options.draft_tokens > kMaxDrafts || options.lookup_tokens > kMaxLookupDrafts) {
             throw std::invalid_argument("muse_glimmer executor: at most " +
-                                        std::to_string(kMaxDrafts) + " drafts a round");
+                                        std::to_string(kMaxDrafts) + " DFlash2 drafts or " +
+                                        std::to_string(kMaxLookupDrafts) + " lookup drafts a round");
         }
         if (options.dflash2 &&
             (!model.dflash2() || options.draft_tokens == 0 ||
@@ -310,6 +312,10 @@ struct Executor::Impl {
         // them on one device.
         const TensorShare& share = model.share(rank);
         kv            = kv_format(options.kv_cache);
+        // Longer sealed calls publish completed pages before speculative commit.
+        if (kv.sealed() && options.lookup_tokens > 63) {
+            throw std::invalid_argument("Muse Glimmer with sealed KV accepts at most 63 lookup drafts");
+        }
         hidden        = int(config.hidden_size);
         kv_heads      = int(share.kv_head_end - share.kv_head_begin);
         query_heads   = kv_heads * int(config.num_attention_heads / config.num_key_value_heads);
@@ -572,13 +578,13 @@ struct Executor::Impl {
             }
         }
         {
-            std::vector<std::int32_t> identity(ops::kMaximumDecodeRows);
+            std::vector<std::int32_t> identity(decode_rows());
             std::iota(identity.begin(), identity.end(), 0);
             d_identity = DeviceBuffer(identity.size() * 4);
             d_identity.copy_from_host(identity.data(), identity.size() * 4);
             if (kv.sealed()) {
                 std::vector<std::int32_t> slots(
-                    std::max<std::size_t>(options.prefill_chunk, ops::kMaximumDecodeRows));
+                    staging_rows());
                 for (std::size_t i = 0; i < slots.size(); ++i) {
                     slots[i] = std::int32_t(i) * kv_heads;
                 }
@@ -932,11 +938,8 @@ struct Executor::Impl {
     // ops::kMaximumDecodeRows), a verification of one sequence's anchor and drafts, or of up to
     // three sequences' anchors and one draft each.
     [[nodiscard]] int decode_rows() const {
-        return std::min<int>(ops::kMaximumDecodeRows,
-                             std::max<int>({int(options.sequences), int(verify_drafts) + 1,
-                                            verify_drafts > 0
-                                                ? 2 * std::min<int>(int(options.sequences), 3)
-                                                : 1}));
+        return std::max<int>({int(options.sequences), int(verify_drafts) + 1,
+                              verify_drafts > 0 ? 2 * std::min<int>(int(options.sequences), 3) : 1});
     }
 
     // Rows the staging buffers hold: a prompt chunk's tokens or a decode call's rows.
@@ -2350,7 +2353,7 @@ TensorParallelExchangeOptions team_exchange(const Model& model, const ExecutorOp
     TensorParallelExchangeOptions exchange;
     const std::size_t rows =
         std::max<std::size_t>(std::min<std::uint32_t>(options.prefill_chunk, 4096),
-                              std::size_t(ops::kMaximumDecodeRows));
+                              std::max<std::size_t>(ops::kMaximumDecodeRows, options.lookup_tokens + 1));
     exchange.slot_bytes = rows * model.config().hidden_size * sizeof(float);
     exchange.transport  = options.tensor_transport;
     return exchange;
