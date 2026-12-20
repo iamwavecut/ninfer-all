@@ -273,6 +273,10 @@ def fetch(api, base, item, directory, work, over=None):
             unpack(archive, directory, over)
         except Exception as error:
             print(json.dumps({'state': 'checkpoint-rejected', 'error': type(error).__name__}), flush=True)
+            # A transfer that exhausted its retries is different from an archive
+            # that disappeared during replacement or failed validation.
+            if hf_client.unavailable(error):
+                raise
             newer = current(api, base, work)
             if newer is None or newer['archive'] == item['archive']:
                 return False
@@ -508,6 +512,8 @@ def main():
                              'however new (shard snapshots over the aggregate)')
     need = reader.add_mutually_exclusive_group()
     need.add_argument('--optional', action='store_true', help='Continue without an unavailable reader cache')
+    need.add_argument('--warm-start', action='store_true',
+                      help='Compile missing objects locally if the remote cache is temporarily unavailable')
     need.add_argument('--required', action='store_true')
     cleaner = actions.add_parser('prune', help='Delete caches and backups that no current build reads')
     cleaner.add_argument('--live-refs', type=Path, required=True,
@@ -556,10 +562,10 @@ def main():
         else:
             prune(api, live_refs, args.dry_run)
     except Exception as error:
-        if not optional:
+        if not optional and not (args.action == 'restore' and args.warm_start and hf_client.unavailable(error)):
             raise
-        # CI can compile without the cache. Do not print transport errors with signed URLs.
-        print(f'::warning::Native cache unavailable ({type(error).__name__}); continuing with local compilation.', flush=True)
+        print(f'::warning::Native cache unavailable ({hf_client.error_label(error)}). '
+              'Compiling missing objects locally.', flush=True)
     finally:
         if args.action == 'restore' and args.baseline:
             args.directory.mkdir(parents=True, exist_ok=True)
@@ -571,5 +577,5 @@ if __name__ == '__main__':
         main()
     except Exception as error:
         # Transport exceptions can contain signed URLs. Keep them out of public CI logs.
-        print(f'::error::HF cache operation failed ({type(error).__name__})', flush=True)
+        print(f'::error::HF cache operation failed ({hf_client.error_label(error)})', flush=True)
         sys.exit(1)

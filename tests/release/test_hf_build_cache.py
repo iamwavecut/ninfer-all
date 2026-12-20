@@ -617,6 +617,57 @@ class CacheOwnershipTests(unittest.TestCase):
             required = subprocess.run(command + ['--required'], env=env, capture_output=True)
             self.assertNotEqual(required.returncode, 0)
 
+    def test_object_restore_can_compile_cold_after_service_failure_but_package_cannot(self):
+        class ServiceError(Exception):
+            response = SimpleNamespace(status_code=503)
+
+        class Unavailable:
+            def bucket_info(self, *_args):
+                raise ServiceError('https://secret-signed-url.invalid')
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, patch('time.sleep') as sleep, \
+                patch.dict(os.environ, self.env | {'HF_TOKEN': 'test-only'}), \
+                redirect_stdout(output):
+            root = Path(directory)
+            objects = root / 'objects'
+            base = root / 'baseline.tsv'
+            command = ['cache', 'restore', '--directory', str(objects), '--family', 'native-windows-cuda-test']
+            with patch.dict(sys.modules, huggingface_hub=SimpleNamespace(HfApi=Unavailable)):
+                with patch.object(sys, 'argv', [*command, '--warm-start', '--baseline', str(base)]):
+                    CACHE.main()
+                self.assertEqual(sleep.call_count, 5)
+                self.assertEqual(CACHE.read_baseline(base), {})
+                (objects / 'compiled').write_text('new object')
+                with patch.object(sys, 'argv', [*command, '--warm-start']):
+                    CACHE.main()
+                self.assertEqual((objects / 'compiled').read_text(), 'new object')
+                with patch.object(sys, 'argv', [*command, '--required']), self.assertRaises(ServiceError):
+                    CACHE.main()
+        self.assertIn('HTTP 503', output.getvalue())
+        self.assertNotIn('secret-signed-url', output.getvalue())
+
+    def test_warm_start_rejects_bad_credentials_public_buckets_and_corruption(self):
+        class Denied(Exception):
+            response = SimpleNamespace(status_code=403)
+
+        with tempfile.TemporaryDirectory() as directory, patch('time.sleep') as sleep, \
+                patch.dict(os.environ, self.env | {'HF_TOKEN': 'test-only'}), \
+                patch.object(sys, 'argv', ['cache', 'restore', '--directory', directory,
+                                          '--family', 'native-linux-cuda-test', '--warm-start']):
+            bucket = Bucket()
+            with patch.dict(sys.modules, huggingface_hub=SimpleNamespace(HfApi=lambda: bucket)):
+                bucket.bucket_info = lambda *_: SimpleNamespace(private=False)
+                with self.assertRaisesRegex(ValueError, 'private'):
+                    CACHE.main()
+                with patch.object(bucket, 'bucket_info', side_effect=Denied), self.assertRaises(Denied):
+                    CACHE.main()
+                bucket.bucket_info = lambda *_: SimpleNamespace(private=True)
+                bucket.write(CACHE.prefix('native-linux-cuda-test', CACHE.MASTER) + '/snapshot.json', b'{')
+                with self.assertRaises(json.JSONDecodeError):
+                    CACHE.main()
+            sleep.assert_not_called()
+
     def test_optional_reader_transport_failure_warns_without_leaking_url(self):
         class Unavailable:
             def bucket_info(self, *_args):

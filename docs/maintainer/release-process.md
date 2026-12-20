@@ -219,8 +219,15 @@ files use separate prefixes and are not changed. The client is pinned to `huggin
 Every bucket call of these scripts (`hf_client.py`) retries a transport error or an HTTP 408, 425,
 429 or 5xx answer five times, after 5, 10, 20, 40 and 60 seconds; each call has its own budget,
 so a success restores five retries for the next one. A missing file or another 4xx answer fails at
-once. On 13 November 2026 one `RemoteProtocolError` during a Windows shard's restore failed the
-master release of #340. The noninteractive Hub client disables progress bars before it loads
+once. Retry messages include the HTTP status when available and omit the response text and URLs.
+
+On Windows and Linux, object shards use `--warm-start` for the aggregate and their own snapshot.
+If the service still returns a retryable status or the connection fails after the last retry, the
+shard keeps verified entries and compiles missing objects locally. A cold build can take longer.
+The shard records its baseline even when empty. Invalid credentials, a public bucket and corrupt
+snapshots still fail the native restore. Uploads and required package restores remain mandatory.
+
+The noninteractive Hub client disables progress bars before it loads
 the SDK. Each successful cache save, restore or verified Linux backup prints one summary.
 `quiet-upload-progress.cjs` removes per-chunk updates from GitHub artifact and cache transfers.
 It combines the artifact size, ID, SHA-256 and download link into one line. Transfer retries
