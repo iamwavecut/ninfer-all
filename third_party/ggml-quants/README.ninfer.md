@@ -14,8 +14,10 @@ PrismML's PTQ1_0 (GGML type 143: 128 ternary values in 28 bytes, five base-3 dig
 binary16 scale; [ggml-org/llama.cpp#29672](https://github.com/ggml-org/llama.cpp/pull/29672) and
 [#29676](https://github.com/ggml-org/llama.cpp/pull/29676), both open) has its block struct in
 `ggml-common.h`, a matrix tile loader (`mmq-load-tiles.cuh`) that expands the digits to int8 values
--1, 0 and 1 with the block's scale as Q2_0's loader does, and Ampere and Pascal config entries copied
-from Q2_0's. NInfer runs it for dense products only. Products of up to eight tokens use NInfer's own
+-1, 0 and 1 and reads the scale in the same pass, and Ampere and Pascal config entries copied
+from Q2_0's. The MMA product reads one scale per block. DP4A keeps one copy per 32 values.
+Both apply the scale to each 32-value dot before the activation scale. NInfer runs PTQ1_0 for
+dense products only. Up to 20 tokens on Ampere and newer (eight on older GPUs) use NInfer's own
 PTQ1_0 kernel (`src/ops/linear/gguf/ggml_bridge_ptq1.cuh`).
 
 NInfer compiles ggml's integer tensor-core matrix multiplication (`ggml-cuda/mmq.cuh`) and its
