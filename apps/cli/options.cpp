@@ -307,6 +307,8 @@ std::string usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --no-draft-probes             Muse DFlash2 with one slot: skip timed switches\n"
+           "                                to plain decode (requires fixed draft width)\n"
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
            "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
@@ -639,6 +641,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 parse_float(value(arg), "draft-confidence", 0.0F, 1.0F);
         } else if (arg == "--draft-experts") {
             options.speculative.draft_experts = parse_u32(value(arg), "draft-experts", true);
+        } else if (product::switch_option(arg, "draft-probes", [&](bool on) {
+                       options.speculative.draft_probes = on;
+                   })) {
         } else if (arg == "--draft-min-p") {
             options.speculative.draft_min_p = parse_float(value(arg), "draft-min-p", 0.0F, 1.0F);
         } else if (arg == "--ngram-draft-tokens") {

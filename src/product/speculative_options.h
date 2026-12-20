@@ -124,6 +124,13 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
+    if (!options.draft_probes && options.backend != SpeculativeBackend::DFlash2) {
+        throw OptionConflict({"draft-probes", "spec"}, "--no-draft-probes requires --spec dflash2");
+    }
+    if (!options.draft_probes && options.mtp_policy != MtpDraftPolicy::Fixed) {
+        throw OptionConflict({"draft-probes", "adaptive-mtp"},
+                             "--no-draft-probes conflicts with --adaptive-mtp");
+    }
     if (options.lookup_draft_tokens > 127) {
         throw std::invalid_argument("--lookup-draft-tokens takes 1..127");
     }

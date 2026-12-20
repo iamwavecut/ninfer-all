@@ -9,7 +9,7 @@
 //  - qkv_post: per-head norms without a gain, Q times the release's scale, NeoX rotation at theta
 //    500000 (none on the full blocks), K and V at their cache slots (ring, two sequences, a branch
 //    pass's own slots).
-//  - gate over FP32 and BF16 attention rows (in place); swiglu; softcap and scale_logits over head
+//  - gate over FP32 and BF16 attention rows (in place); swiglu; softcap over padded head
 //    planes wider than the vocabulary; scatter_rows; f32_to_bf16.
 //  - build_mask of a prompt chunk (linear, ring) and of a branch pass; ring_copy between rings.
 //  - decode_attention over the F16 cache (linear and ring, one to 128 splits, short and long
@@ -640,34 +640,21 @@ void logits_case(std::mt19937& rng) {
     const int columns = 3;
     const float multiplier = 0.19611613513818404f, cap = 20.0f;
     auto plane = gaussian(std::size_t(columns) * kPlane, 60.0f, rng);
-    DeviceBuffer d_plane = upload(plane), d_cap(std::size_t(columns) * kVocab * 2),
-                 d_scaled(std::size_t(columns) * kPlane * 4);
+    DeviceBuffer d_plane = upload(plane), d_cap(std::size_t(columns) * kVocab * 2);
     k::softcap(ptr<float>(d_plane), kPlane, kVocab, columns, multiplier, cap,
                ptr<__nv_bfloat16>(d_cap), nullptr);
-    k::scale_logits(ptr<float>(d_plane), kPlane, kVocab, columns, multiplier, ptr<float>(d_scaled),
-                    kPlane, nullptr);
     check(cudaDeviceSynchronize(), "logits");
     const auto capped = download<__nv_bfloat16>(d_cap, std::size_t(columns) * kVocab);
-    const auto scaled = download<float>(d_scaled, std::size_t(columns) * kPlane);
-    std::size_t wrong_cap = 0, wrong_scaled = 0;
+    std::size_t wrong = 0;
     for (int c = 0; c < columns; ++c) {
-        for (int i = 0; i < kPlane; ++i) {
+        for (int i = 0; i < kVocab; ++i) {
             const double x = double(plane[std::size_t(c) * kPlane + i]) * multiplier;
-            if (i < kVocab) {
-                const double want = cap * std::tanh(x / cap);
-                wrong_cap += std::fabs(bf(capped[std::size_t(c) * kVocab + i]) - want) <=
-                                     std::ldexp(std::fabs(want), -8) + 1e-5
-                                 ? 0
-                                 : 1;
-            }
-            const double got = scaled[std::size_t(c) * kPlane + i];
-            wrong_scaled += i < kVocab ? (std::fabs(got - x) <= 1e-6 * std::fabs(x) + 1e-30 ? 0 : 1)
-                                       : (got == 0.0 ? 0 : 1);
+            const double want = cap * std::tanh(x / cap);
+            const double got = bf(capped[std::size_t(c) * kVocab + i]);
+            wrong += std::fabs(got - want) <= std::ldexp(std::fabs(want), -8) + 1e-5 ? 0 : 1;
         }
     }
-    report(wrong_cap == 0 && wrong_scaled == 0,
-           "softcap (cap 20) and scale_logits over planes of 202112: wrong " +
-               std::to_string(wrong_cap) + " and " + std::to_string(wrong_scaled));
+    report(wrong == 0, "softcap (cap 20) over planes of 202112: wrong " + std::to_string(wrong));
 }
 
 void scatter_and_convert_case(std::mt19937& rng) {

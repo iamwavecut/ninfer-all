@@ -149,6 +149,7 @@ dflash2::Config parse_dflash2_config(const Json& value, const TextConfig& text) 
     // num_hidden_layers the final hidden after the final norm.
     dflash2::check_target(out, text.hidden_size, text.vocab_size, text.num_hidden_layers + 1,
                           "Muse Glimmer");
+    out.head_padding = text.padded_vocab_size - text.vocab_size;
     if (out.target_layer_ids.front() == 0) {
         throw ArtifactError("Muse Glimmer DFlash2 config: a tap of the first block's input "
                             "(the normed token rows) is not implemented");

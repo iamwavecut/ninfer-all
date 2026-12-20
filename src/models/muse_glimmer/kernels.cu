@@ -375,16 +375,6 @@ __global__ void softcap_kernel(const float* __restrict__ plane, int stride, int 
     out[std::int64_t(c) * vocab + i] = __float2bfloat16(cap * tanhf(x / cap));
 }
 
-__global__ void scale_logits_kernel(const float* __restrict__ plane, int stride, int vocab,
-                                    float multiplier, float* __restrict__ out, int out_rows) {
-    ninfer::pdl::arch_enter_glue();
-    const int c = blockIdx.y;
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= out_rows) { return; }
-    out[std::int64_t(c) * out_rows + i] =
-        i < vocab ? plane[std::int64_t(c) * stride + i] * multiplier : 0.0f;
-}
-
 // ---- Decode attention ---------------------------------------------------------------------------
 // Width 128, sixteen query heads per KV head: block (row, kv head, split) of sixteen warps, warp h
 // the group's query head h. A tile's 16 keys and values pass through shared memory once for all
@@ -779,15 +769,6 @@ void softcap(const float* plane, int stride, int vocab, int columns, float multi
     ninfer::pdl::launch_arch(grid, 256, 0, stream, softcap_kernel, plane, stride, vocab,
                              multiplier, cap, out);
     check_launch("softcap");
-}
-
-void scale_logits(const float* plane, int stride, int vocab, int columns, float multiplier,
-                  float* out, int out_rows, cudaStream_t stream) {
-    if (columns <= 0) { return; }
-    const dim3 grid(blocks_for(out_rows, 256), columns, 1);
-    ninfer::pdl::launch_arch(grid, 256, 0, stream, scale_logits_kernel, plane, stride, vocab,
-                             multiplier, out, out_rows);
-    check_launch("scale_logits");
 }
 
 std::size_t decode_attention_workspace_floats(int batch, int query_heads, int splits) {

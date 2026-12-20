@@ -177,9 +177,4 @@ void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, cudaStrea
 void softcap(const float* plane, int stride, int vocab, int columns, float multiplier, float cap,
              __nv_bfloat16* out, cudaStream_t stream);
 
-// The uncapped logits of `columns` head planes (FP32 [columns][stride]) as FP32 rows of
-// `out_rows`: out[c][i] = plane[c][i] * multiplier for i < vocab, 0 past it.
-void scale_logits(const float* plane, int stride, int vocab, int columns, float multiplier,
-                  float* out, int out_rows, cudaStream_t stream);
-
 } // namespace ninfer::models::muse_glimmer::kernels

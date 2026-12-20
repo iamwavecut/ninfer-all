@@ -607,6 +607,13 @@ DMTP or DSpine drafter artifact trained for the model.
 
 DMTP takes 2 to 7 drafts including the first MTP token (default 7). `1..15` for MTP, DFlash and DFlash2; `1..7` for the DFlash2 drafters of Qwen3.8-Flash-Next and Inkling 2 (their block of 8), Gemma 4's assistant and its DFlash and DSpark drafters; DSpark up to its block, `1..5` on DeepSeek-V4.1 and `1..7` on Inkling 2 and Gemma 4; for DSpine up to its block less one and at most 15, or 7 on Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2; `1..3` for Mistral 5 Nano's MTP block.
 
+#### `--no-draft-probes`
+
+**Default** probes on. For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#fixed-draft-rounds)
+with one slot and explicit `--spec dflash2`, disable timing-based switches to plain decoding.
+Use a fixed draft limit. The probability floor and output limits still apply.
+This can slow down requests that accept few drafts or have expensive grammar masks.
+
 #### `--draft-min-p`
 
 `--draft-min-p P` · **Default** `0` (off) with `--spec`; `0.5` when the engine chooses Flash-Next MTP or Inkling 2's DSpark, `0.9` when it chooses Qwen4-35B-A3B's MTP or the Gemma 4 26B-A4B's with device experts, `0.7` when it chooses Flash-Next's DFlash2 and `0.5` when it chooses Mistral 5 Nano's MTP beside host or disk experts, `0.8` on Turing (no `--spec`), unless set
