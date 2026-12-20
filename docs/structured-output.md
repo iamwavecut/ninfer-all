@@ -155,7 +155,12 @@ declared properties, as OpenAI's strict mode requires; Anthropic `output_config.
 always strict.
 
 Structured responses default to thinking disabled when no reasoning mode or budget is requested.
-Explicit thinking and thinking budgets are supported: reasoning is returned in its normal channel,
+This default takes precedence over `--default-reasoning-effort`. On Mistral 5 it selects
+low effort. Its response grammar starts with final content even if the request sets a higher
+effort in the prompt.
+
+On models that start in reasoning, the server supports explicit thinking and thinking budgets.
+The server returns reasoning in its normal channel,
 and the first reasoning-close delimiter transitions to constrained final content. Active tools are
 also supported. After reasoning, a response can emit native Qwen tool calls or the final JSON value.
 The schema applies to final content, not reasoning or tool arguments. Tool responses have their normal

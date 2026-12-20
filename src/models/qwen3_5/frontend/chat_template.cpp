@@ -427,6 +427,19 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                             messages.end(),
                             [](const ChatMessage& later) { return later.role == ChatRole::User; });
     };
+    // Older Mistral 5 artifacts embed a template that always prints reasoning_content.
+    // Filter before grouping adjacent replies and apply the same rule to the next-turn probe.
+    const bool drop_history = options.tool_call_syntax == ToolCallSyntax::Mistral5 &&
+                              !context.value("preserve_thinking", false);
+    std::size_t keep_from = 0;
+    if (drop_history) {
+        for (std::size_t i = messages.size(); i > 0; --i) {
+            if (messages[i - 1].role == ChatRole::User) {
+                keep_from = i;
+                break;
+            }
+        }
+    }
     std::vector<ContentSource> sources(messages.size());
     // The template messages that the first n input messages became.
     std::vector<std::size_t> context_ends(messages.size() + 1);
@@ -469,7 +482,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                 }
             }
         }
-        if (!message.reasoning_content.empty()) {
+        if (i >= keep_from && !message.reasoning_content.empty()) {
             value["reasoning_content"] = message.reasoning_content;
             origin.reasoning_tag       = tag(pointer + "/reasoning_content");
         }
@@ -547,6 +560,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     // start a thread renders here when it is needed.
     const auto next_turn_context = [&] {
         Json probe = context;
+        if (drop_history) {
+            for (auto& message : probe["messages"]) { message.erase("reasoning_content"); }
+        }
         probe["messages"].push_back({{"role", "user"}, {"content", ""}});
         probe["add_generation_prompt"] = false;
         return probe;
