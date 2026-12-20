@@ -31,6 +31,7 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -1139,11 +1140,13 @@ struct Core {
         return base + decoded.back().second;
     }
 
-    // Whether the device runs --fast-prefill's dense products. Volta and Turing keep their FP16
-    // tensor cores, and the A100 class (sm_80) its BF16 ones, which accumulate in FP32 at the full
-    // tensor rate: the integer kernels were slower on each.
+    // Dense projections run on the entry device. Volta and Turing keep FP16, and the A100
+    // class and RTX A6000 keep BF16. On two RTX A6000s, Q8 raised text prefill from 13.1 to
+    // 14.6 s with int8 experts. The RTX 3090 benefits from Q8 at the same compute capability.
     bool integer_dense() const {
-        return !fp16 && device.entry().compute_capability() != 80 &&
+        const auto& rank = device.entry();
+        return !fp16 && rank.compute_capability() != 80 &&
+               !std::string_view(rank.props.name).ends_with("RTX A6000") &&
                ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
     }
 
