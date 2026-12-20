@@ -776,7 +776,9 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
         }
         break;
     case DecisionType::Score:
-        for (std::size_t k = 0; k < question.options.size(); ++k) { add(std::to_string(k), k); }
+        for (std::size_t k = 0; k < question.options.size(); ++k) {
+            add(std::to_string(k + static_cast<std::size_t>(question.first_level)), k);
+        }
         break;
     case DecisionType::Noul:
         // Both cases: a model that answers "Yes" is answering yes.

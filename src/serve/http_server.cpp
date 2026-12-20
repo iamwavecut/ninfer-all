@@ -687,6 +687,10 @@ void HttpServer::register_routes() {
     server_.Get("/stats", [this](const httplib::Request& req, httplib::Response& res) {
         handle_stats(req, res);
     });
+    server_.Get(api_route_pattern("/stats"),
+                [this](const httplib::Request&, httplib::Response& res) {
+                    handle_decide_stats(res);
+                });
     server_.Get("/slots", [this](const httplib::Request& req, httplib::Response& res) {
         handle_slots(req, res);
     });
@@ -797,6 +801,17 @@ void HttpServer::register_routes() {
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_decisions(req, res, DecisionDialect::OpenAI);
                   });
+    const httplib::Server::Handler decide = [this](const auto& req, auto& res) {
+        handle_decide(req, res);
+    };
+    server_.Post(api_route_pattern("/decide"),
+                 [this, decide](const httplib::Request& req, httplib::Response& res,
+                                const httplib::ContentReader& reader) {
+                     if (!read_coded_systemone_request(req, res, reader, options_.max_request_bytes,
+                                                       decide)) {
+                         buffer_request_body(req, res, reader, decide);
+                     }
+                 });
     register_post(api_route_pattern("/responses"),
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_responses(req, res);

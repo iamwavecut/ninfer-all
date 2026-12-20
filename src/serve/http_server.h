@@ -2,6 +2,7 @@
 
 #include "serve/answer_now.h"
 #include "serve/console_stats.h"
+#include "serve/decide_http.h"
 #include "serve/generation_service.h"
 #include "serve/load_report.h"
 #include "serve/model_registry.h"
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -200,8 +202,21 @@ private:
     // POST /rerank, /reranking, /v1/rerank and /v1/reranking: the documents scored by the model.
     void handle_rerank(const httplib::Request& req, httplib::Response& res);
     // POST /v1/systemone and /v1/decisions: typed questions about a state, one read each.
+    struct DecisionExecutionResult {
+        std::vector<DecisionAnswer> answers;
+        int input_tokens  = 0;
+        int output_tokens = 0;
+    };
+    [[nodiscard]] DecisionExecutionResult execute_decisions(
+        DecisionRequest& request, GenerationRequest* conversation, ModelRegistry::Lease& lease,
+        const httplib::Request& req, const char* protocol,
+        std::function<bool(std::size_t, const DecisionAnswer&)> should_escalate = {},
+        std::span<const std::uint32_t> question_reasoning_budgets               = {});
     void handle_decisions(const httplib::Request& req, httplib::Response& res,
                           DecisionDialect dialect);
+    // POST /v1/decide and GET /v1/stats: AnyJev compatibility adapter over execute_decisions.
+    void handle_decide(const httplib::Request& req, httplib::Response& res);
+    void handle_decide_stats(httplib::Response& res) const;
     void handle_props(const httplib::Request& req, httplib::Response& res) const;
     void handle_lora_adapters(const httplib::Request& req, httplib::Response& res) const;
     void handle_webui(const httplib::Request& req, httplib::Response& res) const;
@@ -272,6 +287,7 @@ private:
     // Mutable: a model's server_start record is written when a const handler first sees it.
     mutable JsonlRequestLog request_jsonl_;
     ServeMetrics metrics_;
+    DecideStats decide_stats_;
     std::unique_ptr<ConsoleStatsPanel> console_stats_;
     httplib::Server server_;
     // Present only with --stats-port.

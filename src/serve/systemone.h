@@ -73,6 +73,8 @@ struct DecisionQuestion {
     std::string aggregate = "mode";
     // Resolved from the served tokenizer before any prompt (including schema-first).
     bool letter_digit = false;
+    // Lowest displayed numeric label for DecisionType::Score (0 by default: 0..K-1; 1 for 1..K).
+    int first_level = 0;
 };
 
 struct DecisionRequest {

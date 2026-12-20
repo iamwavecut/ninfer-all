@@ -369,6 +369,8 @@ Json make_api_index(const std::string& model_id) {
               endpoint("POST", "/v1/rerank", "documents ranked by relevance to a query"),
               endpoint("POST", "/v1/systemone", "typed decisions about a state (System One)"),
               endpoint("POST", "/v1/decisions", "typed decisions about an input (OpenAI)"),
+              endpoint("POST", "/v1/decide", "AnyJev single and batch typed decisions"),
+              endpoint("GET", "/v1/stats", "AnyJev decision escalation counters"),
               endpoint("GET", "/models", "llama.cpp router: every configured model and its state"),
               endpoint("POST", "/models/load|unload|sleep", "llama.cpp router model lifecycle"),
               endpoint("GET", "/models/sse", "llama.cpp router model state events"),

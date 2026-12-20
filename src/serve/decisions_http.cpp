@@ -23,18 +23,16 @@
 
 namespace ninfer::serve {
 
-void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response& res,
-                                  DecisionDialect dialect) {
-    const bool system_one = dialect == DecisionDialect::SystemOne;
-    const char* protocol  = system_one ? "systemone" : "openai_decisions";
-    DecisionRequest request;
-    ModelRegistry::Lease lease;
+HttpServer::DecisionExecutionResult HttpServer::execute_decisions(
+    DecisionRequest& request, GenerationRequest* conversation, ModelRegistry::Lease& lease,
+    const httplib::Request& req, const char* protocol,
+    std::function<bool(std::size_t, const DecisionAnswer&)> should_escalate,
+    std::span<const std::uint32_t> question_reasoning_budgets) {
     std::vector<DecisionLabels> labels;
     // Each question's reads (decision_read_nodes): its label characters as the model's tokens,
     // each one token.
     std::vector<std::vector<DecisionReadNode>> nodes;
     std::vector<GenerationRequest> questions;
-    std::optional<GenerationRequest> conversation;
     // Reads of media run as requests that resume from the first read's state in the context
     // cache: a branch's prompt is its tokens alone.
     bool has_media = false;
@@ -51,69 +49,48 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         }
         return found->second;
     };
-    try {
-        const RequestJson body = parse_json_body(req);
-        request       = system_one ? parse_systemone_request(body) : parse_decisions_request(body);
-        lease         = lease_model(request.model, req);
-        request.model = lease.model();
-        if (request.conversation) {
-            try {
-                conversation =
-                    parse_chat_completion_request(*request.conversation, request_limits(options_))
-                        .generation;
-            } catch (ApiException& exception) {
-                ApiError error = exception.error();
-                error.param    = "conversation." + error.param;
-                throw ApiException(std::move(error));
-            }
+    validate_decision_media(request, conversation);
+    has_media = !request.media.empty() || (conversation && conversation->media_item_count() != 0);
+    if (has_media) {
+        if (!lease.service().options().enable_vision) {
+            ApiError error;
+            error.status  = 501;
+            error.type    = "not_implemented_error";
+            error.param   = request.media.empty() ? "conversation.messages" : "images";
+            error.message = "the served model reads no images or video";
+            throw ApiException(std::move(error));
         }
-        validate_decision_media(request, conversation ? &*conversation : nullptr);
-        has_media =
-            !request.media.empty() || (conversation && conversation->media_item_count() != 0);
-        if (has_media) {
-            if (!lease.service().options().enable_vision) {
-                ApiError error;
-                error.status  = 501;
-                error.type    = "not_implemented_error";
-                error.param   = request.media.empty() ? "conversation.messages" : "images";
-                error.message = "the served model reads no images or video";
-                throw ApiException(std::move(error));
-            }
-            std::vector<ContentPart*> media;
-            for (ContentPart& part : request.media) { media.push_back(&part); }
-            if (conversation) {
-                for (ChatTurn& turn : conversation->messages) {
-                    for (ContentPart& part : turn.content) {
-                        if (part.kind != ContentKind::Text) { media.push_back(&part); }
-                    }
+        std::vector<ContentPart*> media;
+        for (ContentPart& part : request.media) { media.push_back(&part); }
+        if (conversation) {
+            for (ChatTurn& turn : conversation->messages) {
+                for (ContentPart& part : turn.content) {
+                    if (part.kind != ContentKind::Text) { media.push_back(&part); }
                 }
             }
-            // Bound owned copies before materializing sources. Later digit reads refer to these
-            // requests, not new media copies; Runoff also owns judgements and rotated listings.
-            std::size_t copies = 1 + request.questions.size();
-            if (request.runoff) {
-                ++copies;
-                for (const DecisionQuestion& question : request.questions) {
-                    if (question.type == DecisionType::Choice) {
-                        copies += 2 * question.options.size();
-                    }
+        }
+        // Bound owned copies before materializing sources. Later digit reads refer to these
+        // requests, not new media copies; Runoff also owns judgements and rotated listings.
+        std::size_t copies = 1 + request.questions.size();
+        if (request.runoff) {
+            ++copies;
+            for (const DecisionQuestion& question : request.questions) {
+                if (question.type == DecisionType::Choice) {
+                    copies += 2 * question.options.size();
                 }
             }
-            lease.service().acquire_read_media(media, kMaximumDecisionMediaCopies / copies,
-                                               [&req] { return client_disconnected(req); });
         }
-        resolve_decision_labels(request, [&](const std::string& text) {
-            return lease.service().tokenize(text, false);
-        });
-        for (const DecisionQuestion& question : request.questions) {
-            labels.push_back(decision_labels(question));
-            nodes.push_back(decision_read_nodes(labels.back(), token));
-            questions.push_back(make_decision_read(request, question, nodes.back().front().readout,
-                                                   conversation ? &*conversation : nullptr));
-        }
-    } catch (const ApiException& exception) {
-        write_openai_error(res, exception.error());
-        return;
+        lease.service().acquire_read_media(media, kMaximumDecisionMediaCopies / copies,
+                                           [&req] { return client_disconnected(req); });
+    }
+    resolve_decision_labels(request, [&](const std::string& text) {
+        return lease.service().tokenize(text, false);
+    });
+    for (const DecisionQuestion& question : request.questions) {
+        labels.push_back(decision_labels(question));
+        nodes.push_back(decision_read_nodes(labels.back(), token));
+        questions.push_back(
+            make_decision_read(request, question, nodes.back().front().readout, conversation));
     }
     GenerationService& service = lease.service();
     const auto cancelled       = [&req] { return client_disconnected(req); };
@@ -262,9 +239,9 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         }
         return read_decision(pointers, nodes[q], labels[q]);
     };
-    const GenerationRequest* conversation_read = conversation ? &*conversation : nullptr;
+    const GenerationRequest* conversation_read = conversation;
     std::vector<DecisionAnswer> answers(request.questions.size());
-    try {
+    {
         // Questions read directly, and choice questions Runoff answers.
         std::vector<std::size_t> direct;
         std::vector<std::size_t> runoff;
@@ -384,14 +361,21 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         // to the answer. A reasoning that reaches no answer leaves the answer as it was.
         std::vector<std::size_t> uncertain;
         for (std::size_t q = 0; q < request.questions.size(); ++q) {
-            if (answers[q].margin < request.reasoning_margin) { uncertain.push_back(q); }
+            const bool escalate = should_escalate
+                                      ? should_escalate(q, answers[q])
+                                      : (answers[q].margin < request.reasoning_margin);
+            if (escalate) { uncertain.push_back(q); }
         }
         if (!uncertain.empty()) {
             std::vector<GenerationRequest> reasoning;
             reasoning.reserve(uncertain.size());
             for (const std::size_t q : uncertain) {
+                DecisionRequest item_request = request;
+                if (!question_reasoning_budgets.empty()) {
+                    item_request.reasoning_budget = question_reasoning_budgets[q];
+                }
                 reasoning.push_back(
-                    make_decision_reasoning(request, request.questions[q], conversation_read));
+                    make_decision_reasoning(item_request, request.questions[q], conversation_read));
             }
             const std::vector<GenerationOutcome> thought = run_generations(reasoning);
             std::vector<GenerationRequest> reasoned;
@@ -437,19 +421,51 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
                 }
             }
         }
+    }
+    return DecisionExecutionResult{
+        .answers       = std::move(answers),
+        .input_tokens  = input_tokens,
+        .output_tokens = output_tokens,
+    };
+}
+
+void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response& res,
+                                  DecisionDialect dialect) {
+    const bool system_one = dialect == DecisionDialect::SystemOne;
+    const char* protocol  = system_one ? "systemone" : "openai_decisions";
+    try {
+        const RequestJson body = parse_json_body(req);
+        DecisionRequest request =
+            system_one ? parse_systemone_request(body) : parse_decisions_request(body);
+        ModelRegistry::Lease lease = lease_model(request.model, req);
+        request.model              = lease.model();
+        std::optional<GenerationRequest> conversation;
+        if (request.conversation) {
+            try {
+                conversation =
+                    parse_chat_completion_request(*request.conversation, request_limits(options_))
+                        .generation;
+            } catch (ApiException& exception) {
+                ApiError error = exception.error();
+                error.param    = "conversation." + error.param;
+                throw ApiException(std::move(error));
+            }
+        }
+        const DecisionExecutionResult result = execute_decisions(
+            request, conversation ? &*conversation : nullptr, lease, req, protocol);
+        res.set_content(
+            make_decision_response(request, result.answers, result.input_tokens,
+                                   result.output_tokens),
+            "application/json");
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
-        return;
     } catch (const std::exception& exception) {
         ApiError error;
         error.status  = 500;
         error.type    = "internal_error";
         error.message = exception.what();
         write_openai_error(res, error);
-        return;
     }
-    res.set_content(make_decision_response(request, answers, input_tokens, output_tokens),
-                    "application/json");
 }
 
 } // namespace ninfer::serve

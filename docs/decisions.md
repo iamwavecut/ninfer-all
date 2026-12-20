@@ -164,6 +164,46 @@ order with each answer's `label_mass`, `argmax_is_label` and `readout`, as Syste
 by id. `safety_identifier` is accepted and ignored; streaming, tools and refusal scoring are not
 implemented.
 
+### AnyJev compatibility
+
+`POST /v1/decide` (including its `/v1/v1/decide` alias, with the same `gzip`, `x-gzip`, `zstd` and
+`deflate` transport as `/v1/systemone`) exposes an AnyJev-compatible wire adapter backed by the same
+decision executor across every model family. It accepts a single decision object or a batch
+`{"items": [...]}` (up to 200 items, with optional top-level shared defaults) and returns either one
+decision object or `{"decisions": [...]}` in input order.
+
+```bash
+curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
+  "state": "Customer: my package has not arrived.",
+  "question": "What does the customer want?",
+  "options": ["track_order", "refund"]}'
+```
+
+- **Supported modes:**
+  - `kind`: `"choice"` (2 to 255 distinct options, using the same single-letter, decimal, or
+    letter-digit codes as `/v1/systemone`), `"yes_no"` / `"noul"` (answers `"Yes"` or `"No"`, summing
+    both capitalizations), and `"score"` (`first_level` `1` by default for 2 to 9 levels numbered
+    `1..K`, or `0` for 2 to 10 levels numbered `0..K-1`, reporting expected `score`).
+  - `level`: `"raw"` (default, single forward read) or `"tacit"` (enables `adaptive: true`).
+  - `adaptive` (boolean) and `tau` (non-negative log-odds threshold, default `0.5`): when `adaptive`
+    is true and the Pass-1 log-odds margin `ln(p1 / p2)` falls below `tau`, that item escalates to
+    thinking within its own `reasoning_budget` (or alias `cot_max_tokens`, `1..65536`, default
+    `1024`) and returns `route: "cot"`, `reasoning_tokens`, and `first_pass`.
+  - `debias`: `"none"` (default) or `"runoff"`, plus optional `recheck_margin`, `model`,
+    `instructions`, and `images` (image/video data URLs or HTTP(S) URLs with `--media-urls`).
+  - Batch items sharing identical `(model, state, instructions, media, debias, recheck_margin)` run
+    their Pass-1 reads in one shared-prefix branched pass while preserving each item's own
+    `reasoning_budget`, `adaptive`, and `tau`. Mixed-model batches execute one model lease at a time
+    so they never hold two leases concurrently on a single-slot server.
+  - `GET /v1/stats` returns cumulative AnyJev decision counters (`decisions`, `escalated`,
+    `cot_share`), leaving the existing server-metrics `GET /stats` route untouched.
+- **Not yet supported (returns HTTP 400 with an explicit message):**
+  - Cyclic-shift L0 debiasing (`level: "L0"`, `debias: "l0"` / `"cyclic_shift"`) and L0/prior
+    parameters (`prior`, `prior_strength`, `canonical_order`, `max_permutations`, `combine`,
+    `adaptive_shifts`, `adaptive_wave`, `adaptive_min_shifts`, `adaptive_margin`).
+  - Server-wide sliding-window escalation caps (`max_cot_share`, `cot_window`) and `thinking_mode`.
+  - `audio` and `videos` fields return HTTP 501 (matching `/v1/systemone`).
+
 Every read of a request starts with the same system turn, context and state, and its prompt carries
 explicit cache boundaries after the system turn and after the state, so the first read about a new
 state resumes after the system turn. The reads of a request run as one branched read on one lane
