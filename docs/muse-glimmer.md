@@ -837,6 +837,26 @@ Gate/up runs at most 512 tokens per call in the model.
 For the controls at 128 and 513 tokens, which retain the original schedule, median time
 changes ranged from −1.9% to +1.6% on the RTX 3090 and −0.3% to +0.4% on the RTX 4090.
 The RTX 3090 reported a thermal slowdown in one of 19 samples during part of the paired run.
+
+The CLI comparison below uses the previous two-stage schedule and the one-stage schedule
+on Linux with CUDA 13.4.92 at the same power limits. Each cell gives the mean of two
+runs per schedule in ABBA order. Each run starts a fresh process, reads the full document
+and generates 128 tokens with greedy sampling, low reasoning effort, INT8 KV and up to
+seven DFlash2 drafts. The context limits were 8,192 and 65,536 tokens. Time to first token includes prompt preparation and
+excludes model loading. All four runs per workload and card returned identical token IDs
+and text.
+
+| GPU | Input tokens | First token, s | Prefill tok/s | Decode tok/s | Total request, s |
+|---|---:|---:|---:|---:|---:|
+| RTX 3090 | 4,097 | 3.841 → 3.713 | 1,067 → 1,104 | 84.8 → 84.4 | 5.339 → 5.218 |
+| RTX 3090 | 64,000 | 66.208 → 63.314 | 967 → 1,011 | 67.5 → 67.3 | 68.090 → 65.202 |
+| RTX 4090 | 4,097 | 1.734 → 1.699 | 2,368 → 2,417 | 114.9 → 114.8 | 2.839 → 2.805 |
+| RTX 4090 | 64,000 | 28.860 → 27.919 | 2,220 → 2,294 | 99.4 → 99.4 | 30.137 → 29.197 |
+
+All eight pairs reached the first token sooner. Mean decode throughput changed by −0.45%
+and −0.27% on the RTX 3090 and by −0.09% and +0.03% on the RTX 4090, in input length order.
+These short generations do not establish a decode speedup.
+
 The fast prefill comparison below predates the one-stage schedule.
 
 ### Fast prefill
