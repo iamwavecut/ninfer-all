@@ -973,9 +973,24 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
     a.gate_stride = kQuery * kD;
     a.partial     = ptr<float>(partial);
     a.out         = ptr<__nv_bfloat16>(out);
+    const bool paired = key == KvCoding::Int8G64 && value == KvCoding::Int8G64;
+    if (paired) { partial.fill(); } // inactive splits are untouched
     k::decode_attention(a, nullptr);
     check(cudaDeviceSynchronize(), "decode_attention planes");
     const auto got = download<__nv_bfloat16>(out, std::size_t(b) * kQuery * kD);
+    if (paired) {
+        const auto sums = download<float>(partial, partial.bytes / sizeof(float));
+        partial.fill();
+        out.fill();
+        a.pair_rows = true;
+        k::decode_attention(a, nullptr);
+        check(cudaDeviceSynchronize(), "paired INT8 attention");
+        const auto paired_sums = download<float>(partial, sums.size());
+        const auto result      = download<__nv_bfloat16>(out, got.size());
+        report(std::memcmp(sums.data(), paired_sums.data(), partial.bytes) == 0 &&
+                   std::memcmp(got.data(), result.data(), out.bytes) == 0,
+               "INT8 paired and single splits and outputs agree bit for bit");
+    }
     const double rms = attention_error(
         b, positions, 0, 0, q, gates, scale, got,
         [&](int s, int kv, int slot, int i) { return hk.half(kp.row(s, kv, slot), i); },
@@ -1057,6 +1072,14 @@ int main() {
               std::pair{"Int4E8", KvCoding::Int4E8}, std::pair{"RootE8", KvCoding::RootE8}}) {
             load_case(name, coding, rng);
         }
+        // A pair across a split-size change, an equal-position pair from different
+        // sequences and an unpaired row. The next case has a shared prefix and causal tails.
+        constexpr auto i8 = KvCoding::Int8G64;
+        plane_attention_case("int8", i8, i8, false, {2047, 2048, 2050, 2050, 2051},
+                             {0, 0, 0, 1, 1}, 128, rng);
+        std::vector<int> positions(16);
+        std::iota(positions.begin(), positions.end(), 4096);
+        plane_attention_case("int8", i8, i8, false, positions, std::vector<int>(16), 128, rng);
         for (const auto& [name, key, value, rotated] :
              {std::tuple{"int8", KvCoding::Int8G64, KvCoding::Int8G64, false},
               std::tuple{"rk8v4", KvCoding::Int8G64, KvCoding::Int4G32, false},
