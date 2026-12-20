@@ -322,7 +322,9 @@ only. Between prompts the layer banks serve as cache slots (`core/expert_deliver
 passes have run without a wide call, a narrow call's miss that the tier does not admit enters a free
 slot of a lent bank, else the slot of its least routed expert the call does not route, and stays
 there for later calls; a lent slot hits only in narrow calls, and the next wide call reads its
-entries as misses and takes back the bank it fills. A bank is lent only when its slots number at
+entries as misses and takes back the bank it fills. A call that routes every expert without
+CPU operands also takes back the other bank for prefetch when an earlier pass identified
+the next layer. A bank is lent only when its slots number at
 least half a layer's experts, so a narrow call always finds a slot it does not route. With automatic
 KV, the cache has priority: KV takes the minimum legal runtime (one request's
 full context) and the cache takes the remaining memory, because each cached expert saves bus traffic
