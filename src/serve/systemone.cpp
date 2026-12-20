@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -758,6 +760,14 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
             }
             break;
         }
+        if (question.letter_digit) {
+            static_assert(kMaximumDecisionOptions <= 26 * 10);
+            labels.width = 2;
+            for (std::size_t k = 0; k < question.options.size(); ++k) {
+                add(std::string{char('A' + k / 10), char('0' + k % 10)}, k);
+            }
+            break;
+        }
         // 00..99 or 000..254: every label as wide as the last, so no label is another's prefix.
         labels.width = std::to_string(question.options.size() - 1).size();
         for (std::size_t k = 0; k < question.options.size(); ++k) {
@@ -777,6 +787,48 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
         break;
     }
     return labels;
+}
+
+void resolve_decision_labels(
+    DecisionRequest& request,
+    const std::function<std::vector<ninfer::TokenId>(const std::string&)>& tokenize) {
+    // All four edges of a box use the same grid. Check each character and code only once
+    // per request, including batches of questions with overlapping ranges.
+    std::map<std::string, std::vector<ninfer::TokenId>> cache;
+    const auto ids = [&](const std::string& text) -> const auto& {
+        auto [it, fresh] = cache.try_emplace(text);
+        if (fresh) { it->second = tokenize(text); }
+        return it->second;
+    };
+    const auto valid = [&](const DecisionLabels& labels) {
+        std::set<std::vector<ninfer::TokenId>> seen;
+        for (const auto& text : labels.texts) {
+            const auto& path = ids(text);
+            if (path.size() != labels.width || !seen.insert(path).second) { return false; }
+            for (std::size_t i = 0; i < path.size(); ++i) {
+                const auto& piece = ids(std::string(1, text[i]));
+                if (piece.size() != 1 || piece.front() != path[i]) { return false; }
+            }
+        }
+        return true;
+    };
+    std::map<std::size_t, bool> styles;
+    request.has_letter_digit = false;
+    for (auto& question : request.questions) {
+        if (question.options.size() <= kMaximumLetterOptions) { continue; }
+        question.letter_digit = false;
+        auto [it, fresh] = styles.try_emplace(question.options.size(), false);
+        if (fresh && !valid(decision_labels(question))) {
+            question.letter_digit = true;
+            if (!valid(decision_labels(question))) {
+                bad_request("the tokenizer cannot represent distinct fixed-width option labels",
+                            "questions");
+            }
+            it->second = true;
+        }
+        question.letter_digit = it->second;
+        request.has_letter_digit |= question.letter_digit;
+    }
 }
 
 // A question's options, after its instructions.
@@ -815,6 +867,9 @@ std::string question_reply(const DecisionQuestion& question) {
     switch (question.type) {
     case DecisionType::Box:
     case DecisionType::Choice:
+        if (question.letter_digit) {
+            return "Reply with the option's code (" + label_span(labels) + ") and nothing else.";
+        }
         return labels.front().size() == 1
                    ? "Reply with a single letter (" + label_span(labels) + ") and nothing else."
                    : "Reply with the option's number (" + label_span(labels) +
@@ -835,7 +890,11 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
     // after them lets the later reads resume from the first one's state instead of prefilling it
     // again. The parts render as one user turn, byte for byte.
     std::string shared;
-    if (conversation != nullptr) { shared += std::string(kSystem) + "\n\n"; }
+    const char* system_text = request.has_letter_digit
+                                  ? "Answer with one label only. Use the exact option code, yes or "
+                                    "no, or the level number. Do not add any other words."
+                                  : kSystem;
+    if (conversation != nullptr) { shared += std::string(system_text) + "\n\n"; }
     if (!request.instructions.empty()) { shared += request.instructions + "\n\n"; }
     if (!request.state.empty() || (conversation == nullptr && request.media.empty())) {
         shared += "State:\n" + request.state + "\n\n";
@@ -872,7 +931,7 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
         // Every read of every request starts with this turn; a boundary after it lets a request's
         // first read resume there. The planner drops a structural boundary this close to the
         // prompt start, an explicit one it keeps.
-        ChatTurn system             = text_turn(ChatRole::System, kSystem);
+        ChatTurn system             = text_turn(ChatRole::System, system_text);
         system.cache_boundary_after = CacheBoundary{};
         out.messages.push_back(std::move(system));
     }
@@ -901,7 +960,7 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
     out.raw_output  = true;
     out.open_answer = true;
     // One token drafts nothing, and --spec's drafter would only run over the prompt. The reads of
-    // a wide label's next digits resume from this read's endpoint, which a Qwen3.5-core Engine
+    // a wide label's next characters resume from this read's endpoint, which a Qwen3.5-core Engine
     // with --spec publishes only for a drafting request: such a read is prepared for drafting, and
     // GenerationService::stage_read keeps the drafter only where the endpoint needs it.
     out.speculative_drafting = decision_labels(question).width > 1;
@@ -1145,6 +1204,7 @@ GenerationRequest make_runoff_pointwise(const DecisionRequest& request,
     DecisionRequest single = request;
     single.layout          = DecisionLayout::StateFirst;
     single.questions       = {judged};
+    single.has_letter_digit = false;
     return make_decision_read(single, single.questions.front(), std::move(label_tokens),
                               conversation);
 }

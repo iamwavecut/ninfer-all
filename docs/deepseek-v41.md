@@ -58,9 +58,8 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   prompt rows the output depends on ([below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-prefill-tail)), prefix reuse across turns and
   requests with
   host-memory images ([below](#prefix-reuse)), branched reads for
-  [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions) (a choice of at most 26 options and a box grid of
-  at most 26 values: the tokenizer groups digits, so a label of several digits cannot be read a
-  digit at a time), structured output, streaming, log probabilities,
+  [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)
+  (wide choices use letter-digit codes when the tokenizer groups digits), structured output, streaming, log probabilities,
   causal scoring (`ninfer-perplexity`; a window that does not start with `<｜begin▁of▁sentence｜>`
   gets it in front), and the model's DSML tool calls returned as OpenAI tool calls, under the
   tool's JSON Schema when it is `strict` and beside a response format:
