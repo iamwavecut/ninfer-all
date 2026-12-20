@@ -18,6 +18,7 @@ namespace ninfer::models::mistral5 {
 
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
+    std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
     bool checkpoints{}, cuda_graphs{};
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
     std::uint32_t experts_per_token{};
@@ -72,6 +73,7 @@ struct Memory {
     // kv_backed_bytes: what the device backs now, of kv_bytes at most. Beside an elastic expert
     // cache the attention caches grow with their sequences (kv_grows).
     std::uint64_t kv_bytes{}, kv_backed_bytes{}, workspace_bytes{}, drafter_bytes{};
+    std::uint64_t trail_bytes{}; // included in kv_bytes
     // The image encoder's activations (in workspace_bytes) and, streamed, its window of two
     // block slots on the device (in workspace_bytes too) and its blocks in pinned host memory.
     std::uint64_t vision_encode_bytes{}, vision_window_bytes{}, vision_pinned_bytes{};

@@ -26,6 +26,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/grammar_masks.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
@@ -2385,15 +2386,6 @@ struct SequenceCore<Instance>::Impl {
                r.position + 2 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
-    }
-
-    // The drafts a round takes, of a proposer that drafts up to `widest`, while `decoding` requests
-    // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
-    // more as requests join; Gemma 4's measurement of this on an RTX 3090 (two requests gain with
-    // one draft each and lose with three, four lose with one) sets the same bounds here.
-    [[nodiscard]] static std::uint32_t round_drafts(std::size_t decoding,
-                                                    std::uint32_t widest) noexcept {
-        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
