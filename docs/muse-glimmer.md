@@ -855,6 +855,34 @@ in groups of up to eight. The option costs throughput against
 normal batched verification. It does not promise identical text across
 devices, sampling policies or prompt configurations.
 
+On the full [120 prompts](#comparison-with-loopy-on-120-prompts),
+the seven-node tree in single-token order reproduced **all 115,147
+generated token IDs** from plain decoding. This used the same request
+settings as the comparison above, with no lookup and zero answer reserve.
+A second 575 W RTX 5090 ran the ordered verifier on CUDA 13.4. The plain
+column uses the original run. Repeating every twentieth plain request
+on the second host reproduced all 5,432 IDs at 96.04 versus 96.00 tokens/s.
+
+| Set | Plain tok/s | Ordered tree 7 tok/s | Identical sequences | User text | Finished user turn |
+|---|---:|---:|---:|---:|---:|
+| MT-Bench | 96.15 | 166.38 | 80/80 | 27 | 19 |
+| CanItEdit | 95.42 | 211.46 | 20/20 | 4 | 1 |
+| CNN/DailyMail | 94.79 | 274.88 | 20/20 | 2 | 2 |
+| All | 95.79 | 185.90 | 120/120 | 33 | 22 |
+
+The ordered tree decoded 115,027 tokens after the first in 618.77 seconds.
+It beat plain on all 120 requests (+15.8% to +275.9%). Total request time
+including prefill fell from 1,208.05 to 626.22 seconds. The 1,024-token
+limit cut off 98 responses. The rates include reasoning and repeated text.
+
+The ordered tree was slower on every input than standard Tree 7, Both 15
+and Loopy. Its aggregate deficits were 37.6%, 47.2% and 54.8%. It averaged
+4.10 tokens and 22.03 ms per verification against 4.09 and 13.72 ms for
+standard Tree 7. The two trees accepted similar numbers of tokens per round.
+The ordered projection cost more time. The Loopy log reports 5.60 tokens
+and 13.61 ms per verification with different weights, activations, tree
+and lookup. Only two generated sequences matched across engines.
+
 On the six diagnostic requests above, the following runs used the same
 settings on one 575 W RTX 5090 with CUDA 13.4. The tree budget equaled the
 draft count. Only the last row enabled lookup (8-token match, up to 127
@@ -1147,6 +1175,32 @@ text = (
     "as compact JSON. No commentary or Markdown.\n" + json.dumps(rows, separators=(",", ":"))
 )
 ```
+
+### Target workspace
+
+The attention output expires before the MLP. The gate/up plane and
+the down projection's output each coexist with the BF16 product, at
+different times. The head runs after the final block releases its
+temporary buffers. An assistant that reads only earlier layers needs
+no extra FP32 copy of the final norm.
+
+On one 575 W RTX 5090 with CUDA 13.4, accounting for these lifetimes
+saved **153.3 MiB** of GPU workspace in both tests. The NVFP4 model
+used one slot, F16 KV, a context of 8,192 and prompt chunks of 2,048.
+Six greedy requests per setting had 163–2,475 prompt tokens and 32
+generated tokens each. The longest request crossed a chunk boundary.
+
+| Setting | Workspace before → after | Decode tok/s before → after | Same IDs |
+|---|---:|---:|---:|
+| Plain | 661.3 → 508.0 MiB | 97.10 → 97.10 | 192/192 |
+| Ordered tree 7 | 910.5 → 757.2 MiB | 279.80 → 278.95 | 192/192 |
+
+The plain comparison ran the earlier build first, the ordered comparison
+the smaller allocation first. Individual rates changed by −0.08% to
++0.06% for plain. Ordered decode was slower on all six short requests
+(−0.86% to −0.04%). These single runs do not establish a speed gain.
+The startup reserve for CUDA graphs and kernel loading is separate.
+The tests did not measure maximum context.
 
 ### Parallel requests
 
