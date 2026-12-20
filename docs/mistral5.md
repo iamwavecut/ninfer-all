@@ -83,6 +83,9 @@ or `max`. The model can emit a reasoning block even at low effort. `--no-thinkin
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
 limit. Video is unavailable.
 
+Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
+Ordinary chat at low effort still lets the model open a thought.
+
 Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its

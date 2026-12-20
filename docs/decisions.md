@@ -11,7 +11,7 @@ API, as llama.cpp, vLLM and Ollama serve it, and `POST /v1/decisions` takes the 
 shape of OpenAI's Decisions API. The served chat model is the decision model: each question becomes
 one prompt -- a fixed system turn asking for one label, then the state, the question and its
 options under one-token labels (`A`.. for a choice, `yes`/`no` for a noul, `0`.. for a score),
-thinking off (on Flint an empty reasoning block, [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#what-runs); on Inkling 2 an
+thinking off (on Mistral 5 a closed `[THINK][/THINK]` block, on Flint an empty reasoning block, [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#what-runs); on Inkling 2 an
 opened text block, [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs)) -- and its answer is read from the first
 reply token's exact log probabilities of
 those labels (a noul's `yes` and `Yes`, `no` and `No` added up), without sampling past it. No
