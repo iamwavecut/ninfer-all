@@ -173,6 +173,15 @@ struct BranchRead {
     bool memo = true;
 };
 
+// A branch carries token IDs only. Check the actual reads, since even a vision request can
+// include a separate pass of text-only calibration probes.
+[[nodiscard]] inline bool text_only_reads(std::span<const BranchRead> reads) noexcept {
+    for (const auto& read : reads) {
+        if (read.request->media_item_count() != 0) { return false; }
+    }
+    return true;
+}
+
 // The Engine configuration a serve invocation selects. Separate from the service so the mapping
 // from parsed options to what the Engine is actually started with can be checked without a model.
 [[nodiscard]] ninfer::EngineOptions make_engine_options(const ServeOptions& options);
