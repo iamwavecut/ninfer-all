@@ -432,7 +432,8 @@ refused.
 ### Parallel video items
 
 For the Qwen4 family with a streamed tower, `NINFER_VIDEO_WAVE=1` lets matching physical
-GPUs encode consecutive complete items of one video concurrently. Use tensor parallelism,
+GPUs encode consecutive complete items of one video concurrently. Use `--vision-adaptive-video`,
+tensor parallelism,
 one sequence, device experts and `--no-vision-embedding-cache`. The default remains serial.
 Each GPU needs a free window in its existing workspace. Items must have the same geometry
 and contiguous input slices. No item is split and the text model receives them in order.

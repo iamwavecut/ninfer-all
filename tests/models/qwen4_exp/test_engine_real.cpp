@@ -2027,6 +2027,7 @@ void video_recovery_test(const char* artifact, const char* path) {
     o.vision_residency = ninfer::VisionResidency::Overlay;
     o.vision_max_merged_tokens = 1024;
     o.vision_embedding_cache = false;
+    o.vision_adaptive_video = true;
     // Leave enough text workspace on the second rank for its share of the tower.
     o.prefill_chunk = 2048;
     ninfer::Engine engine(o);
@@ -2034,8 +2035,8 @@ void video_recovery_test(const char* artifact, const char* path) {
     r.execution.logprobs = true;
     const auto run = [&] { return engine.generate(engine.prepare(input), r); };
     const auto reference = run();
-    check(reference.timings.overlay_windows > 0 && !reference.content_logprobs.empty(),
-          "the video uses the streamed tower and produces text with log probabilities");
+    check(reference.timings.overlay_windows >= 2 && !reference.content_logprobs.empty(),
+          "the video must stream multiple native items and produce text with log probabilities");
 
     PromptSteps progress;
     auto handle = engine.submit(engine.prepare(input), r, ninfer::OutputConsumerMode::Streaming,

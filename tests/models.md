@@ -220,7 +220,7 @@ Run `ninfer_tests ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_ARTIFACT
 `NINFER_FLASH_NEXT_DEVICES=0,1`, `NINFER_FLASH_NEXT_VIDEO` set to an MP4 path and
 `NINFER_VIDEO_WAVE=verify`. Use a clip with at least two full 1,024-token windows
 of equal geometry and set the matching table path or `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1`.
-The test disables embedding reuse and checks recovery after cancellation and a numerical
+The test enables adaptive video, disables embedding reuse and checks recovery after cancellation and a numerical
 failure. Require a `VISION_WAVE_VERIFY` line with zero changed and nonfinite values.
 A serial fallback cannot establish equality. For direct execution repeat with
 `NINFER_VIDEO_WAVE=1` and check for a `VISION_WAVE` line.
