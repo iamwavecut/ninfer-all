@@ -291,14 +291,28 @@ void test_prompt() {
         using ninfer::models::qwen3_5::RewriteCheckpointKind;
         const auto chat = fi::CompiledChatTemplate::resolve(
             read_source("tools/chat_templates/mistral5.jinja"));
-        auto input = two_call_chat(false);
-        input.messages.resize(5);
-        input.messages[2].reasoning_content = "ongoing";
+        std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("question")}},
+            {.role = ninfer::ChatRole::Assistant,
+             .parts = {fi::ChatPart::text_part("answer")},
+             .reasoning_content = "ongoing",
+             .tool_calls = {{.id = "aaaaaaaaa", .name = "F1", .arguments_json = "{}"}}},
+            {.role = ninfer::ChatRole::Tool,
+             .parts = {fi::ChatPart::text_part("result")},
+             .tool_call_id = "aaaaaaaaa"}};
+        const auto embedded = fi::CompiledChatTemplate::resolve(
+            "{% for m in messages %}{{ m.reasoning_content | default('') }}{{ m.content }}{% endfor %}");
+        auto closed = messages;
+        closed.push_back(messages.front());
+        fi::ChatRenderOptions legacy;
+        legacy.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+        expect(embedded.render(closed, legacy).text.find("ongoing") == std::string::npos,
+               "embedded templates omit prior reasoning by default");
         for (const bool keep : {false, true}) {
             fi::ChatRenderOptions options;
             options.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
             options.preserve_thinking = keep;
-            const auto open = chat.render(input.messages, options);
+            const auto open = chat.render(messages, options);
             expect(open.text.find("[THINK]ongoing[/THINK]") != std::string::npos,
                    "keep reasoning through tool results");
             expect(open.rewrite_checkpoint &&
