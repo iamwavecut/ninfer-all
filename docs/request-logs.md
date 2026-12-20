@@ -32,6 +32,26 @@ they do not infer request behavior from process-global counter deltas.
 `requested_reasoning_effort` and `preserve_thinking` record the explicit options, or `null` when
 unspecified. `enable_thinking` records whether the response starts in thinking mode.
 
+To diagnose a slow continuation, start a separate server with `NINFER_PREFIX_DEBUG=1`.
+Send two ordinary chat requests in sequence to the same loaded model. From the second completion
+on, stderr shows a `[prefix-debug]` line. The structured log stays unchanged. The comparison
+uses the previous prepared prompt followed by the generated IDs and the current prepared prompt.
+It excludes startup warmup and grouped decision reads. Concurrent requests compare in completion
+order, so isolate the conversation.
+
+- `previous_prompt`, `previous_generated` and `prompt` are token counts. `common` counts identical
+  leading IDs. `cached` counts tokens the Engine actually reused.
+- `mismatch=prompt` or `mismatch=generated` gives the first differing pair (`previous_id`,
+  `replay_id`) and its zero-based `offset` within that part of the previous turn.
+- `match=full` means the new prompt starts with the entire previous sequence.
+  `match=shorter_prompt` means the new prompt ended before any difference.
+  The live state can exclude the last sampled token. Matching IDs alone do not establish that
+  media, adapter scales or a checkpoint match.
+
+The trace retains the previous turn's IDs in host memory and copies the prompt of each active
+request. Token IDs can reveal private text. Remove the two IDs before sharing a trace and unset
+the variable after diagnosis.
+
 `request_done.materialization` is the context-cache decision committed for that request: predicted
 immediate, future-loss and total nanoseconds (`predicted_now_ns`, `predicted_future_loss_ns`,
 `predicted_total_ns`, and `initial_predicted_total_ns` before search); `targets_evaluated`,

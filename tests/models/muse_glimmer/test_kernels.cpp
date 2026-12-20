@@ -9,7 +9,7 @@
 //  - qkv_post: per-head norms without a gain, Q times the release's scale, NeoX rotation at theta
 //    500000 (none on the full blocks), K and V at their cache slots (ring, two sequences, a branch
 //    pass's own slots).
-//  - gate over FP32 and BF16 attention rows (in place); swiglu; softcap and scale_logits over head
+//  - gate over FP32 and BF16 attention rows (in place); swiglu; softcap over padded head
 //    planes wider than the vocabulary; scatter_rows; f32_to_bf16.
 //  - build_mask of a prompt chunk (linear, ring) and of a branch pass; ring_copy between rings.
 //  - decode_attention over the F16 cache (linear and ring, one to 128 splits, short and long
@@ -640,34 +640,21 @@ void logits_case(std::mt19937& rng) {
     const int columns = 3;
     const float multiplier = 0.19611613513818404f, cap = 20.0f;
     auto plane = gaussian(std::size_t(columns) * kPlane, 60.0f, rng);
-    DeviceBuffer d_plane = upload(plane), d_cap(std::size_t(columns) * kVocab * 2),
-                 d_scaled(std::size_t(columns) * kPlane * 4);
+    DeviceBuffer d_plane = upload(plane), d_cap(std::size_t(columns) * kVocab * 2);
     k::softcap(ptr<float>(d_plane), kPlane, kVocab, columns, multiplier, cap,
                ptr<__nv_bfloat16>(d_cap), nullptr);
-    k::scale_logits(ptr<float>(d_plane), kPlane, kVocab, columns, multiplier, ptr<float>(d_scaled),
-                    kPlane, nullptr);
     check(cudaDeviceSynchronize(), "logits");
     const auto capped = download<__nv_bfloat16>(d_cap, std::size_t(columns) * kVocab);
-    const auto scaled = download<float>(d_scaled, std::size_t(columns) * kPlane);
-    std::size_t wrong_cap = 0, wrong_scaled = 0;
+    std::size_t wrong = 0;
     for (int c = 0; c < columns; ++c) {
-        for (int i = 0; i < kPlane; ++i) {
+        for (int i = 0; i < kVocab; ++i) {
             const double x = double(plane[std::size_t(c) * kPlane + i]) * multiplier;
-            if (i < kVocab) {
-                const double want = cap * std::tanh(x / cap);
-                wrong_cap += std::fabs(bf(capped[std::size_t(c) * kVocab + i]) - want) <=
-                                     std::ldexp(std::fabs(want), -8) + 1e-5
-                                 ? 0
-                                 : 1;
-            }
-            const double got = scaled[std::size_t(c) * kPlane + i];
-            wrong_scaled += i < kVocab ? (std::fabs(got - x) <= 1e-6 * std::fabs(x) + 1e-30 ? 0 : 1)
-                                       : (got == 0.0 ? 0 : 1);
+            const double want = cap * std::tanh(x / cap);
+            const double got = bf(capped[std::size_t(c) * kVocab + i]);
+            wrong += std::fabs(got - want) <= std::ldexp(std::fabs(want), -8) + 1e-5 ? 0 : 1;
         }
     }
-    report(wrong_cap == 0 && wrong_scaled == 0,
-           "softcap (cap 20) and scale_logits over planes of 202112: wrong " +
-               std::to_string(wrong_cap) + " and " + std::to_string(wrong_scaled));
+    report(wrong == 0, "softcap (cap 20) over planes of 202112: wrong " + std::to_string(wrong));
 }
 
 void scatter_and_convert_case(std::mt19937& rng) {
@@ -702,7 +689,8 @@ void scatter_and_convert_case(std::mt19937& rng) {
 struct AttentionCase {
     int ring, window, splits;
     std::vector<int> positions; // one per batch row
-    int group = 1;              // rows per sequence: a verification's consecutive positions
+    int group = 1; // rows per sequence
+    std::vector<std::vector<int>> paths{}; // explicit ancestor lists for a tree
 };
 
 // The FP64 gated attention of row r's query head h over keys k(slot) and values v(slot).
@@ -710,11 +698,18 @@ template <typename Key, typename Value>
 double attention_error(int b, const std::vector<int>& positions, int ring, int window,
                        const std::vector<float>& q, const std::vector<float>& gates, float scale,
                        const std::vector<__nv_bfloat16>& got, Key key, Value value,
-                       const std::vector<std::int32_t>& seqs) {
+                       const std::vector<std::int32_t>& seqs,
+                       const std::vector<std::vector<int>>& paths = {}) {
     double num_ = 0, den = 0;
     const int width = kQuery * kD;
     for (int r = 0; r < b; ++r) {
         const int p  = positions[r];
+        auto address = [&](int j) {
+            if (!paths.empty() && j >= positions.front()) {
+                j = positions.front() + paths.at(r).at(j - positions.front());
+            }
+            return ring ? j % ring : j;
+        };
         const int lo = ring != 0 ? std::max(0, p - window + 1) : 0;
         for (int h = 0; h < kQuery; ++h) {
             const int kv    = h / (kQuery / kKv);
@@ -722,7 +717,7 @@ double attention_error(int b, const std::vector<int>& positions, int ring, int w
             std::vector<double> score;
             double m = -INFINITY;
             for (int j = lo; j <= p; ++j) {
-                const int slot = ring != 0 ? j % ring : j;
+                const int slot = address(j);
                 double s       = 0;
                 for (int i = 0; i < kD; ++i) { s += double(qh[i]) * key(seqs[r], kv, slot, i); }
                 score.push_back(s * scale);
@@ -736,7 +731,7 @@ double attention_error(int b, const std::vector<int>& positions, int ring, int w
             for (int i = 0; i < kD; ++i) {
                 double o = 0;
                 for (int j = lo; j <= p; ++j) {
-                    o += score[j - lo] * value(seqs[r], kv, ring != 0 ? j % ring : j, i);
+                    o += score[j - lo] * value(seqs[r], kv, address(j), i);
                 }
                 const std::size_t at = std::size_t(r) * width + std::size_t(h) * kD + i;
                 o = o / l * sigmoid(gates[at]);
@@ -752,7 +747,7 @@ double attention_error(int b, const std::vector<int>& positions, int ring, int w
 void attention_case(const AttentionCase& c, std::mt19937& rng) {
     const int b       = int(c.positions.size());
     const int max_pos = *std::max_element(c.positions.begin(), c.positions.end());
-    const int slots   = c.ring != 0 ? c.ring : max_pos + 1;
+    const int slots   = c.ring != 0 ? c.ring : (c.paths.empty() ? max_pos + 1 : c.positions.front() + b);
     const int seqs_n  = (b + c.group - 1) / c.group;
     const std::int64_t head_stride = std::int64_t(slots) * kD, seq_stride = head_stride * kKv;
     const float scale              = 1.0f / std::sqrt(float(kD));
@@ -768,7 +763,13 @@ void attention_case(const AttentionCase& c, std::mt19937& rng) {
                  ds = upload(seqs), dp = upload(pos),
                  partial(k::decode_attention_workspace_floats(b, kQuery, c.splits) * 4),
                  out(std::size_t(b) * kQuery * kD * 2);
+    std::vector<std::int32_t> masks(b);
+    for (std::size_t i = 0; i < c.paths.size(); ++i) {
+        for (int ancestor : c.paths[i]) { masks[i] |= 1 << ancestor; }
+    }
+    DeviceBuffer dm = upload(masks);
     k::DecodeAttentionArgs a;
+    if (!c.paths.empty()) { a.paths = ptr<std::int32_t>(dm); }
     a.q           = ptr<float>(dq);
     a.k_cache     = ptr<__half>(dk);
     a.v_cache     = ptr<__half>(dv);
@@ -797,7 +798,7 @@ void attention_case(const AttentionCase& c, std::mt19937& rng) {
     const double rms = attention_error(
         b, c.positions, c.ring, c.window, q, gates, scale, got,
         [&](int s, int kv, int slot, int i) { return at(kc, s, kv, slot, i); },
-        [&](int s, int kv, int slot, int i) { return at(vc, s, kv, slot, i); }, seqs);
+        [&](int s, int kv, int slot, int i) { return at(vc, s, kv, slot, i); }, seqs, c.paths);
     report(rms < 6e-3, "decode_attention F16 ring " + std::to_string(c.ring) + " splits " +
                            std::to_string(c.splits) + " pos " + std::to_string(max_pos) +
                            (c.group > 1 ? " rows of one sequence " + std::to_string(c.group) : "") +
@@ -1136,6 +1137,10 @@ int main() {
 
         // Sliding blocks: the window in a ring of 2560 slots, short and long contexts, one and
         // sixteen splits, two sequences; a verification's rows across the window's edge.
+        const std::vector<std::vector<int>> paths{
+            {0}, {0, 1}, {0, 2}, {0, 1, 3}, {0, 2, 4}, {0, 2, 4, 5}};
+        attention_case({0, 0, 1, {0, 1, 1, 2, 2, 3}, 6, paths}, rng);
+        attention_case({2560, kWindow, 16, {2558, 2559, 2559, 2560, 2560, 2561}, 6, paths}, rng);
         attention_case({2560, kWindow, 16, {0}}, rng);
         attention_case({2560, kWindow, 16, {5, 2047}}, rng);
         attention_case({2560, kWindow, 16, {2048, 5000}}, rng);

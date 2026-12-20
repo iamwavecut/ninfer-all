@@ -253,6 +253,34 @@ private:
     return 0;
 }
 
+// A model proposal may already end in a copy. Extend it only from committed tokens.
+// Search for a strong match without adding speculative tokens to the request's index.
+inline void extend_copy(std::span<const TokenId> history, TokenId anchor,
+                        std::vector<TokenId>& proposal, std::uint32_t ngram, std::uint32_t limit) {
+    const auto model = static_cast<std::uint32_t>(proposal.size());
+    const std::size_t n = std::max<std::size_t>(12, ngram);
+    if (model == 0 || model >= limit || history.size() <= n) { return; }
+    // Match the end of [history, anchor, proposal]. At most n tokens are needed.
+    const std::size_t prefix = n > model ? n - model - 1 : 0;
+    const auto tail = history.last(prefix);
+    const auto suffix = std::span<const TokenId>(proposal).last(std::min<std::size_t>(n, model));
+    for (std::size_t end = history.size(); end-- > n;) {
+        if (history[end - 1] != proposal.back()) { continue; }
+        const auto candidate = history.subspan(end - n, n);
+        if (n > model && (candidate[prefix] != anchor ||
+                          !std::equal(tail.begin(), tail.end(), candidate.begin()))) {
+            continue;
+        }
+        if (!std::equal(suffix.begin(), suffix.end(), candidate.last(suffix.size()).begin())) {
+            continue;
+        }
+        const auto copy = history.subspan(
+            end, std::min<std::size_t>(history.size() - end, limit - model));
+        proposal.insert(proposal.end(), copy.begin(), copy.end());
+        break;
+    }
+}
+
 // Whether the ledger's last `tokens` tokens are those before `cursor`'s source: after a lookup that
 // matched N of them, whether the sequence has followed the source for that long.
 [[nodiscard]] inline bool lookup_copies(std::span<const TokenId> ledger, const LookupCursor& cursor,

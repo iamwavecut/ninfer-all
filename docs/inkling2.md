@@ -387,13 +387,48 @@ ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling
   --max-context 32768 --expert-residency host
 ```
 
-With its experts on the GPU the model keeps 14.6 GiB of weights (15.1 GiB with the DSpark drafter)
-and 1.2 GiB of workspace, and a sequence of 12,288 tokens takes 418 MiB of MXFP8 keys and values
+With its experts on the GPU the model keeps 14.6 GiB of weights (15.1 GiB with the DSpark drafter).
+A sequence of 12,288 tokens takes 418 MiB of MXFP8 keys and values
 (16.5 KiB a token in its 8 full-attention visits), sliding-window rings and convolution histories.
-One such sequence plans 16.2 GiB of the GPU, 16.8 GiB with the drafter. With
+At 8,192 tokens with `--spec none`, the CLI planned 15.9 GiB on one RTX 5090,
+including 972 MiB of workspace and 352 MiB of sequence storage. With
 `--expert-residency host` the GPU keeps 1.57 GiB of weights (2.04 GiB with the drafter), two
 whole-layer banks of 1,337 MiB and a cache of as many experts as fit, and the host pins 13.1 GiB
 for the routed experts; `disk` reads them from the artifact through the OS page cache.
+
+### Expert workspace
+
+Gate/up and down share one FP32 product buffer. Once gate/up has read
+the packed input, the middle operation can reuse its storage for the
+down input. Each device does this on its own stream. The output head
+runs after the last visit releases its scratch.
+
+The table shows the executor workspace in MiB on the first device
+before and after reuse. It excludes expert banks, cache and the second
+device's allocations. The test used UD-IQ4_XS, Linux, CUDA 13.4, RTX 5090
+cards at 575 W, MXFP8 KV, greedy sampling and 2,048-token prompt chunks.
+The first three rows used a 2,602-token prompt, 64 new tokens, 8,192
+context and no drafts. The last used 429 input tokens, 32 new tokens
+and 4,096 context.
+
+| Placement | Separate buffers | Shared buffers |
+|---|---:|---:|
+| One GPU | 1,188 | 972 |
+| Two GPUs, experts split evenly | 1,224 | 1,008 |
+| Host experts, 8,192 MiB cache limit | 2,772 | 2,556 |
+| One GPU with DSpark | 1,243 | 1,028 |
+
+All 224 output IDs matched the previous build in the same configurations.
+The split differed from one GPU at token five on both builds, consistent
+with the [different rounding of expert sums](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#numerical-checks).
+
+One run per row gave prefill rate changes from −0.26% to +0.10%.
+Decode changed by −0.09%, −0.06%, −10.58% and −0.39% in table order.
+The host run shared the machine with a Flint host run. In isolation,
+two runs per build in reference, candidate, candidate, reference order
+gave 103.7, 153.7, 151.2 and 154.2 decode tokens/s. All four outputs
+matched. The measurements establish a memory saving. They do not
+establish a consistent speed change.
 
 ## Prefix reuse
 

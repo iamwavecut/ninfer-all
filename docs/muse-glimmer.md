@@ -128,7 +128,14 @@ a grouped convolution around each branch, a context ring projected from the targ
 after its layers 1, 13, 25, 37 and 49, the target's head and a candidate selector. The selector
 takes the head's logits as the release's drafter computes them, without the target's
 output_multiplier and soft cap. A round drafts a block of up to 15 tokens in one pass, and the
-target verifies them in one call.
+target verifies them in one call. The selector takes the best 16 tokens directly from the
+202,112-row FP32 plane. Only public token IDs are eligible. This removes a temporary
+copy of 202,048 floats per draft (11.56 MiB per round of 15). Other stages can set
+the workspace peak. In two runs per build on a 350 W RTX 3090, the reported drafter
+ring, features and workspace still took 235 MiB. With fixed rounds of 15, the story
+ran at 79.59 and 79.68 tok/s with the copy and 79.50 and 79.78 without it. The
+4,097-token document ran at 65.98 and 66.07 versus 65.91 and 66.14. Both comparisons
+matched all 256 IDs. These runs show no consistent speed gain.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
 Ampere or newer GPU and 4 on older GPUs or across devices. The target checks every proposal
@@ -224,7 +231,9 @@ A drafted round verifies its rows with other kernels than a one-token step, and 
 another order, so a greedy reply with drafts can part from one without where two tokens' logits
 round to the same value. On the RTX 3090 the Uncensored artifact's summary of that document reads
 "across" without drafts and "for" with them, at a logprob gap of 0 between the two; the 5090's
-first answer token, "N" or "The", has a gap of 0 too.
+first answer token, "N" or "The", has a gap of 0 too. For NVFP4 targets,
+[`--draft-gemv-order`](#single-token-projection-order) preserves the one-token
+projection sums at a cost in verification speed.
 
 ## Images and video
 
@@ -515,7 +524,610 @@ the timing policy chose 25 draft rounds and 190 plain steps before the change, t
 The runs decoded at 38.3 and 38.4 versus 41.0 and 41.0 tok/s on different continuations.
 A separate test forced the same sequence of draft rounds and plain steps as the
 original run. With paired reads, all 256 IDs and the text then matched the original.
-The RTX 3090 therefore keeps the original path for 16 rows.
+With the default timing policy the RTX 3090 keeps the original path for 16 rows.
+
+### Fixed draft rounds
+
+Use `--spec dflash2 --draft-tokens 15 --draft-min-p 0 --no-draft-probes` to compare
+implementations at the same draft limit. The engine skips timed plain steps and
+ignores grammar mask latency when it chooses whether to draft. The option requires
+one slot and conflicts with `--adaptive-mtp`. Context limits, output budgets, the
+probability floor and reasoning controls still apply. The model can produce different
+tokens with a different verification width. This option does not guarantee identical
+output across widths, GPUs or sampling settings.
+
+With this option on a single RTX 3090, INT8 verification can read pairs of query rows
+through 16 rows. The default still pairs up to eight rows.
+
+One RTX 3090 at its 350 W default, Linux, CUDA 13.4, NVFP4 weights, INT8 KV,
+65,536 positions, low effort, greedy, 256 output tokens, no confidence cutoff.
+The two timed runs bracketed the fixed runs. Each cell gives **seconds to first
+token / decode tok/s**. The control disables probes but pairs only up to eight
+rows. This comparison preceded the removal of the temporary logits copy.
+
+| Prompt | Timed, 15 | Control, 15 | Fixed, 15 | Fixed, 7 |
+| ---: | --- | --- | --- | --- |
+| 4,097 | 3.82 / 67.4, 3.89 / 66.4 | 3.85 / 67.7 | 3.86 / 67.2, 3.89 / 67.0 | 3.88 / 88.0 |
+| 64,000 | 65.94 / 35.4, 68.31 / 35.5 | 66.86 / 35.6 | 67.25 / 39.2, 67.88 / 38.8 | 67.62 / 57.8 |
+
+All six short runs matched. On the long prompt the same timed executable chose
+88 rounds and 8 plain steps, then 25 rounds and 190 plain steps. The first
+difference was token 198. Both fixed widths matched the control and the second
+timed run. With 15 drafts the fixed runs and the control each took 90 rounds
+and one plain step. Total time at 64,000 with 15 fixed drafts was 73.76 and
+74.45 s against 74.02 s for the control. The GPU reached 89 °C and reported
+thermal throttling. Treat the rates as specific to these runs. The engine
+keeps seven drafts by default on this card.
+
+### Proposal trees
+
+Use `--spec dflash2 --draft-tokens 15 --draft-tree 15` to spend the same verification
+budget on several possible continuations. The second number counts proposals across
+all branches, from 1 to 31. The first limits their depth. The target also processes
+one anchor. The engine considers the selector's top 16 candidates at each step.
+It adds the most probable remaining prefix first, using conditional probabilities
+within that set. A token can only follow its own parent.
+
+The target uses each node's depth for rotary positions and the sliding window.
+Each node attends to the original context and its own ancestors, including itself.
+The target selects the next token at each visited node. Only the selected path
+enters the KV cache and DFlash2 state. The final target token starts the next step.
+
+Use one GPU, one slot and unsealed F16 KV. The tree disables timed probes. Omit
+probability floors and adaptive drafting. Sampling, token penalties,
+grammar, banned words and logprobs use ordinary chain verification. The target
+still selects every token. A different verification width can change its floating
+point reductions and therefore the generated text.
+
+For repeated passages, add `--lookup-ngram 8 --lookup-draft-tokens 127`. A match at
+the start of a round takes priority over DFlash2. With a lookup limit above 15,
+the engine also checks whether a passage continues the drafter's greedy chain.
+If so, the target verifies the chain and the copied suffix together, up to the
+lookup limit. Otherwise it verifies the tree. Tokens on separate branches never
+form a lookup key.
+
+On one RTX 5090 (575 W, Linux, CUDA 13.4.92), the **7-node tree** matched
+plain greedy decoding on all five requests below. Start with
+`--spec dflash2 --draft-tokens 7 --draft-tree 7` for this workload. At depth 15
+the 15-node tree matched the **15-draft chain** on all five, but both differed
+from plain decoding on three. The first differences were at output tokens 8
+(story), 62 (QA) and 48 (document), counting from one. The defaults are unchanged.
+
+The NVFP4 artifact generated 256 tokens per request. Each entry is decode
+tokens/s after the first token. The first four requests use the
+[Loopy prompts](https://github.com/itsthecsguy/loopy/tree/3aa4200226577c631d4b8bba872f059c1732b044/bench),
+a 4,096-token context and no final answer reserve. The document uses an
+8,192-token context and low reasoning effort. All runs used F16 KV, no lookup
+and no timed probes. The 15-draft chain and 15-node tree ran twice in opposite
+orders. The other cells are single runs. Totals divide 1,275 tokens by the sum
+of decode times.
+
+| Prompt (tokens) | Plain | Chain 7 | Tree 7 | Chain 15 | Tree 15 | Tree 31, depth 15 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Story (178) | 97.1 | 231.8 | 261.8 | 262.0 / 262.3 | 306.2 / 306.2 | 283.0 |
+| QA (166) | 97.0 | 237.8 | 248.2 | 237.1 / 237.9 | 288.0 / 289.5 | 270.9 |
+| Code edit (669) | 95.9 | 564.4 | 573.6 | 1089.2 / 1088.2 | 1062.2 / 1060.2 | 896.2 |
+| Long context (2,870) | 93.4 | 329.1 | 338.0 | 362.8 / 362.6 | 392.6 / 391.8 | 322.7 |
+| Document (4,097) | 93.2 | 203.1 | 219.3 | 187.5 / 187.8 | 216.6 / 216.2 | 185.1 |
+| Total | 95.3 | 273.9 | 292.2 | 293.4 / 293.8 | 336.8 / 336.9 | 296.9 |
+
+The 7-node tree cut total request time from 5.566 to 5.281 seconds. At 15,
+the two totals fell from 5.254 / 5.257 to 4.695 / 4.704 seconds. The code edit
+still needed 16 rounds and accepted 239 drafts. The extra work cost 2.5–2.6%
+of decode throughput there. The 31-node tree lost to 15 on every prompt.
+It cut story rounds from 57 to 53 but each round cost more. The 31-node outputs
+matched the 15-draft chain. A 15-node tree limited to depth 7 reached 292.2,
+279.7 and 217.3 tokens/s on story, QA and document. All three differed from
+the 7-draft chain at the same positions as the deeper tree.
+
+At depth 15 the selector adds 15 KiB of device storage and 15.94 KiB of pinned
+host storage. The verification width also sizes the cache and workspace. On
+the story, KV payload was 140.3 MiB for the chain and the 15-node tree and
+140.9 MiB for 31 nodes. The planned device total rounded to 17.2 GiB for each.
+
+#### Trees with context lookup
+
+On one RTX 4090 (450 W, Linux, CUDA 13.1), the following runs used the same
+five inputs and token limits. Each cell gives decode tokens/s for one run.
+**Copy** adds `--lookup-ngram 8 --lookup-draft-tokens 127` to the chain.
+**Both** adds the same lookup to the tree. A dagger marks an answer that
+differs from plain greedy decoding on this card.
+
+| Prompt | Plain | Chain 7 | Tree 7 | Copy 7 | Both 7 | Chain 15 | Tree 15 | Copy 15 | Both 15 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Story | 56.2 | 148.2 | 159.7 | 145.3 | 156.7 | 149.9 | 167.8 | 148.2 | 165.7 |
+| QA | 56.3 | 146.1† | 153.9† | 132.7 | 145.7 | 134.4† | 163.8† | 126.8 | 149.1 |
+| Code edit | 55.9 | 356.7 | 367.3 | 1169.6 | 1166.4 | 674.6 | 667.8 | 1292.7 | 1297.3 |
+| Long context | 55.0 | 211.1 | 213.9 | 868.8 | 870.9 | 225.6 | 234.2 | 847.3 | 846.7 |
+| Document | 55.0 | 130.4 | 141.1 | 124.5 | 132.6 | 117.8 | 142.6 | 114.7 | 139.8 |
+| Total | 55.7 | 173.6 | 183.5 | 204.5 | 219.4 | 175.4 | 201.3 | 197.6 | 228.8 |
+
+With lookup, adding the tree increased aggregate throughput by 7.3% at depth 7
+and 15.8% at depth 15. The five request times including prefill summed to
+9.749 → 9.327 seconds and 9.968 → 9.087 seconds, respectively. Code at depth 7
+lost 0.27% and long context at depth 15 lost 0.07%. Most of the speed on these
+two requests came from copying. With 15 nodes, the target accepted 238 and 240
+copy tokens respectively. Adding lookup to that tree slowed the other three
+requests by 1.3–9.0%. The sum of times to first token was 3.5146 seconds
+without lookup and 3.5158 with it.
+
+Every tree matched its same-depth chain with the same lookup setting. Without
+lookup, QA diverged from plain decoding at token 148 with 7 drafts and 191
+with 15. With lookup all 1,280 IDs matched plain at each width on these inputs.
+This result does not guarantee agreement on other inputs.
+
+On the story, adding the 127-token lookup to the 15-node tree increased the KV
+payload from 140.3 to 144.6 MiB and the planned device total from 17.1 to
+17.4 GiB. With lookup, the tree and chain both rounded to 17.4 GiB.
+
+On one RTX 3090 (350 W, Linux, CUDA 13.1), the same five inputs and settings
+gave the following decode rates. Each run generated 256 tokens.
+
+| Prompt | Plain | Chain 7 | Tree 7 | Copy 7 | Both 7 | Chain 15 | Tree 15 | Copy 15 | Both 15 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Story | 46.2 | 107.7† | 120.0† | 103.5† | 112.7† | 81.7† | 100.3† | 90.9† | 100.6† |
+| QA | 46.1 | 99.8 | 109.9 | 94.7 | 105.2 | 81.4 | 96.0 | 78.5 | 92.5 |
+| Code edit | 46.4 | 266.7 | 264.6 | 551.6 | 554.6 | 411.3 | 408.5 | 589.1 | 589.6 |
+| Long context | 44.9 | 150.3 | 152.7 | 438.0 | 438.8 | 138.7 | 147.1 | 415.0 | 417.8 |
+| Document | 44.1 | 92.6 | 99.1 | 83.1 | 90.9 | 69.9 | 86.2 | 68.1 | 81.1 |
+| Total | 45.5 | 123.5 | 132.1 | 137.5 | 149.4 | 103.2 | 121.3 | 117.6 | 134.5 |
+
+With lookup, adding the tree increased aggregate throughput by 8.7% at depth 7
+and 14.4% at depth 15. The sum of request times including prefill fell from
+17.044 to 16.302 seconds and from 18.623 to 17.261 seconds. All ten rates
+increased, by 0.08–19.0%. The smallest differences are single observations.
+Without lookup, adding the tree slowed the code edit by 0.81% and 0.66%.
+Adding lookup to Tree 7 slowed the story, QA and document by 4.3–8.3%.
+At depth 15 it slowed QA and document by 3.7% and 5.9%.
+
+All 20 tree outputs matched the same-depth chains with the same lookup
+setting. Only the story differed from plain. Its first different token was
+150 at depth 15 without lookup and 104 in the other configurations. The driver
+reported some software thermal slowdown samples with at most 268 MiB in use.
+It reported none with the model resident. Part of the run overlapped a
+download and CPU compilation.
+
+A separate experiment without lookup drafted 15 levels and chose between 7
+and 15 nodes before verification. It used the sum of path probabilities
+including the root as a token estimate. The tree kept 15 nodes if the ratio
+of the estimates reached the assumed ratio of round times.
+
+| Assumed time ratio | RTX 3090 tok/s | RTX 4090 tok/s |
+| --- | ---: | ---: |
+| Fixed 7 | 132.1 | 183.5 |
+| Fixed 15 | 121.3 | 201.3 |
+| 1.10 | 125.1 | 198.8 |
+| 1.30 | 134.6 | 200.2 |
+| 1.50 | 136.2 | 195.7 |
+
+The 1.30 setting matched all five fixed 7 outputs on the 3090 but slowed
+the document from 99.1 to 92.0 tokens/s. At 1.50 the story changed.
+At 1.10 the story, QA and document changed. On the 4090 all three settings
+changed QA and lost to fixed 15 in aggregate. The adaptive rule remains
+experimental and has no CLI option.
+
+#### Integer activations with lookup on the RTX 3090
+
+The same five prompts on the 350 W RTX 3090 give the following results with
+`--nvfp4-w4a8-int`. Each pair gives W4A16 → W4A8 INT, one observation per
+setting. The last two columns include both lookup and the tree. The first
+five rows and the total give decode tokens/s. The last two rows sum times
+over the five requests and exclude loading.
+
+| Prompt | Plain | Both 7 | Both 15 |
+| --- | ---: | ---: | ---: |
+| Story | 46.2 → 51.0 | 112.7 → 98.6 | 100.6 → 72.3 |
+| QA | 46.1 → 51.0 | 105.2 → 98.9 | 92.5 → 68.8 |
+| Code edit | 46.4 → 50.5 | 554.6 → 784.4 | 589.6 → 824.1 |
+| Long context | 44.9 → 49.3 | 438.8 → 568.2 | 417.8 → 492.3 |
+| Document | 44.1 → 49.2 | 90.9 → 82.4 | 81.1 → 60.5 |
+| Total | 45.5 → 50.2 | 149.4 → 141.1 | 134.5 → 103.8 |
+| Time to first token (s) | 7.684 → 6.276 | 7.768 → 6.342 | 7.781 → 6.347 |
+| Model time (s) | 35.679 → 31.679 | 16.302 → 15.376 | 17.261 → 18.628 |
+
+W4A8 INT accelerated plain decode on all five inputs. With the tree it
+accelerated code and long context but slowed the other three by 6.0–28.1%.
+The shorter prefill still reduced total model time at depth 7. Changing
+precision changed the story, QA and document outputs in all three columns.
+At W4A8 INT both tree settings also differed from plain W4A8 INT on those
+same tasks. Code and long context matched across all six configurations.
+
+#### Comparison with Loopy on 120 prompts
+
+The [Loopy evaluation builder](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/bench/build_glimmer_eval_prompts.py)
+takes 80 first turns from MT-Bench, 20 CanItEdit tasks and 20 CNN/DailyMail
+articles in source order. The NInfer-all run on one RTX 5090 (575 W, Linux,
+CUDA 13.4) used the same text and formatting, including the initial
+`<|begin_of_text|>` token. All 120 prompt lengths matched the
+[Wave 4.5 log](https://github.com/itsthecsguy/loopy/blob/4c97a189c31a3ee24be5e6b6de74e954a97644db/bench/results/glimmer_loopy_5090_v45_eval.json).
+The log omits input token IDs, so the exact input sequences remain unverified. The NInfer-all
+harness used one resident Engine per column, one request at a time, no context
+reuse, 4,096 context, zero answer reserve, greedy sampling and a limit of 1,024
+new tokens. It used the NVFP4 target and assistant with F16 KV. The Blackwell
+target uses FP4 activations for MLP projections from nine rows up and
+BF16 below that threshold. The attention projections and head use BF16.
+Loopy used Q4_K weights with INT8 activations on both models.
+Both 15 matched the Loopy output IDs on 2 of 120 requests. The rates
+compare complete configurations and do not measure answer quality.
+
+The four rate columns divide the number of generated tokens after the
+first by the sum of decode times in seconds. The last two columns count
+generated sequences that matched the plain NInfer-all token IDs. **Tree 7**
+uses seven drafts and seven nodes. **Both 15** uses 15 drafts,
+15 nodes and the 127-token context lookup above. The published Loopy Wave 4.5 rate
+includes the first token of each request (411.9 tokens/s). The table applies
+the same exclusion to both engines.
+
+| Set | Plain | Tree 7 | Both 15 | Loopy 4.5 | Tree 7 = plain | Both 15 = plain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MT-Bench | 96.15 | 267.65 | 301.65 | 357.62 | 10/80 | 0/80 |
+| CanItEdit | 95.42 | 335.01 | 414.04 | 507.35 | 3/20 | 0/20 |
+| CNN/DailyMail | 94.79 | 434.81 | 678.82 | 666.06 | 11/20 | 4/20 |
+| All | 95.79 | 297.86 | 352.32 | 411.49 | 24/120 | 4/120 |
+
+Both 15 decoded 114,410 tokens after the first in 324.74 seconds versus
+114,283 in 277.73 seconds for Loopy. Including the first tokens gives
+114,530 and 114,403 respectively. Both 15 trailed Loopy by 14.4% overall.
+NInfer-all was faster on 8 requests (2, 0 and 6 respectively). The largest
+loss was 37.2% on `edit_016`. The largest gain was 647.3% on `sum_017`, where
+NInfer-all accepted 1,000 copied tokens in an output of 1,024. Loopy accepted
+85 in an output of 810. On summaries, 14 requests were slower. NInfer-all
+generated more tokens there (19,780 versus 19,309) and took slightly longer
+to decode them (29.11 versus 28.96 seconds).
+
+Dividing output tokens after the first and total decode time by the reported
+verification count gives 5.37 tokens and 15.24 ms per verification in NInfer-all,
+against 5.60 and 13.61 ms in Loopy. This includes other work in the decode loop.
+On MT-Bench and code, Loopy got more tokens per verification and spent less
+time per verification. On summaries, NInfer-all accepted 10,716 copied tokens
+against 7,084. The published run also used a different tree policy. These logs
+cannot isolate the cost of the weight format, tree policy or individual kernels.
+
+The limit mattered. Both 15 produced at least one token addressed to the
+user in 37 of 120 requests, Tree 7 in 33 and Loopy in 41. Only 29, 21 and 30
+respectively reached the end of the user turn. In 82, 86 and 79 requests
+respectively, all 1,024 tokens went to the first reasoning message including
+its header. The counts use the Muse recipient and end markers in the
+generated token IDs.
+
+In `sum_013`, `sum_015`, `sum_017` and `sum_018`, both NInfer-all modes
+repeated a prefix of the request in the reasoning channel through the
+limit, ignoring whitespace. This includes the two exact output matches
+between Both 15 and Loopy. On those two, Both 15 reached 2,250 and 2,782
+tokens/s against 3,335 and 4,127 for Loopy. On `sum_017`, the largest
+speed gain, Loopy finished an answer and NInfer-all did not.
+
+Both tree configurations decoded faster than plain on every request.
+Compared with Tree 7, Both 15 gained 18.3% in aggregate and won 109 of
+120 comparisons. Per-request changes ranged from −34.9% to +455.8%.
+The width and lookup both changed. For outputs that differed from plain,
+the median first differing token was 416 for Tree 7 and 80.5 for Both 15.
+Only the four repeated prefixes above matched plain in Both 15. The Loopy
+log marks all 120 outputs as matching its own plain route. It does not
+include the plain ID sequences for an independent check.
+
+The later [Loopy Wave 5.6 log](https://github.com/itsthecsguy/loopy/blob/a08324df2dafb5c5fad9bf020375484bc1e57c27/bench/results/glimmer_loopy_5090_eval_w56.json)
+has the same prompt lengths and all 114,403 output IDs as Wave 4.5. Excluding
+first tokens, it reached **433.30 tokens/s** in 263.75 seconds (377.86 on
+MT-Bench, 529.53 on CanItEdit and 693.09 on CNN/DailyMail). Its published
+433.8 includes first tokens. Five prompts slowed down from Wave 4.5, by up
+to 7.5% on `sum_013`. The number of verifications fell from 20,400 to
+20,072. Reported target time per verification fell from 12.24 to 11.78 ms
+and draft time from 1.35 to 1.33 ms. The number of accepted lookup tokens
+fell from 17,758 to 17,595.
+
+Against Wave 5.6, the same Both 15 run trailed by 18.7% overall and won
+six comparisons, all summaries. Changes ranged from −40.2% on `sum_015`
+to +610.2% on `sum_017`, with the answer completion difference above.
+The seven-node run with single-token projection order below trailed by
+57.1% overall and was slower on all 120 prompts.
+
+#### Matching the verification arithmetic
+
+A diagnostic run took input indices 0, 20, 40, 60, 80 and 100 from the same
+list, with no lookup and zero answer reserve. The seven-node tree matched
+the seven-token chain on all six, at 277.1 versus 257.3 tokens/s. Neither
+matched plain on any of the six. Changing the plain linear projections to
+the same eight-row tile improved agreement to one of six.
+
+Forcing the 16-row projection tile for widths up to 16 and keeping MLP
+activations in BF16 over that range gave identical IDs for the 15-node tree
+and **that modified plain run** on all six. It did not recover the original
+plain answers. Only one of the six modified plain answers matched the
+original. The modified tree changed all six answers against the original
+15-node tree. The trade was 322.1 → 289.9 tokens/s for the tree and
+96.0 → 89.4 for plain. This experiment changes both precision and summation
+order and does not establish a general equivalence. It is not a runtime option.
+
+To leave room for a visible answer, keep the default
+`--thinking-answer-reserve`. On every twentieth input starting at the first,
+this reserved up to a third of the 1,024-token limit. With Both 15 the six
+requests then produced visible text in six cases instead of two. Three
+finished the user turn instead of two. They generated 5,378 tokens instead
+of 5,680 and took 15.86 instead of 17.71 seconds including prefill.
+The writing request slowed from 224.6 to 222.4 tokens/s. This check changes
+the generation policy and is separate from the comparison with Loopy.
+
+#### Single-token projection order
+
+Use `--draft-gemv-order` to make target verification use the same NVFP4
+projection sums as one-token decode. For greedy generation, add the following
+options to `ninfer` or `ninfer-serve`.
+
+```bash
+--spec dflash2 --draft-tokens 7 --draft-tree 7 --draft-gemv-order
+```
+
+This requires one GPU, one slot, unsealed F16 KV and an NVFP4 target with
+W4A16 decode. It does not support INT4 targets, integer W4A8 decode or
+adaptive MTP. Only the target's verification projections change. Prompt
+processing and the drafter retain their configured routes. The verifier
+keeps BF16 activations even where Blackwell would quantize them to FP4.
+On Turing and newer GPUs, each warp reuses weights across token rows while
+keeping the single-token kernel's four FP32 sums per lane and its reduction
+order. Longer copies run in groups of 16 with a separate tail. On Pascal and
+Volta, the verifier uses the same small-column projection as one-token decode
+in groups of up to eight. The option costs throughput against
+normal batched verification. It does not promise identical text across
+devices, sampling policies or prompt configurations.
+
+On the full [120 prompts](#comparison-with-loopy-on-120-prompts),
+the seven-node tree in single-token order reproduced **all 115,147
+generated token IDs** from plain decoding. This used the same request
+settings as the comparison above, with no lookup and zero answer reserve.
+A second 575 W RTX 5090 ran the ordered verifier on CUDA 13.4. The plain
+column uses the original run. Repeating every twentieth plain request
+on the second host reproduced all 5,432 IDs at 96.04 versus 96.00 tokens/s.
+
+| Set | Plain tok/s | Ordered tree 7 tok/s | Identical sequences | User text | Finished user turn |
+|---|---:|---:|---:|---:|---:|
+| MT-Bench | 96.15 | 166.38 | 80/80 | 27 | 19 |
+| CanItEdit | 95.42 | 211.46 | 20/20 | 4 | 1 |
+| CNN/DailyMail | 94.79 | 274.88 | 20/20 | 2 | 2 |
+| All | 95.79 | 185.90 | 120/120 | 33 | 22 |
+
+The ordered tree decoded 115,027 tokens after the first in 618.77 seconds.
+It beat plain on all 120 requests (+15.8% to +275.9%). Total request time
+including prefill fell from 1,208.05 to 626.22 seconds. The 1,024-token
+limit cut off 98 responses. The rates include reasoning and repeated text.
+
+The ordered tree was slower on every input than standard Tree 7, Both 15
+and Loopy. Its aggregate deficits were 37.6%, 47.2% and 54.8%. It averaged
+4.10 tokens and 22.03 ms per verification against 4.09 and 13.72 ms for
+standard Tree 7. The two trees accepted similar numbers of tokens per round.
+The ordered projection cost more time. The Loopy log reports 5.60 tokens
+and 13.61 ms per verification with different weights, activations, tree
+and lookup. Only two generated sequences matched across engines.
+
+On the six diagnostic requests above, the following runs used the same
+settings on one 575 W RTX 5090 with CUDA 13.4. The tree budget equaled the
+draft count. Only the last row enabled lookup (8-token match, up to 127
+drafts). The range compares each request's decode rate with plain. The
+time column sums request times including prefill. Standard tree 15
+finished one user turn with nonempty text. Each other setting finished two.
+
+| Target verification | Decode tok/s | Total seconds | Same IDs as plain | Per-request rate vs plain |
+|---|---:|---:|---:|---:|
+| Plain | 96.12 | 56.78 | 6/6 | — |
+| Standard, tree 7 | 278.14 | 20.21 | 0/6 | +106% to +378% |
+| Standard, tree 15 | 322.07 | 19.21 | 0/6 | +136% to +627% |
+| Single-token order, tree 7 | 166.26 | 32.98 | 6/6 | +25% to +191% |
+| Single-token order, tree 15 | 118.84 | 46.01 | 6/6 | −16% to +171% |
+| Single-token order, tree 15 and lookup | 111.68 | 48.94 | 6/6 | −17% to +157% |
+
+The three single-token-order runs each reproduced all 5,432 generated IDs.
+With this order, fifteen nodes lost to seven on all six requests. With 15 nodes, lookup
+accepted 1,026 tokens in 23 rounds but reduced the aggregate rate.
+These six requests do not estimate the rate on all 120.
+
+A separate check held the history fixed after a 127-token prefix. At
+widths 2, 4, 7, 8 and 16 the standard verifier differed from single-token
+decode on 52.9%, 25.9%, 30.6%, 34.8% and 95.2% of BF16 logits respectively.
+The largest absolute difference was 1.546875 at 16. The top token agreed
+at every position. With the GEMV order all logits agreed. Forcing the
+eight-row MMA tile on **both** plain and tree calls through width eight
+also aligned all six generated sequences with each other, but none with
+the original plain run. The one-of-six result above changed only plain.
+
+#### Ordered verification on Ampere and Ada
+
+The same six prompts, greedy policy, zero answer reserve, 4,096-token
+context and 1,024-token generation limit give the following decode rates.
+Both cards use the Linux CUDA 13.1.1 SM86 build, one F16 slot and the
+NVFP4 model with DFlash2. The tree budget equals the draft count. There
+is no lookup. Each rate counts all generated tokens after the first in
+each request and divides by the sum of decode times.
+
+| GPU | Plain | Standard tree 7 | Ordered tree 7 | Ordered tree 15 |
+|---|---:|---:|---:|---:|
+| RTX 3090, 350 W | 46.64 | 131.60 | 56.23 | 39.25 |
+| RTX 4090, 450 W | 56.03 | 176.92 | 116.04 | 83.91 |
+
+Both ordered trees reproduced all 5,688 IDs on the 3090 and all 5,882 on
+the 4090. Standard tree 7 matched none of the six sequences on either GPU.
+Each setting finished two user answers. On the 3090 ordered tree 7 lost
+to plain on two prompts, by up to 9%. Ordered tree 15 lost on four, by up
+to 42%. The larger tree was slower than ordered tree 7 on all six requests
+on both cards.
+
+On Turing and newer GPUs, for a partial group of 16 the ordered verifier launches only the blocks
+needed for the remaining rows. A block reads a weight once for up to
+eight rows. Full groups of eight and sixteen keep their own kernels.
+In an isolated test across the five projection shapes, widths 2–5, 7,
+9, 12, 13 and 15 were 1.016–5.606× as fast as the previous masked
+16-row kernel on the 3090, 1.003–4.672× on the 4090 and 1.045–4.949×
+on a 600 W RTX PRO 6000 Blackwell Workstation Edition (CUDA 13.4.3,
+SM120a). These are ratios of median CUDA event times over eight samples
+of three calls with warm buffers.
+
+The following comparison uses the same prompts with a 256-token limit
+for trees 4 and 11. Tree 7 is the 1,024-token control. The copy case
+uses two document prompts of 4,086 and 63,989 tokens, a 66,560-token
+context, a 256-token limit and tree 15 with 8-token lookup and up to
+127 drafts. All rows use `--draft-gemv-order`.
+
+| GPU | Tree | Previous tok/s | Current tok/s | Per-request change |
+|---|---|---:|---:|---:|
+| RTX 3090 | 4 | 25.34 | 50.51 | +97.56% to +99.90% |
+| RTX 3090 | 11 | 33.51 | 43.66 | +28.46% to +31.72% |
+| RTX 3090 | 7 | 56.23 | 56.21 | −0.77% to +0.73% |
+| RTX 3090 | 15 with lookup | 102.42 | 105.79 | +2.85% to +3.64% |
+| RTX 4090 | 4 | 54.73 | 100.21 | +81.82% to +84.44% |
+| RTX 4090 | 11 | 71.61 | 91.56 | +26.34% to +28.76% |
+| RTX 4090 | 7 | 116.04 | 116.74 | +0.08% to +1.10% |
+| RTX 4090 | 15 with lookup | 225.85 | 232.58 | +2.96% to +3.01% |
+
+These are single observations per prompt and configuration. The 4090
+reported intermittent thermal slowdown. The comparisons at four and
+eleven drafts ran in opposite orders. All generated IDs matched the
+previous verifier and plain decode up to the same limit. The 256-token
+runs stayed in reasoning. Both cards accepted 243 and 239 copies on
+the two document prompts. These rates measure generation, including repeated
+text. They do not measure finished summaries.
+
+#### Ordered verification on Pascal and Volta
+
+The earlier verifier used a different projection kernel from one-token
+decode on both architectures. With synthetic packed weights and BF16 inputs,
+21,493,637 of 24,879,872 FP32 words differed on a Tesla P40 and 23,704,281
+on a V100. Using the device's one-token product eliminated the differences
+on both cards. The maximum relative L2 error against sampled FP64 dots was
+2.78 × 10⁻⁷ on the P40 and 8.12 × 10⁻⁷ on the V100.
+
+These are isolated projection rates relative to the earlier ordered
+verifier. The Linux tests used CUDA 12.9 at the default power limits.
+Each case used the median of eight or nine CUDA event samples, three
+products per sample. The five matrices were QKVG, attention output,
+gate/up, down and the padded vocabulary head. Width 128 used QKVG only.
+
+| GPU | Widths | Faster cases | Median rate change | Range |
+|---|---|---:|---:|---:|
+| Tesla P40, 250 W | 2, 5, 8 | 12/15 | +7.6% | −22.0% to +32.5% |
+| Tesla P40, 250 W | 9, 12, 15, 16, 17, 33, 128 | 21/31 | +2.7% | −7.2% to +26.2% |
+| Tesla V100 SXM2, 300 W | 2, 5, 8, 9, 16, 17, 33, 128 | 20/36 | +3.9% | −50.9% to +39.9% |
+
+The largest loss on both cards was the two-column down projection. On
+Pascal, using up to 16 columns also preserved the sums but lost up to
+42.6% against the earlier verifier. Eight columns beat 16 on all 31
+wider cases in the second test. These measurements do not establish
+generation speed or complete response agreement on either card.
+
+#### Shorter proposal vocabulary
+
+The standard DFlash2 head considers the full vocabulary. Adding recent
+tokens alone cannot extend its coverage. A separate RTX 5090 experiment
+on the same six requests cut the drafter's head to 32,768 rows. It kept the
+11,646 distinct IDs generated by plain decoding on the other 114 requests,
+then filled the rest with the lowest unused IDs. The second version also
+gathered up to 512 unlisted IDs in reverse order of use from the current
+anchor and committed history. The target kept every row. Each tree had
+as many nodes as drafts. These runs used the normal verification order.
+The test did not use a corpus independent of this benchmark.
+
+| Drafts | Full head tok/s | Short head tok/s | Short plus recent tok/s | Per-request change with recent vs full |
+|---|---:|---:|---:|---:|
+| 7 | 277.37 | 252.16 | 273.37 | −5.6% to +2.2% |
+| 15 | 322.38 | 281.22 | 316.68 | −8.07% to +2.28% |
+
+Each shortened head matched all six sequences of the full head with the
+same draft count. The short head alone reduced the seven-node rate on
+every request (3.8% to 21.0%). It needed 1,658 rounds versus 1,460.
+Recent IDs reduced that count to 1,524. With 15 nodes the static subset
+reduced rates by 3.0% to 40.3%. Adding recent IDs cut the round count
+from 1,523 to 1,353 versus 1,294 with the full head. The extra NVFP4 weights cost
+117 MiB for the base and another 1.83 MiB for recent rows. These single
+passes include some concurrent host compilation. They do not establish
+a speed advantage. The engine retains the full head.
+
+### Cumulative confidence
+
+With one slot and `--spec dflash2`, `--draft-min-joint-p 0.2` multiplies the selector's
+conditional probabilities along each proposed prefix, starting at one each round.
+These are probabilities among the 16 candidates at temperature one. The product
+estimates the confidence in the prefix. It does not predict the target's acceptance
+probability exactly. Verification includes the first token that brings the product to
+0.2 or less. The target still checks each proposed token. Use a value in [0, 1].
+Zero disables the cutoff. Omit `--draft-min-p` and `--adaptive-mtp` with this option.
+
+One run per cell, Linux, CUDA 13.4, RTX 3090 at 350 W, NVFP4 weights,
+`--spec dflash2 --draft-tokens 15 --no-draft-probes`, greedy, no lookup, 256 tokens.
+The first four inputs use the [formatted prompts below](#longer-copies), F16 KV,
+4,096 positions and no answer reserve. The document uses INT8 KV, 65,536 positions
+and low effort. The two columns compare an individual floor of 0.5 with a cumulative
+floor of 0.2. Both the rule and the threshold differ.
+
+| Prompt | Individual tok/s | Cumulative tok/s | First different output ID |
+| --- | ---: | ---: | --- |
+| QA | 87.62 | 95.45 | All match |
+| Code | 380.37 | 396.68 | All match |
+| Postmortem | 149.29 | 154.78 | All match |
+| Story | 100.87 | 103.54 | 157 |
+| Document | 83.74 | 83.10 | All match |
+| All five, 1,275 tokens after the first tokens divided by total decode time | 117.39 | 121.50 | |
+
+Total model time fell from 18.88 to 18.51 s. The story diverged from the uncropped
+15-draft run at token 104 with either floor. The document took 7.00 s instead of
+6.98 s. A separate check of the final CLI on the story and document reproduced
+each policy's IDs, draft counts and round counts. On the story it measured
+104.21 and 107.40 tok/s and on the document 84.88 and 83.63, respectively.
+Neither floor is on by default.
+
+### Longer copies
+
+With one decoding request, `--lookup-draft-tokens` takes 1 to 127 (default 7).
+Sealed KV supports up to 63 because longer calls seal pages before verification ends.
+`--draft-tokens` still limits DFlash2 to 15. A match in the context takes priority.
+At lookup widths above 15, when the lookup misses and the drafter proposes a full
+window, the engine also checks the end of that proposal against the committed
+context. A match of at least 12 tokens or the requested n-gram length, whichever
+is longer, can extend the proposal. The target checks the combined sequence
+within the lookup width and commits only the accepted prefix and its own next token.
+A miss or an early rejection can make a wider round slower.
+
+The table uses [Loopy's four formatted prompts](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/bench/prompts_glimmer.json),
+with one `<|begin_of_text|>` before each. Each row gives decode tok/s. The column
+headings give **DFlash2 drafts / lookup limit**. Each process generated 256 greedy
+tokens, including reasoning, with F16 KV on one RTX 5090 (575 W, Linux, CUDA 13.4).
+For each artifact the plain column uses `--spec none`. The aggregate divides the
+1,020 tokens after the four first tokens by total decode time. These are single runs.
+
+
+| Weights | Prompt | Input | Plain | 7 / 7 | 15 / 15 | 15 / 63 | 7 / 127 | 15 / 127 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVFP4 | Short QA | 166 | 97.5 | 231.6 | 249.1 | 221.0 | 215.2 | 221.0 |
+| NVFP4 | Code | 669 | 96.5 | 596.7 | 1307.1 | 2934.2 | 3253.6 | 3838.0 |
+| NVFP4 | Postmortem | 2870 | 93.9 | 553.8 | 816.7 | 1637.6 | 1986.3 | 1900.5 |
+| NVFP4 | Story | 178 | 97.4 | 219.1 | 237.6 | 230.0 | 206.0 | 230.0 |
+| NVFP4 | **All four** | — | 96.3 | 323.5 | 391.7 | 407.2 | 388.0 | 414.1 |
+| INT4 | Short QA | 166 | 85.4 | 126.9 | 72.2 | 83.8 | 133.7 | 83.8 |
+| INT4 | Code | 669 | 85.2 | 387.7 | 442.1 | 895.5 | 1130.4 | 1215.0 |
+| INT4 | Postmortem | 2870 | 83.1 | 355.8 | 338.3 | 596.9 | 879.3 | 726.1 |
+| INT4 | Story | 178 | 85.1 | 121.2 | 70.0 | 73.0 | 120.3 | 72.9 |
+| INT4 | **All four** | — | 84.7 | 185.9 | 119.9 | 140.7 | 224.5 | 143.6 |
+
+For the 669-token prompt, 15 / 127 accepted 238 copied tokens in two passes.
+The output repeats the prompt in the reasoning channel. This measures copying speed.
+It does not measure a completed refactor. The 2,870-token postmortem also generated
+a long copy. On these two tasks every column matched the plain output and the
+[published token IDs](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/bench/results/glimmer_loopy_5090_v2.json).
+The other two tasks are slower with 15 / 127 than 15 / 15 on NVFP4. Verification
+width can change floating-point rounding. With 15 / 127, greedy output first
+differed from plain decoding at token 39 (QA) and 8 (story) for NVFP4, and 54
+and 9 for INT4. The earlier 15 / 15 setting also differed on those two tasks.
+For token-for-token reproduction of the plain path use `--spec none`.
+
+The CLI normally reserves part of the output for the final answer. With that
+reserve and a limit of 256, the same prompts tested at 15 / 15 and 15 / 63 gave
+353.2 and 348.9 tok/s overall on NVFP4, and 127.5 and 137.3 on INT4.
+The command below disables the reserve for comparison with the published test.
+Set `TEMPLATE` to a file containing the beginning token and the literal
+`prompt` field, without a trailing newline.
+
+```sh
+ninfer "$MODEL" --max-context 4096 --prompt . --chat-template "$TEMPLATE" \
+  --print-token-ids --temperature 0 --max-new 256 --thinking-answer-reserve 0 \
+  --spec dflash2 --draft-tokens 15 --draft-min-p 0 --lookup-ngram 8 --lookup-draft-tokens 127
+```
 
 ### Separate draft widths on an RTX 5090
 
@@ -579,6 +1191,32 @@ text = (
     "as compact JSON. No commentary or Markdown.\n" + json.dumps(rows, separators=(",", ":"))
 )
 ```
+
+### Target workspace
+
+The attention output expires before the MLP. The gate/up plane and
+the down projection's output each coexist with the BF16 product, at
+different times. The head runs after the final block releases its
+temporary buffers. An assistant that reads only earlier layers needs
+no extra FP32 copy of the final norm.
+
+On one 575 W RTX 5090 with CUDA 13.4, accounting for these lifetimes
+saved **153.3 MiB** of GPU workspace in both tests. The NVFP4 model
+used one slot, F16 KV, a context of 8,192 and prompt chunks of 2,048.
+Six greedy requests per setting had 163–2,475 prompt tokens and 32
+generated tokens each. The longest request crossed a chunk boundary.
+
+| Setting | Workspace before → after | Decode tok/s before → after | Same IDs |
+|---|---:|---:|---:|
+| Plain | 661.3 → 508.0 MiB | 97.10 → 97.10 | 192/192 |
+| Ordered tree 7 | 910.5 → 757.2 MiB | 279.80 → 278.95 | 192/192 |
+
+The plain comparison ran the earlier build first, the ordered comparison
+the smaller allocation first. Individual rates changed by −0.08% to
++0.06% for plain. Ordered decode was slower on all six short requests
+(−0.86% to −0.04%). These single runs do not establish a speed gain.
+The startup reserve for CUDA graphs and kernel loading is separate.
+The tests did not measure maximum context.
 
 ### Parallel requests
 

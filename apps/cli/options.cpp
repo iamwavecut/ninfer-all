@@ -307,6 +307,13 @@ std::string usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --draft-tree N                Muse DFlash2: 1..31 nodes (one slot, F16 KV, greedy)\n"
+           "  --draft-gemv-order            Muse DFlash2: keep single-token NVFP4 sums during\n"
+           "                                verification (one GPU and slot, F16 KV, slower)\n"
+           "  --no-draft-probes             Muse DFlash2 with one slot: skip timed switches\n"
+           "                                to plain decode (requires fixed draft width)\n"
+           "  --draft-min-joint-p P         Muse DFlash2, one slot: stop after cumulative\n"
+           "                                confidence falls to P or below (0..1)\n"
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
            "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
@@ -351,7 +358,9 @@ std::string usage_text(const char* argv0) {
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
            "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
            "                                (past 15 with device-resident GGUF experts on\n"
-           "                                one device), 1..7 where a family verifies at most 7\n"
+           "                                one device), 1..127 on Muse Glimmer (1..63 with\n"
+           "                                sealed KV, above 15 may extend DFlash2), 1..7\n"
+           "                                on other families\n"
            "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
            "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
@@ -637,6 +646,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 parse_float(value(arg), "draft-confidence", 0.0F, 1.0F);
         } else if (arg == "--draft-experts") {
             options.speculative.draft_experts = parse_u32(value(arg), "draft-experts", true);
+        } else if (arg == "--draft-tree") {
+            options.speculative.draft_tree = parse_u32(value(arg), "draft-tree");
+        } else if (product::switch_option(arg, "draft-gemv-order", [&](bool on) {
+                       options.speculative.draft_gemv_order = on;
+                   })) {
+        } else if (product::switch_option(arg, "draft-probes", [&](bool on) {
+                       options.speculative.draft_probes = on;
+                   })) {
+        } else if (arg == "--draft-min-joint-p") {
+            options.speculative.draft_min_joint_p =
+                parse_float(value(arg), "draft-min-joint-p", 0.0F, 1.0F);
         } else if (arg == "--draft-min-p") {
             options.speculative.draft_min_p = parse_float(value(arg), "draft-min-p", 0.0F, 1.0F);
         } else if (arg == "--ngram-draft-tokens") {

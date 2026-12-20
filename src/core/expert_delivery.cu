@@ -1949,18 +1949,24 @@ struct ExpertDelivery::Impl {
                 if (!bank_lent[b]) { lend_bank(int(b)); }
             }
         }
+        // A call that came with the CPU's operands (a decode or verification call on the products
+        // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
+        const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
         const int held = bank_holding(li);
         int k = held;
         if (wide && per_bank) {
             // The wide call's bank: a lent one is taken back first.
             if (k < 0) { k = pick_bank(-1); }
             if (bank_lent[std::size_t(k)]) { reclaim_bank(k, delta); }
+            // When a full layer resumes a known prompt order, the next layer needs the
+            // other bank. Take it back before this call binds any of its lent rows.
+            if (bank_state.size() == 2 && bank_lent[std::size_t(1 - k)] &&
+                routes == std::uint32_t(experts) && layer.successor >= 0 && !cpu_operands) {
+                reclaim_bank(1 - k, delta);
+            }
         }
         const bool lent = !wide && any_lent();
         std::vector<std::int32_t> lent_taken;
-        // A call that came with the CPU's operands (a decode or verification call on the products
-        // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
-        const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
         const auto cpu = cpu_operands ? cpu_share(li, needed, held) : std::vector<std::int32_t>{};
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
         std::vector<std::int32_t> to_bank;

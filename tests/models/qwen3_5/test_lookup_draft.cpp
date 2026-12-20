@@ -31,6 +31,25 @@ void continues_the_earlier_occurrence() {
     require(out[0] == 3 && out[1] == 4 && out[2] == 1 && out[3] == 2, "wrong continuation");
 }
 
+void extends_only_strong_matches_in_committed_history() {
+    const std::vector<TokenId> history{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+                                       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 77, 78,
+                                       1, 2, 3, 4};
+    const std::vector<TokenId> seven{6, 7, 8, 9, 10, 11, 12};
+    auto proposal = seven;
+    extend_copy(history, 5, proposal, 8, 8);
+    require(proposal.size() == 8 && proposal.back() == 77, "latest match and context limit");
+    proposal = seven;
+    extend_copy(history, 0, proposal, 8, 63);
+    require(proposal == seven, "ignored the anchor in a short proposal");
+    extend_copy(history, 5, proposal, 13, 63);
+    require(proposal == seven, "ignored a longer requested n-gram");
+    proposal = {77, 88, 99, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    extend_copy(history, 0, proposal, 8, 63);
+    require(proposal.size() == 21 && proposal[15] == 77 && proposal.back() == 4,
+            "long proposal did not stop at the committed history boundary");
+}
+
 void a_miss_reports_zero() {
     LookupCursor lag;
     const std::vector<TokenId> ledger{1, 2, 3, 4, 5, 6};
@@ -299,6 +318,7 @@ int main() {
         indexed_proposals_match_the_scan();
         replacement_and_rewind_drop_old_links();
         continues_the_earlier_occurrence();
+        extends_only_strong_matches_in_committed_history();
         a_miss_reports_zero();
         the_most_recent_occurrence_wins();
         a_proposal_never_runs_past_the_ledger();

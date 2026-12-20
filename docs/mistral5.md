@@ -63,7 +63,53 @@ when a decode or verification call picks a layer's ten experts
 stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
-their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
+their own while the previous layer's chunks compute. After decode borrows the two layer
+banks for cache slots, a call that routes all 512 experts without CPU operands can reclaim
+both banks. It does this when a previous pass identified the next layer, so its transfer can
+start during the first layer.
+
+A transfer test on a 350 W RTX 3090 (PCIe 4 ×16, Linux, CUDA 13.4) used four synthetic
+layers with Nano's two 1,671,168-byte arrays per expert. Each layer routed all 512 experts
+twice. Between spans, four decode passes routed five experts per layer. With pinned RAM
+and no persistent cache, prefetch covered three layers instead of two. Across five
+resumed spans, the median wait for layer two fell from 65.16 to 51.79 ms. The first wait
+rose from 65.44 to 66.09 ms. The median span took 275.00 instead of 287.50 ms and copied
+6,845 instead of 6,828 MB. The cold span took 275.71 instead of 275.35 ms. This test
+checks transferred data and excludes model arithmetic.
+
+On a full Nano model (RTX 3090, 350 W, PCIe 4 ×16, Linux, CUDA 13.1), each
+request read the same 8,239 tokens without prompt reuse and decoded 32 tokens
+with greedy sampling and no drafts. The test used two banks, no persistent
+cache and `--expert-dma-share 1`. The two settings differ only in whether
+a full layer takes the second bank back early. This happened once per
+repeated request and raised the number of prefetched layers from 26 to 27.
+
+After one initial request per placement, four pairs alternated the order of
+the two settings. Each cell gives separate medians before → after. Transfers
+count bytes sent to the GPU. Model time includes the prompt and decode.
+
+| Experts | First token (s) | Decode (s) | Model time (s) | Transfer (GB) |
+| --- | ---: | ---: | ---: | ---: |
+| Host | 2.571 → 2.411 | 0.852 → 0.825 | 3.464 → 3.236 | 57.05 → 57.14 |
+| Disk | 4.071 → 4.108 | 1.387 → 1.426 | 5.475 → 5.567 | 56.84 → 56.90 |
+
+With host experts all four first tokens arrived sooner. Model time fell in
+three pairs and rose by 2.0% in one. Decode alone took up to 13.2% longer.
+With disk experts the first token arrived sooner in two pairs and later in
+two. Model time fell in three pairs but rose by 4.4% in one. The median of
+the paired changes was −0.7%, while the separate medians above increased.
+Decode alone took up to 8.2% longer. The first request took 3.34 seconds on
+host and 19.00 on disk. The repeated disk reads could use the OS page cache.
+These timings do not cover the automatic GPU cache or a CPU share of misses.
+
+All 18 runs returned identical token IDs. Those 32 tokens contained no
+user text. A separate check on the same document used low effort, a
+four-token thinking budget and a 96-token limit. Across three runs per
+placement, including each setting after decode, all 96 IDs matched. All
+67 content tokens had identical log probabilities and top alternatives,
+including the FP32 bits of each alternative's log probability.
+
+The start log names the span. Free memory bounds it, because the span's residual
 streams take 36 KB a token. Beside the automatic cache, the span's streams and the workspace of a
 chunk wider than 2048 tokens come from the expert cache while the prompt runs, and go back to it
 for decoding. On an RTX 5090 a 64,000-token prompt got its first token after 5.8 s instead of 6.8 s
@@ -260,6 +306,91 @@ gets alone:
 | | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
 | RTX 3090 | RAM, automatic GPU cache | 63.2 | 103.7 | 140.1 | 166.4 |
 
+### Expert activation precision
+
+A Linux CUDA 13.4 experiment on an RTX 5090 at 575 W used two signed
+bytes per activation and two integer dot products per group of four.
+For each block of 32 BF16 inputs it divided the largest absolute value
+by 32,639, rounded each scaled input to the nearest integer and split
+that integer into a signed high byte and a signed remainder. The MXFP4
+codes and scales stayed intact. The down projection quantized the BF16
+output of the capped squared ReLU the same way.
+
+The table gives median times in microseconds for both projections together.
+Each request row selects ten experts. Three rows either reuse the same
+ten experts or select 30 distinct experts. The test used the first 30 Nano
+experts from one layer and synthetic weights at Flash dimensions, with
+synthetic inputs in both cases. Twelve rotating triples of 16 calls reused
+the same weights. Compilation and model downloads ran concurrently.
+
+| Shape | Rows | Experts | BF16 | Separate quantization | Quantization inside each tile |
+|---|---:|---:|---:|---:|---:|
+| Nano | 1 | 10 | 23.30 | 23.04 | 30.85 |
+| Nano | 3 | 10 | 48.51 | 45.82 | 76.67 |
+| Nano | 3 | 30 | 51.39 | 47.74 | 66.94 |
+| Flash | 1 | 10 | 86.78 | 83.58 | 117.38 |
+| Flash | 3 | 10 | 161.92 | 143.49 | 262.75 |
+| Flash | 3 | 30 | 240.74 | 232.16 | 330.34 |
+
+Separate quantization shortened all 72 paired times, by 0.55–11.54%.
+Quantizing inside each tile increased all 72 by 29.85–62.93%. The two
+variants agreed exactly. Against a double-precision reference for each
+representation, the largest relative L2 error over 64 sampled rows per
+projection and pair was 3.8 × 10⁻⁷. Against BF16, the down outputs
+differed by 0.066–0.144% in relative L2. The engine retains BF16.
+These operation times exclude routing, transfers and the rest of the model.
+
+### CPU work distribution for one token
+
+With 12 or 16 CPU threads and a single token, the CPU normally divides the
+rows of all selected experts together. Flash has an AVX-512 exception below.
+A task may finish one expert and start the next. Every row stays on one thread.
+Each projection has a barrier before the next phase. Other thread counts
+and calls with several tokens divide each expert
+separately, with about three tasks per thread across all experts.
+
+The table gives the median percentage reduction in CPU product time against
+the separate division. The two numbers in a cell give the first and second
+series. The first ran alongside the GPU kernel test. The second ran after that
+test. Each series used 16 alternating pairs per cell, four calls per sample,
+on an AMD EPYC 7B13 with pinned threads, Linux and the AVX2 backend. The test
+used synthetic MXFP4 weights and BF16 inputs at the model shapes. The same
+weights served repeated calls. Each call processed the CPU share of ten routed
+experts, including both projections, the activation and BF16 stores.
+
+| Model | Threads | 1 expert | 3 experts | 7 experts | 10 experts |
+|---|---:|---:|---:|---:|---:|
+| Nano | 12 | 12.9 / 19.9 | 4.3 / 6.5 | 5.4 / 5.0 | 16.5 / 9.4 |
+| Nano | 16 | 10.4 / 12.9 | 5.7 / 7.0 | 20.8 / 21.5 | 20.7 / 15.5 |
+| Flash | 12 | 7.3 / 8.0 | 2.6 / 2.9 | 5.2 / 5.9 | 16.4 / 9.0 |
+| Flash | 16 | 5.6 / 7.3 | 1.7 / 3.3 | 22.5 / 22.6 | 13.8 / 13.0 |
+
+The combined division took less time in 248 and 243 of 256 pairs respectively.
+The largest individual increases were 86.8% on Flash and 54.0% on Nano.
+All output bytes matched the separate division, including untouched GPU pairs.
+The Nano and Flash kernel tests also compared the CPU products bit for bit
+with the RTX 4090 at 12 and 16 threads. These timings exclude transfers,
+routing and the rest of the model. Other CPUs can have different costs.
+
+On a second host (EPYC 9654, AVX-512 VNNI), the combined division reduced
+median product time by 3.3–20.4% on the eight Nano cases. A single Nano
+sample took 195.5% longer. The larger Flash experts showed a crossover.
+The table gives the median percentage change in time for each CPU share
+of the ten experts, with the same 16 alternating pairs. Negative is faster.
+
+| Threads | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 | −8.7 | −4.6 | −2.7 | −12.8 | −6.6 | +2.3 | +3.9 | +22.9 | +20.6 | +13.5 |
+| 16 | −6.3 | −1.8 | −2.4 | −8.8 | −4.7 | −14.0 | +9.4 | +8.8 | −0.3 | +4.4 |
+
+Flash keeps the per-expert division on this backend starting at six experts
+for 12 threads and seven for 16. At nine experts and 16 threads the combined
+division won eight pairs and lost eight. The largest Flash increase in a
+single pair was 56.3% at eight experts and 12 threads. The selected paths
+matched the separate division byte for byte at every count from one
+through ten for both models and both thread counts. These measurements
+do not establish a speed change for a full generation.
+
 ### AVX2 host experts
 
 For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
@@ -373,6 +504,14 @@ answers (128 new tokens, one run each):
 
 ## Prefix reuse
 
+Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
+splits. A client or template can also change the bytes of a tool call when it serializes JSON.
+If the replay diverges inside a reply, the recurrent state at its end cannot serve that prefix.
+Without a saved state at the divergence the Engine can resume at the previous turn closure,
+which can leave the entire reply to prefill. Use the
+[continuation trace](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log)
+to locate the first difference.
+
 A text checkpoint includes the recurrent matrices, convolution history and the occupied
 rows of each attention and indexer cache. With MTP it also includes the previous hidden
 state and the draft cache. With `--host-cache-sharing` (the default) a checkpoint starts with the
@@ -395,7 +534,27 @@ prompt read whole.
 The 72 entries in `hybrid_layer_pattern` describe sublayers. A mixer followed by an expert
 sublayer shares a checkpoint index with it. Three residual streams carry activations between
 sublayers. A gated delta product with three Householder updates per head retains a recurrent
-matrix and three samples of each causal convolution. A NoPE attention layer has 16 query
+matrix and three samples of each causal convolution.
+
+For spans of at least 96 tokens the recurrent kernel processes eight tokens
+at a time. When the 16-row blocks fit in one wave on SM120, the kernel
+copies the next group directly to shared memory while it updates the
+current state. This takes 9,344 extra bytes of shared memory per block.
+The 32-row kernel and other GPU architectures stage the inputs in registers.
+
+On a 600 W RTX PRO 6000 Blackwell Workstation Edition (Linux, CUDA 13.4.3,
+SM120a), the 16-row kernel took 0.34–0.89% less time for Nano and
+0.36–0.85% less for Flash. The medians cover ten paired samples at
+96, 256, 257, 512, 1,024, 2,048 and 4,096 tokens. All 140 pairs favored
+direct copies. All output and state bytes matched after two calls.
+The effect on a complete prompt is smaller. On the same card with
+resident Nano experts and a 4,013-token prompt, six reads in each of two
+processes per setting took 3.908 s of prefill with direct copies and
+3.912 s with registers. Individual changes ranged from 0.30% less to
+0.21% more time. The first read in each process took 0.03–0.11% longer
+with direct copies. All generated IDs matched at a 48-token greedy limit.
+
+A NoPE attention layer has 16 query
 heads and one shared key/value head. It reads all keys through position 2048, then uses
 a four-head indexer to select 2048 causal keys. The KV cache and index use E4M3 rounding
 in groups of 128. The eight attention layers store the E4M3 codes of a position's keys, values and

@@ -124,8 +124,44 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
-    if (options.lookup_draft_tokens > 63) {
-        throw std::invalid_argument("--lookup-draft-tokens takes 1..63");
+    if (options.draft_gemv_order && (options.backend != SpeculativeBackend::DFlash2 ||
+                                     options.mtp_policy != MtpDraftPolicy::Fixed)) {
+        throw OptionConflict({"draft-gemv-order", "spec", "adaptive-mtp"},
+                             "--draft-gemv-order requires fixed --spec dflash2");
+    }
+    if (options.draft_tree > 31) {
+        throw OptionConflict({"draft-tree"}, "--draft-tree needs 1..31 nodes");
+    }
+    if (options.draft_tree && (options.backend != SpeculativeBackend::DFlash2 ||
+                               options.mtp_policy != MtpDraftPolicy::Fixed ||
+                               options.draft_min_p || options.draft_min_joint_p)) {
+        throw OptionConflict({"draft-tree", "spec", "adaptive-mtp", "draft-min-p",
+                              "draft-min-joint-p"},
+                             "--draft-tree requires fixed --spec dflash2 without a probability floor");
+    }
+    if (options.draft_min_joint_p) {
+        if (options.draft_min_p) {
+            throw OptionConflict({"draft-min-joint-p", "draft-min-p"},
+                                 "choose either a cumulative or an individual draft floor");
+        }
+        if (options.backend != SpeculativeBackend::DFlash2) {
+            throw OptionConflict({"draft-min-joint-p", "spec"},
+                                 "--draft-min-joint-p requires --spec dflash2");
+        }
+        if (options.mtp_policy != MtpDraftPolicy::Fixed) {
+            throw OptionConflict({"draft-min-joint-p", "adaptive-mtp"},
+                                 "--draft-min-joint-p conflicts with --adaptive-mtp");
+        }
+    }
+    if (!options.draft_probes && options.backend != SpeculativeBackend::DFlash2) {
+        throw OptionConflict({"draft-probes", "spec"}, "--no-draft-probes requires --spec dflash2");
+    }
+    if (!options.draft_probes && options.mtp_policy != MtpDraftPolicy::Fixed) {
+        throw OptionConflict({"draft-probes", "adaptive-mtp"},
+                             "--no-draft-probes conflicts with --adaptive-mtp");
+    }
+    if (options.lookup_draft_tokens > 127) {
+        throw std::invalid_argument("--lookup-draft-tokens takes 1..127");
     }
     if (options.lookup_draft_tokens != 0 && options.lookup_ngram == 0) {
         throw OptionConflict({"lookup-draft-tokens", "lookup-ngram"},

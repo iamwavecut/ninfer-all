@@ -248,7 +248,8 @@ struct ExpertDeliveryMemory {
 // its least routed expert the call does not route, and stays there for later calls. A round
 // candidate that a narrow call routes from a lent slot moves to its cache slot only at a later call,
 // so no miss of the call takes the slot its cached pairs read. A wide call treats the lent slots as
-// misses and takes back the bank it fills.
+// misses and takes back the bank it fills. A call that routes every expert without CPU
+// operands also takes back the second bank when a previous pass identified the next layer.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,

@@ -279,25 +279,44 @@ int main() {
         }
     }
     {
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                 "--draft-tree", "31", "--lookup-ngram", "8",
+                                 "--lookup-draft-tokens", "127"}).speculative.draft_tree == 31, "server lost tree");
+        const auto fixed = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                  "--no-draft-probes", "--draft-gemv-order",
+                                  "--draft-min-joint-p", "0.2"}).speculative;
+        failures += check(fixed.draft_min_joint_p == 0.2F, "server lost joint floor");
+        failures += check(!fixed.draft_probes, "server lost --no-draft-probes");
+        failures += check(fixed.draft_gemv_order, "server lost --draft-gemv-order");
         // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
         const auto lookup = parse({"ninfer-serve", "model.ninfer", "--lookup-ngram", "4",
-                                   "--lookup-draft-tokens", "63"}).speculative;
+                                   "--lookup-draft-tokens", "127"}).speculative;
         failures += check(lookup.backend == ninfer::SpeculativeBackend::None &&
-                              lookup.lookup_ngram == 4 && lookup.lookup_draft_tokens == 63 &&
+                              lookup.lookup_ngram == 4 && lookup.lookup_draft_tokens == 127 &&
                               lookup.draft_tokens == 0,
                           "server refused or lost a context lookup's --lookup-draft-tokens");
         for (const std::vector<std::string>& args :
              {std::vector<std::string>{"--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
+              std::vector<std::string>{"--spec", "dflash2", "--adaptive-mtp", "--no-draft-probes"},
+              std::vector<std::string>{"--spec", "mtp", "--no-draft-probes"},
+              std::vector<std::string>{"--spec", "mtp", "--draft-gemv-order"},
+              std::vector<std::string>{"--spec", "dflash2", "--adaptive-mtp", "--draft-gemv-order"},
+              std::vector<std::string>{"--spec", "mtp", "--draft-tree", "15"},
+              std::vector<std::string>{"--spec", "dflash2", "--draft-tree", "15", "--draft-min-p", "0.5"},
+              std::vector<std::string>{"--spec", "dflash2", "--draft-min-p", "0.4",
+                                       "--draft-min-joint-p", "0.2"},
+              std::vector<std::string>{"--spec", "mtp", "--draft-min-joint-p", "0.2"},
+              std::vector<std::string>{"--spec", "dflash2", "--draft-min-joint-p", "1.1"},
               std::vector<std::string>{"--lookup-draft-tokens", "5"},
-              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "64"}}) {
+              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "128"}}) {
             std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
             full.insert(full.end(), args.begin(), args.end());
             bool rejected = false;
             try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
             failures += check(rejected, "server accepted --draft-tokens without --spec, "
                                         "--lookup-draft-tokens without --lookup-ngram or a lookup "
-                                        "width past 31");
+                                        "width past 127");
         }
     }
     failures += check(parse({"ninfer-serve", "model.ninfer"}).embedding_residency ==
@@ -742,11 +761,11 @@ int main() {
                       "the cuBLAS prefill route or context lookup is on by default in serving");
     const ServeOptions route =
         parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
-               "--lookup-ngram", "5", "--lookup-draft-tokens", "63", "--prefill-cublas",
+               "--lookup-ngram", "5", "--lookup-draft-tokens", "127", "--prefill-cublas",
                "--no-prefill-cublas-projections"});
     const ninfer::EngineOptions route_engine = make_engine_options(route);
     failures += check(route_engine.speculative.lookup_ngram == 5 &&
-                          route_engine.speculative.lookup_draft_tokens == 63 &&
+                          route_engine.speculative.lookup_draft_tokens == 127 &&
                           route_engine.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
                           route_engine.speculative.draft_tokens == 3,
                       "--lookup-ngram or its width did not reach the Engine options next to --spec");

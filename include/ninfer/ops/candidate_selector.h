@@ -63,13 +63,16 @@ namespace ninfer::ops {
  * non-overlapping. The Op has no persistent state or internal allocation. Caller workspace is
  * transient and must not overlap any input or output.
  */
+// Optional FP32 edges [candidate, predecessor, step, batch] hold the conditional logits.
+// At step zero only predecessor zero (the anchor) is defined.
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence = nullptr,
-                             float edge_softcap = 0.0F, bool coupled = false);
+                             float edge_softcap = 0.0F, bool coupled = false,
+                             const Tensor* edges = nullptr);
 
 /**
  * The same Op over codebooks stored as ggml Q4_0 rows (a GGUF drafter's, kept as stored): each

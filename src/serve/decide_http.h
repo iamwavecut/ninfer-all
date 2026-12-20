@@ -83,8 +83,8 @@ private:
 [[nodiscard]] bool decide_should_escalate(const DecideItem& item, const DecisionAnswer& answer);
 
 // Strictly parses a POST /v1/decide body (single item or {"items": [...]}).
-// Returns clear HTTP 400 errors for unsupported AnyJev modes (L0 debiasing, batch/null prior,
-// server-wide escalation caps, thinking_mode) and HTTP 501 for audio/videos.
+// Each item can override shared defaults. An explicit raw level resets the inherited mode
+// before the parser applies the item's own debias and adaptive settings.
 [[nodiscard]] DecideBatchRequest parse_decide_request(const RequestJson& body);
 
 // Groups batch items by shared Pass-1 prefix & execution settings, preserving first-seen order.

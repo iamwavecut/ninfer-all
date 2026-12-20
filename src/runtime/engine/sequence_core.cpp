@@ -1,3 +1,4 @@
+#include "models/dspine/proposal_tree.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
@@ -290,7 +291,9 @@ struct SequenceCore<Instance>::Impl {
     // (--draft-tokens).
     const std::uint32_t lookup_drafts, model_drafts;
     const SpeculativeBackend backend;
-    // --draft-min-p: a draft round verifies through its first draft at or below this probability.
+    const bool draft_probes;
+    // Verify through the first edge or prefix at or below the requested probability.
+    const bool joint_floor;
     const float draft_floor;
     const DiagnosticObserver diagnostics;
 
@@ -384,7 +387,10 @@ struct SequenceCore<Instance>::Impl {
           lookup_drafts(i.executor->options().lookup_tokens),
           model_drafts(i.executor->draft_tokens()),
           backend(options.speculative.backend),
-          draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
+          draft_probes(options.speculative.draft_probes),
+          joint_floor(options.speculative.draft_min_joint_p.has_value()),
+          draft_floor(options.speculative.draft_min_joint_p.value_or(
+              options.speculative.draft_min_p.value_or(0.0F))),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -613,13 +619,18 @@ struct SequenceCore<Instance>::Impl {
                                         at + ahead - from <= executor.rewind_reach(r.slot, from));
     }
 
+    // With probes off, the time to fill a grammar mask cannot switch the decode route.
+    [[nodiscard]] bool draft_masks(const Request& r) const {
+        return !draft_probes || r.mask_cost.speculates();
+    }
+
     // After a structured request's accepted tokens: one that decodes plainly starts its next mask
     // now, a step ahead; one that speculates fills its round's columns during the verification.
     // A request whose token waits for a rewind's draw needs that token's mask.
     void next_mask(const std::shared_ptr<Request>& request) {
         Request& r = *request;
         if (r.constrained && active(request) &&
-            (r.awaiting_sample || !(drafts > 0 && r.mask_cost.speculates()))) {
+            (r.awaiting_sample || !(drafts > 0 && draft_masks(r)))) {
             schedule_mask(r);
         } else {
             r.mask.reset();
@@ -2381,7 +2392,7 @@ struct SequenceCore<Instance>::Impl {
     [[nodiscard]] bool speculates(const Request& r) const {
         // A structured row speculates while its masks are cheap enough for the round to fill its
         // columns during the verification; otherwise it decodes plainly, a mask ahead.
-        return drafts > 0 && (!r.constrained || r.mask_cost.speculates()) && r.feed.size() == 1 &&
+        return drafts > 0 && (!r.constrained || draft_masks(r)) && r.feed.size() == 1 &&
                r.position + 2 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
@@ -2435,12 +2446,16 @@ struct SequenceCore<Instance>::Impl {
         std::vector<std::vector<TokenId>> out(rows.size());
         for (std::size_t j = 0; j < rows.size(); ++j) {
             std::uint32_t length = steps;
+            float probability = 1.0F;
             for (std::uint32_t i = 0; i < steps; ++i) {
                 const float p = confidence[j * steps + i];
                 if (!std::isfinite(p)) {
                     throw std::runtime_error("Non-finite draft confidence");
                 }
-                if (draft_floor > 0 && length == steps && p <= draft_floor) { length = i + 1; }
+                probability = joint_floor ? probability * p : p;
+                if (draft_floor > 0 && length == steps && probability <= draft_floor) {
+                    length = i + 1;
+                }
             }
             out[j].assign(drafted.begin() + std::ptrdiff_t(j * steps),
                           drafted.begin() + std::ptrdiff_t(j * steps + length));
@@ -2454,7 +2469,7 @@ struct SequenceCore<Instance>::Impl {
         std::vector<std::shared_ptr<Request>> alone, batch, speculative, drafting;
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
-        std::vector<char> looked_up;
+        std::vector<std::uint32_t> model_prefix;
         std::size_t decoding = 0;
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
@@ -2489,7 +2504,7 @@ struct SequenceCore<Instance>::Impl {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
-                    looked_up.push_back(1);
+                    model_prefix.push_back(0);
                     continue;
                 }
                 if (steps > 0 && request->position + steps + 1 <= max_context) {
@@ -2505,8 +2520,8 @@ struct SequenceCore<Instance>::Impl {
         }
         // The decoding requests alone, every one drafting: a step the batch gate times, plain while
         // plain steps of that many requests commit tokens faster than rounds.
-        const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
-                                 speculative.size() + drafting.size() == decoding;
+        const bool batch_gated = draft_probes && deferred.empty() && alone.empty() &&
+                                 batch.empty() && speculative.size() + drafting.size() == decoding;
         if (batch_gated && decoding == 1) { batch_gate.lone((speculative.empty() ? drafting : speculative).front()->id); }
         if (batch_gated && !batch_gate.speculates(decoding)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
@@ -2514,7 +2529,7 @@ struct SequenceCore<Instance>::Impl {
             drafting.clear();
             speculative.clear();
             proposals.clear();
-            looked_up.clear();
+            model_prefix.clear();
         }
         std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
         if (batch_gated) {
@@ -2548,12 +2563,44 @@ struct SequenceCore<Instance>::Impl {
             window = std::clamp<std::uint32_t>(
                 mtp_controller->select(signals, available, room, cohort), 1, steps);
         }
+        std::optional<models::dspine::ProposalTree> tree;
         if (!drafting.empty()) {
-            auto drafted = drafter_proposals(drafting, window);
+            std::vector<std::vector<TokenId>> drafted;
+            if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+                if (instance.executor->options().draft_tree) {
+                    auto& r = *drafting.front();
+                    const auto row = sample_row(r);
+                    if (row.params->temperature == 0 && !row.counts && !row.logprobs &&
+                        !r.constrained && r.options.execution.bad_words.empty()) {
+                        tree.emplace().budget = int(std::min(instance.executor->options().draft_tree,
+                                                             max_context - r.position - 1));
+                        // Only the greedy path is a contiguous suffix for copy extension.
+                        auto& chain = drafted.emplace_back(lookup_steps > 15 ? window : 0);
+                        instance.executor->draft_tree(r.feed.front(), window, *tree, chain);
+                    }
+                }
+            }
+            if (!tree) { drafted = drafter_proposals(drafting, window); }
             for (std::size_t j = 0; j < drafting.size(); ++j) {
+                const auto& r = *drafting[j];
+                model_prefix.push_back(static_cast<std::uint32_t>(drafted[j].size()));
+                // Only a lone request can ask for more than a DFlash2 block.
+                if (lookup_steps > 15 && drafted[j].size() == window) {
+                    const auto room = std::min<std::uint32_t>(lookup_steps, max_context - r.position - 1);
+                    runtime::extend_copy(slots[r.slot].fed, r.feed.front(), drafted[j],
+                                         lookup_ngram, room);
+                }
+                if (tree) {
+                    if (drafted[j].size() > window) {
+                        tree.reset(); // Verify the extended chain with the ordinary causal mask.
+                    } else {
+                        const auto first = tree->token.begin() + 1;
+                        drafted[j].assign(first, first + tree->count);
+                        model_prefix.back() = tree->count;
+                    }
+                }
                 proposals.push_back(std::move(drafted[j]));
                 speculative.push_back(drafting[j]);
-                looked_up.push_back(0);
             }
         }
         if (!deferred.empty()) { sample_deferred(deferred); }
@@ -2583,13 +2630,16 @@ struct SequenceCore<Instance>::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up, window); }
+        if (!speculative.empty()) {
+            speculative_round(speculative, proposals, model_prefix, window, tree ? &*tree : nullptr);
+        }
         const double step_seconds = seconds(start, Clock::now());
         // The controller times rounds of the drafter's proposals alone: a step that ran nothing
         // else and looked nothing up.
         if (mtp_controller && !drafting.empty() && alone.empty() && batch.empty() &&
             deferred.empty() &&
-            std::none_of(looked_up.begin(), looked_up.end(), [](char l) { return l != 0; })) {
+            std::equal(model_prefix.begin(), model_prefix.end(), proposals.begin(),
+                       [](auto prefix, const auto& row) { return prefix == row.size(); })) {
             mtp_controller->observe_execution(static_cast<std::uint32_t>(speculative.size()), window,
                                               step_seconds);
         }
@@ -2717,7 +2767,8 @@ struct SequenceCore<Instance>::Impl {
     // the last of them. `window`: the drafts the drafter proposed this round.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
                            const std::vector<std::vector<TokenId>>& proposals,
-                           const std::vector<char>& looked_up, std::uint32_t window) {
+                           const std::vector<std::uint32_t>& model_prefix, std::uint32_t window,
+                           const models::dspine::ProposalTree* tree) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -2780,7 +2831,12 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
-        executor.verify(sequences, tokens, widths);
+        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+            if (tree) { executor.verify_tree(tokens, *tree); }
+            else { executor.verify(sequences, tokens, widths); }
+        } else {
+            executor.verify(sequences, tokens, widths);
+        }
 
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
@@ -2888,28 +2944,42 @@ struct SequenceCore<Instance>::Impl {
         }
         Tensor targets(spec_targets.p, DType::I32, {verified_columns});
         ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
-        Tensor extents(spec_extents.p, DType::I32, {rows_n});
-        Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
-        Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
-        Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
-        Tensor counts(spec_counts.p, DType::I32, {rows_n});
-        Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
-        {
-            auto scope = sample_workspace->scope();
-            const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
-            ops::speculative_accept_coupled_drafts(
-                targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
-                accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
-                stream, &column_starts);
-        }
         auto* host = staged + b * (k + 2);
-        CUDA_CHECK(
-            cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
-                                   stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        std::array<std::int32_t, 16> path{};
+        if (tree) {
+            CUDA_CHECK(cudaMemcpyAsync(host, targets.data, tokens.size() * sizeof(TokenId),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            // Follow only visited targets. Reorder the feed ledger to the same path as KV.
+            std::array<std::int32_t, 32> choices{};
+            std::copy_n(host, tokens.size(), choices.begin());
+            const int count = tree->follow({choices.data(), tokens.size()}, host, path.data());
+            for (int i = 0; i < count; ++i) { tokens[i] = tree->token[path[i]]; }
+            host[w] = count;
+            host[w + 1] = count - 1;
+        } else {
+            Tensor extents(spec_extents.p, DType::I32, {rows_n});
+            Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
+            Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
+            Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
+            Tensor counts(spec_counts.p, DType::I32, {rows_n});
+            Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
+            {
+                auto scope = sample_workspace->scope();
+                const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
+                ops::speculative_accept_coupled_drafts(
+                    targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
+                    accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
+                    stream, &column_starts);
+            }
+            CUDA_CHECK(
+                cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(
+                cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
+                                       stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        }
         instance.executor->check_experts();
 
         // The output policy takes its part of each licensed run; the executor then keeps the tokens
@@ -2953,12 +3023,13 @@ struct SequenceCore<Instance>::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
-            if (looked_up[j] != 0) {
-                // Reported with the n-gram proposals as well: the context, not a model, proposed
-                // them.
+            if (model_prefix[j] == 0 || draft_extents[j] > model_prefix[j]) {
+                // A mixed round counts only the verified suffix as lookup drafts.
                 ++r.speculative.ngram_rounds;
-                r.speculative.ngram_drafted_tokens += draft_extents[j];
-                r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
+                r.speculative.ngram_drafted_tokens += draft_extents[j] - model_prefix[j];
+                if (std::uint32_t(drafts_n) > model_prefix[j]) {
+                    r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n) - model_prefix[j];
+                }
             } else if (mtp_controller) {
                 r.mtp_signal.observe(draft_extents[j], std::uint32_t(drafts_n));
                 ++r.speculative.rounds_per_window[window - 1];
@@ -3003,6 +3074,9 @@ struct SequenceCore<Instance>::Impl {
                     ops::increment_token_counts(ids, row_counts, stream);
                 }
             }
+        }
+        if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
+            if (tree) { executor.compact_tree({path.data(), kept.front()}); }
         }
         executor.commit(sequences, kept);
         for (std::size_t j = 0; j < b; ++j) {

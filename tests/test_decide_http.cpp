@@ -1,4 +1,5 @@
 #include "serve/decide_http.h"
+#include "serve/generation_service.h"
 #include "serve/http_server.h"
 #include "serve/systemone.h"
 
@@ -239,6 +240,13 @@ int main() {
                               cleared.instructions == "use the image" &&
                               build_decide_group_request(batch, groups.front()).media.size() == 1,
                           "clearing images must preserve inherited text and other items' images");
+        const auto vision = build_decide_group_request(batch, groups.front());
+        const auto image = make_decision_read(vision, vision.questions.front(), {1, 2});
+        const auto text = make_decision_read(cleared, cleared.questions.front(), {1, 2});
+        failures += check(text_only_reads(std::array{BranchRead{.request = &text}}) &&
+                              !text_only_reads(std::array{BranchRead{.request = &text},
+                                                          BranchRead{.request = &image}}),
+                          "only a pass without media can use token-only branches");
     }
 
     {
@@ -260,6 +268,25 @@ int main() {
         const auto& diag = result.at("decisions").at(0).at("diagnostics");
         failures += check(diag.at("prior_method") == "batch" && diag.at("prior_strength") == 0.75,
                           "report the effective batch correction");
+    }
+
+    {
+        const Json choice = {{"question", "Q?"}, {"options", {"a", "b"}}};
+        Json items = Json::array({choice, choice, choice, choice});
+        items[0]["level"] = "raw";
+        items[1]["level"] = "tacit";
+        items[2]["level"] = "raw";
+        items[2]["debias"] = "runoff";
+        const auto batch = parse_decide_request(
+            Json{{"state", "S"}, {"level", "L0"}, {"prior", "content_free"},
+                 {"adaptive", true}, {"items", items}});
+        failures += check(!batch.items[0].adaptive && !batch.items[0].runoff &&
+                              !batch.items[0].rotations && batch.items[1].adaptive &&
+                              batch.items[1].rotations && batch.items[2].runoff &&
+                              !batch.items[2].rotations && batch.items[3].rotations &&
+                              batch.items[3].rotations->prior == ChoicePrior::ContentFree &&
+                              group_decide_items(batch).size() == 3,
+                          "raw must reset only its own inherited mode before explicit overrides");
     }
 
     // 5. Clear errors for unsupported AnyJev modes and malformed inputs.

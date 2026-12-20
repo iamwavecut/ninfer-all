@@ -74,7 +74,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                     "or by context lookup (--lookup-ngram)");
     }
     const std::uint32_t lookup_drafts =
-        runtime::lookup_round_width(speculative, mg::Executor::kMaxDrafts,
+        runtime::lookup_round_width(speculative, mg::Executor::kMaxLookupDrafts,
                                     SpeculativeOptions::kAutomaticLookupDraftTokens, "Muse Glimmer");
     if (!dflash2 && speculative.draft_tokens != 0) {
         throw std::invalid_argument("Muse Glimmer: --draft-tokens sizes the DFlash2 drafter's "
@@ -108,6 +108,15 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                     "(--vision-residency resident|overlay)");
     }
     const mg::KvFormat kv = mg::kv_format(options.kv_cache);
+    if (speculative.draft_gemv_order &&
+        (options.tensor_parallel || kv.quantized() || kv.sealed() ||
+         (options.nvfp4_w4a8_int && !options.nvfp4_w4a16))) {
+        throw std::invalid_argument(
+            "--draft-gemv-order requires one GPU, unsealed F16 KV and W4A16 decode");
+    }
+    if (speculative.draft_tree && (options.tensor_parallel || kv.quantized() || kv.sealed())) {
+        throw std::invalid_argument("--draft-tree requires one GPU and unsealed F16 KV");
+    }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     inspect.complete();
@@ -214,6 +223,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.draft_tokens  = draft_tokens;
     executor.lookup_tokens = lookup_drafts;
     executor.dflash2       = dflash2;
+    executor.draft_probes  = speculative.draft_probes;
+    executor.draft_tree    = speculative.draft_tree;
+    executor.draft_gemv_order = speculative.draft_gemv_order;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
     // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstddef>
 #include <iterator>
 #include <stdexcept>
@@ -380,6 +381,10 @@ GenerationService::GenerationService(
     ServeOptions options, StartupObserver startup_observer, DiagnosticObserver diagnostic_observer,
     std::function<void(const ninfer::SlotAutoSaveEvent&)> auto_save_listener)
     : options_(std::move(options)) {
+    if (const char* trace = std::getenv("NINFER_PREFIX_DEBUG");
+        trace && std::string_view(trace) == "1") {
+        prefix_trace_ = std::make_unique<PrefixTrace>();
+    }
     // Inline ECC on GDDR6X GeForce cards reserves ~6.25% of VRAM for checksums and taxes
     // memory bandwidth on every access. Decode is bandwidth-bound, so an ECC-enabled card
     // silently loses a large share of its published throughput and KV capacity while looking
@@ -492,6 +497,10 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     std::vector<StagedRequest> one;
     one.push_back(stage(request, consumer_mode, observation, std::move(is_cancelled),
                         std::move(context_cache)));
+    if (prefix_trace_) {
+        const auto ids = one.front().submission.prompt.token_ids();
+        one.front().prepared.trace_prompt.assign(ids.begin(), ids.end());
+    }
     return std::move(submit_group(std::move(one)).front());
 }
 
@@ -943,14 +952,14 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         }
     }
     GenerationOutcome outcome;
-    outcome.tokens              = result.generated_token_ids;
+    outcome.tokens              = std::move(result.generated_token_ids);
     outcome.text                = std::move(result.content);
     outcome.reasoning           = std::move(result.reasoning);
     outcome.content_logprobs    = std::move(result.content_logprobs);
     outcome.prompt_logprobs     = std::move(result.prompt_logprobs);
     outcome.branches            = std::move(result.branches);
     outcome.prompt_tokens       = static_cast<int>(result.prompt.prompt_tokens);
-    outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());
+    outcome.completion_tokens   = static_cast<int>(outcome.tokens.size());
     outcome.reasoning_tokens    = static_cast<int>(result.reasoning_tokens);
     outcome.thinking            = result.thinking;
     outcome.bad_words           = result.bad_words;
@@ -1011,6 +1020,11 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     // consumes them anyway.
     if (!prepared.parallel_tool_calls && outcome.tool_calls.size() > 1) {
         outcome.tool_calls.resize(1);
+    }
+    if (!prepared.trace_prompt.empty()) {
+        const auto line = prefix_trace_->complete(std::move(prepared.trace_prompt), outcome.tokens,
+                                                  result.reused_prompt_tokens);
+        if (!line.empty()) { write_console_log(ConsoleLogLevel::Info, line); }
     }
     return outcome;
 }

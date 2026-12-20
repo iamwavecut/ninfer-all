@@ -166,6 +166,8 @@ void parse_shared_settings(const Json& object, DecideItem& target, const std::st
         const std::string& level = val.get_ref<const std::string&>();
         if (level == "raw") {
             target.adaptive = false;
+            target.runoff   = false;
+            target.rotations.reset();
         } else if (level == "tacit") {
             target.adaptive = true;
         } else if (level == "L0" || level == "l0") {
