@@ -165,6 +165,7 @@ struct SequenceCore<Instance>::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    bool saw_tool_call = false;
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
     // current branch's tokens fed, branch_results the branches read; the first branch's token and
@@ -2289,6 +2290,31 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
+    // A Mistral 5 sequence cannot rewind its recurrent matrices to an arbitrary token
+    // as Flint and Muse can rewind their rings. Keep the first committed boundary at a
+    // tool call so a client that serializes its arguments differently can still reuse
+    // the reasoning. The live endpoint and the prompt checkpoint stay in place.
+    void checkpoint_tool_call(Request& r) {
+        if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
+            if (r.saw_tool_call || !reuse_prefixes || !r.reusable || r.disposable || r.branches ||
+                !store.enabled() || !r.output.in_tool_call()) {
+                return;
+            }
+            r.saw_tool_call = true;
+            const Slot& slot = slots[r.slot];
+            const auto at = static_cast<std::uint32_t>(slot.fed.size());
+            if (at < r.prompt_tokens.size() + kMinStoredTokens) { return; }
+            // Only the generated part saves work over the existing prompt anchor.
+            const auto bytes = instance.executor->image_bytes(at);
+            if (bytes > store.host_budget() ||
+                double(at - r.prompt_tokens.size()) * kPrefillSecondsPerToken <=
+                    2.0 * double(bytes) / kImageCopyBytesPerSecond) {
+                return;
+            }
+            store_image(r.slot, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateResponseReplay);
+        }
+    }
+
     // The same for a run of sampled tokens (a speculative round's licensed tokens), without the
     // capacity check, which the caller makes once the round's position is known: returns how many
     // of them the policy accepted. The next step feeds the last accepted one (the first when none
@@ -2361,6 +2387,7 @@ struct SequenceCore<Instance>::Impl {
             finish_committed(request, decision.finish_reason, committed);
             return accepted;
         }
+        if (committed) { checkpoint_tool_call(r); }
         r.feed.assign(1, tokens[accepted > 0 ? accepted - 1 : 0]);
         if (decision.continuation == ContinuationAction::ApplyTargetControl) {
             // A reached thinking budget or the loop guard's conclusion closes the reasoning the
@@ -3093,7 +3120,11 @@ struct SequenceCore<Instance>::Impl {
                 if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
                     finish(batch[j], *reason);
                 }
-                if (r.words_rewind) { complete_words_rewind(r); }
+                if (r.words_rewind) {
+                    complete_words_rewind(r);
+                } else if (active(batch[j])) {
+                    checkpoint_tool_call(r);
+                }
                 check_capacity(batch[j]);
             } catch (...) {
                 fail(batch[j], std::current_exception());
