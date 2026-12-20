@@ -125,6 +125,7 @@ jobs:
           # jobs the package job needs the aggregate and compiles any changed units itself.
           $restore = @('.github/scripts/hf-build-cache.py', 'restore', '--directory', '.cache/objects', '--merged-branch')
           if ('${{ inputs.phase }}' -eq 'objects') {
+            $restore += '--warm-start'
             python @restore --family $env:HF_CACHE_AGGREGATE --baseline build-cache-baseline.tsv
             if ($LASTEXITCODE -ne 0) { throw 'Aggregate cache restore failed' }
             "HF_CACHE_BASELINE=$pwd/build-cache-baseline.tsv" >> $env:GITHUB_ENV

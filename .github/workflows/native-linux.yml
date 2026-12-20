@@ -144,6 +144,7 @@ jobs:
           # jobs the package job needs the aggregate and compiles any changed units itself.
           restore=(python3.11 .github/scripts/hf-build-cache.py restore --directory .cache/objects --merged-branch)
           if [[ "$PHASE" == objects ]]; then
+            restore+=(--warm-start)
             "${restore[@]}" --family "$HF_CACHE_AGGREGATE" --baseline build-cache-baseline.tsv
             echo "HF_CACHE_BASELINE=$PWD/build-cache-baseline.tsv" >> "$GITHUB_ENV"
             "${restore[@]}" --family "$HF_CACHE_FAMILY"
