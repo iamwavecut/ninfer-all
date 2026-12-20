@@ -6,6 +6,7 @@
 #include "ninfer/engine.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/branch_memo.h"
+#include "serve/prefix_trace.h"
 #include "serve/request.h"
 #include "serve/serve_options.h"
 
@@ -153,6 +154,8 @@ struct PreparedRequest {
     std::shared_ptr<void> answer_now_enrollment;
     // Set by submit_branches. Without `generation`, the memo held every read.
     std::optional<HeldBranches> held_branches;
+    // Only ordinary generations with NINFER_PREFIX_DEBUG=1 retain prompt IDs.
+    std::vector<TokenId> trace_prompt;
 };
 
 // A request prepared up to its Engine submission: its prompt is rendered and tokenized and it
@@ -366,6 +369,7 @@ private:
     // a flood of counts is rejected before it can occupy the threads generation prepares on.
     std::shared_ptr<RequestCapacity> count_capacity_;
     std::shared_ptr<BranchMemo> branch_memo_;
+    std::unique_ptr<PrefixTrace> prefix_trace_;
 };
 
 } // namespace ninfer::serve
