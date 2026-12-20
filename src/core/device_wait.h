@@ -35,6 +35,20 @@ struct DeviceWaitState;
 // tools that slow the device many times over (Nsight Compute, compute-sanitizer); 0 turns both
 // watches off. A watch constructed with a limit of its own keeps it.
 
+// NINFER_CUDA_STAGE_SYNC=1 waits on the worker's current device at safe boundaries outside
+// graph capture. The last completed stage narrows failures reported by a later CUDA call.
+bool cuda_stage_sync_from_environment() noexcept;
+inline bool cuda_stage_sync() noexcept {
+    static const bool enabled = cuda_stage_sync_from_environment();
+    return enabled;
+}
+void trace_cuda_stage(const char* stage, const char* file, int line) noexcept;
+
+#define NINFER_CUDA_STAGE(stage) \
+    do { \
+        if (::ninfer::cuda_stage_sync()) { ::ninfer::trace_cuda_stage(stage, __FILE__, __LINE__); } \
+    } while (false)
+
 // Waits for device work. Each returns what the CUDA call it names returns, or the error of the
 // wait that follows it.
 cudaError_t wait_for_stream(cudaStream_t stream) noexcept;    // cudaStreamSynchronize

@@ -524,6 +524,21 @@ cudaError_t wait_for_event(cudaEvent_t event) noexcept {
     return cudaEventSynchronize(event);
 }
 
+bool cuda_stage_sync_from_environment() noexcept {
+    const char* value = std::getenv("NINFER_CUDA_STAGE_SYNC");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+void trace_cuda_stage(const char* stage, const char* file, int line) noexcept {
+    int device = -1;
+    cuda_check(cudaGetDevice(&device), stage, file, line);
+    const auto status = wait_for_device();
+    std::fprintf(stderr, "[cuda-stage] device=%d stage=%s status=%s %s:%d\n", device, stage,
+                 cudaGetErrorName(status), file, line);
+    std::fflush(stderr);
+    cuda_check(status, stage, file, line);
+}
+
 cudaError_t wait_for_device() noexcept {
     const DeviceWaitScope scope("the device");
     return cudaDeviceSynchronize();

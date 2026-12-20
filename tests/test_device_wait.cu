@@ -328,6 +328,23 @@ int main() {
     }
     int failures = check(probe.exited && probe.status == 0, "the device query failed", probe);
 
+    const Outcome traced = run_child([] {
+        setenv("NINFER_CUDA_STAGE_SYNC", "1", 1);
+        CUDA_CHECK(cudaSetDevice(0));
+        NINFER_CUDA_STAGE("verify.target");
+        return 0;
+    });
+    failures += check(traced.exited && traced.status == 0 &&
+                          says(traced, "[cuda-stage] device=0 stage=verify.target status=cudaSuccess"),
+                      "the stage wait must identify the device and the completed stage", traced);
+    const Outcome quiet = run_child([] {
+        unsetenv("NINFER_CUDA_STAGE_SYNC");
+        NINFER_CUDA_STAGE("decode");
+        return 0;
+    });
+    failures += check(quiet.exited && quiet.status == 0 && !says(quiet, "[cuda-stage]"),
+                      "ordinary inference must not trace CUDA stages", quiet);
+
     const Outcome stalled = run_child(stall);
     failures += check(stalled.signal == SIGABRT, "a stalled wait did not end the process", stalled);
     failures += check(says(stalled, "ninfer: the test worker (thread ") &&

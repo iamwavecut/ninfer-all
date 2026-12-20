@@ -2202,6 +2202,7 @@ struct Gemma4Core::Impl {
             // Every token of a scored prompt's step leaves its logits; the last one's at the
             // prompt's end draw the first token as an ordinary prompt's single column does.
             executor.forward(r.slot, chunk, n);
+            NINFER_CUDA_STAGE("prefill");
             score_prompt(r, n);
             end_prefill(request, n, n - 1, n);
             return;
@@ -2212,6 +2213,7 @@ struct Gemma4Core::Impl {
         // and values.
         executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U, media,
                          prefill_state_at(r), encoded_media.cache);
+        NINFER_CUDA_STAGE("prefill");
         if (std::any_of(media.begin(), media.end(),
                         [](const auto& item) { return item.embeddings.empty(); })) {
             r.vision_seconds += executor.last_media_seconds();
@@ -2451,6 +2453,7 @@ struct Gemma4Core::Impl {
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
         executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0U : 1U);
+        NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
         r.progress = Clock::now();
@@ -2898,6 +2901,7 @@ struct Gemma4Core::Impl {
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
             instance.executor->forward(r.slot, r.feed, 1);
+            NINFER_CUDA_STAGE("decode");
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -2991,6 +2995,7 @@ struct Gemma4Core::Impl {
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
         executor.decode(sequences, tokens);
+        NINFER_CUDA_STAGE("decode");
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(batch.size()));
@@ -3127,6 +3132,7 @@ struct Gemma4Core::Impl {
                 executor.draft(mtp_sequences, mtp_anchors, steps, mtp_drafts, confidence,
                                gumbel ? std::span<const ops::SamplingConfig>(mtp_configs)
                                       : std::span<const ops::SamplingConfig>{});
+                NINFER_CUDA_STAGE("draft");
                 for (std::size_t m = 0; m < lengths.size(); ++m) {
                     for (std::uint32_t i = 0; i < steps; ++i) {
                         const float p = confidence[m * steps + i];
@@ -3141,6 +3147,7 @@ struct Gemma4Core::Impl {
             } else {
                 executor.draft(mtp_sequences, mtp_anchors, mtp_drafts, steps, mtp_configs,
                                mtp_lengths, lengths);
+                NINFER_CUDA_STAGE("draft");
             }
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
@@ -3206,6 +3213,7 @@ struct Gemma4Core::Impl {
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
         executor.verify(sequences, tokens, widths);
+        NINFER_CUDA_STAGE("verify.target");
 
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
@@ -3334,6 +3342,7 @@ struct Gemma4Core::Impl {
             cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
                                    stream));
+        NINFER_CUDA_STAGE("verify.sample");
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         instance.executor->check_experts();
 
@@ -3429,6 +3438,7 @@ struct Gemma4Core::Impl {
             }
         }
         executor.commit(sequences, kept);
+        NINFER_CUDA_STAGE("commit");
         // The controller measures rounds of the assistant's drafts only: a lookup changes the
         // round's width. The plan prices the rows verified, whatever proposed them.
         if (mtp_controller) {
