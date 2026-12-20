@@ -30,6 +30,7 @@ struct DecideItem {
         std::make_shared<const std::vector<ContentPart>>();
     DecisionQuestion question;
     bool runoff                    = false;
+    std::optional<RotationOptions> rotations;
     double recheck_margin          = 0.0;
     bool adaptive                  = false;
     double tau                     = 0.5;

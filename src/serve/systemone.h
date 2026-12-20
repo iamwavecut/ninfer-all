@@ -79,6 +79,22 @@ struct DecisionQuestion {
     std::optional<std::uint32_t> reasoning_budget;
 };
 
+// Cyclic listings apply only to unordered choices. The two margins have different units:
+// stopping uses log odds, while the subsequent reasoning gate uses a probability difference.
+struct RotationOptions {
+    bool canonical = false;
+    bool adaptive = false;
+    std::size_t limit = kMaximumDecisionOptions;
+    std::size_t wave = 2;
+    std::size_t minimum = 2;
+    double margin = 8.5;
+
+    bool operator==(const RotationOptions&) const = default;
+};
+
+void parse_decision_mode(const RequestJson& body, const std::string& scope, bool& runoff,
+                         std::optional<RotationOptions>& rotations, bool level_l0 = false);
+
 struct DecisionRequest {
     DecisionDialect dialect = DecisionDialect::SystemOne;
     std::string model;
@@ -102,6 +118,7 @@ struct DecisionRequest {
     // options' order: each option is first judged alone (a yes or no read), the few most likely
     // are kept, and those are compared in listings where each takes every position.
     bool runoff = false;
+    std::optional<RotationOptions> rotations;
     // An answer whose margin lies below this is read again alone, outside any shared pass, so
     // near ties do not depend on what else ran with them; 0 reads every answer once.
     double recheck_margin = 0.0;
@@ -186,7 +203,14 @@ struct DecisionAnswer {
     std::uint32_t reasoning_tokens = 0;
     std::vector<double> one_pass_probabilities;
     double one_pass_margin = 0.0;
+    std::size_t shifts_used = 0;
 };
+
+// Order of original indices for a canonical listing. Equal display text is disambiguated
+// by its description and typed wire value, then by original index.
+[[nodiscard]] std::vector<std::size_t> canonical_choices(const DecisionQuestion& question);
+[[nodiscard]] std::size_t decision_winner(const DecisionQuestion& question,
+                                           std::span<const double> probabilities, bool canonical);
 
 // The answer of one read from its first token's record, `label_tokens` aligned with
 // `labels.texts`, or std::runtime_error when the read produced no answer token.
@@ -266,6 +290,6 @@ struct RunoffCandidates {
 // `output_tokens` summed over the reads.
 [[nodiscard]] std::string make_decision_response(const DecisionRequest& request,
                                                  std::span<const DecisionAnswer> answers,
-                                                 int input_tokens, int output_tokens);
+                                                 std::uint64_t input_tokens, std::uint64_t output_tokens);
 
 } // namespace ninfer::serve

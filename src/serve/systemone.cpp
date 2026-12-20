@@ -13,6 +13,8 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <tuple>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -547,13 +549,89 @@ double probability_margin(std::span<const double> probabilities) {
 
 } // namespace
 
+void parse_decision_mode(const RequestJson& body, const std::string& scope, bool& runoff,
+                         std::optional<RotationOptions>& rotations, bool level_l0) {
+    if (level_l0 || present(body, "debias")) {
+        const auto mode = present(body, "debias") ? body.at("debias") : Json("l0");
+        const bool l0 = mode == "l0" || mode == "L0" || mode == "cyclic_shift";
+        if (!l0 && mode != "none" && mode != "runoff") {
+            bad_request("debias must be none, runoff or l0", scope + "debias");
+        }
+        if ((level_l0 && !l0) || (present(body, "runoff") && runoff != (mode == "runoff"))) {
+            bad_request("conflicting decision modes", scope + "debias");
+        }
+        runoff = mode == "runoff";
+        if (!l0) { rotations.reset(); }
+        else if (!rotations) { rotations.emplace(); }
+    }
+    for (const char* key : {"canonical_order", "max_permutations", "adaptive_shifts",
+                            "adaptive_wave", "adaptive_min_shifts", "adaptive_margin"}) {
+        if (present(body, key) && !rotations) {
+            bad_request("this option requires L0", scope + key);
+        }
+    }
+    if (!rotations) { return; }
+    auto& o = *rotations;
+    const auto flag = [&](const char* key, bool& target) {
+        if (!present(body, key)) { return; }
+        if (!body.at(key).is_boolean()) { bad_request("expected a boolean", scope + key); }
+        target = body.at(key).get<bool>();
+    };
+    const auto count = [&](const char* key, std::size_t& target) {
+        if (!present(body, key)) { return; }
+        const auto& value = body.at(key);
+        if (!value.is_number_integer() || value < 1 || value > kMaximumDecisionOptions) {
+            bad_request("expected an integer from 1 to 255", scope + key);
+        }
+        target = value.get<std::size_t>();
+    };
+    flag("canonical_order", o.canonical);
+    flag("adaptive_shifts", o.adaptive);
+    count("max_permutations", o.limit);
+    count("adaptive_wave", o.wave);
+    count("adaptive_min_shifts", o.minimum);
+    if (present(body, "adaptive_margin")) {
+        const auto& value = body.at("adaptive_margin");
+        if (!value.is_number() || !std::isfinite(value.get<double>()) || value < 0) {
+            bad_request("adaptive_margin must be finite and nonnegative", scope + "adaptive_margin");
+        }
+        o.margin = value.get<double>();
+    }
+}
+
+std::vector<std::size_t> canonical_choices(const DecisionQuestion& question) {
+    std::vector<std::size_t> order(question.options.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](auto i, auto j) {
+        const auto& a = question.options[i];
+        const auto& b = question.options[j];
+        return std::tie(a.text, a.description, a.value) < std::tie(b.text, b.description, b.value);
+    });
+    return order;
+}
+
+std::size_t decision_winner(const DecisionQuestion& question,
+                            std::span<const double> probabilities, bool canonical) {
+    if (probabilities.empty()) { throw std::logic_error("missing decision probabilities"); }
+    const auto best = std::max_element(probabilities.begin(), probabilities.end());
+    if (canonical && question.type == DecisionType::Choice &&
+        std::count(probabilities.begin(), probabilities.end(), *best) > 1) {
+        for (const auto i : canonical_choices(question)) {
+            if (probabilities[i] == *best) { return i; }
+        }
+    }
+    return static_cast<std::size_t>(best - probabilities.begin());
+}
+
 DecisionRequest parse_systemone_request(const Json& body) {
     if (!body.is_object()) { bad_request("request body must be a JSON object"); }
     refuse_media(body, {"audio", "videos"});
     refuse_unknown_fields(body,
                           {"model", "state", "files", "images", "questions", "instructions",
                            "chat_template_kwargs", "joint", "recheck_margin", "conversation",
-                           "layout", "runoff", "reasoning_margin", "reasoning_budget"},
+                           "layout", "runoff", "debias", "canonical_order", "max_permutations",
+                           "adaptive_shifts", "adaptive_wave", "adaptive_min_shifts", "adaptive_margin",
+                           "reasoning_margin", "reasoning_budget"},
                           "");
     if (present(body, "joint")) {
         if (!body.at("joint").is_boolean()) {
@@ -584,6 +662,10 @@ DecisionRequest parse_systemone_request(const Json& body) {
     out.reasoning_budget = parse_reasoning_budget(body);
     out.layout           = parse_layout(body, out.conversation.has_value());
     out.runoff           = parse_runoff(body);
+    parse_decision_mode(body, "", out.runoff, out.rotations);
+    if (out.rotations && out.layout == DecisionLayout::SchemaFirst) {
+        bad_request("rotating choices requires state_first", "layout");
+    }
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
     }
@@ -695,7 +777,9 @@ DecisionRequest parse_decisions_request(const Json& body) {
     refuse_media(body, {"images", "files", "audio", "videos"});
     refuse_unknown_fields(body,
                           {"model", "input", "questions", "safety_identifier", "recheck_margin",
-                           "conversation", "layout", "runoff", "reasoning_margin",
+                           "conversation", "layout", "runoff", "debias", "canonical_order", "max_permutations",
+                           "adaptive_shifts", "adaptive_wave", "adaptive_min_shifts", "adaptive_margin",
+                           "reasoning_margin",
                            "reasoning_budget"},
                           "");
     DecisionRequest out;
@@ -712,6 +796,10 @@ DecisionRequest parse_decisions_request(const Json& body) {
     out.reasoning_budget = parse_reasoning_budget(body);
     out.layout           = parse_layout(body, out.conversation.has_value());
     out.runoff           = parse_runoff(body);
+    parse_decision_mode(body, "", out.runoff, out.rotations);
+    if (out.rotations && out.layout == DecisionLayout::SchemaFirst) {
+        bad_request("rotating choices requires state_first", "layout");
+    }
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
     }
@@ -1313,8 +1401,8 @@ DecisionAnswer runoff_choose(const DecisionQuestion& question, const RunoffCandi
 }
 
 std::string make_decision_response(const DecisionRequest& request,
-                                   std::span<const DecisionAnswer> answers, int input_tokens,
-                                   int output_tokens) {
+                                   std::span<const DecisionAnswer> answers, std::uint64_t input_tokens,
+                                   std::uint64_t output_tokens) {
     if (answers.size() != request.questions.size()) {
         throw std::logic_error("decision answers do not match the questions");
     }
@@ -1333,6 +1421,7 @@ std::string make_decision_response(const DecisionRequest& request,
         OutJson detail = {{"label_mass", read.label_mass},
                           {"argmax_is_label", read.argmax_is_label},
                           {"readout", read.exact ? "exact" : "top_k"}};
+        if (read.shifts_used) { detail["shifts_used"] = read.shifts_used; }
         if (read.reasoned) {
             detail["reasoning"] = {{"tokens", read.reasoning_tokens},
                                    {"one_pass_probabilities", read.one_pass_probabilities},
@@ -1424,9 +1513,8 @@ std::string make_decision_response(const DecisionRequest& request,
             answer.probabilities.empty()) {
             throw std::logic_error("decision probabilities do not match the options");
         }
-        const auto best                  = static_cast<std::size_t>(
-            std::max_element(answer.probabilities.begin(), answer.probabilities.end()) -
-            answer.probabilities.begin());
+        const auto best = decision_winner(question, answer.probabilities,
+                                          request.rotations && request.rotations->canonical);
         const double confidence = answer.probabilities[best] * answer.label_mass;
         OutJson entry;
         OutJson diagnostic = read_detail(answer);

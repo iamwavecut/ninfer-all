@@ -242,20 +242,14 @@ int main() {
 
     // 5. Clear errors for unsupported AnyJev modes and malformed inputs.
     {
-        failures += check(expect_api_status(
-                              Json{{"state", "S"},
-                                   {"question", "Q?"},
-                                   {"options", {"a", "b"}},
-                                   {"level", "L0"}},
-                              400, "L0"),
-                          "level='L0' must return 400 with clear unsupported-mode message");
-        failures += check(expect_api_status(
-                              Json{{"state", "S"},
-                                   {"question", "Q?"},
-                                   {"options", {"a", "b"}},
-                                   {"debias", "cyclic_shift"}},
-                              400, "cyclic_shift"),
-                          "debias='cyclic_shift' must return 400");
+        auto rotated = parse_decide_request(
+            Json{{"state", "S"}, {"level", "L0"}, {"canonical_order", true},
+                 {"items", {{{"question", "Q?"}, {"options", {"a", "b"}}},
+                            {{"question", "P?"}, {"options", {"b", "c"}},
+                             {"debias", "cyclic_shift"}, {"max_permutations", 1}}}}});
+        failures += check(rotated.items[0].rotations && rotated.items[0].rotations->canonical &&
+                              rotated.items[1].rotations && rotated.items[1].rotations->limit == 1,
+                          "AnyJev L0 defaults or per-item overrides were lost");
         failures += check(expect_api_status(
                               Json{{"state", "S"},
                                    {"question", "Q?"},
