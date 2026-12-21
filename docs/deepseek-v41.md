@@ -598,6 +598,8 @@ positions) reads images with `--vision`:
   matrices multiply BF16 inputs into FP32 sums; the attention runs in the dense flash kernel,
   without a score matrix. On an RTX 3090 a 1,280x960 image (6,348 patches) took 0.27 s, against
   0.88 s with cuBLAS products around a separate softmax.
+  The aligner writes its output rows into the patch buffer after the tower consumes the patches.
+  The device reserves space for the larger of the two arrays.
 - **The text model.** The span's rows take the place of the tokens' embeddings. The router adds the
   release's image routing bias at those positions, and the Engram neither adds rows there nor
   looks back past them: an n-gram that would reach into an image starts after it.

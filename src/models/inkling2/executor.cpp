@@ -396,7 +396,7 @@ struct Executor::Impl {
     std::unique_ptr<Spark> spark;
     // The vision tower and its buffers: an image's patches, a span's rows.
     std::unique_ptr<VisionTower> tower;
-    DeviceBuffer d_patches, d_image_rows;
+    DeviceBuffer d_media;
 
     static constexpr int kR = Executor::kHistory;
 
@@ -3013,9 +3013,10 @@ struct Executor::Impl {
         // A piece at a time through the device rows, each copy ordered after the placement before.
         for (const ImageRows& piece : images) {
             const int count = int(piece.embeddings.size() / std::size_t(hidden));
-            CUDA_CHECK(cudaMemcpyAsync(d_image_rows.p, piece.embeddings.data(),
-                                       piece.embeddings.size() * 2, cudaMemcpyHostToDevice, stream));
-            kernels::place_rows(static_cast<const __nv_bfloat16*>(d_image_rows.p), count, hidden,
+            CUDA_CHECK(cudaMemcpyAsync(d_media.p, piece.embeddings.data(),
+                                       piece.embeddings.size() * 2, cudaMemcpyHostToDevice,
+                                       stream));
+            kernels::place_rows(static_cast<const __nv_bfloat16*>(d_media.p), count, hidden,
                                 h + std::int64_t(piece.row) * hidden, stream);
         }
     }
@@ -3028,13 +3029,16 @@ struct Executor::Impl {
         }
         tower = std::make_unique<VisionTower>(model, options.vision_max_patches);
         const VisionConfig& vc = tower->config();
-        d_image_rows = DeviceBuffer(std::size_t(vc.max_image_tokens) * hidden * 2);
-        d_patches    = DeviceBuffer(std::size_t(options.vision_max_patches) * vc.patch_features() * 2);
+        // The tower consumes the patches before it writes the rows. Prompt
+        // placement reuses the same storage after encoding has finished.
+        const auto row_values   = std::size_t(vc.max_image_tokens) * hidden;
+        const auto patch_values = std::size_t(options.vision_max_patches) * vc.patch_features();
+        d_media                 = DeviceBuffer(std::max(row_values, patch_values) * 2);
     }
 
     [[nodiscard]] std::uint64_t vision_owned_bytes() const noexcept {
         if (!tower) { return 0; }
-        return tower->owned_bytes() + d_image_rows.bytes + d_patches.bytes;
+        return tower->owned_bytes() + d_media.bytes;
     }
 
     std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
@@ -3048,12 +3052,12 @@ struct Executor::Impl {
             span > vc.max_image_tokens || rows.size() < std::size_t(span) * hidden) {
             throw std::invalid_argument("inkling2 encode_image: invalid image");
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_patches.p, patches.data(), patches.size() * 2,
+        CUDA_CHECK(cudaMemcpyAsync(d_media.p, patches.data(), patches.size() * 2,
                                    cudaMemcpyHostToDevice, stream));
         workspace->reset();
-        tower->encode(static_cast<const __nv_bfloat16*>(d_patches.p), grid_w, grid_h,
-                      static_cast<__nv_bfloat16*>(d_image_rows.p), *workspace, stream);
-        CUDA_CHECK(cudaMemcpyAsync(rows.data(), d_image_rows.p, std::size_t(span) * hidden * 2,
+        tower->encode(static_cast<const __nv_bfloat16*>(d_media.p), grid_w, grid_h,
+                      static_cast<__nv_bfloat16*>(d_media.p), *workspace, stream);
+        CUDA_CHECK(cudaMemcpyAsync(rows.data(), d_media.p, std::size_t(span) * hidden * 2,
                                    cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         return span;

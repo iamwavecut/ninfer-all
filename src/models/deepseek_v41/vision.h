@@ -52,6 +52,8 @@ public:
 
     // The patches (BF16 [grid_h * grid_w][patch features] on the device) to the span's rows, BF16
     // [span_tokens(aligner rows, aligner columns)][projection_dim] in `out` on the device.
+    // The patch projection finishes reading its input on stream before the final
+    // projection writes the rows. The caller may use the same buffer for both.
     void encode(const __nv_bfloat16* patches, int grid_w, int grid_h, __nv_bfloat16* out,
                 WorkspaceArena& workspace, cudaStream_t stream) const;
 

@@ -249,6 +249,8 @@ tokenization, the chat template, output parsing and the serving protocols.
   RTX 3090 a 1,280x960 image took 0.13 s, against 0.26 s with cuBLAS products around a separate
   softmax. The matrices stay on the GPU or, with host or disk experts
   (`--vision-residency overlay`), in pinned host memory through two device slots.
+  The GPU reuses the input patch buffer for the encoded rows once the first projection has read
+  the patches.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the
   artifact's files, with a device cache and a CPU share of decode misses
   ([below](#expert-residency)). Several GPUs divide the routed experts on the devices (`--devices

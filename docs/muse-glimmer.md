@@ -258,6 +258,29 @@ the same rows bit for bit; `auto` (the default) keeps the tower resident unless 
 requests too little device memory, and then loads it so. `cpu` is refused. Causal scoring accepts
 text.
 
+The first projection reads a group of patches. The last projection writes the resulting rows into
+the same device buffer. The rows stay there across prompt chunks until another group replaces them.
+Only the first GPU encodes the group. Other ranks receive the rows. The tower uses the text
+workspace while the prompt residual is live, before the text layers run. The reported encode
+peak overlaps the workspace and must not be added to it.
+
+On a 450 W RTX 4090 (Linux, CUDA 13.4.92), the peak device memory sampled every 100 ms
+with `nvidia-smi` fell by 438 MiB at a prompt chunk of 2,048 and 216 MiB at 512.
+The CLI now counts the shared space and the media buffer in its workspace figure.
+As a result, that figure rises while the device uses less memory.
+
+| Input and tower | Chunk | Separate buffers, MiB | Shared buffers, MiB | Workspace before and after, MiB |
+|---|---:|---:|---:|---:|
+| Image, resident | 2,048 | 18,385 | 17,947 | 467.3 → 549.1 |
+| Image and video, overlay | 2,048 | 16,969 | 16,531 | 467.3 → 549.1 |
+| Image, resident | 512 | 18,111 | 17,895 | 193.5 → 497.4 |
+
+The NVFP4 CLI used `--vision --max-context 4096 --max-new 32 --spec none --temperature 0`
+with `image_natural.json` or `mixed_image_video.json` from `examples/cli/messages`.
+The engine selected 512 for a requested 256. The 661-token prompt crossed that boundary.
+Each pair produced the same 32 token IDs. These samples include the whole device and can miss
+short peaks.
+
 ```bash
 ninfer "$model" --vision --messages examples/cli/messages/image_natural.json
 ```

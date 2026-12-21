@@ -254,10 +254,10 @@ struct Executor::Impl {
     std::unique_ptr<dspine::Runtime> spine;
     std::vector<int> spine_tap_after;
     int spine_final_tap = -1;
-    // Media (ExecutorOptions::image_cells, frame_cells): the vision tower with its workspace, one
-    // group's patches and its rows, which one sequence's group (`rows_owner`) holds; each
-    // sequence's items, their payloads, the first not wholly behind its prompt passes, and the
-    // events that time its encodes.
+
+    // Media (ExecutorOptions::image_cells, frame_cells): the tower shares the text arena.
+    // One buffer holds a group's patches, then its rows. rows_owner identifies
+    // the group that can still reuse these rows across prompt chunks.
     struct Media {
         std::vector<qwen3_5::VisionItem> items;
         std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> payloads;
@@ -271,9 +271,8 @@ struct Executor::Impl {
         std::size_t item = 0, unit = 0;
     };
     std::unique_ptr<VisionTower> tower;
-    std::unique_ptr<WorkspaceArena> vision_workspace;
-    DeviceBuffer media_patches, media_rows;
-    std::size_t media_patch_bytes = 0, media_row_bytes = 0, vision_workspace_bytes = 0;
+    DeviceBuffer media_io;
+    std::size_t media_io_bytes = 0, vision_workspace_bytes = 0;
     std::uint32_t media_rows_capacity = 0;
     int video_pool = 1;
     std::size_t patch_features = 0;
@@ -444,10 +443,10 @@ struct Executor::Impl {
                                                          DType::FP32, spine_options());
             }
             plan_vision();
-            needed += vision_workspace_bytes + media_patch_bytes + media_row_bytes;
+            needed += media_io_bytes;
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            const std::size_t reserve = start_reserve();
+            const std::size_t reserve = std::max(start_reserve(), vision_peak() + launch_reserve());
             if (needed + reserve > free_bytes) {
                 throw InsufficientMemory(
                     "Muse Glimmer: the KV cache, checkpoints, prompt buffers and drafter state of " +
@@ -658,7 +657,7 @@ struct Executor::Impl {
         staged      = team != nullptr ? std::make_unique<CudaCompletionEvent>(device.rank(rank))
                                       : std::make_unique<CudaCompletionEvent>(device);
         if (root()) { logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2); }
-        workspace_bytes = plan_workspace();
+        workspace_bytes = std::max(plan_workspace(), vision_peak());
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -674,11 +673,7 @@ struct Executor::Impl {
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dflash2 && root()) { make_spine(); }
-        if (tower) {
-            vision_workspace = std::make_unique<WorkspaceArena>(vision_workspace_bytes);
-            media_patches    = DeviceBuffer(media_patch_bytes);
-        }
-        if (receives_media) { media_rows = DeviceBuffer(media_row_bytes); }
+        if (receives_media) { media_io = DeviceBuffer(media_io_bytes); }
         if (tower) {
             for (Media& m : media) { m.timer.emplace(device, stream); }
         }
@@ -707,7 +702,8 @@ struct Executor::Impl {
                      options.frame_cells * cell * std::uint32_t(video_pool * video_pool));
         media_rows_capacity = std::max(options.image_cells, options.frame_cells);
         patch_features = std::size_t(3) * vc.patch_temporal * vc.patch_size * vc.patch_size;
-        media_row_bytes = round_up(std::size_t(media_rows_capacity) * std::size_t(hidden) * 2, kAlign);
+        media_io_bytes =
+            round_up(std::size_t(media_rows_capacity) * std::size_t(hidden) * 2, kAlign);
         receives_media    = true;
         media_max_patches = patches;
         // Rank 0 encodes; the other ranks take its rows (unit_rows()).
@@ -716,7 +712,16 @@ struct Executor::Impl {
                                               options.nvfp4_int8);
         media_max_patches      = tower->max_patches();
         vision_workspace_bytes = round_up(tower->workspace_bytes(), kAlign);
-        media_patch_bytes      = round_up(std::size_t(patches) * patch_features * 2, kAlign);
+        media_io_bytes =
+            std::max(media_io_bytes, round_up(std::size_t(patches) * patch_features * 2, kAlign));
+    }
+
+    // pass() has allocated only its FP32 residual when it places media. encode()
+    // releases its scratch before the prompt masks and transformer blocks use the arena.
+    [[nodiscard]] std::size_t vision_peak() const {
+        if (!tower) { return 0; }
+        return round_up(std::size_t(options.prefill_chunk) * hidden * 4, kAlign) +
+               vision_workspace_bytes;
     }
 
     void set_media(std::uint32_t s, const qwen3_5::PreparedPromptData& prompt) {
@@ -750,11 +755,11 @@ struct Executor::Impl {
         return (m.prior_ms + m.timer->elapsed_ms()) / 1000.0;
     }
 
-    // Unit `u` of the sequence's item `index` (an image, or a video's pair of frames u) encoded into
-    // media_rows: from the cache of encoded media when it holds them, else by the tower, and then
-    // kept there. Rank 0 encodes; every other rank takes the rows from it.
+    // Unit `u` of the sequence's item `index` (an image, or a video's pair of frames u) encoded
+    // into media_io: from the cache of encoded media when it holds them, else by the tower, and
+    // then kept there. Rank 0 encodes; every other rank takes the rows from it.
     const __nv_bfloat16* unit_rows(std::uint32_t s, std::size_t index, std::size_t u) {
-        auto* out = static_cast<__nv_bfloat16*>(media_rows.p);
+        auto* out = static_cast<__nv_bfloat16*>(media_io.p);
         if (rows_owner.sequence == s && rows_owner.item == index && rows_owner.unit == u) {
             return out;
         }
@@ -791,10 +796,9 @@ struct Executor::Impl {
                 CUDA_CHECK(ninfer::wait_for_stream(stream));
             } else {
                 // A pageable source: the call returns once its bytes are staged.
-                CUDA_CHECK(cudaMemcpyAsync(media_patches.p, data.data() + u * unit_values,
+                CUDA_CHECK(cudaMemcpyAsync(media_io.p, data.data() + u * unit_values,
                                            unit_values * 2, cudaMemcpyHostToDevice, stream));
-                tower->encode(static_cast<const __nv_bfloat16*>(media_patches.p), gh, gw, pool,
-                              out, *vision_workspace, stream);
+                tower->encode(out, gh, gw, pool, out, *workspace, stream);
                 if (keyed) {
                     (void)cache.cache->capture(key, [&](std::span<std::uint16_t> output) {
                         CUDA_CHECK(cudaMemcpyAsync(output.data(), out, output.size_bytes(),
@@ -2505,25 +2509,22 @@ const ExecutorOptions& Executor::options() const noexcept { return impl_->option
 ExecutorMemory Executor::rank_memory(std::size_t rank) const {
     const Impl& impl = rank == 0 ? *impl_ : *peers_.at(rank - 1);
     const KvPagePool* pages = impl.pages.get();
-    ExecutorMemory memory{.kv_bytes          = impl.kv_bytes,
-                          .kv_backed_bytes   = impl.kv_bytes,
-                          .kv_grows          = false,
-                          .kv_pages          = pages ? pages->pages() : 0,
-                          .kv_page_bytes     = pages ? pages->page_bytes() : 0,
-                          .kv_page_positions = pages ? pages->positions(0) : 0,
-                          .workspace_bytes   = 0,
-                          .drafter_bytes     = impl.spine ? impl.spine->device_bytes() : 0,
-                          .vision_encode_bytes =
-                              impl.tower ? impl.vision_workspace_bytes + impl.media_patch_bytes +
-                                               impl.media_row_bytes
-                                         : 0,
+    ExecutorMemory memory{.kv_bytes            = impl.kv_bytes,
+                          .kv_backed_bytes     = impl.kv_bytes,
+                          .kv_grows            = false,
+                          .kv_pages            = pages ? pages->pages() : 0,
+                          .kv_page_bytes       = pages ? pages->page_bytes() : 0,
+                          .kv_page_positions   = pages ? pages->positions(0) : 0,
+                          .workspace_bytes     = 0,
+                          .drafter_bytes       = impl.spine ? impl.spine->device_bytes() : 0,
+                          .vision_encode_bytes = impl.vision_workspace_bytes + impl.media_io_bytes,
                           .vision_window_bytes = impl.tower ? impl.tower->window_bytes() : 0,
                           .vision_pinned_bytes = impl.tower ? impl.tower->pinned_bytes() : 0};
-    memory.workspace_bytes = impl.workspace_bytes + impl.mask_full.bytes + impl.lora_vectors.bytes +
-                             impl.lora_owners.bytes + impl.lora_scales.bytes +
-                             impl.full_stage_k.bytes + impl.full_stage_v.bytes +
+    memory.workspace_bytes = impl.workspace_bytes + impl.media_io_bytes + impl.mask_full.bytes +
+                             impl.lora_vectors.bytes + impl.lora_owners.bytes +
+                             impl.lora_scales.bytes + impl.full_stage_k.bytes +
+                             impl.full_stage_v.bytes +
                              (team_ ? team_->exchange().device_bytes() : 0);
-    if (!impl.root() && impl.receives_media) { memory.vision_encode_bytes += impl.media_row_bytes; }
     return memory;
 }
 

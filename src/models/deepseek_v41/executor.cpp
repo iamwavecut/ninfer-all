@@ -479,7 +479,7 @@ struct Executor::Impl {
     std::unique_ptr<VisionTower> tower;
     std::unique_ptr<PinnedHostBuffer> h_image;
     std::unique_ptr<CudaCompletionEvent> image_staged;
-    DeviceBuffer d_image, d_image_rows, d_patches;
+    DeviceBuffer d_image, d_media;
     std::vector<ImageRows> step_images;
     std::vector<std::uint8_t> step_dead;
     const std::uint8_t* image_mask = nullptr;
@@ -1258,13 +1258,16 @@ struct Executor::Impl {
         h_image      = std::make_unique<PinnedHostBuffer>(rows);
         image_staged = std::make_unique<CudaCompletionEvent>(device);
         d_image      = DeviceBuffer(rows);
-        d_image_rows = DeviceBuffer(std::size_t(vc.max_image_tokens) * hidden * 2);
-        d_patches    = DeviceBuffer(std::size_t(options.vision_max_patches) * vc.patch_features() * 2);
+        // The tower consumes the patches before it writes the rows. Prompt
+        // placement reuses the same storage after encoding has finished.
+        const auto row_values   = std::size_t(vc.max_image_tokens) * hidden;
+        const auto patch_values = std::size_t(options.vision_max_patches) * vc.patch_features();
+        d_media                 = DeviceBuffer(std::max(row_values, patch_values) * 2);
     }
 
     [[nodiscard]] std::uint64_t vision_owned_bytes() const noexcept {
         if (!tower) { return 0; }
-        return tower->owned_bytes() + d_image.bytes + d_image_rows.bytes + d_patches.bytes;
+        return tower->owned_bytes() + d_image.bytes + d_media.bytes;
     }
 
     // What every block plans, the backbone's and the drafter's: hyper-connections, the window
@@ -2624,13 +2627,13 @@ struct Executor::Impl {
             span > vc.max_image_tokens || rows.size() != span * std::size_t(hidden)) {
             throw std::invalid_argument("deepseek_v41 encode_image: invalid image");
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_patches.p, patches.data(), patches.size() * 2,
+        CUDA_CHECK(cudaMemcpyAsync(d_media.p, patches.data(), patches.size() * 2,
                                    cudaMemcpyHostToDevice, stream));
         workspace->reset();
-        tower->encode(static_cast<const __nv_bfloat16*>(d_patches.p), grid_w, grid_h,
-                      static_cast<__nv_bfloat16*>(d_image_rows.p), *workspace, stream);
-        CUDA_CHECK(cudaMemcpyAsync(rows.data(), d_image_rows.p, rows.size() * 2,
-                                   cudaMemcpyDeviceToHost, stream));
+        tower->encode(static_cast<const __nv_bfloat16*>(d_media.p), grid_w, grid_h,
+                      static_cast<__nv_bfloat16*>(d_media.p), *workspace, stream);
+        CUDA_CHECK(cudaMemcpyAsync(rows.data(), d_media.p, rows.size() * 2, cudaMemcpyDeviceToHost,
+                                   stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
     }
 
@@ -2783,9 +2786,10 @@ struct Executor::Impl {
         const std::int64_t stride = std::int64_t(streams) * hidden;
         for (const ImageRows& piece : step_images) {
             const int count = int(piece.embeddings.size() / std::size_t(hidden));
-            CUDA_CHECK(cudaMemcpyAsync(d_image_rows.p, piece.embeddings.data(),
-                                       piece.embeddings.size() * 2, cudaMemcpyHostToDevice, stream));
-            kernels::place_rows(static_cast<const __nv_bfloat16*>(d_image_rows.p), count, hidden,
+            CUDA_CHECK(cudaMemcpyAsync(d_media.p, piece.embeddings.data(),
+                                       piece.embeddings.size() * 2, cudaMemcpyHostToDevice,
+                                       stream));
+            kernels::place_rows(static_cast<const __nv_bfloat16*>(d_media.p), count, hidden,
                                 h + std::int64_t(piece.row) * stride, stride, stream);
         }
         kernels::expand_streams(h, t, streams, hidden, stream);
