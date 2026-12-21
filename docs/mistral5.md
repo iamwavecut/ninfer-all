@@ -50,6 +50,12 @@ request is stopped for another. `--expert-cache-mib N` sets a fixed cache budget
 and reserves every sequence's whole context. Even at zero, each GPU needs a layer bank for misses
 and the delivery metadata. The startup error lists these separately. Resident Vision weights
 count toward the weights on the first GPU. Omit the option for automatic sizing.
+With CUDA graphs enabled, slots 0 and 1 each replay single-token decode, verification up to
+four tokens and individual MTP steps. When both decode together or each verifies one draft,
+the executor can replay either slot order. Each request keeps its own rollback state.
+Other batch shapes and batches with active LoRA scales use individual kernel launches.
+Limiting capture to the first two slots bounds startup memory as concurrency grows.
+
 The device also keeps 320 MiB free for the CUDA graphs that the run captures
 (256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
 families with an executor of their own do, and with growing rows another 256 MiB for their next

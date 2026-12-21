@@ -197,10 +197,15 @@ struct Core {
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
     std::size_t slot = 0;     // the exchange's, of the call that runs
-    // The first sequence's decode step (index 0) and verifications of two to kGraphTokens tokens,
-    // and each of its draft steps.
+    // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
+    // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
+    // of the request limit. The two orders bind different KV and recurrence pointers.
     static constexpr std::uint32_t kGraphTokens = 4;
-    std::vector<DecodeGraphExecutable> graphs, steered_graphs, draft_graphs;
+    struct SlotGraphs {
+        std::vector<DecodeGraphExecutable> plain, steered, draft;
+        DecodeGraphExecutable pair_decode, pair_verify; // this slot first, its peer second
+    };
+    std::array<SlotGraphs, 2> graphs;
     // The LoRA adapters (Options::lora, kernels::Directions): their directions, factors and
     // owners, each sequence's scales, the sequence numbers and the sequence of each row of a call
     // of several sequences.
@@ -1790,8 +1795,8 @@ struct Core {
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         for (int j = 0; j < steps; ++j) {
-            if (slot == 0 && std::size_t(j) < draft_graphs.size()) {
-                draft_graphs[j].launch(stream);
+            if (slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
+                graphs[slot].draft[j].launch(stream);
             } else {
                 draft_step(seq, j, at[j] + 1);
             }
@@ -2000,11 +2005,16 @@ struct Core {
         }
     }
 
+    // A captured call binds the same intermediate rows that verify() assigns at replay.
+    kernels::Trail trail_at(std::size_t offset) {
+        return {static_cast<std::byte*>(verification_trail.p) + offset, recurrent_bytes()};
+    }
+
     // The trail a verification of `slot` writes.
     kernels::Trail trail(std::uint32_t slot) {
         auto& s = sequences.at(slot);
         if (!verification_trail.p || s.proposed == 1) { return {}; }
-        return {static_cast<std::byte*>(verification_trail.p) + s.trail_offset, s.recurrence.bytes};
+        return trail_at(s.trail_offset);
     }
 
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
@@ -2047,10 +2057,11 @@ struct Core {
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         const int n = int(input.size());
-        if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
+        if (slot < graphs.size() && !first && rows == input.size() &&
+            input.size() <= graphs[slot].plain.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) &&
             seq.next_image == seq.items.size()) {
-            (seq.steered ? steered_graphs : graphs)[n - 1].launch(stream);
+            (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
         } else {
             span_rows = static_cast<float*>(borrowed.p);
             if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
@@ -2107,7 +2118,23 @@ struct Core {
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
-            run(Parts(parts).first(count), n, limit, n, int(row));
+            // Only the first group starts at both logit row zero and trail row zero.
+            // A mixed width, another slot or a call with adapter scales runs as usual.
+            DecodeGraphExecutable* pair = nullptr;
+            if (count == 2 && !row && slots[0] < graphs.size() && slots[1] == (slots[0] ^ 1U) &&
+                !parts[0].sequence->steered && !parts[1].sequence->steered) {
+                auto& g = graphs[slots[0]];
+                if (!verifies) {
+                    pair = &g.pair_decode;
+                } else if (widths[0] == 2 && widths[1] == 2) {
+                    pair = &g.pair_verify;
+                }
+            }
+            if (pair && pair->ready()) {
+                pair->launch(stream);
+            } else {
+                run(Parts(parts).first(count), n, limit, n, int(row));
+            }
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
             }
@@ -2335,27 +2362,44 @@ void Executor::warm_up() {
                 out.upload(p.stream);
                 return out;
             };
-            auto& seq                = p.sequences.front();
             const int limit          = int(options().max_context);
             const auto drafts        = std::max(options().lookup_tokens, options().mtp_tokens);
             const std::uint32_t most = std::min(drafts + 1, Run::kGraphTokens);
-            // With --lora a sequence's steered calls read its scales, which set_lora() writes:
-            // changing them captures nothing.
-            for (const bool steered : {false, true}) {
-                if (steered && !options().lora) { break; }
-                seq.steered = steered;
-                for (std::uint32_t n = 1; n <= most; ++n) {
-                    const typename Run::Part part{&seq, 0, int(n),
-                                                  n == 1 ? kernels::Trail{} : p.trail(0)};
-                    (steered ? p.steered_graphs : p.graphs)
-                        .push_back(record([&] {
+            const auto slots = std::min(p.sequences.size(), p.graphs.size());
+            for (std::size_t i = 0; i < slots; ++i) {
+                auto& seq = p.sequences[i];
+                auto& g   = p.graphs[i];
+                // A steered graph reads the scales that set_lora() writes for this slot.
+                for (const bool steered : {false, true}) {
+                    if (steered && !options().lora) { break; }
+                    seq.steered = steered;
+                    for (std::uint32_t n = 1; n <= most; ++n) {
+                        const typename Run::Part part{&seq, 0, int(n),
+                                                      n == 1 ? kernels::Trail{} : p.trail_at(0)};
+                        (steered ? g.steered : g.plain).push_back(record([&] {
                             p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0);
                         }));
+                    }
                 }
-            }
-            seq.steered = false;
-            for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
-                p.draft_graphs.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
+                seq.steered = false;
+                for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
+                    g.draft.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
+                }
+                if (slots < 2) { continue; }
+                auto& peer = p.sequences[i ^ 1U];
+                for (const int width : {1, 2}) {
+                    const bool verify = width == 2;
+                    if (verify && options().trail_rows < 2) { continue; }
+                    // One rejected draft per sequence needs two distinct rollback rows.
+                    const std::array<typename Run::Part, 2> parts{{
+                        {&seq, 0, width, verify ? p.trail_at(0) : kernels::Trail{}},
+                        {&peer, width, width, verify ? p.trail_at(seq.recurrence.bytes)
+                                                    : kernels::Trail{}},
+                    }};
+                    (verify ? g.pair_verify : g.pair_decode) = record([&] {
+                        p.run(parts, 2 * width, limit, 2 * width, 0);
+                    });
+                }
             }
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
         }
