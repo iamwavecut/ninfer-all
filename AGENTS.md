@@ -25,6 +25,12 @@ update the affected contracts and implementation together instead of treating th
 as an immutable prohibition. Skills provide task-specific methods, not additional deliverables or
 approval requirements beyond the user's instructions and the actual execution environment.
 
+Apply the same scope when implementing a change, requesting a contribution and reviewing a PR.
+Identify every model architecture, variant and GPU architecture that uses the affected mechanism.
+Implement the change at its shared owner and cover equivalent paths in separate implementations.
+Select behavior by capability, geometry and measured resources. Do not special-case the reporting
+model, checkpoint or GPU. State any actual constraint and distinguish untested paths from exclusions.
+
 Every change follows the [engineering rules](CONTRIBUTING.md#engineering-rules): lossless by
 default, every model family, every platform, the best measured default, comparable measurements,
 documentation of the current state, and the test and tooling conventions. When a task cannot meet a
@@ -258,7 +264,9 @@ Follow the [documentation rules](CONTRIBUTING.md#documentation-describes-the-cur
 Write all documentation, site labels and diagrams in English. Link readers to the published guides.
 Update [the catalog](docs/models.md) for new models and [navigation](site/.vitepress/navigation.mjs) for new pages.
 Keep full news in [CHANGELOG](./CHANGELOG) and ten dates in the README. Use **NInfer-all** on slides.
-Before each commit, run `python3.11 docs/assets/render.py` from the repository root.
+Before each commit, run `python3.11 docs/assets/render.py` from the repository root, and with a
+change of sources `python3.11 scripts/check-include-boundaries.py` and
+`python3.11 scripts/check-test-entries.py`.
 Include the generated SVG changes with their inputs.
 For site or navigation changes, run the [VitePress build](CONTRIBUTING.md#documentation-describes-the-current-state).
 

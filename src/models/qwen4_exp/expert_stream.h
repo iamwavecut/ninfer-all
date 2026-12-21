@@ -96,6 +96,9 @@ public:
     // that cannot hold both layers' experts.
     bool prefetch(std::size_t layer, std::size_t keep, cudaStream_t copies, cudaEvent_t after,
                   cudaEvent_t ready);
+    // Whether `layer`'s last prefetch() still holds: no expert of it left its slot since. A failed
+    // read of any layer empties every slot, so a call checks this before it skips prepare().
+    [[nodiscard]] bool prefetched(std::size_t layer) const;
     // Routes of a prompt call that a prefetch made resident, after its call: they join the layer's
     // shares as prepare() adds a call's, and count nowhere else.
     void learn(std::size_t layer, std::span<const std::int32_t> ids);

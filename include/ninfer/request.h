@@ -438,9 +438,6 @@ enum class PromptContinuationMode : std::uint8_t {
     ContinueFinalAssistant,
 };
 
-// The most LoRA adapters one Engine loads (EngineOptions::lora_adapters).
-inline constexpr std::size_t kMaximumLoraAdapters = 8;
-
 // One loaded LoRA adapter's scale for a request: `id` indexes EngineOptions::lora_adapters.
 struct LoraScale {
     std::uint32_t id = 0;

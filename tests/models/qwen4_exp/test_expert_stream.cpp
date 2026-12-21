@@ -456,7 +456,9 @@ int run(int devices, bool direct, bool mirror) {
         check(1, {0, 1, 2, 3}, "layer 1 holds four", SpanCall::Inner);
         const auto before = wide.stats();
         require(cudaEventRecord(after, nullptr) == cudaSuccess, "the calls before the prefetch");
+        require(!wide.prefetched(1), "calls alone prefetch no layer");
         require(wide.prefetch(1, 0, copies, after, ready), "64 slots hold two layers");
+        require(wide.prefetched(1) && !wide.prefetched(0), "the prefetched layer is whole");
         require(cudaEventSynchronize(ready) == cudaSuccess, "the prefetch's copies finish");
         device.synchronize();
         verify(tables, 1, every, "the prefetched layer");
@@ -500,6 +502,32 @@ int run(int devices, bool direct, bool mirror) {
                 keep = layer;
             }
         }
+#ifndef _WIN32
+        // A failed read of the next layer empties every slot, so the layer prefetched before it is
+        // no longer whole: a call that skipped prepare() would run on empty tables.
+        {
+            ExpertStream failing(device, paths, stream_layers(),
+                                 std::vector<std::uint64_t>{64 * kShared + 4 * kOwn}, false, reads);
+            require(failing.prefetch(0, 0, copies, after, ready) && failing.prefetched(0),
+                    "a layer before the failure");
+            std::filesystem::resize_file(paths[2], 0);
+            bool failed = false;
+            try {
+                (void)failing.prefetch(1, 0, copies, after, ready);
+            } catch (const FileReadError&) { failed = true; }
+            {
+                std::fstream out(paths[2], std::ios::binary | std::ios::in | std::ios::out);
+                out.write(reinterpret_cast<const char*>(file_bytes.data() + cuts[1]),
+                          static_cast<std::streamsize>(cuts[2] - cuts[1]));
+            }
+            require(failed && !failing.prefetched(0) && !failing.prefetched(1),
+                    "a failed prefetch leaves no layer whole");
+            device.synchronize();
+            checked = &failing;
+            check(0, every, "layer 0 after a failed prefetch", SpanCall::Inner);
+            check(1, every, "layer 1 after a failed prefetch", SpanCall::Last);
+        }
+#endif
         checked = &stream;
         cudaEventDestroy(ready);
         cudaEventDestroy(after);
