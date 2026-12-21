@@ -20,16 +20,17 @@ namespace {
 // banned-word hold. Every next logit must match a decode that saw only the anchors.
 template <std::size_t N>
 auto continue_after_round(ninfer::models::mistral5::Executor& executor,
-                          std::array<unsigned, N> slots, bool speculate) {
+                          std::array<unsigned, N> slots, bool speculate, bool short_first) {
     std::array<int, N> anchors{}, next{};
-    std::array<int, 2 * N> proposals{};
+    std::vector<int> proposals;
     std::array<unsigned, N> widths{}, kept{};
     for (std::size_t i = 0; i < N; ++i) {
-        anchors[i] = proposals[2 * i] = 1001 + int(i);
-        proposals[2 * i + 1]          = 2001 + int(i);
-        next[i]                      = 3001 + int(i);
-        widths[i]                    = 2;
-        kept[i]                      = 1;
+        anchors[i] = 1001 + int(i);
+        next[i]    = 3001 + int(i);
+        widths[i]  = short_first && i == 0 ? 1U : 2U;
+        kept[i]    = 1;
+        proposals.push_back(anchors[i]);
+        if (widths[i] == 2) { proposals.push_back(2001 + int(i)); }
     }
     for (auto slot : slots) {
         executor.reset(slot);
@@ -83,14 +84,16 @@ int main() {
     options.cuda_graphs   = true;
     models::mistral5::Executor executor(*model, device, options);
     executor.warm_up();
-    const auto check_round = [&](auto slots) {
-        const auto anchors = continue_after_round(executor, slots, false);
-        test::wide_expect(continue_after_round(executor, slots, true) == anchors,
+    const auto check_round = [&](auto slots, bool short_first = false) {
+        const auto anchors = continue_after_round(executor, slots, false, short_first);
+        test::wide_expect(continue_after_round(executor, slots, true, short_first) == anchors,
                           "rejection and rewind preserve each sequence's state");
     };
     check_round(std::array{15U, 0U, 6U});
     check_round(std::array{0U, 1U});
     check_round(std::array{1U, 0U});
+    // A one-token first row leaves the first rollback row to the second slot.
+    check_round(std::array{1U, 0U}, true);
     check_round(std::array{1U});
     const int failures = test::wide_decode_check(executor, kSequences, domain);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Mistral 5 wide decode\n";
