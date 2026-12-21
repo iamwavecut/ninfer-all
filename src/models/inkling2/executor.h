@@ -1,4 +1,5 @@
 #pragma once
+#include "models/direction.h"
 
 // The forward pass of Inkling 2 over a loaded Model: 48 visits of its 24 stored layers (the
 // prelude, the looped core three times, the coda), each visit with its own keys and values (with
@@ -58,6 +59,7 @@ struct InsufficientMemory : DeviceMemoryExhausted {
 };
 
 struct ExecutorOptions {
+    std::shared_ptr<const DirectionPlan> directions;
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of a state can share them (--host-cache-sharing).
     bool image_blocks = false;
@@ -167,6 +169,7 @@ struct SequenceSnapshot {
 // full-attention rows below `position` and a drafter's ring slots of the positions before it.
 struct SequenceImage {
     std::uint32_t position = 0;
+    std::array<std::uint64_t, 2> lora{};
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
@@ -193,6 +196,11 @@ public:
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
+    void set_lora(unsigned slot, std::span<const float> scales, std::array<std::uint64_t, 2> key);
+
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(unsigned slot) const {
+        return lora_keys_.at(slot);
+    }
     Executor(const Executor&)            = delete;
     Executor& operator=(const Executor&) = delete;
 
@@ -323,6 +331,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> lora_keys_{};
 };
 
 } // namespace ninfer::models::inkling2

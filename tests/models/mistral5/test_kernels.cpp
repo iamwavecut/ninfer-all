@@ -1445,7 +1445,8 @@ void pixtral() {
 // whose scales are all zero write what the plain write writes, bit for bit, and a read in the same
 // pass reads the written streams. `owners` gives each direction's adapter.
 template <class G>
-void steered_write(const std::vector<int>& owners, int adapters, int n, int row_width) {
+void steered_write(const std::vector<int>& owners, int adapters, int n, int row_width,
+                   unsigned routed = 0) {
     constexpr int hidden = G::hidden;
     const int count      = int(owners.size());
     // A generator of its own, so that the tests after this one draw what they drew without it.
@@ -1475,8 +1476,8 @@ void steered_write(const std::vector<int>& owners, int adapters, int n, int row_
     plain.upload();
     steered.upload();
     Connection c{logit.p(), write.p(), keep.p(), norm.p()};
-    const k::Directions d{unit.p(),   factor.p(), owner.p(), count,
-                          scales.p(), adapters,   rows.p(),  row_width};
+    const k::Directions d{unit.p(), factor.p(), owner.p(), count, scales.p(),
+                          adapters, rows.p(),   row_width, routed};
     k::connect<G>(plain.p(), {&c, x.p(), y.p()}, {{logit.p(), norm.p(), plain_out.p()}}, n,
                   nullptr);
     k::connect<G>(steered.p(), {&c, x.p(), y.p(), &d}, {{logit.p(), norm.p(), steered_out.p()}},
@@ -1501,7 +1502,9 @@ void steered_write(const std::vector<int>& owners, int adapters, int n, int row_
         for (int e = 0; e < count; ++e) {
             double dot = 0.0;
             for (int i = 0; i < hidden; ++i) {
-                dot += double(unit[e * hidden + i]) * double(x[t * hidden + i]);
+                dot += double(unit[e * hidden + i]) *
+                       (double(x[t * hidden + i]) +
+                        ((routed & (1U << e)) ? double(y[t * hidden + i]) : 0.0));
             }
             coefficient[std::size_t(e)] =
                 double(scales[sequence * adapters + owner[e]]) * double(factor[e]) * dot;
@@ -1527,6 +1530,7 @@ void geometry(bool wide_calls) {
     wide<G>(1, true);
     wide<G>(5, true);
     wide<G>(3, false);
+    steered_write<G>({0, 0, 0, 1}, 2, 6, 1, 7U);      // full Nano edit plus a shared-only direction
     steered_write<G>({0, 0, 0}, 1, 5, 1);             // the rank-3 edit of one adapter
     steered_write<G>({0, 0, 0, 1, 1, 1, 1}, 2, 7, 2); // two adapters at one site
     steered_write<G>({0}, 1, 4, 4);                   // one prompt chunk's rows of one sequence

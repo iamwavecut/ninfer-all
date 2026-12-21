@@ -153,8 +153,7 @@ EngineOptions with_family_kv_host_tier(EngineOptions options) {
     return options;
 }
 
-// LoRA adapters edit the residual of the Qwen3.5 text layers and of Mistral 5's decoder layers;
-// control vectors the Qwen3.5 text layers'.
+// Family loaders validate adapter geometry. Only Qwen3.5 accepts control vectors.
 EngineOptions with_family_steering(EngineOptions options) {
     if (!options.control_vectors.empty() && own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
@@ -162,9 +161,13 @@ EngineOptions with_family_steering(EngineOptions options) {
     }
     if (!options.lora_adapters.empty() && own_family_artifact(options.artifact_path) &&
         !runtime::is_mistral5_artifact(options.artifact_path) &&
+        !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path) &&
+        !runtime::is_inkling2_artifact(options.artifact_path) &&
         !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         throw std::invalid_argument("--lora applies to Qwen3_5ForCausalLM, "
-                                    "Qwen3_5MoeForCausalLM, Mistral 5 and Muse Glimmer artifacts");
+                                    "Qwen3_5MoeForCausalLM, Qwen4-35B-A3B, Inkling 2 Mini, "
+                                    "DeepSeek-V4.1-Flash, Mistral 5 and Muse Glimmer artifacts");
     }
     return options;
 }

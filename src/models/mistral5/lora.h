@@ -15,7 +15,9 @@
 // block's shared expert). Its lora_b holds up to four orthogonal rows b_e, lora_a = -B^T W is
 // implied and not read, and the site's write o becomes o - s * sum_e f_e b^_e (b^_e . o) for a
 // request's scale s, f_e = alpha / rank * |b_e|^2 (|b_e|^2 without alpha) and
-// b^_e = b_e / |b_e|: llama.cpp's result for such an adapter. Routed-expert sites are refused.
+// b^_e = b_e / |b_e|: llama.cpp's result for such an adapter. Individual expert sites are refused.
+// A Nano ninfer.direction file supplies unit vectors and factors directly. Its ffn_output
+// directions act on the sum of the shared and routed writes.
 
 namespace ninfer::models::mistral5 {
 
@@ -27,6 +29,7 @@ inline constexpr int lora_site_directions = lora_rank * int(kMaximumLoraAdapters
 // A site's directions: [first, first + count) of Lora::directions.
 struct LoraSite {
     std::uint32_t first = 0, count = 0;
+    std::uint32_t routed = 0; // directions that also act on the routed output
 };
 
 struct Lora {

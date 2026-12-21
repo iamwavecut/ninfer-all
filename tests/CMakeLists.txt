@@ -10,6 +10,11 @@ include(models/qwen3_5/tests.cmake)
 include(models/qwen4_exp/tests.cmake)
 include(models/gemma4/tests.cmake)
 include(models/flint/tests.cmake)
+ninfer_add_test(ninfer_direction_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/models/test_direction.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_direction_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_op_oracle_options(ninfer_direction_test)
 include(models/mistral5/tests.cmake)
 include(models/inkling2/tests.cmake)
 include(models/deepseek_v41/tests.cmake)

@@ -43,6 +43,8 @@ struct DeepSeekV41Instance {
     std::unique_ptr<models::deepseek_v41::Model> model;
     models::qwen3_5::Frontend frontend;
     std::unique_ptr<models::deepseek_v41::Executor> executor;
+    std::vector<float> default_lora;
+    std::array<std::uint64_t, 2> default_lora_key{};
     std::uint32_t capacity = 0;
     std::size_t free_after_weights = 0;
     std::size_t free_after_startup = 0;

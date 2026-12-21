@@ -38,6 +38,8 @@ struct Qwen4ExpInstance {
     std::unique_ptr<models::qwen4_exp::Model> model;
     models::qwen3_5::Frontend frontend;
     std::unique_ptr<models::qwen4_exp::Executor> executor;
+    std::vector<float> default_lora;
+    std::array<std::uint64_t, 2> default_lora_key{};
     std::uint32_t capacity = 0;
     // Each sequence's snapshot buffers (Executor::size_snapshot), sized at startup before the
     // automatic expert cache took the rest; the core's slots take them.

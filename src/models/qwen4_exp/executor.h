@@ -1,4 +1,5 @@
 #pragma once
+#include "models/direction.h"
 
 // The forward pass of Qwen3.8-Flash-Next over a loaded Model: the four-stream residual stack in
 // FP32, Gated DeltaNet and sparse-attention mixers, the PLE n-gram injection and the 512-expert
@@ -53,6 +54,7 @@ namespace ninfer::models::qwen4_exp {
 inline constexpr std::uint32_t kMaxLookupDrafts = 63;
 
 struct ExecutorOptions {
+    std::shared_ptr<const DirectionPlan> directions;
     std::uint32_t max_context = 32768;
     // Tokens per forward call: a prompt is fed in calls of at most this many.
     std::uint32_t prefill_chunk = 2048;
@@ -308,12 +310,18 @@ struct SequenceImage {
     bool loop_cd_off = false;
     // Process-local hints only. Records on disk always stand on their own.
     mutable KvPrefix prefix{};
+    std::array<std::uint64_t, 2> lora{};
 };
 
 class Executor {
 public:
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
+    void set_lora(unsigned slot, std::span<const float> scales, std::array<std::uint64_t, 2> key);
+
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(unsigned slot) const {
+        return lora_keys_.at(slot);
+    }
     Executor(const Executor&)            = delete;
     Executor& operator=(const Executor&) = delete;
 
@@ -634,6 +642,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> lora_keys_{};
 };
 
 } // namespace ninfer::models::qwen4_exp

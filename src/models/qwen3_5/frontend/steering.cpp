@@ -475,15 +475,20 @@ DirectionAdapter load_adapter(const LoraAdapterSource& source, const TextConfig&
 
 } // namespace
 
-LoraFile read_lora_file(const std::filesystem::path& path) {
+LoraFile read_lora_file(const std::filesystem::path& path, bool allow_directions) {
     const SteeringError error("LoRA adapter", path);
     const GgufFile file = read_gguf(path, error);
+    const bool direction =
+        allow_directions && text_value(file, "adapter.type") == "ninfer.direction";
     error.require(text_value(file, "general.type") == "adapter" &&
-                      text_value(file, "adapter.type") == "lora",
+                      (direction || text_value(file, "adapter.type") == "lora"),
                   "is not a LoRA adapter (general.type adapter, adapter.type lora)");
     error.require(!file.types.contains("adapter.alora.invocation_tokens"),
                   "is an activated LoRA, which this engine does not run");
     LoraFile out;
+    out.direction = direction;
+    error.require(!direction || !file.types.contains("adapter.lora.alpha"),
+                  "a direction file uses explicit strengths");
     out.architecture = text_value(file, "general.architecture");
     if (const auto found = file.numbers.find("adapter.lora.alpha"); found != file.numbers.end()) {
         error.require(file.types.at("adapter.lora.alpha") == kGgufF32,
@@ -494,7 +499,16 @@ LoraFile read_lora_file(const std::filesystem::path& path) {
     std::map<std::string, std::pair<const GgufTensor*, const GgufTensor*>, std::less<>> pairs;
     for (const GgufTensor& tensor : file.tensors) {
         const std::string_view name = tensor.name;
-        if (name.ends_with(".lora_a")) {
+        if (direction) {
+            error.require(tensor.type == kGgmlF32, "direction tensors must be F32");
+            if (name.ends_with(".basis") && tensor.dims == 2) {
+                pairs[std::string(name.substr(0, name.size() - 6))].second = &tensor;
+            } else if (name.ends_with(".strength") && tensor.dims == 1) {
+                pairs[std::string(name.substr(0, name.size() - 9))].first = &tensor;
+            } else {
+                error.fail("invalid direction tensor '" + tensor.name + "'");
+            }
+        } else if (name.ends_with(".lora_a")) {
             pairs[std::string(name.substr(0, name.size() - 7))].first = &tensor;
         } else if (name.ends_with(".lora_b")) {
             pairs[std::string(name.substr(0, name.size() - 7))].second = &tensor;
@@ -507,6 +521,14 @@ LoraFile read_lora_file(const std::filesystem::path& path) {
         error.require(pair.first != nullptr && pair.second != nullptr,
                       "'" + base + "' lacks its lora_a or its lora_b");
         LoraTensors& site = out.sites[base];
+        if (direction) {
+            error.require(pair.first->ne[0] == pair.second->ne[0] && pair.first->ne[0] <= 4,
+                          "expected one strength per direction and rank 1 to 4");
+            site.strengths = tensor_values(file, *pair.first);
+            for (float strength : site.strengths) {
+                error.require(finite(strength) && strength > 0, "invalid projection strength");
+            }
+        }
         site.a            = pair.first->ne;
         site.b            = pair.second->ne;
         site.b_values     = tensor_values(file, *pair.second);

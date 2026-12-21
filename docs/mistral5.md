@@ -158,7 +158,9 @@ not controlled, so the disk timings do not establish a speed gain.
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)
 or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
-limit. Video is unavailable. `--lora` loads llama.cpp LoRA adapters that remove up to four
+limit. Video is unavailable. Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all) with an unedited Mistral 5 Nano base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
+`--lora` loads llama.cpp LoRA adapters that remove up to four
 directions from each decoder layer's mixer output and dense or shared-expert FFN output, which a
 request scales with `lora` ([LoRA adapters on Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5)).
 

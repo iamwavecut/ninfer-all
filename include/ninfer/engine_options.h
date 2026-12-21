@@ -453,8 +453,9 @@ struct GraftSource {
     std::filesystem::path path;
 };
 
-// A LoRA adapter in llama.cpp's GGUF form (convert_lora_to_gguf.py, `adapter.type` lora). NInfer
-// runs adapters that remove residual directions. On Qwen3.5-core models: one direction r, rank
+// A GGUF adapter that removes residual directions. The ninfer.direction format stores a basis
+// and per-column strengths for Nano, Qwen4-35B-A3B, Inkling 2 Mini and DeepSeek-V4.1-Flash 1214.
+// The llama.cpp LoRA format on Qwen3.5-core uses one direction r, rank
 // one at every site, the same B = -r everywhere and A = r^T W, on the token embedding and on the
 // outputs of the layers that write the residual (attn_output, ssm_out, ffn_down), as abliteration
 // tools write them; each site's output o becomes o - s * alpha * r (r^T o), which is what

@@ -57,16 +57,18 @@ struct Steering {
 
 // One site of a llama.cpp LoRA adapter file: the shapes of its lora_a and lora_b (ggml's ne, the
 // first extent the fastest) and lora_b's values as stored, the rank values of each hidden index
-// together.
+// together. For a direction file, a and b give the shapes of strength and basis, and b_values
+// holds the basis columns in the same order as lora_b.
 struct LoraTensors {
     std::array<std::uint64_t, 4> a{1, 1, 1, 1}, b{1, 1, 1, 1};
     std::vector<float> b_values;
+    std::vector<float> strengths; // ninfer.direction only, one FP32 factor per basis column
 };
 
-// A llama.cpp LoRA adapter file read for a family's own checks: its architecture, its alpha (0
-// without adapter.lora.alpha), each site by its tensor name without .lora_a / .lora_b, and the
-// file's SHA-256 (DirectionAdapter::digest).
+// Each family checks the architecture and sites of the file. Site keys omit tensor suffixes.
+// The frontend uses the file digest for the prompt cache identity.
 struct LoraFile {
+    bool direction = false;
     std::string architecture;
     float alpha = 0.0F;
     std::map<std::string, LoraTensors, std::less<>> sites;
@@ -74,9 +76,10 @@ struct LoraFile {
 };
 
 // Reads a llama.cpp LoRA GGUF (general.type adapter, adapter.type lora, not an activated LoRA)
-// whose every tensor is a site's lora_a or lora_b with its partner, F32, F16 or BF16. Throws
-// std::invalid_argument naming the file and the first inconsistency found.
-[[nodiscard]] LoraFile read_lora_file(const std::filesystem::path& path);
+// with pairs of lora_a and lora_b tensors in F32, F16 or BF16. A family that sets allow_directions
+// also accepts ninfer.direction GGUFs with F32 strength and basis pairs.
+[[nodiscard]] LoraFile read_lora_file(const std::filesystem::path& path,
+                                      bool allow_directions = false);
 
 // Reads and validates every adapter and control vector against `text`. Throws
 // std::invalid_argument naming the file and the first inconsistency found.

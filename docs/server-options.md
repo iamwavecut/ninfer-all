@@ -1278,11 +1278,11 @@ Apply a loaded graft to requests that state none; `"graft": ""` opts out.
 
 #### `--lora`
 
-Available on Qwen3.5-core, Mistral 5 and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
+Available on Qwen3.5-core, Mistral 5, [Qwen4-35B-A3B, Inkling 2 Mini, DeepSeek-V4.1-Flash 1214](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters) and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
 
 `--lora FNAME[,FNAME...]` · **Default** none
 
-Load llama.cpp [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) that remove residual directions, at scale 1; repeatable, at most 8.
+Load GGUF [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) that remove residual directions at scale 1. Repeat the option for up to eight files.
 
 #### `--lora-scaled`
 

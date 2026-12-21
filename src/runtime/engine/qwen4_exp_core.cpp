@@ -15,6 +15,8 @@
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/proposal_rows.h"
+#include "models/direction.h"
+#include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
@@ -165,22 +167,35 @@ using MediaMark = ContextMediaMark;
 
 // An image's n-gram context, whether the drafter followed its state and whether it ran without the
 // loop adapter's LoopCD-Hidden cross a record beside its position.
-struct FlashNextImageHeader {
+struct FlashNextImageHeader : LoraImageHeader<models::qwen4_exp::SequenceImage> {
     static void write(const models::qwen4_exp::SequenceImage& header,
                       std::vector<std::byte>& extra) {
-        const std::uint32_t follows =
-            (header.drafter_follows ? 1U : 0U) | (header.loop_cd_off ? 2U : 0U);
+        const std::uint32_t follows = (header.drafter_follows ? 1U : 0U) |
+                                      (header.loop_cd_off ? 2U : 0U) |
+                                      (header.lora != ContextImageIdentity{} ? 4U : 0U);
         const auto& previous        = header.context.previous;
         extra.resize(4 + 4 * previous.size());
         std::memcpy(extra.data(), &follows, 4);
         std::memcpy(extra.data() + 4, previous.data(), 4 * previous.size());
+        if (follows & 4U) {
+            extra.resize(extra.size() + sizeof(header.lora));
+            std::memcpy(extra.data() + extra.size() - sizeof(header.lora), header.lora.data(),
+                        sizeof(header.lora));
+        }
     }
 
     static bool read(std::span<const std::byte> extra, models::qwen4_exp::SequenceImage& header) {
         if (extra.size() < 4 || extra.size() % 4 != 0) { return false; }
         std::uint32_t follows = 0;
         std::memcpy(&follows, extra.data(), 4);
-        if (follows > 3) { return false; }
+        if (follows > 7) { return false; }
+        header.lora = {};
+        if (follows & 4U) {
+            if (extra.size() < 4 + sizeof(header.lora)) { return false; }
+            std::memcpy(header.lora.data(), extra.data() + extra.size() - sizeof(header.lora),
+                        sizeof(header.lora));
+            extra = extra.first(extra.size() - sizeof(header.lora));
+        }
         header.drafter_follows = (follows & 1U) != 0;
         header.loop_cd_off     = (follows & 2U) != 0;
         header.context.previous.resize((extra.size() - 4) / 4);
@@ -527,6 +542,14 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     };
     const std::size_t free_after_weights = free_bytes();
 
+    auto steering        = std::make_shared<models::qwen3_5::Steering>();
+    const auto& geometry = model->config();
+    if (!options.lora_adapters.empty() && (geometry.dense() || geometry.num_experts != 256)) {
+        throw std::invalid_argument("Qwen4 direction adapters require Qwen4-35B-A3B");
+    }
+    auto directions =
+        models::load_directions(models::DirectionModel::Qwen4_35B, geometry.hidden_size,
+                                geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4ExpInstance>(Qwen4ExpInstance{
         .model    = nullptr,
@@ -543,12 +566,19 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
              .vision_adaptive_video    = options.vision_adaptive_video,
              .thinking_budget_message  = options.thinking_budget_message,
+             .steering                 = directions ? steering : nullptr,
              .loop_cd = text.loop && text.loop->looping() && text.loop->cd_omega != 0}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::qwen4_exp::ExecutorOptions executor;
+    if (directions) {
+        executor.directions    = std::move(directions);
+        instance->default_lora = models::qwen3_5::resolve_lora_scales(*steering, std::nullopt);
+        instance->default_lora_key =
+            models::qwen3_5::lora_identity(*steering, instance->default_lora);
+    }
     executor.max_context     = options.max_context;
     executor.sequences       = options.max_concurrency;
     executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
@@ -1089,6 +1119,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
 }
 
 struct Qwen4ExpCore::Request {
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
+    ContextImageIdentity lora_key{};
     std::uint64_t id = 0;
     models::qwen3_5::PreparedPrompt prompt;
     std::vector<TokenId> prompt_tokens;
@@ -2017,7 +2049,10 @@ struct Qwen4ExpCore::Impl {
             if (!slot.request || slot.request.get() == &r) { continue; }
             auto& peer = *slot.request;
             if (peer.decoding || !peer.reusable || peer.branches || !peer.media.empty() ||
-                peer.loop_cd_off != r.loop_cd_off || drafts_for(peer) != drafts_for(r)) { continue; }
+                peer.lora_key != r.lora_key || peer.loop_cd_off != r.loop_cd_off ||
+                drafts_for(peer) != drafts_for(r)) {
+                continue;
+            }
             const auto fork = departure(peer.prompt_tokens, peer.media, r);
             const auto at   = stable_chunk ? fork / stable_chunk * stable_chunk : fork;
             if (at < kMinStoredTokens || at >= r.anchor_at || at >= peer.anchor_at ||
@@ -2038,8 +2073,10 @@ struct Qwen4ExpCore::Impl {
     }
 
     bool waiting_for(const Request& r, const Request& peer) const {
-        if (!reuse_prefixes || !r.reusable || !peer.reusable || r.loop_cd_off != peer.loop_cd_off ||
-            (drafts_for(r) && !drafts_for(peer))) { return false; }
+        if (!reuse_prefixes || !r.reusable || !peer.reusable || r.lora_key != peer.lora_key ||
+            r.loop_cd_off != peer.loop_cd_off || (drafts_for(r) && !drafts_for(peer))) {
+            return false;
+        }
         const auto cut = store.next_frontier(r.shared_at, r.prefilled, r.reused);
         return cut != 0 && peer.prefilled < cut &&
                std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut) &&
@@ -2057,6 +2094,7 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
         const auto s = static_cast<std::uint32_t>(&slot - slots.data());
         if (!reuse_prefixes || !prompt.reusable ||
+            instance.executor->lora_key(s) != prompt.lora_key ||
             instance.executor->loop_cd_off(s) != prompt.loop_cd_off) {
             return 0;
         }
@@ -2116,6 +2154,7 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] std::pair<std::size_t, std::uint32_t>
     find_stored(const Request& prompt, bool drafting, bool whole) const {
         return store.best([&](const Store::Image& image) -> std::uint32_t {
+            if (image.header.lora != prompt.lora_key) { return std::uint32_t(0); }
             // An explicit session save also puts the live endpoint in the store. Only
             // prefill checkpoints can serve a new request on the fixed grid.
             if (stable_chunk && image.path == PrefixReusePath::PrivateEndpoint) { return 0; }
@@ -2140,7 +2179,8 @@ struct Qwen4ExpCore::Impl {
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
-            });
+            },
+            ImageAdmission::BestEffort, executor.lora_key(s));
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -2165,14 +2205,21 @@ struct Qwen4ExpCore::Impl {
 
     // Loads the stored image of `tokens` and `media` into sequence `s`, reading it from the disk
     // tier when it is only there; false when the store no longer holds it.
+    [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s, std::nullptr_t) const {
+        return instance.executor->lora_key(s);
+    }
+
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media) {
+                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;
         std::uint64_t copied = 0;
-        const auto bytes = store.load(
+        const auto bytes     = store.load(
             tokens, media, lineages[s],
             [&](const models::qwen4_exp::SequenceImage& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes) { copied = executor.load_image(s, header, pages, page_bytes); });
+                std::size_t page_bytes) {
+                copied = executor.load_image(s, header, pages, page_bytes);
+            },
+            identity);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
@@ -2184,11 +2231,11 @@ struct Qwen4ExpCore::Impl {
     // Sequence `s` resumes from the stored image of `tokens` and `media`, as a request would;
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                       const std::vector<MediaMark>& media) {
+                       const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         if (instance.executor->shared_context()) {
             hold_context(s, static_cast<std::uint32_t>(tokens.size()));
         }
-        if (!restore_stored(s, tokens, media)) { return false; }
+        if (!restore_stored(s, tokens, media, identity)) { return false; }
         Slot& slot = slots[s];
         forget(slot);
         slot.fed   = tokens;
@@ -2378,7 +2425,8 @@ struct Qwen4ExpCore::Impl {
             const bool drafting          = drafts_for(r);
             const bool whole             = r.branches != nullptr;
             // The sequence's states ran with LoopCD-Hidden on or off, as the prompt runs.
-            const bool same_cd = executor.loop_cd_off(s) == r.loop_cd_off;
+            const bool same_cd =
+                executor.lora_key(s) == r.lora_key && executor.loop_cd_off(s) == r.loop_cd_off;
             const std::uint32_t live =
                 stable_chunk || (drafting && !executor.can_draft(s)) || !same_cd
                     ? 0
@@ -2394,7 +2442,7 @@ struct Qwen4ExpCore::Impl {
                 const PrefixReusePath path         = store.images()[image].path;
                 const auto guard = store.protect(image);
                 retire(s);
-                if (restore_stored(s, tokens, media)) {
+                if (restore_stored(s, tokens, media, r.lora_key)) {
                     forget(slot);
                     slot.fed     = tokens;
                     slot.media   = media;
@@ -2428,6 +2476,7 @@ struct Qwen4ExpCore::Impl {
         executor.expect_context(s, prompt_n);
         executor.set_loop_cd(s, !r.loop_cd_off);
         executor.mention(r.prompt_tokens);
+        executor.set_lora(s, r.lora_scales, r.lora_key);
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
@@ -2992,7 +3041,7 @@ struct Qwen4ExpCore::Impl {
                 const std::vector<TokenId> tokens  = store.images()[image].tokens;
                 const std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path         = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media)) {
+                if (restore_stored(r.slot, tokens, media, r.lora_key)) {
                     refill(r);
                     forget(slot);
                     slot.fed     = tokens;
@@ -4853,6 +4902,7 @@ struct Qwen4ExpCore::Impl {
         }
         if (executor.shared_context()) { hold_context(0, n); }
         executor.reset(0);
+        executor.set_lora(0, instance.default_lora, instance.default_lora_key);
         if (store.enabled()) { lineages[0] = {}; }
         // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
         executor.set_loop_cd(0, true);
@@ -5050,6 +5100,8 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         std::vector<TokenId>(prompt.token_ids().begin(), prompt.token_ids().end());
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
+        request->lora_scales = data.lora_scales;
+        request->lora_key    = data.lora_key;
         const auto& identity = data.identity;
         if (options.execution.branches && data.has_media()) {
             throw std::invalid_argument("a branched read needs a text prompt");

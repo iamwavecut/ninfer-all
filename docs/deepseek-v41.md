@@ -19,6 +19,8 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
 | [DeepSeek results](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html) | Compare throughput, placement and numerical checks. |
 | [DeepSeek execution](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html) | Inspect prompt processing and the DSpark drafter. |
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-OpenUncensored-LoRA-NInfer-all) with an unedited DeepSeek-V4.1-Flash 1214 base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 ## What runs
 
 - **The model.** 40 blocks of hidden width 5120 whose residual stream is four copies mixed by

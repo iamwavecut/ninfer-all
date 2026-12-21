@@ -19,6 +19,8 @@ tokenization, the chat template, output parsing and the serving protocols.
 | [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini) | Compare short and long prompts with and without DSpark. |
 | [Inkling 2 results](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html) | Compare measured rates, quality and numerical checks. |
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) with an unedited Inkling 2 Mini base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 ## What runs
 
 - **The model.** 24 stored layers of width 2304 run as 48 visits: the prelude (layers 0-5), the

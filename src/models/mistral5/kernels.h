@@ -56,6 +56,7 @@ struct Directions {
     int adapters              = 0;
     const std::int32_t* rows  = nullptr;
     int row_width             = 1;
+    std::uint32_t routed      = 0;
 };
 // A write of the wide residual: each stream kept by its retention gate plus `update` (and `extra`,
 // when given) by its write gate. With `directions`, the update loses its directions in FP32
