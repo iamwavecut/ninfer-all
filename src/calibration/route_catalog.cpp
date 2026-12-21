@@ -37,7 +37,10 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     for (const auto& shape : ops::gguf::kQ8Projections) {
         add(std::string(shape.key), {"static_k", "aligned_r2", "aligned_r4"});
     }
-    if (tier != ops::DeviceTier::Blackwell) { add("gguf_vector/q8_0", {"w1", "aligned_w1"}); }
+    if (tier != ops::DeviceTier::Blackwell) {
+        add("gguf_vector/q8_0", {"w1", "aligned_w1"});
+        add("gguf_vector_fused/q8_0", {"w1", "aligned_w1"});
+    }
     if (tier == ops::DeviceTier::Ampere) { add("gguf_vector/ptq1_0", {"staged"}); }
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
@@ -252,7 +255,9 @@ std::string catalog_digest(ops::DeviceTier tier, int cc = 0) {
         hash *= 0x100000001b3ULL;
     };
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
-        if (cc >= 90 && entry.key == "gguf_vector/q8_0") { continue; }
+        if (cc >= 90 && (entry.key == "gguf_vector/q8_0" || entry.key == "gguf_vector_fused/q8_0")) {
+            continue;
+        }
         if (cc != 86 && entry.key == "gguf_vector/ptq1_0") { continue; }
         feed(entry.key, '\n');
         for (const std::string& candidate : entry.candidates) { feed(candidate, '\0'); }

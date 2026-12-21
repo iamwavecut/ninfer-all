@@ -689,6 +689,108 @@ void calibrate_q8_vector(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+void calibrate_q8_vector_fused(ops::DeviceRouteProfile& profile, Timer& timer,
+                               const CalibrationOptions& options) {
+    namespace g           = ops::gguf;
+    const std::string key = "gguf_vector_fused/q8_0";
+    if (!key.starts_with(options.only)) { return; }
+
+    struct Probe {
+        int rows, k;
+        DeviceBuffer activation;
+    };
+
+    constexpr int kMaxRows = 17408;
+    const auto weight      = gguf_vector_weight(QType::GGUF_Q8_0, kMaxRows * 2, 5120);
+    std::vector<Probe> probes;
+    constexpr std::pair<int, int> shapes[] = {
+        {6144, 2048}, {11008, 4096}, {14336, 5120}, {kMaxRows, 5120}};
+    for (const auto& [rows, k] : shapes) {
+        probes.push_back({rows, k, DeviceBuffer(g::vector_activation_bytes(k, 8))});
+    }
+    auto input = bf16_buffer(5120 * 8);
+    DeviceBuffer output(static_cast<std::size_t>(kMaxRows) * 8 * sizeof(std::uint16_t));
+    auto& bands = profile.routes[key];
+    for (int t = 1; t <= 8; ++t) {
+        for (auto& p : probes) {
+            g::quantize_vector_activation(static_cast<const __nv_bfloat16*>(input.p), p.k, t,
+                                          nullptr, p.activation.p, nullptr);
+        }
+        const auto run = [&](const Probe& p, cudaStream_t stream) {
+            g::vector_swiglu(g::GgmlType::Q8_0, weight.weight.qdata, p.k / 32 * 34, p.rows, p.k,
+                             p.activation.p, t, static_cast<__nv_bfloat16*>(output.p), p.rows,
+                             stream);
+        };
+        const auto measure = [&](const std::string& name, const auto& launch) {
+            const ops::DeviceRouteForce force(key, name);
+            return timer.median_us(launch);
+        };
+        const auto all = [&](cudaStream_t stream) {
+            for (const auto& p : probes) { run(p, stream); }
+        };
+        const double base = measure("", all);
+        std::string best;
+        double fastest = base;
+        for (const auto& candidate : calibration_candidates(key, ops::current_device_tier())) {
+            const double us = measure(candidate, all);
+            if (options.detail) {
+                char line[160];
+                std::snprintf(line, sizeof(line), "%s w=%d %s %.2f us (compiled %.2f us)",
+                              key.c_str(), t, candidate.c_str(), us, base);
+                report(options, line);
+            }
+            if (!std::isfinite(base) || !(us < base * (1.0 - options.margin) && us < fastest)) {
+                continue;
+            }
+            double compiled = 0, trial = 0;
+            bool valid = true;
+            for (const auto& p : probes) {
+                const auto single = [&](cudaStream_t stream) { run(p, stream); };
+                const auto result = [&](const std::string& name) {
+                    const ops::DeviceRouteForce force(key, name);
+                    single(nullptr);
+                    std::vector<std::uint16_t> values(static_cast<std::size_t>(t) * p.rows);
+                    CUDA_CHECK(ninfer::copy_and_wait(values.data(), output.p,
+                                                     values.size() * sizeof(std::uint16_t),
+                                                     cudaMemcpyDeviceToHost));
+                    return values;
+                };
+                const auto reference = result("");
+                const auto actual    = result(candidate);
+                if (std::memcmp(reference.data(), actual.data(),
+                                reference.size() * sizeof(std::uint16_t)) != 0) {
+                    report(options, key + " " + candidate + " rejected on BF16 mismatch");
+                    valid = false;
+                    break;
+                }
+                const double a0 = measure("", single);
+                const double b0 = measure(candidate, single);
+                const double b1 = measure(candidate, single);
+                const double a1 = measure("", single);
+                if (!std::isfinite(a0 + a1 + b0 + b1) || b0 + b1 > (a0 + a1) * 1.03) {
+                    valid = false;
+                    break;
+                }
+                compiled += a0 + a1;
+                trial += b0 + b1;
+            }
+            if (valid && trial < compiled * (1.0 - options.margin / 2)) {
+                best    = candidate;
+                fastest = us;
+            }
+        }
+        char line[160];
+        std::snprintf(line, sizeof(line), "%s w=%d compiled %.2f us -> %s %.2f us", key.c_str(), t,
+                      base, best.empty() ? "compiled" : best.c_str(), fastest);
+        report(options, line);
+        if (!bands.empty() && bands.back().schedule == best) {
+            bands.back().last = t;
+        } else {
+            bands.push_back({t, best});
+        }
+    }
+}
+
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                            const CalibrationOptions& options, bool sm86) {
     using ops::gguf::GgmlType;
@@ -2683,6 +2785,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         }
         if (properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell) {
             calibrate_q8_vector(profile, timer, options);
+            calibrate_q8_vector_fused(profile, timer, options);
         }
         calibrate_gguf_vector(profile, timer, options,
                               properties.major == 8 && properties.minor == 6);
