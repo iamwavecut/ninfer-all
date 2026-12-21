@@ -507,7 +507,10 @@ void test_call_in_open_thought() {
             }
         };
         std::vector<ninfer::TokenId> tokens = tokens_of({kChannelOpenId}, "thought\nPlan");
-        for (const ninfer::TokenId id : tokens_of({kCallOpenId}, "call:get_weather{city:")) {
+        // The session names the declared tool a namespaced call means, in every dialect.
+        for (const ninfer::TokenId id :
+             tokens_of({kCallOpenId}, tools ? "call:functions.get_weather{city:"
+                                            : "call:get_weather{city:")) {
             tokens.push_back(id);
         }
         tokens.push_back(kQuoteId);
