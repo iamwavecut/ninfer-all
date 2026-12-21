@@ -591,12 +591,16 @@ def main(argv=None):
                                  "--source dflash2=DIR (the -assistant directory) and "
                                  "text,ablation a directional ablation from --source "
                                  "ablation=EDIT.safetensors")
-            dflash2 = (stack.enter_context(SafetensorsSource(paths["dflash2"]))
-                       if "dflash2" in paths else None)
+            dflash2 = (stack.enter_context(GGUFFile(paths["dflash2"]))
+                       if "dflash2" in paths and str(paths["dflash2"]).endswith(".gguf")
+                       else (stack.enter_context(SafetensorsSource(paths["dflash2"]))
+                             if "dflash2" in paths else None))
             ablation = (stack.enter_context(SafetensorsSource(paths["ablation"]))
                         if "ablation" in paths else None)
-            model = build_muse_glimmer(base, vision="vision" in wanted, dflash2=dflash2,
-                                       ablation=ablation, resource_overrides=overrides)
+            dflash2_build = dflash2 if not (dflash2 is not None and str(paths.get("dflash2", "")).endswith(".gguf")) else None
+            model = build_muse_glimmer(base, vision="vision" in wanted, dflash2=dflash2_build,
+                                       ablation=ablation, resource_overrides=overrides,
+                                       bf16=args.recipe == "muse_glimmer_nvfp4_bf16")
             recipe = Recipe(model)
             muse_sources = ({"base": base} | ({"dflash2": dflash2} if dflash2 else {})
                             | ({"ablation": ablation} if ablation else {}))

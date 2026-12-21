@@ -251,6 +251,69 @@ def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce)
 
 
+_NVFP4_KVALUES = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
+                              dtype=torch.float32)
+
+
+def nvfp4_absmax(request: PrepareRequest) -> PreparedMethod:
+    """Quantise BF16 values to NVFP4: per 16-value group an E4M3 scale (amax / 6) and E2M1
+    codes at the nearest kvalue, packed low-nibble-even. The weight divisor is 1.0."""
+    if request.target.format != "nvfp4" or len(request.target.shape) != 2:
+        raise ValueError("nvfp4_absmax requires a rank-2 nvfp4 target")
+    _preflight(request)
+    n, k = request.target.shape
+    groups = k // 16
+    divisor = struct.pack("<f", 1.0)
+
+    def produce(output):
+        for begin in range(0, n, request.rows_per_chunk):
+            end = min(n, begin + request.rows_per_chunk)
+            values = request.values(begin * k, end * k).reshape(end - begin, k)
+            rows = end - begin
+            g = values.reshape(rows, groups, 16)
+            amax = g.abs().amax(dim=-1)
+            scale = (amax / 6.0).to(torch.float8_e4m3fn)
+            inv = torch.where(scale.to(torch.float32) > 0,
+                              1.0 / scale.to(torch.float32).clamp(min=1e-30),
+                              torch.zeros_like(scale, dtype=torch.float32))
+            q = (g * inv.unsqueeze(-1)).reshape(rows, groups, 16)
+            dist = (q.unsqueeze(-1) - _NVFP4_KVALUES).abs()
+            idx = dist.argmin(dim=-1).to(torch.uint8)
+            packed = (idx[..., ::2] | (idx[..., 1::2] << 4)).reshape(rows, k // 2)
+            output.write_codes(begin, packed, scale.reshape(rows, groups).view(torch.uint8),
+                               divisor)
+
+    return request.job(produce=produce)
+
+
+def mxfp8_absmax(request: PrepareRequest) -> PreparedMethod:
+    """Quantise BF16 values to MXFP8: per 32-value group an E8M0 scale (2^floor(log2(amax/448)))
+    and E4M3 codes at the nearest value."""
+    if request.target.format != "mxfp8" or len(request.target.shape) != 2:
+        raise ValueError("mxfp8_absmax requires a rank-2 mxfp8 target")
+    _preflight(request)
+    n, k = request.target.shape
+    groups = k // 32
+
+    def produce(output):
+        for begin in range(0, n, request.rows_per_chunk):
+            end = min(n, begin + request.rows_per_chunk)
+            values = request.values(begin * k, end * k).reshape(end - begin, k)
+            rows = end - begin
+            g = values.reshape(rows, groups, 32)
+            amax = g.abs().amax(dim=-1).clamp(min=1e-30)
+            exp = torch.floor(torch.log2(amax / 448.0))
+            scale = torch.ldexp(torch.ones_like(exp), exp)
+            inv = 1.0 / scale
+            q = (g * inv.unsqueeze(-1)).reshape(rows, groups, 32)
+            codes = q.to(torch.float8_e4m3fn).view(torch.uint8).reshape(rows, k)
+            codes = torch.where(codes & 0x7F == 0x7F, codes & 0x7E, codes)
+            words = (exp + 127).to(torch.uint8).clamp(0, 246)
+            output.write_codes(begin, codes, words, packed=True)
+
+    return request.job(produce=produce)
+
+
 def grouped_search(request: PrepareRequest) -> PreparedMethod:
     """Grouped integer codes whose FP16 scales minimize importance-weighted rounding error.
 
