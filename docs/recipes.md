@@ -235,6 +235,8 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 
 ## Qwen4-35B-A3B
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OpenUncensored-LoRA-NInfer-all) with an unedited Qwen4-35B-A3B base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 The [IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored) artifact uses
 ISTA-DASLab’s GSQ-RCO quantization. The memory estimate below applies only to this build.
 For UkisAI’s fine-tune, see [Swift](#swift-qwen4-35b-a3b).
@@ -395,6 +397,8 @@ ninfer-serve --config configs/gemma4-31b.ini
 
 ## Mistral 5 Nano
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all) with an unedited Mistral 5 Nano base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 Download [NemoChonk Nano Preview](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) and start the server with the text experts in host RAM.
 
 ```bash
@@ -458,6 +462,8 @@ ninfer-serve --config configs/dexter-1.ini
 
 ## DeepSeek-V4.1-Flash
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-OpenUncensored-LoRA-NInfer-all) with an unedited DeepSeek-V4.1-Flash 1214 base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 The model and its Engram table, published in the one row format the engine reads (IQ4_NL), are two
 artifacts; the routed experts (106.7 GiB) never fit one card, so they live in pinned host memory or
 stay in the file ([DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html)).
@@ -511,6 +517,8 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-disk.ini
 ```
 
 ## Inkling 2 Mini
+
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) with an unedited Inkling 2 Mini base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
 Unsloth's UD-IQ4_XS GGUF with the release's vision tower, its DSpark drafter and incoai's DFlash2
 drafter as one artifact ([Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html)); 15.0 GiB of weights with DSpark, which

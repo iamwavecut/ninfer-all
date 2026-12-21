@@ -13,6 +13,8 @@
 #include "models/expert_profile.h"
 #include "models/inkling2/kv_format.h"
 #include "models/kv_storage_name.h"
+#include "models/direction.h"
+#include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
@@ -263,24 +265,35 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     };
     const std::size_t free_after_weights = free_bytes();
 
+    auto steering        = std::make_shared<models::qwen3_5::Steering>();
+    const auto& geometry = model->config();
+    auto directions =
+        models::load_directions(models::DirectionModel::Inkling2Mini, geometry.hidden_size,
+                                geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Inkling2Instance>(Inkling2Instance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(),
-            {.chat_template_path       = options.chat_template_path,
-             .architecture             = models::Architecture::Inkling2,
-             .vision_enabled           = options.enable_vision,
-             .max_context              = options.max_context,
-             .media_cache_bytes        = options.media_cache_bytes,
-             .media_live_bytes         = options.media_live_bytes,
-             .media_preprocess_threads = options.media_preprocess_threads,
-             .vision_max_merged_tokens = options.vision_max_merged_tokens}),
+            model->resources(), {.chat_template_path       = options.chat_template_path,
+                                 .architecture             = models::Architecture::Inkling2,
+                                 .vision_enabled           = options.enable_vision,
+                                 .max_context              = options.max_context,
+                                 .media_cache_bytes        = options.media_cache_bytes,
+                                 .media_live_bytes         = options.media_live_bytes,
+                                 .media_preprocess_threads = options.media_preprocess_threads,
+                                 .vision_max_merged_tokens = options.vision_max_merged_tokens,
+                                 .steering                 = directions ? steering : nullptr}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::inkling2::ExecutorOptions executor;
+    if (directions) {
+        executor.directions    = std::move(directions);
+        instance->default_lora = models::qwen3_5::resolve_lora_scales(*steering, std::nullopt);
+        instance->default_lora_key =
+            models::qwen3_5::lora_identity(*steering, instance->default_lora);
+    }
     executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
@@ -599,6 +612,8 @@ static std::uint64_t image_key(const models::qwen3_5::VisionItem& item) {
 }
 
 struct Inkling2Core::Request {
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
+    ContextImageIdentity lora_key{};
     std::uint64_t id = 0;
     models::qwen3_5::PreparedPrompt prompt;
     std::vector<TokenId> prompt_tokens;
@@ -804,7 +819,8 @@ struct Inkling2Core::Impl {
     // when no free sequence serves more of it. The host pages are pinned at startup: pinning and
     // unpinning each image would stall every sequence, and the executor's stream orders a page's
     // reuse after the copies before it.
-    using Store = ContextImageStore<models::inkling2::SequenceImage>;
+    using Store = ContextImageStore<models::inkling2::SequenceImage,
+                                    LoraImageHeader<models::inkling2::SequenceImage>>;
     Store store;
     // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
     std::vector<Store::Lineage> lineages;
@@ -1379,6 +1395,7 @@ struct Inkling2Core::Impl {
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
         return store.best([&](const Store::Image& image) {
+            if (image.header.lora != prompt.lora_key) { return std::uint32_t(0); }
             return prefix_reuse(image.tokens, image.media, prompt);
         });
     }
@@ -1495,7 +1512,8 @@ struct Inkling2Core::Impl {
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
-            });
+            },
+            ImageAdmission::BestEffort, executor.lora_key(s));
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -1520,13 +1538,18 @@ struct Inkling2Core::Impl {
 
     // Loads the stored image of `tokens` and `media` into sequence `s`; false when the store no
     // longer holds it.
+    [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s, std::nullptr_t) const {
+        return instance.executor->lora_key(s);
+    }
+
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media) {
+                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const models::inkling2::SequenceImage& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
+                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); },
+            identity);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
@@ -1538,7 +1561,7 @@ struct Inkling2Core::Impl {
     // Sequence `s` resumes from the stored image of `tokens` and `media`, as a request would;
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                       const std::vector<MediaMark>& media) {
+                       const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor = *instance.executor;
         const auto n   = static_cast<std::uint32_t>(tokens.size());
         if (!context_fits(s, n)) {
@@ -1548,7 +1571,7 @@ struct Inkling2Core::Impl {
                                         " has no room for the session beside the running requests");
         }
         hold_context(s, n);
-        if (!restore_stored(s, tokens, media)) { return false; }
+        if (!restore_stored(s, tokens, media, identity)) { return false; }
         if (executor.paged_kv()) {
             executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
         }
@@ -1582,7 +1605,10 @@ struct Inkling2Core::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
-        if (!reuse_prefixes || !prompt.reusable) { return 0; }
+        if (!reuse_prefixes || !prompt.reusable ||
+            instance.executor->lora_key(unsigned(&slot - slots.data())) != prompt.lora_key) {
+            return 0;
+        }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
@@ -1689,8 +1715,11 @@ struct Inkling2Core::Impl {
         std::uint32_t reused = 0;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
-            const std::uint32_t live       = prefix_reuse(slot.fed, slot.media, r);
-            const std::uint32_t anchored   = prefix_reuse(slot.anchor, slot.anchor_media, r);
+            const std::uint32_t live =
+                executor.lora_key(s) == r.lora_key ? prefix_reuse(slot.fed, slot.media, r) : 0;
+            const std::uint32_t anchored   = executor.lora_key(s) == r.lora_key
+                                                 ? prefix_reuse(slot.anchor, slot.anchor_media, r)
+                                                 : 0;
             const auto [image, from_store] = find_stored(r);
             // A prompt that departs from what the sequence read after its last prompt (a reply the
             // template renders otherwise, a regenerated one) resumes where it departs, the
@@ -1711,7 +1740,7 @@ struct Inkling2Core::Impl {
                 const PrefixReusePath path   = store.images()[image].path;
                 retire(s);
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media)) {
+                if (restore_stored(s, tokens, media, r.lora_key)) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
                     slot.anchor.clear();
@@ -1745,6 +1774,7 @@ struct Inkling2Core::Impl {
         // retire() and restore_stored() have finished reading the former prefix.
         // Return any surplus now, while this request holds only its own grant.
         if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
+        executor.set_lora(s, r.lora_scales, r.lora_key);
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
@@ -2152,7 +2182,7 @@ struct Inkling2Core::Impl {
                 auto tokens = store.images()[image].tokens;
                 auto media  = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media)) {
+                if (restore_stored(r.slot, tokens, media, r.lora_key)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
                     slot.media   = std::move(media);
@@ -2298,7 +2328,7 @@ struct Inkling2Core::Impl {
             if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.reusable && q.prefilled < frontier &&
+                return q.reusable && q.lora_key == r.lora_key && q.prefilled < frontier &&
                        std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
@@ -3580,6 +3610,7 @@ struct Inkling2Core::Impl {
         const std::vector<TokenId>& tokens = window;
         const std::uint32_t first_target   = window_target;
         executor.reset(0);
+        executor.set_lora(0, instance.default_lora, instance.default_lora_key);
         slots[0].fed.clear();
         slots[0].anchor.clear();
         slots[0].media.clear();
@@ -3784,6 +3815,8 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         std::vector<TokenId>(prompt.token_ids().begin(), prompt.token_ids().end());
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
+        request->lora_scales = data.lora_scales;
+        request->lora_key    = data.lora_key;
         const auto& identity = data.identity;
         if (options.execution.branches && data.has_media()) {
             throw std::invalid_argument("a branched read needs a text prompt");

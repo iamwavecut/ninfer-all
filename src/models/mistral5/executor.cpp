@@ -1882,6 +1882,7 @@ struct Core {
             edit.factor = steering->factor + site.first;
             edit.owner  = steering->owner + site.first;
             edit.count  = int(site.count);
+            edit.routed = site.routed;
             return &edit;
         };
         // Beside the forked experts a verification's kernels leave the memory nothing to read ahead

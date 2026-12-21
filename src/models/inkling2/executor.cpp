@@ -270,6 +270,7 @@ struct States {
 } // namespace
 
 struct Executor::Impl {
+    DirectionState directions;
     const Model& model;
     DeviceContext& device;
     ExecutorOptions options;
@@ -721,6 +722,7 @@ struct Executor::Impl {
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
         d_sequences = DeviceBuffer(rows * 4);
+        directions.init(options.directions.get(), options.sequences);
         d_starts    = DeviceBuffer(rows * 4);
         if (kvfmt.sealed()) {
             std::vector<std::int32_t> lanes(options.sequences);
@@ -3549,6 +3551,18 @@ struct Executor::Impl {
         }
         auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(c.plane) * 4).data);
         product(lp.output, c.q8 ? attn_q.base : nullptr, attn, t, y, hidden);
+        if (options.directions) {
+            if (c.pieces.empty()) {
+                directions.project(vp.layer, DirectionSite::Attention, y, false, t,
+                                   c.rows.sequences, c.rows.sequence, stream);
+            } else {
+                for (const CallPiece& piece : c.pieces) {
+                    directions.project(vp.layer, DirectionSite::Attention,
+                                       y + std::size_t(piece.row) * hidden, false, piece.t, nullptr,
+                                       piece.sequence, stream);
+                }
+            }
+        }
         // The attention's residual update, then the MoE input's mix.
         if (vp.start) {
             s.blocks.push_back(s.cur);
@@ -4929,6 +4943,14 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
 
 Executor::~Executor() = default;
 
+void Executor::set_lora(unsigned slot, std::span<const float> scales,
+                        std::array<std::uint64_t, 2> key) {
+    lora_keys_.at(slot) = key;
+    if (!impl_->options.directions) { return; }
+    impl_->directions.set(slot, scales, impl_->stream);
+}
+
+
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 
 ExecutorMemory Executor::memory() const noexcept {
@@ -5002,7 +5024,9 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const {
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
                                    std::span<std::byte* const> pages, std::size_t page_bytes,
                                    std::size_t first_page) {
-    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+    auto image = impl_->save_image(sequence, at, pages, page_bytes, first_page);
+    image.lora = lora_key(sequence);
+    return image;
 }
 
 std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
@@ -5015,6 +5039,7 @@ std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
                           std::span<std::byte* const> pages, std::size_t page_bytes) {
+    lora_keys_.at(sequence) = image.lora;
     impl_->load_image(sequence, image, pages, page_bytes);
 }
 

@@ -741,11 +741,11 @@ Draw sampled tokens by Gumbel-max over keyed noise, and the drafts of MTP-style 
 
 #### `--lora`
 
-Available on Qwen3.5-core, Mistral 5 and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
+Available on Qwen3.5-core, Mistral 5, [Qwen4-35B-A3B, Inkling 2 Mini, DeepSeek-V4.1-Flash 1214](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters) and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
 
 `--lora FNAME[,...]`, `--lora-scaled FNAME:SCALE[,...]` · **Default** none
 
-Llama.cpp LoRA adapters that remove residual directions, at scale 1 or the given scale ([adapters and control vectors](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors)).
+GGUF adapters that remove residual directions, at scale 1 or the given scale ([adapters and control vectors](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors)).
 
 #### `--lora-init-without-apply`
 

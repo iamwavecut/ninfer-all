@@ -340,6 +340,7 @@ struct LoopSegment {
 } // namespace
 
 struct Executor::Impl {
+    DirectionState directions;
     const Model& model;
     DeviceContext& device;
     ExecutorOptions options;
@@ -821,6 +822,7 @@ struct Executor::Impl {
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
         d_sequences = DeviceBuffer(rows * 4);
+        directions.init(options.directions.get(), options.sequences);
         // A split selection's counters (index_block), zero between its kernels.
         d_select_done = DeviceBuffer(std::size_t(std::max(sms, 1)) * 4);
         CUDA_CHECK(cudaMemset(d_select_done.p, 0, std::size_t(std::max(sms, 1)) * 4));
@@ -3097,7 +3099,22 @@ struct Executor::Impl {
             std::array<Tensor, 1> into{Tensor(y, DType::FP32, {hidden, t})};
             expand_updates(u_ob, {&lora->output_b}, ob_offset, into);
         }
+        project_output(visit, DirectionSite::Attention, y, parts);
         kernels::hc_post(h, y, c.post, c.comb, t, streams, hidden, stream);
+    }
+
+    // A packed prompt may contain several contiguous slot ranges. Decode and verification
+    // use the staged slot per row. The DSpark drafter has no target visit.
+    void project_output(const Visit* visit, DirectionSite site, float* y,
+                        std::span<const Pass> parts) {
+        if (!visit || !options.directions) { return; }
+        for (const auto& part : parts) {
+            const auto* lanes =
+                part.chunk ? nullptr : static_cast<const int*>(d_sequences.p) + part.row;
+            directions.project(visit->layer, site,
+                               y + std::size_t(part.row - parts.front().row) * hidden, false,
+                               part.t, lanes, part.sequence, stream);
+        }
     }
 
     // A kv source's compressor: the compressed latents of the groups its rows complete, and their
@@ -3336,7 +3353,8 @@ struct Executor::Impl {
     // visit's updates (`lora`) add to the shared expert's gate and up rows (of x as its products
     // read it, guarded) and to its output (of its product's input).
     void ffn(const LayerPlan& p, float* h, const float* pre, int t, const Coefficients& c,
-             const LoopLora* lora = nullptr) {
+             const Visit* visit = nullptr, std::span<const Pass> passes = {}) {
+        const auto* lora = visit ? visit->lora : nullptr;
         auto scope = workspace->scope();
         Tensor x   = alloc_bf16(hidden, t);
         auto* x32  = alloc<float>(std::size_t(t) * hidden);
@@ -3393,6 +3411,7 @@ struct Executor::Impl {
                 std::array<Tensor, 1> into{Tensor(y, DType::FP32, {hidden, t})};
                 expand_updates(u_down, {&lora->shared_down}, down_offset, into);
             }
+            project_output(visit, DirectionSite::FeedForward, y, passes);
         };
         routed(p, x, scale, x32, t, y, shared);
         kernels::hc_post(h, y, c.post, c.comb, t, streams, hidden, stream);
@@ -4128,7 +4147,7 @@ struct Executor::Impl {
                       a, kv_only, &visit);
             if (kv_only) { break; }
             mixes(p.hc_ffn, hr, part.t, mix_scratch, f);
-            ffn(p, hr, a.pre, part.t, f, visit.lora);
+            ffn(p, hr, a.pre, part.t, f, &visit, std::span(&part, 1));
             pre = ffn_site.pre;
             const LoopSegment segment{0, part.t,
                                       s.chunk ? chunk_lanes(s.sequence, part.t)
@@ -4233,7 +4252,7 @@ struct Executor::Impl {
             attention(p, h, entered, t, parts, topk, candidates, attention_site, kv_only, &visit);
             if (kv_only) { break; }
             mixes(p.hc_ffn, h, t, mix_scratch, ffn_site);
-            ffn(p, h, attention_site.pre, t, ffn_site, visit.lora);
+            ffn(p, h, attention_site.pre, t, ffn_site, &visit, parts);
             pre = ffn_site.pre;
             loop_exit(visit, h, t, planes, segments);
         }
@@ -4522,7 +4541,7 @@ struct Executor::Impl {
                           kv_only, &visit);
                 if (kv_only) { continue; }
                 mixes(p.hc_ffn, hc, s.t, mix_scratch, f);
-                ffn(p, hc, a.pre, s.t, f, visit.lora);
+                ffn(p, hc, a.pre, s.t, f, &visit, std::span(&s, 1));
                 const LoopSegment segment{0, s.t, chunk_lanes(sequence, s.t)};
                 loop_exit(visit, hc, s.t, rows, std::span(&segment, 1));
             }
@@ -5239,6 +5258,14 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
 
 Executor::~Executor() = default;
 
+void Executor::set_lora(unsigned slot, std::span<const float> scales,
+                        std::array<std::uint64_t, 2> key) {
+    lora_keys_.at(slot) = key;
+    if (!impl_->options.directions) { return; }
+    impl_->directions.set(slot, scales, impl_->stream);
+}
+
+
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 
 ExecutorMemory Executor::memory() const noexcept {
@@ -5284,7 +5311,9 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const { return impl_
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
                                    std::span<std::byte* const> pages, std::size_t page_bytes,
                                    std::size_t first_page) {
-    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+    auto image = impl_->save_image(sequence, at, pages, page_bytes, first_page);
+    image.lora = lora_key(sequence);
+    return image;
 }
 
 std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
@@ -5297,6 +5326,7 @@ std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
                           std::span<std::byte* const> pages, std::size_t page_bytes) {
+    lora_keys_.at(sequence) = image.lora;
     impl_->load_image(sequence, image, pages, page_bytes);
 }
 

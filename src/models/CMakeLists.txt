@@ -14,7 +14,7 @@ target_link_libraries(ninfer_model_runtime
   PUBLIC ninfer_model_loading ninfer_ops ninfer_runtime_support
   PRIVATE ninfer_media_decode ninfer_jinja)
 target_sources(ninfer_model_runtime PRIVATE divided_head.cpp kv_page_pool.cpp sealed_sequences.cpp
-  weight_read_ahead.cpp)
+  direction.cpp direction.cu weight_read_ahead.cpp)
 
 include(qwen3_5/loading_sources.cmake)
 include(qwen3_5/frontend_sources.cmake)

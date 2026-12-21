@@ -76,7 +76,8 @@ Qwen3.5-core models read two kinds of llama.cpp residual edits: control vectors,
 runs with, and LoRA adapters that remove one direction from the residual, which each request scales.
 Mistral 5 reads LoRA adapters that remove up to four directions at each site
 ([below](#lora-adapters-on-mistral-5)). [Muse Glimmer](#lora-adapters-on-muse-glimmer)
-reads one direction per site per adapter. The other families refuse both at startup.
+reads one direction per site per adapter. Nano, Qwen4-35B-A3B, Inkling 2 Mini and DeepSeek-V4.1-Flash 1214
+read [OpenUncensored direction adapters](#openuncensored-direction-adapters).
 
 ```bash
 ninfer-serve model.ninfer --lora-scaled abliterate.gguf:0 \
@@ -91,7 +92,7 @@ of the files refuses startup. The files, scales and range are part of the persis
 fingerprint and of the disk tier's directory name, so a cache written without them is not read with
 them.
 
-A LoRA adapter is a llama.cpp LoRA GGUF (`general.type` `adapter`, `adapter.type` `lora`) for the
+On Qwen3.5-core, a LoRA adapter is a llama.cpp LoRA GGUF (`general.type` `adapter`, `adapter.type` `lora`) for the
 model's architecture (`qwen35` or `qwen35moe`). NInfer runs the form that abliteration tools write:
 rank one at every site, the same `lora_b = -r` at every site, and sites only on `token_embd`,
 `attn_output`, `ssm_out` and `ffn_down`. Each site's write o becomes o - s * alpha * r (r^T o), with s
@@ -200,7 +201,7 @@ control at the same width. On both models, for a longer repeated prompt, scales 
 
 ### LoRA adapters on Mistral 5
 
-A Mistral 5 adapter (`general.architecture` `nemochonk`) may remove up to four orthogonal directions
+A llama.cpp Mistral 5 adapter (`general.architecture` `nemochonk`) may remove up to four orthogonal directions
 at each site, and each site its own. A site is a decoder layer's (llama.cpp's `blk.N`: a mixer and
 the FFN after it) `attn_output`, `ffn_down` (a dense FFN) or `ffn_down_shexp` (a MoE block's
 shared expert). The rows b_e of a site's `lora_b` must be orthogonal; the site's write o becomes
@@ -223,3 +224,52 @@ rank-3 refusal adapter on 50 sites decoded 400 greedy tokens of a counting promp
 from 1 to 2000, on which MTP keeps 87% of its drafts) at 150.6 to 155.5 tok/s at scale 1 and
 153.7 to 158.6 tok/s at scale 0, within the runs' spread. A chat request for a short essay at
 reasoning effort max on the same setup keeps 46% of the drafts and decodes at 98 tok/s at scale 1.
+
+## OpenUncensored direction adapters
+
+Each model link includes a GGUF adapter, a server INI file and commands to download the matching
+base and any required table. Use the same adapter across quantizations and compatible fine-tunes
+of that base with the same projection layout. The effect can vary across fine-tunes.
+Use the 1214 edit only with DeepSeek 1214. A merged checkpoint already contains its edit.
+Loading the adapter on top applies it twice.
+
+| Download | Converter model | Source file | Scope |
+|---|---|---|---|
+| [Mistral 5 Nano](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all) | `nemochonk_nano` | [abliteration_edit.safetensors](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/blob/a9a8737274d631c15ac299a433ce5ef3253b661c/abliteration_edit.safetensors) | Three directions on 28 mixers and 22 FFNs, including routed experts |
+| [Qwen4-35B-A3B](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OpenUncensored-LoRA-NInfer-all) | `qwen4_35b` | [edit.safetensors](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/blob/0b86787a3396095bc19ab2746ac58040ee53cc01/edit.safetensors) | Two directions on the mixer and the combined expert output |
+| [Inkling 2 Mini](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) | `inkling2_mini` | [edit.pt](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored/blob/4e5f06d72b5a70c9dcd5e8046aea576eb3ee8487/edit.pt) | Two directions on attention at every visit to stored layers 4 to 23 |
+| [DeepSeek-V4.1-Flash 1214](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-OpenUncensored-LoRA-NInfer-all) | `deepseek_v41_1214` | [edit.safetensors](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/blob/fd9ada7b1790658c30f1b930e5bcff3ca2d0a409/edit.safetensors) | Two directions on attention and the shared expert only |
+
+After downloading the Nano base, run the following commands from the directory that contains `models/`.
+
+```bash
+hf download WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all NemoChonk-Nano-95B-A7B-OpenUncensored.gguf nemochonk-nano-openuncensored.ini --local-dir models
+ninfer-serve --config models/nemochonk-nano-openuncensored.ini
+```
+
+With your own server configuration, add `lora = models/NemoChonk-Nano-95B-A7B-OpenUncensored.gguf`.
+The equivalent CLI option is `--lora models/NemoChonk-Nano-95B-A7B-OpenUncensored.gguf`.
+Omit `lora` in the request to apply the default. Send `"lora": []` to skip it or
+`"lora": [{"id": 0, "scale": 0.5}]` for half strength. The
+[response header](https://iamwavecut.github.io/ninfer-all/docs/serving.html#active-lora-adapters)
+lists active adapters, their scales and the source of each scale. Only requests with matching
+effective edits can share a prefix.
+
+To convert a source file from the table, install the conversion dependencies and run the converter
+from the repository root. For example, use the v2 Nano source as follows.
+
+```bash
+python3.11 -m tools.convert.openuncensored_lora --model nemochonk_nano \
+  --edit abliteration_edit.safetensors --out NemoChonk-Nano-95B-A7B-OpenUncensored.gguf
+```
+
+These files use `general.type = adapter` and `adapter.type = ninfer.direction`. Each site stores
+an FP32 orthonormal basis and one strength per column. For a writer output y, each column b
+subtracts `request scale × strength × b × (bᵀ y)`. All columns read the original y.
+The projection uses the loaded model's output. Rounding can differ from merging before quantization.
+The files require NInfer-all. Generic llama.cpp LoRA loaders expect A and B tensors.
+
+Nano v2 projects the full FFN output, including its routed part. Standard Nano LoRAs that name
+only the shared expert still affect only that expert. Qwen's converter checks that the shared
+and routed experts have identical edits before applying the projection to their sum.
+For Muse Glimmer use its [separate converter](#lora-adapters-on-muse-glimmer).

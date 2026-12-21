@@ -10,6 +10,8 @@
 #include "core/startup.h"
 #include "core/tensor_split.h"
 #include "models/expert_profile.h"
+#include "models/direction.h"
+#include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
@@ -310,6 +312,11 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     };
     const std::size_t free_after_weights = free_bytes();
 
+    auto steering        = std::make_shared<models::qwen3_5::Steering>();
+    const auto& geometry = model->config();
+    auto directions =
+        models::load_directions(models::DirectionModel::DeepSeek1214, geometry.hidden_size,
+                                geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<DeepSeekV41Instance>(DeepSeekV41Instance{
         .model    = nullptr,
@@ -323,12 +330,19 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
              .media_live_bytes         = options.media_live_bytes,
              .media_preprocess_threads = options.media_preprocess_threads,
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .steering                 = directions ? steering : nullptr,
              .loop_cd = text.loop && text.loop->looping() && text.loop->cd_omega != 0}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::deepseek_v41::ExecutorOptions executor;
+    if (directions) {
+        executor.directions    = std::move(directions);
+        instance->default_lora = models::qwen3_5::resolve_lora_scales(*steering, std::nullopt);
+        instance->default_lora_key =
+            models::qwen3_5::lora_identity(*steering, instance->default_lora);
+    }
     // One more position than the Engine admits: scoring puts <bos> in front of a window.
     executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context        = options.max_context + 1;
@@ -680,16 +694,27 @@ using MediaMark = ContextMediaMark;
 
 // An image's Engram history, and whether it ran without the loop adapter's LoopCD-Hidden, cross a
 // record beside its position.
-struct DeepSeekImageHeader {
+struct DeepSeekImageHeader : LoraImageHeader<models::deepseek_v41::SequenceImage> {
     static void write(const models::deepseek_v41::SequenceImage& header,
                       std::vector<std::byte>& extra) {
         extra.resize(sizeof(header.history) + 1);
         std::memcpy(extra.data(), &header.history, sizeof(header.history));
         extra.back() = std::byte{header.loop_cd_off ? std::uint8_t(1) : std::uint8_t(0)};
+        if (header.lora != ContextImageIdentity{}) {
+            extra.resize(extra.size() + sizeof(header.lora));
+            std::memcpy(extra.data() + sizeof(header.history) + 1, header.lora.data(),
+                        sizeof(header.lora));
+        }
     }
 
     static bool read(std::span<const std::byte> extra,
                      models::deepseek_v41::SequenceImage& header) {
+        header.lora = {};
+        if (extra.size() == sizeof(header.history) + 1 + sizeof(header.lora)) {
+            std::memcpy(header.lora.data(), extra.data() + sizeof(header.history) + 1,
+                        sizeof(header.lora));
+            extra = extra.first(sizeof(header.history) + 1);
+        }
         if (extra.size() != sizeof(header.history) + 1 || std::to_integer<int>(extra.back()) > 1) {
             return false;
         }
@@ -714,6 +739,8 @@ static std::uint64_t image_key(const models::qwen3_5::VisionItem& item) {
 }
 
 struct DeepSeekV41Core::Request {
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
+    ContextImageIdentity lora_key{};
     std::uint64_t id = 0;
     models::qwen3_5::PreparedPrompt prompt;
     std::vector<TokenId> prompt_tokens;
@@ -1449,6 +1476,7 @@ struct DeepSeekV41Core::Impl {
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
         return store.best([&](const Store::Image& image) -> std::uint32_t {
+            if (image.header.lora != prompt.lora_key) { return std::uint32_t(0); }
             if (image.header.loop_cd_off != prompt.loop_cd_off) { return 0; }
             return prefix_reuse(image.tokens, image.media, prompt);
         });
@@ -1592,7 +1620,8 @@ struct DeepSeekV41Core::Impl {
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
-            });
+            },
+            ImageAdmission::BestEffort, executor.lora_key(s));
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -1618,15 +1647,19 @@ struct DeepSeekV41Core::Impl {
 
     // Loads the stored image of `tokens` into sequence `s`; false when the store no longer holds
     // it.
+    [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s, std::nullptr_t) const {
+        return instance.executor->lora_key(s);
+    }
+
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media) {
+                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const models::deepseek_v41::SequenceImage& header,
-                std::span<std::byte* const> pages, std::size_t page_bytes) {
-                executor.load_image(s, header, pages, page_bytes);
-            });
+                std::span<std::byte* const> pages,
+                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); },
+            identity);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
@@ -1638,7 +1671,7 @@ struct DeepSeekV41Core::Impl {
     // Sequence `s` resumes from the stored image of `tokens` and `media`, as a request would;
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                       const std::vector<MediaMark>& media) {
+                       const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor = *instance.executor;
         const auto n   = static_cast<std::uint32_t>(tokens.size());
         if (!context_fits(s, n)) {
@@ -1648,7 +1681,7 @@ struct DeepSeekV41Core::Impl {
                                         " has no room for the session beside the running requests");
         }
         hold_context(s, n);
-        if (!restore_stored(s, tokens, media)) { return false; }
+        if (!restore_stored(s, tokens, media, identity)) { return false; }
         if (executor.paged_kv()) {
             executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
         }
@@ -1727,7 +1760,8 @@ struct DeepSeekV41Core::Impl {
     // Whether sequence s's states ran with LoopCD-Hidden on or off as the prompt runs (its live
     // state and its checkpoint alike: restoring the checkpoint keeps the sequence's setting).
     [[nodiscard]] bool same_loop_cd(std::uint32_t s, const Request& prompt) const {
-        return instance.executor->loop_cd_off(s) == prompt.loop_cd_off;
+        return instance.executor->lora_key(s) == prompt.lora_key &&
+               instance.executor->loop_cd_off(s) == prompt.loop_cd_off;
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -1816,7 +1850,7 @@ struct DeepSeekV41Core::Impl {
                 const PrefixReusePath path   = store.images()[image].path;
                 retire(s);
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media)) {
+                if (restore_stored(s, tokens, media, r.lora_key)) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
                     slot.anchor.clear();
@@ -1853,6 +1887,7 @@ struct DeepSeekV41Core::Impl {
         if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
         // The sequence runs LoopCD-Hidden as the prompt does from here on.
         executor.set_loop_cd(s, !r.loop_cd_off);
+        executor.set_lora(s, r.lora_scales, r.lora_key);
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
@@ -2266,7 +2301,7 @@ struct DeepSeekV41Core::Impl {
                 auto tokens = store.images()[image].tokens;
                 auto media  = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media)) {
+                if (restore_stored(r.slot, tokens, media, r.lora_key)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
                     slot.media   = std::move(media);
@@ -2416,7 +2451,8 @@ struct DeepSeekV41Core::Impl {
             if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.reusable && q.prefilled < frontier && q.loop_cd_off == r.loop_cd_off &&
+                return q.reusable && q.lora_key == r.lora_key && q.prefilled < frontier &&
+                       q.loop_cd_off == r.loop_cd_off &&
                        std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
@@ -3704,6 +3740,7 @@ struct DeepSeekV41Core::Impl {
         }
         tokens.insert(tokens.end(), window.begin(), window.end());
         executor.reset(0);
+        executor.set_lora(0, instance.default_lora, instance.default_lora_key);
         // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
         executor.set_loop_cd(0, true);
         slots[0].fed.clear();
@@ -3911,6 +3948,8 @@ DeepSeekV41Core::make_request(GroupMember& member, std::optional<std::uint32_t>&
         std::vector<TokenId>(prompt.token_ids().begin(), prompt.token_ids().end());
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
+        request->lora_scales = data.lora_scales;
+        request->lora_key    = data.lora_key;
         const auto& identity = data.identity;
         if (options.execution.branches && data.has_media()) {
             throw std::invalid_argument("a branched read needs a text prompt");

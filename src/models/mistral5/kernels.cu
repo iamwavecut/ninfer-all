@@ -101,7 +101,7 @@ __device__ __forceinline__ void take(const Read& read, const float4 (&v)[3][kTur
 // same for the whole block.
 template <class G>
 __device__ __forceinline__ void remove_directions(float4 (&u)[kTurns<G>], const Directions& d,
-                                                  int t) {
+                                                  int t, const B* extra) {
     constexpr int T = G::threads, turns = kTurns<G>;
     __shared__ float coefficient[write_directions];
     const float* scales = d.scales + std::int64_t(d.rows[t / d.row_width]) * d.adapters;
@@ -116,7 +116,15 @@ __device__ __forceinline__ void remove_directions(float4 (&u)[kTurns<G>], const 
 #pragma unroll
             for (int j = 0; j < turns; ++j) {
                 const float4 q = unit[e * (G::hidden / 4) + j * T + threadIdx.x];
-                dot += q.x * u[j].x + q.y * u[j].y + q.z * u[j].z + q.w * u[j].w;
+                float4 value   = u[j];
+                if (extra && (d.routed & (1U << e))) {
+                    const float4 v = quad(extra, j * T + threadIdx.x);
+                    value.x += v.x;
+                    value.y += v.y;
+                    value.z += v.z;
+                    value.w += v.w;
+                }
+                dot += q.x * value.x + q.y * value.y + q.z * value.z + q.w * value.w;
             }
             dot = scale * d.factor[e] * reduce(dot);
         }
@@ -161,7 +169,7 @@ __global__ void __launch_bounds__(G::threads)
             }
         }
         if constexpr (Steers) {
-            remove_directions<G>(x, directions, blockIdx.x);
+            remove_directions<G>(x, directions, blockIdx.x, extra ? extra + pos : nullptr);
             if (extra) {
 #pragma unroll
                 for (int j = 0; j < turns; ++j) {

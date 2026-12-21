@@ -1,4 +1,5 @@
 #pragma once
+#include "models/direction.h"
 
 // The forward pass of DeepSeek-V4.1-Flash over a loaded Model. Each sequence owns, per block, a
 // ring of its last window of attention latents (and a round's drafts), and per kv source block
@@ -70,6 +71,7 @@ struct InsufficientMemory : DeviceMemoryExhausted {
 };
 
 struct ExecutorOptions {
+    std::shared_ptr<const DirectionPlan> directions;
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of a state can share them (--host-cache-sharing).
     bool image_blocks = false;
@@ -219,6 +221,7 @@ struct SequenceImage {
     EngramHasher::History history;
     // As SequenceSnapshot::loop_cd_off; load_image() sets the sequence so.
     bool loop_cd_off = false;
+    std::array<std::uint64_t, 2> lora{};
 };
 
 class Executor {
@@ -228,6 +231,11 @@ public:
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
+    void set_lora(unsigned slot, std::span<const float> scales, std::array<std::uint64_t, 2> key);
+
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(unsigned slot) const {
+        return lora_keys_.at(slot);
+    }
     Executor(const Executor&)            = delete;
     Executor& operator=(const Executor&) = delete;
 
@@ -406,6 +414,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> lora_keys_{};
 };
 
 } // namespace ninfer::models::deepseek_v41

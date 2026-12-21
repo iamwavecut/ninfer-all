@@ -61,6 +61,7 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
         std::vector<float> unit;
         float factor = 0;
         int adapter  = 0;
+        bool routed  = false;
     };
     std::vector<std::array<std::vector<Direction>, 2>> found(model.layers.size());
     for (std::size_t id = 0; id < sources.size(); ++id) {
@@ -70,8 +71,10 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
             throw std::invalid_argument(prefix + message);
         };
         if (!std::isfinite(source.scale)) { fail("its scale is not finite"); }
-        const qwen3_5::LoraFile file = qwen3_5::read_lora_file(source.path);
-        if (file.architecture != "nemochonk") {
+        const qwen3_5::LoraFile file = qwen3_5::read_lora_file(source.path, true);
+        if (file.direction
+                ? (file.architecture != "nemochonk_nano" || model.flash || decoders.size() != 40)
+                : file.architecture != "nemochonk") {
             fail("is an adapter for '" + file.architecture + "', and the model is 'nemochonk'");
         }
         for (const auto& [base, tensors] : file.sites) {
@@ -97,7 +100,16 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
             }
             const DecoderLayer& d = decoders[*layer];
             int entry = -1, write = 0;
-            if (kind == "attn_output.weight") {
+            if (file.direction) {
+                if (kind == "attn_output") {
+                    entry = d.mixer;
+                } else if (kind == "ffn_output" && d.ffn >= 0) {
+                    entry = d.ffn;
+                    write = 1;
+                } else {
+                    site_fail("expected a Nano mixer or full FFN output");
+                }
+            } else if (kind == "attn_output.weight") {
                 entry = d.mixer;
             } else if (kind == "ffn_down.weight" || kind == "ffn_down_shexp.weight") {
                 const bool moe = d.ffn >= 0 && model.layers[std::size_t(d.ffn)].bank >= 0;
@@ -118,8 +130,8 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
             // llama.cpp's layouts: lora_b [rank, hidden], lora_a [input, rank].
             const std::uint64_t rank = tensors.b[0];
             if (tensors.b[1] != std::uint64_t(hidden) || tensors.b[2] != 1 || tensors.b[3] != 1 ||
-                tensors.a[0] != input || tensors.a[1] != rank || tensors.a[2] != 1 ||
-                tensors.a[3] != 1) {
+                (!file.direction && (tensors.a[0] != input || tensors.a[1] != rank)) ||
+                tensors.a[2] != 1 || tensors.a[3] != 1) {
                 site_fail("has lora_a " + shape_text(tensors.a) + " and lora_b " +
                           shape_text(tensors.b) + ", which do not fit the model's [" +
                           std::to_string(input) + ", rank] and [rank, " +
@@ -155,11 +167,13 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
             for (std::uint64_t e = 0; e < rank; ++e) {
                 Direction direction;
                 direction.unit.resize(std::size_t(hidden));
-                const double inverse = 1.0 / std::sqrt(norms[e]);
+                const double inverse = file.direction ? 1.0 : 1.0 / std::sqrt(norms[e]);
                 for (int i = 0; i < hidden; ++i) {
                     direction.unit[std::size_t(i)] = float(b(e, i) * inverse);
                 }
-                direction.factor  = float(per_rank * norms[e]);
+                direction.factor =
+                    file.direction ? tensors.strengths[e] : float(per_rank * norms[e]);
+                direction.routed  = file.direction && write == 1 && l.bank >= 0;
                 direction.adapter = int(id);
                 directions.push_back(std::move(direction));
             }
@@ -177,6 +191,7 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
             for (const Direction& direction : found[entry][write]) {
                 edits.directions.insert(edits.directions.end(), direction.unit.begin(),
                                         direction.unit.end());
+                if (direction.routed) { site.routed |= 1U << (edits.factors.size() - site.first); }
                 edits.factors.push_back(direction.factor);
                 edits.owners.push_back(direction.adapter);
             }
