@@ -103,19 +103,31 @@ bool launch_static_k(const Nvfp4A16Operands& p, Output output, cudaStream_t stre
 
 // Two 16-row tiles share the activation loads. Keep four K warps through 32
 // columns and two thereafter, exactly as Sliced32 and Sliced64 reduce each row.
-// At 33 to 48 tokens the smaller tile saves a quarter of the column work on
-// the measured Ampere and Ada devices. Keep the measured 64 columns on Blackwell.
+// Reduce the padding at intermediate widths without changing the split over K.
 template <int K>
 void launch_wide_decode(const Nvfp4A16Operands& p, LinearFp32Output output, cudaStream_t stream) {
+    using Rows24 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<24, 4, 2, 2, 2>, K>;
     using Rows32 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<32, 4, 2, 2, 2>, K>;
+    using Rows40 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<40, 2, 2, 2, 2>, K>;
     using Rows48 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<48, 2, 2, 2, 2>, K>;
+    using Rows56 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<56, 2, 2, 2, 2>, K>;
     using Rows64 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<64, 2, 2, 2, 2>, K>;
     const LinearIdentityEpilogue epilogue{};
+    const bool blackwell = current_device_compute_capability(0) == 120;
+    if (blackwell && p.tokens <= 24) {
+        return launch_nvfp4_a16_sliced_k_mma<Rows24>(p, output, epilogue, stream);
+    }
     if (p.tokens <= 32) {
         return launch_nvfp4_a16_sliced_k_mma<Rows32>(p, output, epilogue, stream);
     }
-    if (p.tokens <= 48 && current_device_compute_capability(0) < 100) {
+    if (blackwell && p.tokens <= 40) {
+        return launch_nvfp4_a16_sliced_k_mma<Rows40>(p, output, epilogue, stream);
+    }
+    if (p.tokens <= 48) {
         return launch_nvfp4_a16_sliced_k_mma<Rows48>(p, output, epilogue, stream);
+    }
+    if (blackwell && p.tokens <= 56) {
+        return launch_nvfp4_a16_sliced_k_mma<Rows56>(p, output, epilogue, stream);
     }
     launch_nvfp4_a16_sliced_k_mma<Rows64>(p, output, epilogue, stream);
 }
