@@ -12,9 +12,6 @@ std::shared_ptr<const DirectionPlan> load_directions(DirectionModel model, unsig
                                                      const std::vector<LoraAdapterSource>& sources,
                                                      qwen3_5::Steering& steering) {
     if (sources.empty()) { return {}; }
-    if (sources.size() > kMaximumLoraAdapters) {
-        throw std::invalid_argument("too many LoRA adapters");
-    }
     const bool inkling       = model == DirectionModel::Inkling2Mini;
     const bool deepseek      = model == DirectionModel::DeepSeek1214;
     const char* architecture = inkling    ? "inkling2_mini"
@@ -27,18 +24,13 @@ std::shared_ptr<const DirectionPlan> load_directions(DirectionModel model, unsig
     plan->width    = int(width);
     plan->adapters = int(sources.size());
     plan->layers.resize(layers);
-    std::vector<qwen3_5::LoraFile> files;
-    for (const auto& source : sources) {
-        const auto& file = files.emplace_back(qwen3_5::read_lora_file(source.path, true));
-        if (!file.direction || file.architecture != architecture || !std::isfinite(source.scale)) {
+    std::vector<qwen3_5::LoraFile> files = qwen3_5::read_lora_files(sources, true, steering);
+    for (const auto& file : files) {
+        if (!file.direction || file.architecture != architecture) {
             throw std::invalid_argument("expected a direction adapter for " +
-                                        std::string(architecture) + " with finite scale");
+                                        std::string(architecture) + ", got one for '" +
+                                        file.architecture + "'");
         }
-        qwen3_5::DirectionAdapter adapter;
-        adapter.path          = source.path;
-        adapter.digest        = file.digest;
-        adapter.default_scale = source.scale;
-        steering.adapters.push_back(std::move(adapter));
     }
     for (unsigned layer = 0; layer < layers; ++layer) {
         for (int site = 0; site < (inkling ? 1 : 2); ++site) {
