@@ -636,10 +636,10 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
                     const auto index = issue++ % slot_count;
                     auto& slot       = *slots[index];
                     slot.wait();
-                    reads[index] = std::async(
-                        [&reader, file = span.file, at = ahead, destination = slot.data(),
-                         bytes = request_at(ahead)] {
-                            return reader.read_direct(file, at, {destination, bytes});
+                    reads[index] =
+                        std::async([&reader, file = span.file, at = ahead,
+                                    destination = slot.data(), bytes = request_at(ahead)] {
+                            return reader.read_upload(file, at, {destination, bytes});
                         });
                     ahead += slot_bytes;
                 }
@@ -649,9 +649,9 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
                 const auto request   = request_at(source);
                 if (!parallel) { slot.wait(); }
                 lines.begin(slot, slot_bytes);
-                const auto received = parallel
-                                          ? reads[index].get()
-                                          : reader.read_direct(span.file, source, {slot.data(), request});
+                const auto received =
+                    parallel ? reads[index].get()
+                             : reader.read_upload(span.file, source, {slot.data(), request});
                 if (received < std::min<std::uint64_t>(request, remaining)) {
                     throw ArtifactError("direct read ended before the required payload");
                 }

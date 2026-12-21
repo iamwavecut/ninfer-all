@@ -352,6 +352,35 @@ Wait for the previous transfer before reusing a slot. Submit uploads in file ord
 Order padding, tail clears and uploads on the same rank transfer stream.
 On success or failure, drain reads and streams before releasing storage. This includes ranks that only clear tails.
 
+### Device uploads from the file cache
+
+On Linux the loader checks each aligned device upload block of a file owned by the process user.
+It maps the range without reading it and calls `mincore`. If every page is resident, a buffered
+read copies the bytes into the same pinned slot. This avoids reading the block from storage again.
+A page can leave the cache between the check and the read. The check is a hint and never
+substitutes for reading the bytes. A short last block stops at the file end.
+
+A cold or partly resident block, an unavailable probe or a file owned by another user keeps the
+direct read path. Linux can mask residency for files the caller cannot inspect. Windows keeps its
+existing read path. Host weight loading and reads of experts during inference do not probe the
+cache. No GPU architecture, weight format or KV format enters this decision.
+
+One Linux run per cell on an RTX 4090 at 450 W, Ryzen 9 5950X, CUDA 13.4.92, PCIe 4 x16.
+Muse Glimmer 1.5 30B NVFP4 loaded 16.2 GiB with `--vision --spec none --max-context 4096`
+and `examples/cli/messages/image_natural.json`. The table times the CLI's `weights ready`
+phase. Before each cold run the test discarded the file's cached pages with
+`POSIX_FADV_DONTNEED`. Before each warm run it read the file in full. `mincore` confirmed
+zero or all 4,713,249 pages resident, respectively.
+
+| File cache | Direct reads | Per-block selection |
+|---|---:|---:|
+| Cold | 2.5 s | 2.4 s |
+| Warm | 2.4 s | 1.1 s |
+
+The order was direct then selected for cold reads and the reverse for warm reads. A single
+pair does not resolve a small cold-start difference. Both pairs gave identical sequences of
+32 greedy token IDs. These times depend on the storage system and do not measure generation.
+
 ## Worked directories
 
 - [Single-file text example](examples/artifact-v3-text.json) uses one synthetic Qwen3.5 layer and BF16 weights.

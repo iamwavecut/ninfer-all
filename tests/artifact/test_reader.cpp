@@ -203,6 +203,13 @@ void concurrent_direct_reads() {
         require(out.good(), "direct read fixture was not written");
     }
     const InputFile file(path);
+    alignas(kPayloadAlignment) std::array<std::byte, kPayloadAlignment> page;
+    rejects([&] { (void)file.read_upload(1, page); }, "unaligned resident offset accepted");
+    rejects([&] { (void)file.read_upload(0, std::span(page).subspan(1)); },
+            "unaligned resident buffer accepted");
+    require(file.read_upload(0, {}) == 0, "empty upload read returned data");
+    require(file.read_upload((kPieces + 1) * kPieceBytes, page) == 0,
+            "upload read returned bytes past EOF");
     std::atomic<std::size_t> next{0};
     std::mutex mutex;
     std::exception_ptr failure;
@@ -220,7 +227,10 @@ void concurrent_direct_reads() {
                 for (std::size_t index; (index = next++) < kRounds * (kPieces + 1);) {
                     const auto begin    = index % (kPieces + 1) * kPieceBytes;
                     const auto expected = std::min(kPieceBytes, bytes.size() - begin);
-                    const auto received = file.read_direct(begin, {staging.get(), kPieceBytes});
+                    const std::span<std::byte> block(staging.get(), kPieceBytes);
+                    const auto received = index / (kPieces + 1) % 2 == 0
+                                              ? file.read_direct(begin, block)
+                                              : file.read_upload(begin, block);
                     require(received == expected &&
                                 std::memcmp(staging.get(), bytes.data() + begin, expected) == 0,
                             "a concurrent direct read returned other bytes");
