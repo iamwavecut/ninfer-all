@@ -112,7 +112,15 @@ The publisher keeps all published releases, tags and assets. A retry can repair 
 draft for the same commit. It never replaces a published asset. The initial local checksum pass
 records the sizes and digests for comparison with the uploaded files. After publication the
 publisher verifies the latest release ID, tag, revision, publication state and complete asset
-inventory against the verified draft. An older published release stays available on its own tag.
+inventory against the verified draft.
+
+If a push returns `master` to an already published commit, a rebuild can produce different bytes
+or a different number of archive parts. The publisher checks the rebuilt files locally. It checks
+the existing release separately by ID, tag, revision and publication state. It downloads only
+the six published checksum manifests, checks their sizes and SHA-256 digests, and compares their
+part lists and checksums with the asset inventory and digests reported by GitHub. A missing,
+extra or mismatched asset fails the check. The retry leaves the assets and the latest tag intact.
+An older published release stays available on its own tag.
 Legacy `native-<commit12>` releases remain valid retry targets; new releases use `YYYY-MM-DD.N`.
 Archive filenames still identify their full source through `<commit12>` and `BUILD-INFO.json`.
 

@@ -18,38 +18,7 @@ done
 assets=(ninfer-windows-*.7z.* ninfer-linux-*.tar.zst.*)
 [[ ${#assets[@]} -ge 4 ]] || { echo 'Missing archive volumes' >&2; exit 1; }
 # Refuse extra, unverified volumes and manifests with paths outside this directory.
-python3.11 - "${checksums[@]}" <<'PY'
-import hashlib
-import json
-import pathlib
-import re
-import sys
-listed = set()
-expected = {}
-for filename in sys.argv[1:]:
-    data = pathlib.Path(filename).read_bytes()
-    expected[filename] = [len(data), 'sha256:' + hashlib.sha256(data).hexdigest()]
-    lines = data.decode().splitlines()
-    if not lines:
-        raise SystemExit(f'Empty manifest: {filename}')
-    stem = filename.removeprefix('SHA256SUMS-').removesuffix('.txt')
-    extension = '7z' if stem.startswith('ninfer-windows-') else 'tar.zst'
-    for index, line in enumerate(lines, 1):
-        match = re.fullmatch(r'([0-9a-f]{64})  (ninfer-[A-Za-z0-9._-]+\.(?:7z|tar\.zst)\.[0-9]{3,})', line)
-        if not match or match[2] != f'{stem}.{extension}.{index:03d}':
-            raise SystemExit(f'Invalid volume entry: {line}')
-        path = pathlib.Path(match[2])
-        if not 0 < path.stat().st_size < 2 * 1024**3:
-            raise SystemExit(f'Invalid asset size: {path}')
-        with path.open('rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != match[1]:
-                raise SystemExit(f'Checksum mismatch: {path}')
-        expected[path.name] = [path.stat().st_size, 'sha256:' + match[1]]
-        listed.add(path.name)
-if listed != {p.name for pattern in ('*.7z.*', '*.tar.zst.*') for p in pathlib.Path('.').glob(pattern)}:
-    raise SystemExit('Archive volumes differ from the checksum manifests')
-pathlib.Path('expected-assets.json').write_text(json.dumps(expected))
-PY
+python3.11 "$script_dir/native-release-assets.py" "${checksums[@]}"
 current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
 if [[ "$current" != true ]]; then
   echo 'A newer revision replaced this build on master. Skipping publication.'
@@ -61,12 +30,23 @@ gh api --paginate --slurp "repos/$repo/releases?per_page=100" > releases.json
 gh api --paginate --slurp "repos/$repo/git/matching-refs/tags/" > release-refs.json
 read -r tag release_id draft < <(python3.11 "$script_dir/native-release-tag.py" \
   --releases releases.json --refs release-refs.json --revision "$GITHUB_SHA" --tag "$NINFER_VERSION")
-published=false
 if [[ "$release_id" != 0 ]]; then
-  [[ "$(gh api "repos/$repo/releases/$release_id" --jq .target_commitish)" == "$GITHUB_SHA" ]] || {
-    echo 'Existing release points to a different source revision' >&2; exit 1;
-  }
-  [[ "$draft" == true ]] || published=true
+  gh api "repos/$repo/releases/$release_id" > assets.json
+  if [[ "$draft" == false ]]; then
+    # A rebuild can have different archive bytes. Check the original snapshot in place.
+    python3.11 "$script_dir/native-release-assets.py" --published "$repo" "$GITHUB_SHA" "$tag" "$release_id" "${checksums[@]}"
+    echo "Verified existing release $tag. Leaving it unchanged."
+    exit 0
+  fi
+  python3.11 - "$tag" "$GITHUB_SHA" "$release_id" <<'PYDRAFT'
+import json, sys
+from pathlib import Path
+tag, revision, release_id = sys.argv[1:]
+release = json.loads(Path('assets.json').read_text())
+if (release['id'] != int(release_id) or release['tag_name'] != tag or
+        release['target_commitish'] != revision or not release['draft']):
+    raise SystemExit('Draft identity or state changed before upload')
+PYDRAFT
 fi
 notes="$(mktemp)"
 trap 'rm -f "$notes"' EXIT
@@ -84,9 +64,7 @@ PYCREATE
 fi
 [[ "$release_id" =~ ^[0-9]+$ ]] || { echo 'Could not resolve the draft release ID' >&2; exit 1; }
 # A retry can repair only this commit's draft. Published releases are immutable here.
-if [[ "$published" != true ]]; then
-  gh release upload "$tag" -R "$repo" "${assets[@]}" "${checksums[@]}" --clobber
-fi
+gh release upload "$tag" -R "$repo" "${assets[@]}" "${checksums[@]}" --clobber
 # Check the remote asset digests before making the draft visible or moving latest.
 # A draft's tag may not exist until publication, so the tag endpoint can return 404.
 gh api "repos/$repo/releases/$release_id" > assets.json
@@ -107,12 +85,7 @@ if [[ "$current" != true ]]; then
   echo "Source was superseded during upload; $tag remains a draft."
   exit 0
 fi
-if [[ "$published" != true ]]; then
-  gh release edit "$tag" -R "$repo" --draft=false --latest --notes-file "$notes"
-elif [[ "$(gh api "repos/$repo/releases/latest" --jq .tag_name)" != "$tag" ]]; then
-  echo "Published release $tag is no longer latest; leaving it unchanged."
-  exit 0
-fi
+gh release edit "$tag" -R "$repo" --draft=false --latest --notes-file "$notes"
 # Verify that the published release still has the exact assets checked on the draft.
 gh api "repos/$repo/releases/latest" > latest.json
 python3.11 - "$tag" "$GITHUB_SHA" "$release_id" <<'PYVERIFY'
