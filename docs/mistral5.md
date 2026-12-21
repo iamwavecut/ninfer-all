@@ -482,8 +482,9 @@ GPU holds the other weights, the context and the head. It routes each call and s
 768-wide latent rows with their routes to the other GPUs, which return a BF16 product row for each
 of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
 are those of one GPU, bit for bit. The start log names each GPU's experts. `--tensor-split` sets
-the shares; by default they follow each card's free memory and measured host copy speed, and a
-split that leaves the first GPU no experts is refused. `--expert-dma-share` and
+the shares. The [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
+uses cache room and the measured bandwidth of the copies the split needs. The first GPU must
+hold at least one expert. `--expert-dma-share` and
 `--expert-cpu-threads` are refused with `--tensor-parallel`.
 
 Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round with their chunk,

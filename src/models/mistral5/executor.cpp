@@ -957,8 +957,7 @@ struct Core {
                                                      : 0.0;
             }
             const double all = double(expert_slot()) * experts * double(model.banks.size());
-            weights = delivery_shares(room, rank_host_copy_bandwidth(device), all,
-                                      rank_copy_bandwidth(device));
+            weights = rank_delivery_shares(device, room, all);
         }
         if (weights.size() != device.size()) {
             throw std::invalid_argument("--tensor-split needs a weight for every device");

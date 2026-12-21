@@ -294,7 +294,14 @@ With host or disk experts, device memory for the most used experts; native Qwen,
 
 `--expert-host-mib N` · **Default** as many as fit
 
-Host experts: pin at most `N` MiB of them; the rest are kept in [locked host memory](#--expert-locked-mib) or read from the artifact's files, with the same results. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) chooses the pinned ones where the family has one (`--expert-profile`, embedded v4 counts or the built-in counts); without it they are the first in the artifact's order. By default the pinned block holds as many as fit the host's available memory and, on Windows and WSL2, what every GPU's shared memory segment can still lock (WDDM's budget, about half of Windows' memory however much WSL2 is given) less 4 GiB for what startup pins later. `N` replaces that segment estimate: the block then ends at `N` MiB, the available memory or the first part the host refuses, and a block that takes the whole segment can make a later startup pin fail. A part the host refuses ends the block and gives up to 4 GiB of the parts before it back for what startup pins later; the startup line names what ended it. Needs `--expert-residency host`.
+Pin at most `N` MiB of host experts. The remaining experts stay in [locked host memory](#--expert-locked-mib)
+or in the artifact files. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit)
+determines the order when available. Otherwise the engine uses artifact order.
+
+On Windows and WSL2 the automatic allowance is the smallest remaining shared memory budget
+divided by the number of physical GPUs in use, less 4 GiB for later allocations. An explicit
+`N` overrides this allowance. Available RAM and the first failed registration still limit the block.
+Requires `--expert-residency host`.
 
 #### `--expert-locked-mib`
 

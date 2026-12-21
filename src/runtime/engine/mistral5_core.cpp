@@ -314,9 +314,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5: host experts %.0f MiB pinned, %.0f MiB read from the "
-                           "artifact's files%s",
-                           double(stored.pinned_bytes) / 1048576,
+                           "Mistral 5: host experts %.0f MiB pinned, %.0f MiB outside the pinned block%s",
+                           double(stored.pinned_or_files_bytes) / 1048576,
                            double(stored.files_bytes) / 1048576,
                            pinned_block_end_note(stored).c_str());
     }

@@ -1700,8 +1700,7 @@ struct Executor::Impl {
                       : free_bytes[r] > keep      ? double(free_bytes[r] - keep)
                                                   : 0.0;
         }
-        set_expert_ranges(delivery_shares(room, rank_host_copy_bandwidth(device),
-                                          double(expert_bytes()), rank_copy_bandwidth(device)));
+        set_expert_ranges(rank_delivery_shares(device, room, double(expert_bytes())));
     }
 
     // A rank's slice [first, last) of a routing profile ([layer][expert]).

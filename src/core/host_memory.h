@@ -43,6 +43,21 @@ struct DeviceContext;
 [[nodiscard]] std::optional<std::uint64_t>
 pinnable_host_memory_bytes(const DeviceContext& device) noexcept;
 
+// A portable weight registration creates a mapping on every participating adapter.
+// For automatic placement, budget all mappings against one shared-memory allowance.
+// This is a conservative admission policy, not a claim that the OS duplicates the pages.
+// Repeated ranks on one card need only one mapping. No segment estimate on native Linux.
+[[nodiscard]] inline std::optional<std::uint64_t>
+weight_registration_room(std::optional<std::uint64_t> shared_room,
+                         std::span<const int> devices) noexcept {
+    if (!shared_room) { return std::nullopt; }
+    std::size_t adapters = 0;
+    for (auto it = devices.begin(); it != devices.end(); ++it) {
+        if (std::find(devices.begin(), it, *it) == it) { ++adapters; }
+    }
+    return adapters ? *shared_room / adapters : *shared_room;
+}
+
 // A block read before device upload can have less room at registration. Admit only complete
 // parts. The first part, if required, includes padding up to the next registration boundary.
 [[nodiscard]] inline std::size_t
