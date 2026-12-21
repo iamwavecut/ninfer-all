@@ -1276,6 +1276,85 @@ median, p95 and maximum first-token latency in seconds, and peak active and deco
 The sum of individual decode rates excludes prefill and uses different time intervals.
 Of 504 requests repeated in larger groups, 350 returned identical message objects.
 
+#### Concurrent raw completions on a 575 W RTX 5090
+
+Each client sent one distinct raw prompt from the start of the
+[120-prompt evaluation](#comparison-with-loopy-on-120-prompts). All groups
+used the MT-Bench first turns, including the initial begin-of-text token.
+The [Linux CUDA 13.4 release](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-21.1)
+ran the NVFP4 v4 model with F16 KV and driver 620.70.06. The server used
+32 slots of 4,096 tokens for up to 32 clients and 64 slots of 2,048 for 64 clients.
+
+```sh
+ninfer-serve "$MODEL" --max-concurrency 64 --max-context 2048 \
+  --no-prefix-reuse --spec none --thinking-answer-reserve 0
+```
+
+The clients connected on localhost, then sent the requests together to
+`/completion` with streaming, token IDs, per-token timings, temperature 0,
+`top_k=1` and `cache_prompt=false`. Each group warmed up with 16 tokens.
+Each of the three measured runs generated 256 tokens per client.
+Throughput counts all generated tokens from first send to last response.
+The prompt column gives the median of the three mean times from engine
+admission to first token. It excludes time before admission.
+
+| Clients | Total input tokens | Median tok/s | Range, tok/s | Prompt ms | Same IDs as single | Stable across runs |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 163 | 96.25 | 96.24–96.25 | 31 | 3/3 | 1/1 |
+| 2 | 350 | 189.07 | 189.06–189.13 | 46 | 3/6 | 2/2 |
+| 3 | 546 | 277.98 | 274.10–278.01 | 69 | 5/9 | 2/3 |
+| 4 | 727 | 360.91 | 359.72–361.01 | 62 | 6/12 | 2/4 |
+| 8 | 1,405 | 671.15 | 671.10–671.62 | 129 | 13/24 | 7/8 |
+| 16 | 3,055 | 1,223.48 | 1,217.99–1,226.64 | 211 | 0/48 | 10/16 |
+| 32 | 6,205 | 1,850.33 | 1,814.12–1,855.19 | 414 | 3/96 | 28/32 |
+| 64 | 13,767 | 2,387.17 | 2,354.42–2,399.25 | 858 | 18/192 | 36/64 |
+
+The [individual runs](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/streaming.csv)
+compare each full sequence of 256 IDs with the corresponding prefix from the
+single-request plain NVFP4 evaluation. That reference used a longer output
+budget on another 575 W RTX 5090. The last column counts prompts with the
+same output in all three runs at that client count. Batch width can change
+the arithmetic. For example, the default MLP switches from BF16 to FP4
+activations at nine rows.
+
+All 390 default requests reached the cap during reasoning. None emitted user-facing
+text. The 99,840 output tokens measure generation capacity. They do not
+measure completed answers. A host-side model copy and byte comparison
+overlapped the first three groups and ended as the fourth started.
+
+**Scheduling.** With `--decode-rounds-per-prefill 1`, one decode round
+separates prompt chunks while both kinds of work are ready. The default
+scales the interval with the length of the next prompt step. These groups
+ran after the default groups on the same board. The order can affect
+the measurements.
+
+| Clients | Median tok/s | Range, tok/s | Prompt ms | Same IDs as corresponding default run |
+|---:|---:|---:|---:|---:|
+| 32 | 1,873.21 | 1,866.01–1,877.27 | 400 | 85/96 |
+| 64 | 2,459.82 | 2,453.53–2,471.08 | 749 | 92/192 |
+
+At 64 clients the shorter interval reduced the wait for the slowest request to start generating.
+The median maximum time from admission fell from 1.916 to 1.598 seconds.
+These runs change which requests decode together. The default also varied
+across runs, so the ID differences cannot all be attributed to the setting.
+
+**Activation precision.** The same NVFP4 weights ran with two explicit
+activation settings, each with 64 slots of 2,048 and one timed group
+after warmup at each width. Both settings change the model arithmetic.
+The comparison uses the first default run for each width. That run used
+32 slots for one client, so the one-client rows also differ in capacity.
+
+| Option | Clients | tok/s | Mean prompt ms | Same IDs as default |
+|---|---:|---:|---:|---:|
+| `--nvfp4-w4a8-int` | 1 | 91.76 | 73 | 0/1 |
+| `--nvfp4-w4a8-int` | 64 | 1,009.50 | 2,087 | 4/64 |
+| `--nvfp4-w4a16` | 1 | 94.09 | 88 | 0/1 |
+| `--nvfp4-w4a16` | 64 | 1,085.56 | 2,218 | 5/64 |
+
+At 64 clients, both settings took more than twice as long as the default
+to generate the same number of tokens. The ID counts measure agreement
+only. They give no ranking of answer quality.
+
 ### Arithmetic on one RTX 3090
 
 The [P2 prompt](https://github.com/alesha-pro/Strata/blob/3ab42c3f42caae9b621348fddaffc254471c1150/engine/src/glimmer15/tests/test_serve_e2e.py#L21-L32)
