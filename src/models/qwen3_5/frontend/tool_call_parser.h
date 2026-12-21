@@ -101,6 +101,14 @@ struct ParsedToolCallOutput {
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
                                 std::string_view forced_tool_name = {});
 
+// The declared tool a generated name means. Models trained on namespaced functions write
+// `functions.bash`, `bash.bash` or `bash.exec` for a declared `bash`: a name no tool declares is the
+// one declared tool whose name is what precedes its first dot or follows its last one. A declared
+// name, and a name that fits no tool or several, comes back as it is. The result views `name` or
+// `contract`.
+[[nodiscard]] std::string_view declared_tool_name(std::string_view name,
+                                                  const ToolCallOutputContract& contract);
+
 // A call whose arguments came as untyped text, (name, value) pairs in order (Qwen's syntax and
 // Flint's), with each value read by its declared parameter's types; a mismatch or an undeclared
 // parameter is counted in `diagnostics` and kept.

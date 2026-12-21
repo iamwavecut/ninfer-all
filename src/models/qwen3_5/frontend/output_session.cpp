@@ -778,6 +778,7 @@ public:
                                ? nullptr
                                : tool_call_output_,
                            output.tool_name_max_length) {
+        if (!output.raw) { tool_call_output_contract = tool_call_output_; }
         if (muse) { state.muse_block = muse_start.value_or(fi::MuseBlock::Header); }
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
@@ -996,6 +997,8 @@ public:
     std::vector<TokenLogprob> preview_logprobs;
     std::vector<TokenLogprob> committed_logprobs;
     fi::ToolCallOutputDecoder tool_call_output;
+    // The declared tools, for the names of the calls of every dialect (declared_tool_name).
+    std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_contract;
     std::vector<GeneratedToolCall> tool_calls;
     ToolCallParseDiagnostics tool_call_parse;
     // Free tool output keeps the open thinking, so a turn that ends inside it can still return the
@@ -2261,6 +2264,12 @@ PublishedOutput OutputSession::commit_tokens() {
                 impl_->tool_call_output.finish(impl_->preview_finish_reason, impl_->open_reasoning);
         }
         impl_->tool_calls                            = std::move(terminal.tool_calls);
+        if (impl_->tool_call_output_contract) {
+            for (GeneratedToolCall& call : impl_->tool_calls) {
+                call.name = std::string(
+                    fi::declared_tool_name(call.name, *impl_->tool_call_output_contract));
+            }
+        }
         impl_->tool_call_parse                       = terminal.diagnostics;
         if (!terminal.content.empty()) {
             OutputDelta* content = nullptr;

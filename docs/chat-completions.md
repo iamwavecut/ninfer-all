@@ -153,6 +153,10 @@ does not parse is recovered: complete calls before the failure are kept, a call 
 is returned as a call to the reserved `malformed_tool_call` tool, whose arguments tell the model
 what went wrong so that it retries, and text after it is dropped.
 
+A call names a declared tool in every family's markup. A namespaced form of one (`functions.bash`,
+`bash.bash` or `bash.exec` for `bash`) is returned under the declared name when exactly one tool
+fits; any other undeclared name reaches the client as the model wrote it.
+
 A model sometimes writes its tool calls inside its thinking and ends the turn with its stop token
 without closing the thinking, so no call reaches the answer. Such calls are still returned: when,
 from a marker (found by the same rules as in the answer) to the end of that thinking, there is
