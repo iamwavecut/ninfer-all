@@ -1000,8 +1000,6 @@ struct SequenceCore<Instance>::Impl {
         return double(tokens) * kPrefillSecondsPerToken > copy;
     }
 
-    // Keeps the state of sequence `s` up to `tokens` (its live state, or its checkpoint `at`) in
-    // the store, unless the store already holds that prefix or it is too short to be worth it.
     // The store's identity of sequence `s`'s state, or of `at`: the cache identity of the LoRA
     // scales it was computed with (Request::lora_key).
     [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s,
@@ -1013,6 +1011,8 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
+    // Keeps the state of sequence `s` up to `tokens` (its live state, or its checkpoint `at`) in
+    // the store, unless the store already holds that prefix or it is too short to be worth it.
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
                      const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
                      PrefixReusePath path) {
