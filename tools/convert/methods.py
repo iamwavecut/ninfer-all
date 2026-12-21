@@ -307,7 +307,9 @@ def mxfp8_absmax(request: PrepareRequest) -> PreparedMethod:
             inv = 1.0 / scale
             q = (g * inv.unsqueeze(-1)).reshape(rows, groups, 32)
             codes = q.to(torch.float8_e4m3fn).view(torch.uint8).reshape(rows, k)
-            codes = torch.where(codes & 0x7F == 0x7F, codes & 0x7E, codes)
+            # E4M3 codes overflow to 0x7f / 0xff (Inf): clamp them to ±448, keeping the sign.
+            codes = torch.where(codes == 0x7F, torch.full_like(codes, 0x7E), codes)
+            codes = torch.where(codes == 0xFF, torch.full_like(codes, 0xFE), codes)
             words = (exp + 127).to(torch.uint8).clamp(0, 246)
             output.write_codes(begin, codes, words, packed=True)
 

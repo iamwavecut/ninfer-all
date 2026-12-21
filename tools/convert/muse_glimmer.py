@@ -545,7 +545,7 @@ def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4, bf16: bool = 
     cells = vc["pos_emb_height"] * vc["pos_emb_width"]
     merged, hidden = vc["out_hidden_size"], vc["projector_hidden_size"]
 
-    def bf16(name, tensor, shape, inputs=()):
+    def bf16_matrix(name, tensor, shape, inputs=()):
         add(name, shape, _bf16(store, tensor, shape), inputs, "vision", "bf16")
 
     def fp32(name, tensor, shape):
@@ -558,9 +558,9 @@ def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4, bf16: bool = 
         add(name, shape, source, inputs, "vision", "mxfp8")
 
     v = "vision/"
-    bf16(v + "patch_embedding", VISION + "patch_embedder.patch_embedding.weight", (vh, patch),
+    bf16_matrix(v + "patch_embedding", VISION + "patch_embedder.patch_embedding.weight", (vh, patch),
          (v + "patches",))
-    bf16(v + "position_table", VISION + "patch_embedder.position_embedding_table.weight",
+    bf16_matrix(v + "position_table", VISION + "patch_embedder.position_embedding_table.weight",
          (cells, vh))
     for norm in ("ln_pre", "ln_post"):
         fp32(f"{v}{norm}/weight", f"{VISION}{norm}.weight", (vh,))
@@ -579,11 +579,11 @@ def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4, bf16: bool = 
         fp32(p + "mlp/fc1_bias", g + "mlp.fc1.bias", (inner,))
         mxfp8(p + "mlp/fc2", g + "mlp.fc2", (vh, inner), (p + "mlp_product",))
         fp32(p + "mlp/fc2_bias", g + "mlp.fc2.bias", (vh,))
-    bf16(v + "adapter/fc1", "model.vision_adapter.fc1.weight", (hidden, merged),
+    bf16_matrix(v + "adapter/fc1", "model.vision_adapter.fc1.weight", (hidden, merged),
          (v + "merged",))
-    bf16(v + "adapter/fc2", "model.vision_adapter.fc2.weight", (hidden, hidden),
+    bf16_matrix(v + "adapter/fc2", "model.vision_adapter.fc2.weight", (hidden, hidden),
          (v + "adapter/hidden",))
-    bf16(v + "projection", "model.vision_projection.weight", (vc["text_hidden_size"], hidden),
+    bf16_matrix(v + "projection", "model.vision_projection.weight", (vc["text_hidden_size"], hidden),
          (v + "adapter/output",))
 
 
@@ -598,7 +598,7 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict, add, project) -> No
     taps, conv = len(drafter["target_layer_ids"]), drafter["conv_kernel_size"]
     coefficients = 2 * conv * (h // drafter["conv_group_size"])
 
-    def bf16(name, tensor, shape, inputs=()):
+    def bf16_matrix(name, tensor, shape, inputs=()):
         add(name, shape, _bf16(store, tensor, shape), inputs, "dflash2", "bf16")
 
     def matrix(name, prefix, shape, inputs):
@@ -606,19 +606,19 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict, add, project) -> No
 
     n = "dflash2/"
     matrix(n + "feature_projection", "fc", (h, taps * h), (n + "target_features",))
-    bf16(n + "context_norm", "hidden_norm.weight", (h,))
-    bf16(n + "final_norm", "norm.weight", (h,))
-    bf16(n + "candidate_selector/hidden_projection", "candidate_selector.hidden_projection.weight",
+    bf16_matrix(n + "context_norm", "hidden_norm.weight", (h,))
+    bf16_matrix(n + "final_norm", "norm.weight", (h,))
+    bf16_matrix(n + "candidate_selector/hidden_projection", "candidate_selector.hidden_projection.weight",
          (rank, h), (n + "final_hidden",))
     for role in ("predecessor_codebook", "successor_codebook"):
-        bf16(n + "candidate_selector/" + role, "candidate_selector." + role, (vocab, rank))
+        bf16_matrix(n + "candidate_selector/" + role, "candidate_selector." + role, (vocab, rank))
     for i in range(drafter["num_hidden_layers"]):
         g, p = f"layers.{i}.", f"{n}layers/{i}/"
         a = p + "attention/"
-        bf16(p + "input_norm", g + "input_layernorm.weight", (h,))
-        bf16(p + "post_attention_norm", g + "post_attention_layernorm.weight", (h,))
-        bf16(a + "query_norm", g + "self_attn.q_norm.weight", (d,))
-        bf16(a + "key_norm", g + "self_attn.k_norm.weight", (d,))
+        bf16_matrix(p + "input_norm", g + "input_layernorm.weight", (h,))
+        bf16_matrix(p + "post_attention_norm", g + "post_attention_layernorm.weight", (h,))
+        bf16_matrix(a + "query_norm", g + "self_attn.q_norm.weight", (d,))
+        bf16_matrix(a + "key_norm", g + "self_attn.k_norm.weight", (d,))
         matrix(a + "query", g + "self_attn.q_proj", (q, h), (p + "attention_input",))
         matrix(a + "key", g + "self_attn.k_proj", (kv, h), (p + "attention_input",))
         matrix(a + "value", g + "self_attn.v_proj", (kv, h), (p + "attention_input",))
@@ -627,12 +627,12 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict, add, project) -> No
         matrix(p + "mlp/up", g + "mlp.up_proj", (inner, h), (p + "mlp_input",))
         matrix(p + "mlp/down", g + "mlp.down_proj", (h, inner), (p + "mlp_product",))
         for branch, norm in (("attention_conv", "attention_norm"), ("mlp_conv", "mlp_norm")):
-            bf16(p + branch + "/base_kernel", g + branch + ".base_kernel", (2, conv, h))
-            bf16(p + branch + "/kernel_projection", g + branch + ".kernel_projection.weight",
+            bf16_matrix(p + branch + "/base_kernel", g + branch + ".base_kernel", (2, conv, h))
+            bf16_matrix(p + branch + "/kernel_projection", g + branch + ".kernel_projection.weight",
                  (coefficients, h), (p + norm,))
 
 
-def _assign(model, recipe, fmt: str):
+def _assign(model, recipe, fmt: str, sources: dict):
     if (model.config.get("architectures") != [TEXT_ARCHITECTURE] or
             model.parameters["text/token_embedding"].direct_format != fmt):
         raise ValueError(f"expected a Muse Glimmer checkpoint with {fmt} text weights")
@@ -716,7 +716,7 @@ def _assign(model, recipe, fmt: str):
 
 def muse_glimmer_int4(model, recipe, sources):
     """Keep the original fractional INT4 words and BF16 inputs throughout."""
-    _assign(model, recipe, "fractional_q4_g256")
+    _assign(model, recipe, "fractional_q4_g256", sources)
 
 
 def _identity_rows():
@@ -753,7 +753,7 @@ def dflash2_config_gguf(gg, config):
 
 def muse_glimmer_nvfp4(model, recipe, sources):
     """Preserve ModelOpt words and calibrated A4 permissions for the text MLPs."""
-    _assign(model, recipe, "nvfp4")
+    _assign(model, recipe, "nvfp4", sources)
 
 
 def muse_glimmer_nvfp4_bf16(model, recipe, sources):
