@@ -82,4 +82,5 @@ int main() {
     check<__nv_bfloat16>(2048);
     for (int width : {2048, 2304, 5120}) { check<float>(width); }
     std::cout << "ok\n";
+    return 0;
 }
