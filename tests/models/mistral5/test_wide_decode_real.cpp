@@ -15,7 +15,7 @@
 
 namespace {
 
-// Two or three live requests among sixteen slots. Reject both drafts in the two-slot
+// One to three live requests among sixteen slots. Reject both drafts in the two-slot
 // graph, in either order. The three-slot call also rewinds its middle request to a
 // banned-word hold. Every next logit must match a decode that saw only the anchors.
 template <std::size_t N>
@@ -49,7 +49,7 @@ auto continue_after_round(ninfer::models::mistral5::Executor& executor,
         executor.decode(slots, anchors);
     }
     executor.decode(slots, next);
-    const auto logits = executor.logits(3);
+    const auto logits = executor.logits(std::uint32_t(N));
     std::vector<std::uint16_t> bits(std::size_t(logits.ne[0]) * slots.size());
     CUDA_CHECK(cudaStreamSynchronize(executor.head_stream()));
     CUDA_CHECK(cudaMemcpy(bits.data(), logits.data, bits.size() * sizeof(bits[0]),
@@ -91,6 +91,7 @@ int main() {
     check_round(std::array{15U, 0U, 6U});
     check_round(std::array{0U, 1U});
     check_round(std::array{1U, 0U});
+    check_round(std::array{1U});
     const int failures = test::wide_decode_check(executor, kSequences, domain);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Mistral 5 wide decode\n";
     return failures == 0 ? 0 : 1;
