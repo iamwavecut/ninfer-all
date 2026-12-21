@@ -314,6 +314,16 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
 
     auto steering        = std::make_shared<models::qwen3_5::Steering>();
     const auto& geometry = model->config();
+    if (!options.lora_adapters.empty()) {
+        // Both releases of the model share one geometry. The converter names the release.
+        const std::string& name = model->info().name;
+        if (name.find("1214") == std::string::npos) {
+            const std::string what = "--lora: the adapter's directions were measured on "
+                                     "DeepSeek-V4.1-Flash-1214, and the model is '" + name + "'";
+            if (name.find("1017") != std::string::npos) { throw std::invalid_argument(what); }
+            std::fprintf(stderr, "engine | %s; its output may be wrong\n", what.c_str());
+        }
+    }
     auto directions =
         models::load_directions(models::DirectionModel::DeepSeek1214, geometry.hidden_size,
                                 geometry.num_hidden_layers, options.lora_adapters, *steering);

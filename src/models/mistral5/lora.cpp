@@ -1,8 +1,6 @@
 #include "models/mistral5/lora.h"
 
-#include <charconv>
 #include <cmath>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,14 +28,6 @@ std::vector<DecoderLayer> decoder_layers(const Model& model) {
     return out;
 }
 
-std::optional<std::uint32_t> parse_index(std::string_view text) {
-    std::uint32_t value = 0;
-    const auto* end     = text.data() + text.size();
-    const auto [stop, error] = std::from_chars(text.data(), end, value);
-    if (text.empty() || error != std::errc() || stop != end) { return std::nullopt; }
-    return value;
-}
-
 std::string shape_text(const std::array<std::uint64_t, 4>& ne) {
     return "[" + std::to_string(ne[0]) + ", " + std::to_string(ne[1]) + ", " +
            std::to_string(ne[2]) + ", " + std::to_string(ne[3]) + "]";
@@ -46,13 +36,11 @@ std::string shape_text(const std::array<std::uint64_t, 4>& ne) {
 } // namespace
 
 LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model& model) {
-    if (sources.size() > kMaximumLoraAdapters) {
-        throw std::invalid_argument("at most " + std::to_string(kMaximumLoraAdapters) +
-                                    " LoRA adapters can be loaded");
-    }
     const int hidden                         = model.hidden();
     const std::vector<DecoderLayer> decoders = decoder_layers(model);
     LoadedLora out;
+    const std::vector<qwen3_5::LoraFile> files =
+        qwen3_5::read_lora_files(sources, true, out.steering);
     Lora& edits    = out.edits;
     edits.adapters = std::uint32_t(sources.size());
     edits.sites.assign(model.layers.size(), {});
@@ -65,13 +53,11 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
     };
     std::vector<std::array<std::vector<Direction>, 2>> found(model.layers.size());
     for (std::size_t id = 0; id < sources.size(); ++id) {
-        const LoraAdapterSource& source = sources[id];
-        const std::string prefix        = "LoRA adapter " + source.path.string() + ": ";
+        const qwen3_5::LoraFile& file = files[id];
+        const std::string prefix      = "LoRA adapter " + sources[id].path.string() + ": ";
         const auto fail = [&](const std::string& message) {
             throw std::invalid_argument(prefix + message);
         };
-        if (!std::isfinite(source.scale)) { fail("its scale is not finite"); }
-        const qwen3_5::LoraFile file = qwen3_5::read_lora_file(source.path, true);
         if (file.direction
                 ? (file.architecture != "nemochonk_nano" || model.flash || decoders.size() != 40)
                 : file.architecture != "nemochonk") {
@@ -81,24 +67,19 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
             const auto site_fail = [&](const std::string& message) {
                 fail("tensor '" + base + "' " + message);
             };
-            const std::string_view name = base;
-            const std::size_t dot =
-                name.starts_with("blk.") ? name.find('.', 4) : std::string_view::npos;
-            const auto layer =
-                dot == std::string_view::npos ? std::nullopt : parse_index(name.substr(4, dot - 4));
-            const std::string_view kind =
-                dot == std::string_view::npos ? std::string_view() : name.substr(dot + 1);
+            const auto name             = qwen3_5::lora_site_name(base);
+            const std::string_view kind = name ? name->kind : std::string_view();
             if (kind.starts_with("ffn_down_exps") || kind.starts_with("ffn_up_exps") ||
                 kind.starts_with("ffn_latent_")) {
                 site_fail("edits the routed experts, which this engine does not apply: only "
                           "attn_output, ffn_down and ffn_down_shexp");
             }
-            if (!layer || *layer >= decoders.size()) {
+            if (!name || name->layer >= decoders.size()) {
                 site_fail("is not a site this engine applies: only blk.N.attn_output, "
                           "blk.N.ffn_down and blk.N.ffn_down_shexp of the model's " +
                           std::to_string(decoders.size()) + " decoder layers");
             }
-            const DecoderLayer& d = decoders[*layer];
+            const DecoderLayer& d = decoders[name->layer];
             int entry = -1, write = 0;
             if (file.direction) {
                 if (kind == "attn_output") {
@@ -116,7 +97,7 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
                 if (d.ffn < 0 || moe != (kind == "ffn_down_shexp.weight")) {
                     site_fail(std::string("names ") +
                               (kind == "ffn_down.weight" ? "a dense FFN" : "a shared expert") +
-                              ", which decoder layer " + std::to_string(*layer) + " lacks");
+                              ", which decoder layer " + std::to_string(name->layer) + " lacks");
                 }
                 entry = d.ffn;
                 write = 1;
@@ -178,11 +159,6 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
                 directions.push_back(std::move(direction));
             }
         }
-        qwen3_5::DirectionAdapter adapter;
-        adapter.path          = source.path;
-        adapter.default_scale = source.scale;
-        adapter.digest        = file.digest;
-        out.steering.adapters.push_back(std::move(adapter));
     }
     for (std::size_t entry = 0; entry < found.size(); ++entry) {
         for (std::size_t write = 0; write < 2; ++write) {
