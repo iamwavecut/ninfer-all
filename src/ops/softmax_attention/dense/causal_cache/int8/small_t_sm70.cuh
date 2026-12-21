@@ -48,7 +48,10 @@ __device__ __forceinline__ uint2 key_codes8(uint2 w) {
 template <typename Geometry, KvKeyCoding Keys, bool PackedValues>
 struct Int8Rows {
     static constexpr bool kChunks = true;
-    static constexpr int kKeyChunksInFlight = 8;
+    static constexpr int kKeyChunksInFlight = 2;
+    // Unrolling the V step loop twice pays off unless the key coding expands enough to crowd
+    // the instruction cache (Lloyd4).
+    static constexpr int kValueUnroll = Keys == KvKeyCoding::Lloyd4 ? 1 : 2;
     const std::uint8_t* cache_k;
     const std::uint8_t* cache_v;
     const __half* scale_k;
@@ -121,6 +124,19 @@ struct Int8Rows {
     }
 
     // Dimensions d0 + 8j..+7 of a chunk in FP16.
+    // The same Lloyd4 expansion with the +128 offset applied (the conversion's input form).
+    __device__ __forceinline__ static unsigned lloyd4_offset4(unsigned nibbles) {
+        constexpr unsigned PosLo = 0xAC9F9286u; // code + 128
+        constexpr unsigned PosHi = 0xFFE0CBBAu;
+        constexpr unsigned NegLo = 0x54616E7Au;
+        constexpr unsigned NegHi = 0x01203546u;
+        const unsigned magnitude = nibbles & 0x7777u;
+        const unsigned pos       = __byte_perm(PosLo, PosHi, magnitude);
+        const unsigned neg       = __byte_perm(NegLo, NegHi, magnitude);
+        const unsigned mask      = __byte_perm(0u, 0xFF00u, ((nibbles >> 3) & 0x1111u) | 0x4444u);
+        return (neg & mask) | (pos & ~mask);
+    }
+
     __device__ __forceinline__ uint4 key8(const KeyRow& r, const KeyChunk& c, int d0, int j) const {
         uint2 w;
         if constexpr (Keys == KvKeyCoding::Int8) {
@@ -132,12 +148,19 @@ struct Int8Rows {
         } else {
             w = make_uint2(j == 0 ? c.lo.x : j == 1 ? c.lo.y : j == 2 ? c.lo.z : c.lo.w, 0u);
         }
-        const int group = (d0 + 8 * j) / kKVCacheInt8Group;
+        // Every 32-dimension chunk lies inside one G64 group, so the scale is the chunk's.
+        const int group = d0 / kKVCacheInt8Group;
         const __half2 s = half_of(group < 2 ? r.scales.x : r.scales.y, group & 1);
-        const uint2 codes = key_codes8<Keys>(w);
         uint4 out;
-        int8x4_to_f16x2(codes.x, s, out.x, out.y);
-        int8x4_to_f16x2(codes.y, s, out.z, out.w);
+        if constexpr (Keys == KvKeyCoding::Lloyd4) {
+            const unsigned word = w.x;
+            u8x4_to_f16x2(lloyd4_offset4(word), s, out.x, out.y);
+            u8x4_to_f16x2(lloyd4_offset4(word >> 16), s, out.z, out.w);
+        } else {
+            const uint2 codes = key_codes8<Keys>(w);
+            int8x4_to_f16x2(codes.x, s, out.x, out.y);
+            int8x4_to_f16x2(codes.y, s, out.z, out.w);
+        }
         return out;
     }
 
@@ -161,6 +184,31 @@ struct Int8Rows {
                 page, kv_head, dim0 / kKVCacheInt8Group, offset, kv_heads)]);
         }
         return out;
+    }
+
+    static constexpr bool kValuePairs = true;
+
+    // Dimensions dim0 + 8m..+7 of a value row: two adjacent value4 groups decoded from one
+    // packed word (or two INT8 words) in a single nibble expansion.
+    __device__ __forceinline__ void value8(const ValueRow& r, int m, uint2& out0,
+                                           uint2& out1) const {
+        unsigned codes0 = 0;
+        unsigned codes1 = 0;
+        if constexpr (PackedValues) {
+            const unsigned word = m == 0 ? r.lo.x : m == 1 ? r.lo.y : m == 2 ? r.lo.z : r.lo.w;
+            const unsigned low  = __vsub4((word & 0x0f0f0f0fu) ^ 0x08080808u, 0x08080808u);
+            const unsigned high =
+                __vsub4(((word >> 4) & 0x0f0f0f0fu) ^ 0x08080808u, 0x08080808u);
+            codes0 = __byte_perm(low, high, 0x5140);
+            codes1 = __byte_perm(low, high, 0x7362);
+        } else {
+            const uint4& half = m < 2 ? r.lo : r.hi;
+            const int q       = m & 1;
+            codes0            = q == 0 ? half.x : half.z;
+            codes1            = q == 0 ? half.y : half.w;
+        }
+        int8x4_to_f16x2(codes0, r.scale, out0.x, out0.y);
+        int8x4_to_f16x2(codes1, r.scale, out1.x, out1.y);
     }
 
     // Dimensions dim0 + 4n..+3 of a value row.

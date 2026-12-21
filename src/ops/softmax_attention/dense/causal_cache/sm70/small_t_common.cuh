@@ -81,6 +81,18 @@ __device__ __forceinline__ void int8x4_to_f16x2(unsigned codes, __half2 scale, u
     hi                    = *reinterpret_cast<const unsigned*>(&v1);
 }
 
+// Four unsigned offset codes (code + 128 in each byte) as two FP16 pairs, times `scale`.
+__device__ __forceinline__ void u8x4_to_f16x2(unsigned offset, __half2 scale, unsigned& lo,
+                                              unsigned& hi) {
+    const __half2 bias = __float2half2_rn(1152.0f);
+    const unsigned m0  = __byte_perm(offset, 0x64646464u, 0x4140u);
+    const unsigned m1  = __byte_perm(offset, 0x64646464u, 0x4342u);
+    const __half2 v0   = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&m0), bias), scale);
+    const __half2 v1   = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&m1), bias), scale);
+    lo                 = *reinterpret_cast<const unsigned*>(&v0);
+    hi                 = *reinterpret_cast<const unsigned*>(&v1);
+}
+
 // Flags BF16 values beyond FP16 in `bits` (detail::sm70::bf16x2_beyond_f16, accumulated): a
 // value is beyond where bits & kBeyondBits is nonzero.
 inline constexpr unsigned kBeyondBits = 0x80008000u;
@@ -94,6 +106,23 @@ struct chunked_rows : std::false_type {};
 template <class Rows>
 struct chunked_rows<Rows, std::void_t<decltype(Rows::kChunks)>>
     : std::bool_constant<Rows::kChunks> {};
+
+// Rows that decode a value row eight dimensions at a time (Int8Rows::kValuePairs).
+template <class Rows, class = void>
+struct paired_values : std::false_type {};
+template <class Rows>
+struct paired_values<Rows, std::void_t<decltype(Rows::kValuePairs)>>
+    : std::bool_constant<Rows::kValuePairs> {};
+
+// Rows that ask for their own unroll factor of the value step loop (Int8Rows::kValueUnroll).
+template <class Rows, class = void>
+struct value_unroll {
+    static constexpr int value = 2;
+};
+template <class Rows>
+struct value_unroll<Rows, std::void_t<decltype(Rows::kValueUnroll)>> {
+    static constexpr int value = Rows::kValueUnroll;
+};
 
 // Rows of BF16 values that FP16 may not hold (Bf16Rows::kExact).
 template <class Rows, class = void>
@@ -258,6 +287,7 @@ __device__ __forceinline__ void attend_tile(const Rows& rows, const __half* q_ro
     constexpr bool Chunks   = chunked_rows<Rows>::value;
     constexpr bool Exact    = exact_rows<Rows>::value;
     constexpr bool Portable = portable_mma_rows<Rows>::value;
+    constexpr bool Pairs    = paired_values<Rows>::value;
 
     // S = Q K^T: this lane supplies the K row of key k0 + 8 qp + (lane % 4) + 4h.
     float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -272,7 +302,9 @@ __device__ __forceinline__ void attend_tile(const Rows& rows, const __half* q_ro
                 const auto chunk = rows.key_chunk(k_row, d0);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const uint4 k8 = live ? rows.key8(k_row, chunk, d0, j) : make_uint4(0, 0, 0, 0);
+                    // Dead keys are masked in the online softmax below; decoding the clamped
+                    // row keeps this loop branch-free.
+                    const uint4 k8 = rows.key8(k_row, chunk, d0, j);
                     const uint4 q8 = *reinterpret_cast<const uint4*>(q_row + d0 + 8 * j);
                     hmma<false, Portable>(s, q8.x, q8.y, k8.x, k8.y);
                     hmma<false, Portable>(s, q8.z, q8.w, k8.z, k8.w);
@@ -359,23 +391,35 @@ __device__ __forceinline__ void attend_tile(const Rows& rows, const __half* q_ro
     // chunked rows, 64 consecutive dimensions each.
     const int value_dim0 = Chunks ? 64 * qp + 32 * h : 8 * qp + 4 * h;
     unsigned value_bits  = 0u;
-#pragma unroll 2
+#pragma unroll (value_unroll<Rows>::value)
     for (int step = 0; step < Bc / 4; ++step) {
         const uint2 p4   = *reinterpret_cast<const uint2*>(p_tile + a_row * PStride + 4 * step);
         const int key    = k0 + 4 * step + (lane & 3);
         const bool live  = key >= key_lo && key < key_hi;
         const auto v_row = rows.value(live ? key : k0, value_dim0);
+        if constexpr (Pairs && !Exact) {
 #pragma unroll
-        for (int n = 0; n < 8; ++n) {
-            uint2 v4 = make_uint2(0, 0);
-            if (live) {
-                if constexpr (Exact) {
-                    v4 = rows.value4(v_row, n, value_bits);
-                } else {
-                    v4 = rows.value4(v_row, n);
-                }
+            for (int m = 0; m < 4; ++m) {
+                // A dead key's tile probabilities are zero, so decoding the clamped row
+                // changes nothing and keeps the loop branch-free.
+                uint2 v0, v1;
+                rows.value8(v_row, m, v0, v1);
+                hmma<true, Portable>(st.acc[2 * m], p4.x, p4.y, v0.x, v0.y);
+                hmma<true, Portable>(st.acc[2 * m + 1], p4.x, p4.y, v1.x, v1.y);
             }
-            hmma<true, Portable>(st.acc[n], p4.x, p4.y, v4.x, v4.y);
+        } else {
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                uint2 v4 = make_uint2(0, 0);
+                if (live) {
+                    if constexpr (Exact) {
+                        v4 = rows.value4(v_row, n, value_bits);
+                    } else {
+                        v4 = rows.value4(v_row, n);
+                    }
+                }
+                hmma<true, Portable>(st.acc[n], p4.x, p4.y, v4.x, v4.y);
+            }
         }
     }
     if constexpr (Exact) {
