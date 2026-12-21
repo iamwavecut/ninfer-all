@@ -699,6 +699,9 @@ The device tower multiplies BF16 matrices by BF16 inputs into FP32 results over 
 the streamed tower gives the same soft tokens bit for bit. The CPU tower computes in FP32
 throughout. One encode runs at a time per process.
 
+On the GPU the input patches and the final soft tokens share a buffer. Pooling reuses space from
+the last transformer block. This applies to resident and streamed weights.
+
 Encoding time on an RTX 3090, the `cpu` residency on the same host's 4-core i3-12100F (AVX2); a
 request's `vision` time in the request log, after the server's warm-up:
 

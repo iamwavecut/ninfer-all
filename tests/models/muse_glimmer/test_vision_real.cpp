@@ -226,7 +226,8 @@ void run(const Case& c, const std::filesystem::path& media, const std::filesyste
     const std::size_t width = vc.text_hidden_size;
     mg::VisionTower tower(model, std::uint32_t(gw * gh), true, false);
     WorkspaceArena workspace(tower.workspace_bytes());
-    DeviceBuffer d_patches(group * 2), d_out(std::size_t(rows) * width * 2);
+    DeviceBuffer d_patches(std::max(group, std::size_t(rows) * width) * 2),
+        d_out(std::size_t(rows) * width * 2);
     d_patches.copy_from_host(patches.data(), group * 2);
     tower.encode(static_cast<const __nv_bfloat16*>(d_patches.p), gh, gw, c.pool,
                  static_cast<__nv_bfloat16*>(d_out.p), workspace, device.stream);
@@ -252,14 +253,14 @@ void run(const Case& c, const std::filesystem::path& media, const std::filesyste
                label + ": the rows equal the resident tower's bit for bit");
     }
 
-    // The same patches again give the same rows bit for bit.
-    tower.encode(static_cast<const __nv_bfloat16*>(d_patches.p), gh, gw, c.pool,
-                 static_cast<__nv_bfloat16*>(d_out.p), workspace, device.stream);
+    // The executor reuses the patch buffer for the output rows.
+    auto* io = static_cast<__nv_bfloat16*>(d_patches.p);
+    tower.encode(io, gh, gw, c.pool, io, workspace, device.stream);
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
     std::vector<__nv_bfloat16> again(raw.size());
-    d_out.copy_to_host(again.data(), again.size() * 2);
+    d_patches.copy_to_host(again.data(), again.size() * 2);
     expect(std::memcmp(again.data(), raw.data(), raw.size() * 2) == 0,
-           label + ": a second encode gives the same rows");
+           label + ": in-place encode gives the same rows");
 
     const auto reference_path = dir / (prefix + "reference.bin");
     if (!std::filesystem::exists(reference_path)) {

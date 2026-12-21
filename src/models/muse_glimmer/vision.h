@@ -60,6 +60,8 @@ public:
     // The patches (BF16 [grid_h * grid_w][patch features] on the device, raster order; features
     // frame, channel, row and column within the patch) to the group's rows, BF16 [rows][text
     // width] in `out` on the device.
+    // The patch projection finishes reading its input on stream before the final
+    // projection writes the rows. The caller may use the same buffer for both.
     void encode(const __nv_bfloat16* patches, int grid_h, int grid_w, int pool,
                 __nv_bfloat16* out, WorkspaceArena& workspace, cudaStream_t stream) const;
 
