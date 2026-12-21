@@ -38,6 +38,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -53,7 +54,10 @@ struct InsufficientMemory : DeviceMemoryExhausted {
     using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
+struct Lora;
+
 struct ExecutorOptions {
+    std::shared_ptr<const Lora> lora;
     // Sequence images start with their whole blocks of positions (core/image_blocks.h).
     bool image_blocks           = false;
     std::uint32_t max_context   = 32768;
@@ -130,11 +134,13 @@ struct ExecutorMemory {
 // executor's checkpoint storage, and its position.
 struct SequenceSnapshot {
     std::uint32_t position = 0;
+    std::array<std::uint64_t, 2> lora{};
 };
 
 // A sequence's state in host memory, laid out as image_bytes() sizes it.
 struct SequenceImage {
     std::uint32_t position = 0;
+    std::array<std::uint64_t, 2> lora{};
 };
 
 class Executor {
@@ -170,6 +176,9 @@ public:
     // Seconds the sequence's media encodes took since set_media().
     [[nodiscard]] double vision_seconds(std::uint32_t sequence) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
+    void set_lora(std::uint32_t slot, std::span<const float> scales,
+                  std::array<std::uint64_t, 2> key);
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(std::uint32_t slot) const;
     void warm_up();
     // No experts: nothing to check, nothing to count.
     void check_experts() const {}

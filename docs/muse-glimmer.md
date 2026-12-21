@@ -1596,13 +1596,16 @@ in this sample. The published layout remains the only NVFP4 recipe.
 
 ## Uncensored
 
+To switch the edit on or off per request, load the [direction LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer)
+on a base NVFP4 or INT4 model. The Uncensored artifact below always applies its edit.
+
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) is a
 directional ablation (abliteration): for each layer's attention and MLP a unit vector v and a
 strength s. Its release applies them at run time to the BF16 model. The Uncensored artifact stores
 them as its `ablation` component beside Meta's NVFP4 weights, and the engine computes
 o − s v (v · o) of each sublayer's output o before its post norm, in FP32.
 
-The ablation costs no measurable speed: after the 4,097-token document the Uncensored artifact
+After the 4,097-token document the Uncensored artifact
 decodes at 55.6 tok/s without drafts and 81.8 with 4 drafts and lookup on the RTX 3090 (55.8 and
 83.3 for the base). Its mean NLL is within 0.0016 of the FP64 reference with the same edit
 ([above](#numerical-checks)).

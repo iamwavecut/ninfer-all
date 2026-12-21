@@ -308,7 +308,7 @@ void norm_case(bool gain, std::mt19937& rng) {
                                            std::to_string(wrong));
 }
 
-void tail_case(bool ablate, std::mt19937& rng) {
+void tail_case(bool ablate, std::mt19937& rng, bool lora = false) {
     const int t = 3;
     auto h      = gaussian(std::size_t(t) * kHidden, 2.0f, rng);
     auto y      = gaussian(std::size_t(t) * kHidden, 0.5f, rng);
@@ -340,6 +340,22 @@ void tail_case(bool ablate, std::mt19937& rng) {
     a.next_eps  = 1e-5f;
     a.next_out  = ptr<__nv_bfloat16>(d_out);
     a.next_f32  = ptr<float>(d_f);
+    // Two adapters share this direction. Their projections must both use the original y.
+    // The three rows select slots in a different order, including an unedited slot.
+    std::vector<float> vectors = d;
+    vectors.insert(vectors.end(), d.begin(), d.end());
+    auto directions = upload(vectors);
+    auto owners     = upload(std::vector<std::uint32_t>{1, 0});
+    auto scales     = upload(std::vector<float>{0.25f, 0.25f, 0.0f, 0.0f, 0.0f, 1.0f});
+    auto slots      = upload(std::vector<std::int32_t>{2, 0, 1});
+    if (lora) {
+        a.lora = {ptr<float>(directions),
+                  ptr<std::uint32_t>(owners),
+                  ptr<float>(scales),
+                  ptr<std::int32_t>(slots),
+                  2,
+                  2};
+    }
     k::tail(a, nullptr);
     check(cudaDeviceSynchronize(), "tail");
     const auto got_h = download<float>(d_h, std::size_t(t) * kHidden);
@@ -349,11 +365,15 @@ void tail_case(bool ablate, std::mt19937& rng) {
     std::size_t wrong = 0;
     for (int i = 0; i < t; ++i) {
         std::vector<double> yy(kHidden), hh(kHidden);
+        const double factor = lora ? (i == 0   ? 1.0
+                                      : i == 1 ? 0.5
+                                               : 0.0)
+                                   : (ablate ? double(strength) : 0.0);
         double dy = 0;
         for (int j = 0; j < kHidden; ++j) { dy += double(d[j]) * y[i * kHidden + j]; }
         double sq = 0;
         for (int j = 0; j < kHidden; ++j) {
-            yy[j] = y[i * kHidden + j] - (ablate ? double(strength) * d[j] * dy : 0.0);
+            yy[j] = y[i * kHidden + j] - factor * d[j] * dy;
             sq += yy[j] * yy[j];
         }
         const double inv = 1.0 / std::sqrt(sq / kHidden + 1e-8);
@@ -372,7 +392,10 @@ void tail_case(bool ablate, std::mt19937& rng) {
         }
     }
     report(worst_h < 1e-5 && worst_f < 1e-5 && wrong == 0,
-           std::string("tail ") + (ablate ? "with the ablation" : "without a direction") +
+           std::string("tail ") +
+               (lora     ? "mixed LoRA"
+                : ablate ? "with the ablation"
+                         : "without a direction") +
                ": h err " + num(worst_h) + ", next FP32 err " + num(worst_f) + ", BF16 wrong " +
                std::to_string(wrong));
 }
@@ -1116,6 +1139,8 @@ int main() {
         norm_case(false, rng);
         tail_case(true, rng);
         tail_case(false, rng);
+        auto lora_rng = rng;
+        tail_case(false, lora_rng, true);
 
         qkv_case(true, 2560, {0, 1, 2047, 2048, 5000}, rng);
         qkv_case(false, 0, {0, 1, 700, 4000, 4001}, rng);

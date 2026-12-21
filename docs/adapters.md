@@ -75,7 +75,8 @@ the catalog in place of the default hybrid prefix cache.
 Qwen3.5-core models read two kinds of llama.cpp residual edits: control vectors, which every request
 runs with, and LoRA adapters that remove one direction from the residual, which each request scales.
 Mistral 5 reads LoRA adapters that remove up to four directions at each site
-([below](#lora-adapters-on-mistral-5)). The other families refuse both at startup.
+([below](#lora-adapters-on-mistral-5)). [Muse Glimmer](#lora-adapters-on-muse-glimmer)
+reads one direction per site per adapter. The other families refuse both at startup.
 
 ```bash
 ninfer-serve model.ninfer --lora-scaled abliterate.gguf:0 \
@@ -125,6 +126,65 @@ On Qwen3.5-core, each adapter site adds one kernel per step. On an RTX 3090 with
 with AtomicChat's abliteration adapter at scale 1 decodes at 83.9 tok/s against the plain model's
 90.9 (−7.8%) and prefills 1.4% slower; adapters loaded at scale 0 cost 1.8% of decode, and a
 control vector on one layer 0.1%.
+
+### LoRA adapters on Muse Glimmer
+
+Use one [OpenUncensored edit](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)
+with Muse Glimmer 1.5 30B NVFP4 and INT4. Use the base model for serving.
+An artifact with an embedded ablation already applies its own edit and rejects `--lora`.
+
+Convert the edit once with the NVFP4 text artifact. Start the server with the adapter off.
+
+```bash
+BASE=Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer
+EDIT=Muse-Glimmer-1.5-30B-OpenUncensored.gguf
+python3.11 -m tools.convert.muse_glimmer_lora --model "$BASE" \
+  --edit abliteration_edit.safetensors --out "$EDIT"
+ninfer-serve "$BASE" --lora "$EDIT" --lora-init-without-apply
+```
+
+Add `"lora": [{"id": 0, "scale": 1.0}]` to a request for the full edit, or use 0.5 for
+half the projection. Send `"lora": []` for the base model. Without the field, requests use
+the startup scales. The CLI and scoring tool also accept `--lora` and `--lora-scaled`.
+
+The GGUF declares `general.architecture` as `muse_glimmer`. Each adapter can supply a
+different rank-one direction at each `blk.N.attn_output.weight` and `blk.N.ffn_down.weight`.
+The converter writes B = √s V and A = −Bᵀ W with alpha 1. Here s is the file's strength,
+V is the FP32 direction and W is the decoded NVFP4 matrix. The A matrix depends on that
+base. NInfer checks its dimensions and computes the projection from B and the current
+model's output y. This also works when the model uses INT4 weights.
+
+Before the post norm, the kernel subtracts each active adapter's
+`scale × alpha × B × (Bᵀ y)` from y. Each dot uses the original y. The scales follow
+each request through prompt processing, decoding and verification. DFlash2 keeps its
+own weights. The cache matches on the active adapters and their scales.
+
+#### Muse Glimmer measurements
+
+On Linux with CUDA 13.4.3 and an RTX 4090 at 450 W, one CLI run per cell used the
+same 4,097-token document, 128 greedy tokens, low reasoning effort, INT8 KV, an
+8,192-token context and seven DFlash2 drafts with `--draft-min-p 0`. The table gives
+decode tokens/s. Compare scale 0 with the base and scale 1 with the embedded edit.
+Different scales generated different text and changed draft acceptance.
+
+| Model | Base | Scale 0 | Scale 0.5 | Scale 1 | Embedded |
+|---|---:|---:|---:|---:|---:|
+| NVFP4 | 114.8 | 114.3 | 139.3 | 139.2 | 139.4 |
+| INT4 | 78.7 | 78.8 | 68.9 | 90.5 | 91.0 |
+
+Both matched pairs on both models produced identical token IDs. Prompt rates rounded
+to 2,430 tokens/s for NVFP4 and 1,190 for INT4. The GGUF took 7,789,024 bytes.
+The 104 FP32 direction vectors take 2,768,896 bytes on each GPU, plus the adapter
+indices and request scales.
+
+With F16 KV and speculation off, a 64-token Engine test compared each request with
+its reference at the same batch width. Both token IDs and reported log probabilities
+matched for one request and for two requests together at scales 0 and 1. Changing
+batch width can change log probabilities even on the base model. In a separate
+INT8 KV server test with a 162-token prompt and 72 output tokens, both INT4 answers
+changed between single and paired requests. Each matched its own base or embedded
+control at the same width. On both models, for a longer repeated prompt, scales 0,
+0.5 and 1 each reused zero tokens on first use and 1,420 on repeat.
 
 ### LoRA adapters on Mistral 5
 
