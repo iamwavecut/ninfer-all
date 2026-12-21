@@ -168,7 +168,16 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream);
 //   y        -= strength * direction * (direction . y)      (with a direction: the ablation)
 //   h        += rms_norm(y, post_eps) * post_norm
 //   next_out  = bf16(rms_norm(h, next_eps) * next_norm)     (and/or next_f32, FP32)
+struct TailDirections {
+    const float* vectors          = nullptr; // [count, hidden]
+    const std::uint32_t* owners   = nullptr;
+    const float* scales           = nullptr; // [sequence, adapters], includes alpha
+    const std::int32_t* sequences = nullptr;
+    int count = 0, adapters = 0;
+};
+
 struct TailArgs {
+    TailDirections lora{};
     float* h       = nullptr;
     const float* y = nullptr;
     int hidden = 0, tokens = 0;

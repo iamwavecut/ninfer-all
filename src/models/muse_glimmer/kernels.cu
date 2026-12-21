@@ -220,13 +220,33 @@ __global__ void scatter_rows_kernel(const float* __restrict__ src,
     for (int j = threadIdx.x; j < hidden / 4; j += blockDim.x) { out[j] = in[j]; }
 }
 
+template <bool Lora>
 __global__ void tail_kernel(TailArgs a) {
     ninfer::pdl::arch_enter_glue();
     const std::int64_t row = std::int64_t(blockIdx.x) * a.hidden;
     float4 y[kRowSteps], g[kRowSteps];
     load_row(a.y + row, y);
     load_gain(a.post_norm, g);
-    if (a.direction != nullptr) {
+    if constexpr (Lora) {
+        const auto& edit    = a.lora;
+        const float* scales = edit.scales + edit.sequences[blockIdx.x] * edit.adapters;
+        // Every projection uses the same original output. Adapter edits add.
+        float4 original[kRowSteps];
+#pragma unroll
+        for (int s = 0; s < kRowSteps; ++s) { original[s] = y[s]; }
+        for (int i = 0; i < edit.count; ++i) {
+            const float scale = scales[edit.owners[i]];
+            if (scale == 0.0f) { continue; }
+            float4 d[kRowSteps];
+            load_row(edit.vectors + i * a.hidden, d);
+            float dy = 0.0f;
+#pragma unroll
+            for (int s = 0; s < kRowSteps; ++s) { dy += dot4(d[s], original[s]); }
+            const float c = scale * block_sum(dy);
+#pragma unroll
+            for (int s = 0; s < kRowSteps; ++s) { y[s] = sub_scaled4(y[s], d[s], c); }
+        }
+    } else if (a.direction != nullptr) {
         float4 d[kRowSteps];
         load_row(a.direction, d);
         float dy = 0.0f;
@@ -725,7 +745,13 @@ void scatter_rows(const float* src, const std::int32_t* rows, int count, int hid
 
 void tail(const TailArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
-    ninfer::pdl::launch_arch(args.tokens, row_threads(args.hidden), 0, stream, tail_kernel, args);
+    if (args.lora.count) {
+        ninfer::pdl::launch_arch(args.tokens, row_threads(args.hidden), 0, stream,
+                                 tail_kernel<true>, args);
+    } else {
+        ninfer::pdl::launch_arch(args.tokens, row_threads(args.hidden), 0, stream,
+                                 tail_kernel<false>, args);
+    }
     check_launch("tail");
 }
 

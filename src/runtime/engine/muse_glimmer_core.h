@@ -18,6 +18,7 @@
 #include "models/muse_glimmer/executor.h"
 #include "models/muse_glimmer/model.h"
 #include "models/qwen3_5/frontend/frontend.h"
+#include "runtime/engine/context_image_store.h"
 #include "runtime/engine/sequence_core.h"
 
 #include <cstdint>
@@ -33,6 +34,8 @@ struct MuseGlimmerInstance {
     using Snapshot               = models::muse_glimmer::SequenceSnapshot;
     using Image                  = models::muse_glimmer::SequenceImage;
     using Piece                  = models::muse_glimmer::PromptPiece;
+
+    using ImageHeader = LoraImageHeader<Image>;
 
     // A state image holds the drafter's lane when the drafter runs.
     std::string draft_identity() const {
@@ -51,6 +54,8 @@ struct MuseGlimmerInstance {
     std::size_t free_after_startup     = 0;
     // No routed experts: no routing profile is ever written.
     std::filesystem::path record_profile;
+    std::vector<float> default_lora;
+    std::array<std::uint64_t, 2> default_lora_key{};
 };
 
 struct ConstructedMuseGlimmer {

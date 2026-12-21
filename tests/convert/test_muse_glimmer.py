@@ -411,3 +411,29 @@ def test_fractional_q4_preserves_group_words_and_pads_rows(tmp_path, monkeypatch
             values = ((q + params[:, 1:]) * params[:, :1]).bfloat16().view(-1, ref.size(1))
             assert torch.equal(values[:len(ref)].view(torch.int16), ref.view(torch.int16))
             assert not values[len(ref):].count_nonzero()
+
+
+def test_direction_gguf_preserves_each_projection(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.muse_glimmer_lora import convert
+    from tools.convert.sources.gguf import GGUFFile
+
+    base, _, _, edit = _convert(tmp_path)
+    out = tmp_path / "edit.gguf"
+    convert(base, tmp_path / "edit.safetensors", out)
+    with Artifact(base) as artifact, GGUFFile(out) as gguf:
+        for i in range(LAYERS):
+            for key, site, name, width in (
+                ("attn", "attn_output", "attention/output", HEADS * D),
+                ("mlp", "ffn_down", "mlp/down", WIDTH),
+            ):
+                prefix = f"blk.{i}.{site}.weight.lora_"
+                a = gguf.read_direct(prefix + "a")
+                b = gguf.read_direct(prefix + "b")
+                v = edit[f"V.layers.{i}.{key}.V"].numpy()
+                strength = edit[f"V.layers.{i}.{key}.s"].item()
+                if strength == 1:
+                    np.testing.assert_array_equal(b, v)
+                rows, divisor = _nvfp4_rows(artifact, f"text/layers/{i}/{name}", width)
+                w = rows.double().numpy() / divisor
+                np.testing.assert_allclose(b @ a, -strength * v @ (v.T @ w), atol=2e-6, rtol=2e-6)

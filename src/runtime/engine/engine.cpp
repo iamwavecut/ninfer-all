@@ -161,9 +161,10 @@ EngineOptions with_family_steering(EngineOptions options) {
             "--control-vector applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM artifacts");
     }
     if (!options.lora_adapters.empty() && own_family_artifact(options.artifact_path) &&
-        !runtime::is_mistral5_artifact(options.artifact_path)) {
+        !runtime::is_mistral5_artifact(options.artifact_path) &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         throw std::invalid_argument("--lora applies to Qwen3_5ForCausalLM, "
-                                    "Qwen3_5MoeForCausalLM and Mistral 5 artifacts");
+                                    "Qwen3_5MoeForCausalLM, Mistral 5 and Muse Glimmer artifacts");
     }
     return options;
 }

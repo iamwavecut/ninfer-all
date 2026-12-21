@@ -1278,6 +1278,8 @@ Apply a loaded graft to requests that state none; `"graft": ""` opts out.
 
 #### `--lora`
 
+Available on Qwen3.5-core, Mistral 5 and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
+
 `--lora FNAME[,FNAME...]` · **Default** none
 
 Load llama.cpp [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) that remove residual directions, at scale 1; repeatable, at most 8.

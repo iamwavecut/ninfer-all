@@ -1,5 +1,6 @@
 #include "models/dspine/proposal_tree.h"
 #include "models/muse_glimmer/executor.h"
+#include "models/muse_glimmer/lora.h"
 
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
@@ -114,6 +115,7 @@ struct LayerPlan {
     ops::SingleProjectionWeight qkvg, output, gate_up, down;
     const float *input_norm = nullptr, *post_attention_norm = nullptr, *ffn_norm = nullptr,
                 *post_ffn_norm = nullptr;
+    kernels::TailDirections attention_lora{}, mlp_lora{};
     // The ablation's directions (null: none in this sublayer) and strengths.
     const float *attention_direction = nullptr, *mlp_direction = nullptr;
     float attention_strength = 0.0f, mlp_strength = 0.0f;
@@ -231,6 +233,8 @@ struct Executor::Impl {
     // branch pass's rows: d_slots, the position whose cache slot each takes; d_starts, its
     // branch's first row.
     DeviceBuffer d_tokens, d_positions, d_sequences, d_slots, d_starts;
+    DeviceBuffer lora_vectors, lora_owners, lora_scales;
+    std::vector<std::array<std::uint64_t, 2>> lora_keys;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     // Recorded after the staging copies: the next stage() rewrites the pinned buffer only once
     // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
@@ -351,6 +355,15 @@ struct Executor::Impl {
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
+        lora_keys.resize(options.sequences);
+        if (const auto& edit = options.lora) {
+            lora_vectors = DeviceBuffer(edit->vectors.size() * sizeof(float));
+            lora_owners  = DeviceBuffer(edit->owners.size() * sizeof(std::uint32_t));
+            lora_scales  = DeviceBuffer(options.sequences * edit->factors.size() * sizeof(float));
+            lora_vectors.copy_from_host(edit->vectors.data(), lora_vectors.bytes);
+            lora_owners.copy_from_host(edit->owners.data(), lora_owners.bytes);
+            lora_scales.fill();
+        }
         ring_floor.assign(options.sequences, 0);
         image_floors.assign(options.sequences);
         const auto& w         = model.weights();
@@ -490,6 +503,20 @@ struct Executor::Impl {
             p.post_attention_norm = fp32(model, lw.post_attention_norm, hidden);
             p.ffn_norm            = fp32(model, lw.ffn_norm, hidden);
             p.post_ffn_norm       = fp32(model, lw.post_ffn_norm, hidden);
+            if (const auto& edit = options.lora) {
+                const auto directions = [&](Lora::Site site) {
+                    kernels::TailDirections args;
+                    args.vectors  = static_cast<const float*>(lora_vectors.p) +
+                                    std::size_t(site.first) * hidden;
+                    args.owners   = static_cast<const std::uint32_t*>(lora_owners.p) + site.first;
+                    args.scales   = static_cast<const float*>(lora_scales.p);
+                    args.count    = int(site.count);
+                    args.adapters = int(edit->factors.size());
+                    return args;
+                };
+                p.attention_lora = directions(edit->layers[i][0]);
+                p.mlp_lora       = directions(edit->layers[i][1]);
+            }
             if (ablation != nullptr) {
                 p.attention_strength = ablation_config->attention_strength[i];
                 p.mlp_strength       = ablation_config->mlp_strength[i];
@@ -624,6 +651,7 @@ struct Executor::Impl {
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
         d_sequences = DeviceBuffer(rows * 4);
+        if (options.lora) { d_sequences.fill(); }
         d_slots     = DeviceBuffer(rows * 4);
         d_starts    = DeviceBuffer(rows * 4);
         h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
@@ -1169,6 +1197,8 @@ struct Executor::Impl {
         a.y         = y;
         a.hidden    = hidden;
         a.tokens    = t;
+        a.lora           = p.attention_lora;
+        a.lora.sequences = static_cast<const std::int32_t*>(d_sequences.p);
         a.direction = p.attention_direction;
         a.strength  = p.attention_strength;
         a.post_norm = p.post_attention_norm;
@@ -1211,6 +1241,8 @@ struct Executor::Impl {
         a.y         = y;
         a.hidden    = hidden;
         a.tokens    = t;
+        a.lora           = p.mlp_lora;
+        a.lora.sequences = static_cast<const std::int32_t*>(d_sequences.p);
         a.direction = p.mlp_direction;
         a.strength  = p.mlp_strength;
         a.post_norm = p.post_ffn_norm;
@@ -1640,7 +1672,14 @@ struct Executor::Impl {
                 }
             }
         }
-        stage(tokens, pos, {}, slots, starts);
+        std::vector<std::int32_t> row_sequences;
+        if (options.lora) {
+            row_sequences.resize(t);
+            for (const PassPiece& pc : pieces) {
+                std::fill_n(row_sequences.begin() + pc.row, pc.t, std::int32_t(pc.sequence));
+            }
+        }
+        stage(tokens, pos, row_sequences, slots, starts);
         const auto* d_branch_starts =
             branching ? static_cast<const std::int32_t*>(d_starts.p) : nullptr;
         const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
@@ -2330,7 +2369,7 @@ struct Executor::Impl {
                              std::size_t first_page) {
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
         copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
-        return {position};
+        return {position, at ? at->lora : lora_keys.at(sequence)};
     }
 
     void load_image(std::uint32_t sequence, const SequenceImage& image,
@@ -2341,6 +2380,7 @@ struct Executor::Impl {
         back(sequence, image.position);
         copy_image(sequence, image.position, pages, page_bytes, false, false);
         positions.at(sequence) = image.position;
+        lora_keys.at(sequence) = image.lora;
         image_floors.loaded(sequence);
         ring_floor.at(sequence) = image.position;
     }
@@ -2348,11 +2388,13 @@ struct Executor::Impl {
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
         copy_rings(sequence, true);
         out.position = positions[sequence];
+        out.lora     = lora_keys[sequence];
     }
 
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
         positions[sequence] = from.position;
+        lora_keys[sequence] = from.lora;
         image_floors.lower(sequence, from.position);
         ring_floor[sequence] = from.position;
     }
@@ -2475,7 +2517,8 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const {
                                          : 0,
                           .vision_window_bytes = impl.tower ? impl.tower->window_bytes() : 0,
                           .vision_pinned_bytes = impl.tower ? impl.tower->pinned_bytes() : 0};
-    memory.workspace_bytes = impl.workspace_bytes + impl.mask_full.bytes +
+    memory.workspace_bytes = impl.workspace_bytes + impl.mask_full.bytes + impl.lora_vectors.bytes +
+                             impl.lora_owners.bytes + impl.lora_scales.bytes +
                              impl.full_stage_k.bytes + impl.full_stage_v.bytes +
                              (team_ ? team_->exchange().device_bytes() : 0);
     if (!impl.root() && impl.receives_media) { memory.vision_encode_bytes += impl.media_row_bytes; }
@@ -2506,7 +2549,7 @@ SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapsho
     if (!team_) { return impl_->save_image(sequence, at, pages, page_bytes, first_page); }
     const std::uint32_t position = at != nullptr ? at->position : impl_->positions.at(sequence);
     copy_team_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
-    return {position};
+    return {position, at ? at->lora : impl_->lora_keys.at(sequence)};
 }
 
 std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
@@ -2535,6 +2578,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     each_rank(
         [&](Impl& impl) {
             impl.positions.at(sequence) = image.position;
+            impl.lora_keys.at(sequence) = image.lora;
             impl.image_floors.loaded(sequence);
             impl.ring_floor.at(sequence) = image.position;
         },
@@ -2616,6 +2660,29 @@ double Executor::vision_seconds(std::uint32_t sequence) const {
 
 std::uint32_t Executor::position(std::uint32_t sequence) const {
     return impl_->positions.at(sequence);
+}
+
+void Executor::set_lora(std::uint32_t slot, std::span<const float> scales,
+                        std::array<std::uint64_t, 2> key) {
+    if (!impl_->options.lora) { return; }
+    const auto& factors = impl_->options.lora->factors;
+    std::array<float, kMaximumLoraAdapters> row{};
+    if (scales.size() < factors.size()) {
+        throw std::invalid_argument("Muse Glimmer: missing LoRA scales");
+    }
+    for (std::size_t i = 0; i < factors.size(); ++i) { row[i] = scales[i] * factors[i]; }
+    each_rank(
+        [&](Impl& impl) {
+            impl.lora_keys.at(slot) = key;
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<float*>(impl.lora_scales.p) + slot * factors.size(), row.data(),
+                factors.size() * sizeof(float), cudaMemcpyHostToDevice, impl.stream));
+        },
+        false);
+}
+
+std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
+    return impl_->lora_keys.at(slot);
 }
 
 void Executor::warm_up() {

@@ -460,7 +460,8 @@ struct GraftSource {
 // tools write them; each site's output o becomes o - s * alpha * r (r^T o), which is what
 // llama.cpp computes for such an adapter. On Mistral 5: up to four orthogonal rows of B a site,
 // which may differ by site, on each decoder layer's attn_output, ffn_down and ffn_down_shexp
-// (models/mistral5/lora.h). A request selects its scale s (PromptOptions::lora); `scale` is the
+// (models/mistral5/lora.h). Muse Glimmer takes one direction per attn_output or ffn_down.
+// A request selects its scale s (PromptOptions::lora). `scale` is the
 // default for requests that name none.
 struct LoraAdapterSource {
     std::filesystem::path path;

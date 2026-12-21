@@ -1,4 +1,5 @@
 #include "runtime/engine/muse_glimmer_core.h"
+#include "models/muse_glimmer/lora.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -120,6 +121,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     inspect.complete();
+    if (!options.lora_adapters.empty() && mg::has_ablation(reader)) {
+        throw std::invalid_argument(
+            "Muse Glimmer: --lora requires a base artifact without embedded ablation");
+    }
     if (dflash2 && !mg::has_dflash2(reader)) {
         throw std::invalid_argument("--spec dflash2: the artifact carries no DFlash2 drafter");
     }
@@ -199,6 +204,13 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         options.enable_vision ? models::qwen3_5::muse_media_cells(model->resources(), media_bound)
                               : models::qwen3_5::MuseMediaCells{};
     const std::uint32_t image_cells = cells.image, frame_cells = cells.frame;
+    std::shared_ptr<models::qwen3_5::Steering> steering;
+    std::shared_ptr<const mg::Lora> lora;
+    if (!options.lora_adapters.empty()) {
+        steering = std::make_shared<models::qwen3_5::Steering>();
+        lora     = std::make_shared<const mg::Lora>(
+            mg::load_lora(options.lora_adapters, model->config(), *steering));
+    }
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<MuseGlimmerInstance>(MuseGlimmerInstance{
         .model    = nullptr,
@@ -210,12 +222,19 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                  .media_cache_bytes        = options.media_cache_bytes,
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
-                                 .vision_max_merged_tokens = media_bound}),
-        .executor             = nullptr,
-        .capacity             = options.max_context});
+                                 .vision_max_merged_tokens = media_bound,
+                                 .steering                 = steering}),
+        .executor = nullptr,
+        .capacity = options.max_context});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     mg::ExecutorOptions executor;
+    if (lora) {
+        executor.lora          = std::move(lora);
+        instance->default_lora = models::qwen3_5::resolve_lora_scales(*steering, std::nullopt);
+        instance->default_lora_key =
+            models::qwen3_5::lora_identity(*steering, instance->default_lora);
+    }
     executor.image_blocks  = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
@@ -268,16 +287,17 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     instance->free_after_weights = free_after_weights;
     instance->free_after_startup = free_bytes();
     const auto memory            = instance->executor->memory();
-    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "Muse Glimmer: %u sequence(s), prompt chunks of %u tokens, %s KV %.0f MiB, "
-                       "workspace %.0f MiB%s%s",
-                       executor.sequences, executor.prefill_chunk,
-                       kv.quantized() || kv.sealed() ? models::kv_storage_name(options.kv_cache)
-                                                     : "F16",
-                       double(memory.kv_bytes) / 1048576.0,
-                       double(memory.workspace_bytes) / 1048576.0,
-                       load.host_embedding ? ", token table in mapped host memory" : "",
-                       model->ablation() ? ", the artifact's ablation applied" : "");
+    publish_diagnostic(
+        options.diagnostic_observer, DiagnosticLevel::Info,
+        "Muse Glimmer: %u sequence(s), prompt chunks of %u tokens, %s KV %.0f MiB, "
+        "workspace %.0f MiB%s%s",
+        executor.sequences, executor.prefill_chunk,
+        kv.quantized() || kv.sealed() ? models::kv_storage_name(options.kv_cache) : "F16",
+        double(memory.kv_bytes) / 1048576.0, double(memory.workspace_bytes) / 1048576.0,
+        load.host_embedding ? ", token table in mapped host memory" : "",
+        model->ablation() ? ", the artifact's ablation applied"
+        : steering        ? ", direction LoRA loaded"
+                          : "");
     if (model->ranks() > 1) {
         std::string shares;
         for (std::size_t r = 0; r < model->ranks(); ++r) {
