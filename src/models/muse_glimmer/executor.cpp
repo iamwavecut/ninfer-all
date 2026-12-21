@@ -24,12 +24,14 @@
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/nvfp4_decode.h"
 #include "ninfer/ops/weight_input.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/kv_cache/row128_rotate.h"
 #include "ops/linear/gguf/ggml_fattn.h"
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <numeric>
@@ -244,7 +246,7 @@ struct Executor::Impl {
     std::size_t workspace_bytes = 0;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
-    int paired_row_limit = 0;
+    std::array<bool, 2> paired_rows{}; // 8 and 16 rows
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
     // The DFlash2 drafter's ring and features (ExecutorOptions::dflash2): every pass stores its
@@ -639,12 +641,12 @@ struct Executor::Impl {
         // a wave of the kernel.
         decode_splits_full    = std::clamp(2 * sms / std::max(1, kv_heads), 1, 128);
         decode_splits_sliding = 16;
-        // Both KV heads on one device. On the 3090, faster 16-row verification
-        // changed the timing gate's choice of plain steps and the generated text.
+        // Both KV heads on one device: the rows the card's profile pairs.
         if (team == nullptr && kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64) {
-            const int cc = device.compute_capability();
-            if (cc == 86 && sms == 82) { paired_row_limit = options.draft_probes ? 8 : 16; }
-            if (cc == 120 && sms == 170) { paired_row_limit = 16; }
+            for (const int rows : {8, 16}) {
+                paired_rows[rows / 16] =
+                    ops::device_route_schedule("muse_paired_rows/int8", rows) == "pair";
+            }
         }
         const std::size_t rows = staging_rows();
         d_tokens    = DeviceBuffer(rows * 4);
@@ -2108,8 +2110,8 @@ struct Executor::Impl {
         }
         stage(tokens, pos, seq);
         const bool one = n == 1;
-        const bool pair = one && (rows == 8 || rows == 16) && rows <= paired_row_limit &&
-                          pos[0] >= 16384;
+        const bool pair =
+            one && (rows == 8 || rows == 16) && paired_rows[rows / 16] && pos[0] >= 16384;
         const auto key = pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey);
         run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, pair); });
         verify_widths = std::move(row_widths);

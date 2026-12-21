@@ -20,6 +20,7 @@
 #include "ninfer/ops/kv_cache_seal.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
@@ -1144,13 +1145,12 @@ struct Core {
         return base + decoded.back().second;
     }
 
-    // Dense projections run on the entry device. Volta and Turing keep FP16, and the A100
-    // class and RTX A6000 keep BF16. On two RTX A6000s, Q8 raised text prefill from 13.1 to
-    // 14.6 s with int8 experts. The RTX 3090 benefits from Q8 at the same compute capability.
+    // Dense projections run on the entry device. Volta and Turing keep FP16, and the A100 class
+    // keeps BF16, as does a card whose profile measured BF16 faster.
     bool integer_dense() const {
         const auto& rank = device.entry();
         return !fp16 && rank.compute_capability() != 80 &&
-               !std::string_view(rank.props.name).ends_with("RTX A6000") &&
+               ops::device_route_schedule("mistral5_fast_prefill/dense", 1) != "bf16" &&
                ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
     }
 

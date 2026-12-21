@@ -74,7 +74,6 @@ struct ExecutorOptions {
     bool checkpoints = true;
     // Drafts with the model's DFlash2 drafter (Model::dflash2()).
     bool dflash2 = false;
-    bool draft_probes = true;
     // Keep the one-row NVFP4 projection arithmetic for Muse DFlash2 target verification.
     bool draft_gemv_order = false;
     // The MLPs may take NVFP4 activations (their recipe's AllowA4); false keeps BF16

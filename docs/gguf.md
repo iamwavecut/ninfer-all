@@ -98,7 +98,7 @@ sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sum
   slice's dot is an exact integer in both kernels, and within a kernel a column's sum does not
   depend on the other columns; the two kernels add a row's blocks in different orders, so a
   verification call's sums may differ from a decode call's in their last bits.
-  On sm_86, the device profile can select `gguf_vector/ptq1_0` for one to 20 columns. Its
+  On sm_80 and newer, the device profile can select `gguf_vector/ptq1_0` for one to 20 columns. Its
   `staged` schedule copies single-column weights into shared memory with `cp.async`. Tensor
   cores use a register ring for one tile and shared memory for two or three. Both schedules
   keep the same reduction order. The RTX 3060 profile uses this schedule through 16 columns.
@@ -270,9 +270,9 @@ where the two meet.
 ### PTQ1_0 matrix products
 
 The tile loader reads the scale and expands the ternary digits in one pass. The table compares
-the throughput of the dense matrix kernel with the two-pass loader in `98f99ac00`. It includes
-the [profile choices](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)
-for the RTX 3090 and 4090. Each result uses the timings of the tile loop that each profile selects.
+the throughput of the dense matrix kernel with the two-pass loader in `98f99ac00`. Each result
+uses the timings of the tile loop that the card's
+[profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) selects.
 
 The five matrices have 5120×17408, 10240×5120, 6144×5120, 5120×6144 and 34816×5120 weights
 (rows × inputs) with 24, 32, 64, 256 and 512 columns each. The last matrix holds both gate and up
@@ -290,9 +290,4 @@ All output checksums matched on each card. These figures apply to the kernel alo
 | RTX 2080 Ti | 260 W | +16.60% | +3.31% to +53.02% | 0 |
 | A100 PCIe 40 GB | 350 W | +5.32% | +3.30% to +20.45% | 0 |
 | RTX 3060 | 170 W | +2.94% | −0.53% to +13.96% | 8 |
-| RTX 3090 | 280 W | +6.30% | −4.60% to +16.75% | 8 |
-| RTX 4090 | 500 W | +2.68% | −2.42% to +7.89% | 1 |
 | RTX 5090 | 600 W | +14.25% | +4.60% to +36.85% | 0 |
-
-The largest loss was the 5120×17408 product at 512 columns on the RTX 3090. The asynchronous
-loop still beat the single-pass loader's synchronous loop on most shapes at that width.

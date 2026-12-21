@@ -31,6 +31,8 @@
 #include "ops/linear/gguf/projection_shapes.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/grouped_q5.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/linear/nvfp4/nvfp4_general_routes.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 #include "ops/linear_add/q4/q4_linear_add_dispatch.h"
@@ -792,7 +794,7 @@ void calibrate_q8_vector_fused(ops::DeviceRouteProfile& profile, Timer& timer,
 }
 
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
-                           const CalibrationOptions& options, bool sm86) {
+                           const CalibrationOptions& options) {
     using ops::gguf::GgmlType;
     for (const auto& format : {std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")},
@@ -800,9 +802,7 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
         const std::string key = "gguf_vector/" + format.second;
         if (!key.starts_with(options.only)) { continue; }
         const bool ptq = format.first == QType::GGUF_PTQ1_0;
-        if (ptq && (!sm86 || ops::current_device_tier() != ops::DeviceTier::Ampere)) {
-            continue;
-        }
+        if (ptq && (ops::current_device_pre_turing() || ops::turing_shapes_here())) { continue; }
         const auto type = ptq ? GgmlType::PTQ1_0
                               : format.first == QType::GGUF_Q4_K ? GgmlType::Q4_K : GgmlType::Q6_K;
         const int max_tokens = ptq ? 20 : 8;
@@ -2191,6 +2191,42 @@ void calibrate_nvfp4_fused(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+// The runtime-shape NVFP4 products (ops/linear/nvfp4/nvfp4_general_routes.h) with the FP32 output
+// their callers read. A candidate must give the compiled route's bits.
+void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
+                             const CalibrationOptions& options) {
+    const auto wanted = [&](std::string_view key) { return key.starts_with(options.only); };
+    for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
+        const bool prefill = ops::detail::nvfp4_general_measures_prefill(shape);
+        if (!wanted(shape.mid) && !(prefill && wanted(shape.prefill))) { continue; }
+        const int most           = prefill ? 4096 : 64;
+        SyntheticWeight weight   = block_scale_nvfp4_weight(shape.rows, shape.k);
+        const DeviceBuffer input = bf16_buffer(std::size_t(shape.k) * most);
+        const DeviceBuffer output(std::size_t(shape.rows) * most * sizeof(float));
+        const auto run = [&](std::int32_t cols, cudaStream_t stream) {
+            const Tensor x(input.p, DType::BF16, {shape.k, cols});
+            Tensor out(output.p, DType::FP32, {shape.rows, cols});
+            ops::detail::nvfp4_general_a16(x, weight.weight, out, stream);
+        };
+        const auto result = [&](std::int32_t cols) {
+            return std::pair<const void*, std::size_t>{output.p, std::size_t(shape.rows) * cols};
+        };
+        std::vector<Family> families = {{std::string(shape.mid), {24, 32, 40, 48, 56, 64}, run,
+                                         result, {}, true}};
+        if (prefill) {
+            families.push_back({std::string(shape.prefill), {256, 512, 1024, 2048, 4096}, run,
+                                result, {}, true});
+        }
+        for (const Family& family : families) {
+            auto bands = sweep(family, timer, options);
+            if (bands.empty()) { continue; }
+            profile.routes[family.key] = std::move(bands);
+            ops::install_device_route_profile(
+                std::make_shared<const ops::DeviceRouteProfile>(profile));
+        }
+    }
+}
+
 // The cuBLAS prefill route's width gate (--prefill-cublas) per Op, through the public Ops under
 // AllowPrefillCublas, at the 27B's registered shapes. Each Op is timed twice: at widths the integer
 // A8 mainloop cannot take, where the A16 mainloop is the alternative, and at multiples of its
@@ -2787,8 +2823,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             calibrate_q8_vector(profile, timer, options);
             calibrate_q8_vector_fused(profile, timer, options);
         }
-        calibrate_gguf_vector(profile, timer, options,
-                              properties.major == 8 && properties.minor == 6);
+        calibrate_gguf_vector(profile, timer, options);
         calibrate_gguf_moe_vector(profile, timer, options);
         calibrate_gguf_moe_up(profile, timer, options);
         for (const MoeColumnsFormat& format : kMoeColumnsFormats) {
@@ -2817,7 +2852,10 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             }
         }
     }
-    if (projections && options.nvfp4 && !gguf_only) { calibrate_nvfp4_fused(profile, timer, options); }
+    if (projections && options.nvfp4 && !gguf_only) {
+        calibrate_nvfp4_fused(profile, timer, options);
+        if (!ops::turing_shapes_here()) { calibrate_nvfp4_general(profile, timer, options); }
+    }
     if (options.linear_attention && !gguf_only && !ops::current_device_pascal()) {
         calibrate_linear_attention(profile, timer, options);
     }

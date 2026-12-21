@@ -684,7 +684,8 @@ multiplies them as FP32 ones in cuBLAS. With
 [`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill), lossy
 and off by default, a prompt's products of the text layers' matrices round the weights to Q8_0 and
 the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
-which keep their FP16 tensor cores, and the A100 class and RTX A6000, which keep BF16.
+which keep their FP16 tensor cores, and the A100 class and cards whose
+[profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) names BF16 (RTX A6000), which keep BF16.
 The first device runs the dense products, including with expert parallelism. The
 routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
 int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
