@@ -8665,7 +8665,8 @@ struct Executor::Impl {
     // Whether the running span's stream made text call `index`'s every expert resident ahead of
     // its calls (prefetch_stream_layer).
     [[nodiscard]] bool stream_prefetched(std::size_t index) const {
-        return span_prefetch && index < span_prefetched.size() && span_prefetched[index] != 0;
+        return span_prefetch && index < span_prefetched.size() && span_prefetched[index] != 0 &&
+               stream->prefetched(expert_of(index));
     }
 
     // A call of a prefetched text call waits on `s` for the layer's copies; false for any other.
@@ -11180,6 +11181,8 @@ struct Executor::Impl {
             span_hold   = false;
             span_call   = SpanCall::None;
             pooled_end  = ~std::size_t{0};
+            // No later call may take this span's layers as resident.
+            span_prefetch = false;
             throw;
         }
         rank.stack = own_stack;

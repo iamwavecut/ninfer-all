@@ -1,5 +1,6 @@
 #include "models/direction.h"
 #include "models/qwen3_5/frontend/steering.h"
+#include "ninfer/engine_options.h"
 
 #include <cmath>
 #include <stdexcept>

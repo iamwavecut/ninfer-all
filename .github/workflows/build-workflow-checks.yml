@@ -35,6 +35,10 @@ jobs:
           python-version: '3.11'
       - run: .github/scripts/install-ubuntu-packages.sh patchelf ccache zstd
       - run: python -m unittest discover -b -q -s tests/release
+      # A release starts from a merge, which may precede its CI: stop it on the source rules that
+      # take a second to check.
+      - run: python scripts/check-include-boundaries.py
+      - run: python scripts/check-test-entries.py
   windows-lifecycle:
     runs-on: windows-2022
     timeout-minutes: 10

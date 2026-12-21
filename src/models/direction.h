@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/device_buffer.h"
-#include "ninfer/engine_options.h"
-#include "ninfer/request.h"
+#include "ninfer/base.h"
+#include "ninfer/types_fwd.h"
 #include <cuda_runtime_api.h>
 #include <array>
 #include <memory>
