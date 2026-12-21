@@ -170,6 +170,11 @@ On the 4090 the summary completed four times with 7 drafts at 153.7–154.7 tok/
 The [workload measurements](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/workloads.csv) include the other widths, cutoffs and INT8 KV runs.
 The 4090 ran at 450 W with a board default of 480 W. The 8-draft failure produced non-finite
 logits after 345 tokens. The 7- and 12-draft failures were CUDA alignment and memory access errors.
+Prompt attention now excludes stale keys and values outside the current prefix or sliding
+window, even if those slots contain NaNs. This prevents a failed prompt from contaminating
+a later one through unused slots. The initial failure in
+[#1169](https://github.com/iamwavecut/ninfer-all/issues/1169) remains unexplained.
+
 The CSV includes repeated observations. The `int8` task uses the C++ queue with INT8 KV.
 Across the five F16 tasks, the geometric
 mean gain from 4 to 7 drafts was 7.4% on the 3090, 13.1% on the 4090 and 9.6% on the 5090.

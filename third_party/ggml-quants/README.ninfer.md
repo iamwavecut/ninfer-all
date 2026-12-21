@@ -38,7 +38,10 @@ Outside the sparse form, the kernel's `KV_max` argument holds a window per query
 block from block 0 again, so a sliding window's staging ring skips the blocks no row of the tile
 sees even where the window wraps around the ring. `flash_attn_ext_f16_process_tile` maps its block
 counter through the shift and `flash_attn_ext_f16_iter` takes the next block's index for the
-multi-stage preload.
+multi-stage preload. The bridge also passes the range of initialized slots for the whole prompt
+piece. The tile loaders zero the other rows in shared memory, including the partial key blocks
+at either end of a wrapped window. An additive mask alone cannot exclude a stale NaN from a
+matrix product.
 
 The local MMQ writeback supports BF16 Store and Accumulate. Split stream-K tiles retain FP32
 partials and the existing summation order, adding the residual before one final BF16 rounding.
