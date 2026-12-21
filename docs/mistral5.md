@@ -131,6 +131,28 @@ N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://i
 With host or disk experts the pool takes the place of the growing rows and of the shared room
 above: its budget is fixed at startup, and requests wait for its pages as they wait for that room.
 
+### Using the transfer banks as a cache
+
+On an RTX 5090 (575 W, PCIe 5 ×16, Linux, CUDA 13.4.92), a separate test
+kept a 12,288 MiB expert cache and compared the current policy with lending
+disabled in a test build. The model read the same 2,392 tokens in chunks
+of 2,048 and generated 64 tokens without drafts. It used greedy sampling,
+8,192 context tokens and `--expert-dma-share 1`. All eight runs returned
+the same output IDs. Each row gives the two runs in execution order within
+a placement. The first and fourth runs used lending.
+
+| Experts | Lending | Prompt ms | Decode tok/s | Transfers MiB |
+|---|---|---:|---:|---:|
+| Host | On | 655 / 642 | 118.2 / 118.2 | 52,785 / 52,795 |
+| Host | Off | 642 / 643 | 98.1 / 98.1 | 58,880 / 58,902 |
+| Disk | On | 6,500 / 1,400 | 28.6 / 56.8 | 51,532 / 51,873 |
+| Disk | Off | 3,300 / 1,400 | 41.7 / 44.0 | 57,783 / 57,914 |
+
+With host experts, lending cut transfer volume by 10.4% and raised decode
+throughput by 20.5%. The mean prompt rate fell from 3,725 to 3,690 tok/s.
+With disk experts the first run was also the slowest. The page cache was
+not controlled, so the disk timings do not establish a speed gain.
+
 ## Prompts and generation
 
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)

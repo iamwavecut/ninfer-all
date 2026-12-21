@@ -183,6 +183,23 @@ holds. With `--expert-residency host` the GPU keeps 1.9 GiB of weights, two laye
 cache of as many experts as fit, and the host pins 21.5 GiB for the routed experts; `disk` reads
 them from the artifact through the OS page cache and pins 137 MiB of transfer buffers.
 
+### Expert workspace
+
+Gate/up and down use the same storage for their quantized inputs. Down also
+reuses the FP32 product buffer once the middle operation has consumed gate/up.
+The output head can use the expert workspace after the last block.
+
+On a 575 W RTX 5090 (Linux, CUDA 13.4.92, PCIe 5 ×16), the UD-Q4_K_XL
+executor workspace fell from 609 to 517 MiB with device experts and from
+705 to 613 MiB with host or disk experts. The latter figures exclude the
+layer banks and 8,192 MiB expert cache. One slot used 8,192 context tokens,
+2,048-token prompt chunks and 2,282 input tokens. With greedy sampling and
+no drafts, all three placements gave the same 64 output IDs. At
+`--expert-dma-share 1` the host runs took 297–298 ms for the prompt with
+either layout. Disk prompt time ranged from 690 ms to 6.4 s, including the
+first read. The change saves workspace. Disk latency depends on the state
+of the OS page cache.
+
 ## KV cache
 
 Flint keeps its KV cache in F16 unless `--kv-dtype` names a quantized format; `bf16`, the default,

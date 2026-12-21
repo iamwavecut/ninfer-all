@@ -69,7 +69,8 @@ int run_nvfp4_a16() {
 int run_nvfp4_a16_static_k() {
     std::vector<Invocation> invocations;
     // Cover a full gate/up plane and a prompt with one more token in a partial tile.
-    for (int t : {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65, 129, 512, 513}) {
+    for (int t : {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 24, 25, 31, 32, 33, 40, 41, 48, 49, 56, 57,
+                  63, 64, 65, 129, 512, 513}) {
         invocations.push_back({t});
     }
     for (int t : {1, 2, 8, 16}) {

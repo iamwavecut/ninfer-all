@@ -1389,12 +1389,13 @@ On the RTX 3090, 4090 and 5090, each thread block reuses the same activations
 for two groups of 16 output rows at 17 to 64 tokens. This applies to the
 FP32 outputs of QKVG, attention output and the vocabulary head. The RTX 3090
 and 4090 use it for gate/up and down too. With 33 to 48 tokens these two
-cards process 48 columns per block instead of 64. Each output keeps the same order
+cards process 48 columns per block instead of 64. On the RTX 5090 the
+block width rounds up to the next multiple of eight. Each output keeps the same order
 of addition. The number of warps that split the input stays at four through
 32 tokens and two from 33 to 64.
 
-Each cell shows aggregate decode tokens/s with the previous and current
-schedules. The Linux CUDA 13.4.92 builds targeted each card at its default
+Each cell shows aggregate decode tokens/s before and after the move to
+two row tiles. The RTX 5090 column uses 32 and 64 columns per block. The Linux CUDA 13.4.92 builds targeted each card at its default
 power limit. The NVFP4 v4 executor used CUDA Graphs, F16 KV, 64 slots of
 1,024 tokens and a distinct 128-token prefix per slot. Each step supplied
 the same input IDs to both builds. Rates are medians of three groups of
@@ -1421,6 +1422,44 @@ to 2,637 tok/s. Complete token sequences matched for 26 of 32 and 61 of 64
 clients. The server can change batch membership between steps. This test
 does not isolate the cause of the nine differences. All 96 visible answers
 matched in a separate short arithmetic chat test.
+
+#### Intermediate batch sizes on the RTX 5090
+
+A separate run used the same protocol and the same 575 W card for both
+builds. It compared two sizes (32 and 64 columns per block) with six
+(24, 32, 40, 48, 56 and 64). Rates include all active slots. The complete
+final BF16 logits matched bit for bit between builds at each width.
+At 25, 32, 57 and 64 active slots both builds used the same tile size.
+
+| Active slots | Two sizes, tok/s | Six sizes, tok/s | Change |
+|---:|---:|---:|---:|
+| 17 | 1,462.39 | 1,506.19 | +3.00% |
+| 24 | 1,971.90 | 2,054.35 | +4.18% |
+| 25 | 2,046.18 | 2,041.66 | -0.22% |
+| 32 | 2,533.69 | 2,526.04 | -0.30% |
+| 33 | 2,242.21 | 2,493.33 | +11.20% |
+| 40 | 2,690.01 | 2,959.25 | +10.01% |
+| 41 | 2,748.59 | 2,932.27 | +6.68% |
+| 48 | 3,182.11 | 3,359.90 | +5.59% |
+| 49 | 3,236.24 | 3,339.19 | +3.18% |
+| 56 | 3,595.56 | 3,692.73 | +2.70% |
+| 57 | 3,674.57 | 3,645.32 | -0.80% |
+| 64 | 4,026.20 | 3,994.94 | -0.78% |
+
+Holding token histories fixed across widths gives a different comparison.
+When the batch grew from 32 to 33, the split over K changed from four warps
+to two. In both builds the final logits changed on all 32 common rows.
+The top token changed on nine of them. At each other adjacent pair of
+widths in the table, every common row matched. The comparison does not
+isolate the contribution of any one projection.
+
+With the same HTTP workload as above, two runs per build gave 1,921 and
+1,956 → 1,915 and 1,949 tok/s at 32 clients, and 2,649 and 2,652 → 2,635
+and 2,635 at 64. Both sizes use their original tiles at full occupancy.
+There was no HTTP gain in these groups. Repeating the original build
+matched 28/32 and 57/64 complete token sequences. Repeating the six-size
+build matched 28/32 and 55/64. A match at fixed width does not guarantee
+identical responses under concurrent arrivals.
 
 ### Arithmetic on one RTX 3090
 
