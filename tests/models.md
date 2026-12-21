@@ -145,13 +145,7 @@ It compares two overlapping requests across the sliding window with plain greedy
 `NINFER_FLASH_NEXT_VIDEO=/path/to/clip.mp4` runs a tensor-parallel video request with the
 streamed Vision tower and prefix reuse off. It cancels during prefill and injects a numerical
 fault after prefill. The next request after each must reproduce the original token IDs and
-log probabilities. To check the parallel route, set `NINFER_VISION_DP=verify` and use two
-matching GPUs with direct peer access. Check for `VISION_DP_VERIFY` and `VISION_DP_PLAN`
-in the log. Without these records the test covers only serial fallback. CTest fails
-if a comparison reports changed or nonfinite elements. When you run the binary
-directly, check both counts yourself. Verify mode forwards serial embeddings,
-so the recovery check alone cannot establish equality. A 10-second
-640×352 video at 8 FPS gives the planner several temporal groups.
+log probabilities, and the first one the serial encoder's ([parallel items](#parallel-video-items)).
 
 `NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
 with Vision): a follow-up turn resumes past its image without encoding it again, a new image is
@@ -229,13 +223,10 @@ this prompt's seven MTP cells and device order `0,1`; use that order for this te
 ### Parallel video items
 
 Run `ninfer_tests ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_ARTIFACT`,
-`NINFER_FLASH_NEXT_DEVICES=0,1`, `NINFER_FLASH_NEXT_VIDEO` set to an MP4 path and
-`NINFER_VIDEO_WAVE=verify`. Use a clip with at least two full 1,024-token windows
+`NINFER_FLASH_NEXT_DEVICES=0,1` and `NINFER_FLASH_NEXT_VIDEO` set to an MP4 path. Use a clip with at least two full 1,024-token windows
 of equal geometry and set the matching table path or `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1`.
-The test enables adaptive video, disables embedding reuse and checks recovery after cancellation and a numerical
-failure. Require a `VISION_WAVE_VERIFY` line with zero changed and nonfinite values.
-A serial fallback cannot establish equality. For direct execution repeat with
-`NINFER_VIDEO_WAVE=1` and check for a `VISION_WAVE` line.
+The test enables adaptive video and compares tokens and log probabilities with the serial encoder,
+which runs when embeddings are reused. It checks recovery after cancellation and a numerical failure.
 
 ## Checkpoint slices and conversion
 
