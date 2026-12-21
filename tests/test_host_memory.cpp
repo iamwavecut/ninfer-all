@@ -29,8 +29,21 @@ void write(const std::filesystem::path& path, const std::string& text) {
 
 int check_registration_budget() {
     using ninfer::pinnable_prefix_bytes;
+    using ninfer::weight_registration_room;
     constexpr std::size_t ends[] = {64 * 1024, kGiB, 2 * kGiB};
     int failures = 0;
+    constexpr int one[] = {2, 2};
+    constexpr int pair[] = {2, 0, 2};
+    constexpr int three[] = {2, 0, 1};
+    failures += check(!weight_registration_room(std::nullopt, pair),
+                      "a platform without a segment budget limited registrations");
+    failures += check(weight_registration_room(60 * kGiB, one) == 60 * kGiB,
+                      "logical ranks on one adapter divided its budget");
+    failures += check(weight_registration_room(60 * kGiB, pair) == 30 * kGiB &&
+                          weight_registration_room(60 * kGiB + 2, three) == 20 * kGiB,
+                      "portable mappings did not share the registration allowance");
+    failures += check(weight_registration_room(0, pair) == 0,
+                      "an exhausted segment lost its limit");
     failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB, 4 * kGiB) == 2 * kGiB,
                       "an exact registration fit lost a part");
     failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB - 1, 4 * kGiB) == kGiB,

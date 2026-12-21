@@ -825,9 +825,10 @@ PinnedLayout lay_out_pinned_block(const Reader& reader, const MaterializationPla
     out.fallback = true;
     constexpr std::uint64_t kNone = std::numeric_limits<std::uint64_t>::max();
     const auto available          = available_host_memory_bytes();
-    const auto pinnable           = options.files_after_bytes
-                                        ? std::nullopt
-                                        : pinnable_host_memory_bytes(device);
+    const auto pinnable = options.files_after_bytes
+                              ? std::nullopt
+                              : weight_registration_room(pinnable_host_memory_bytes(device),
+                                                         device.device_ids());
     const std::uint64_t pinnable_limit =
         !pinnable                          ? kNone
         : *pinnable > kPinnedHeadroomBytes ? *pinnable - kPinnedHeadroomBytes
@@ -1403,7 +1404,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         // current adapter budget too, without overriding an explicit host cap. A part dropped
         // here stays in the files, like one the driver refuses, but needs no second reserve.
         if (!options.files_after_bytes) {
-            if (const auto room = pinnable_host_memory_bytes(device)) {
+            if (const auto room = weight_registration_room(pinnable_host_memory_bytes(device),
+                                                           device.device_ids())) {
                 const auto end = pinnable_prefix_bytes(pinned_layout.part_ends,
                                                        pinned_layout.required_end != 0, *room,
                                                        kPinnedHeadroomBytes);
@@ -1447,12 +1449,14 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         out.objects_.at(placement.object.index).pinned =
             WeightParent{geometry, destination.data(), divisor};
         ++out.stats_.pinned_object_count;
+        if (placement.files_fallback) { out.stats_.pinned_or_files_bytes += placement.bytes; }
     }
     // Pieces stand in for whole objects, which count as left in the files less what they hold.
     for (const auto& [piece, offset] : pinned_layout.pieces) {
         if (offset + piece.bytes > pinned) { break; }
         out.held_pieces_.push_back({piece, out.pinned_->data() + offset});
         out.stats_.files_bytes -= piece.bytes;
+        out.stats_.pinned_or_files_bytes += piece.bytes;
     }
     out.stats_.pinned_bytes = checked_add(out.stats_.pinned_bytes, pinned, "pinned Host bytes");
     if (locked) {

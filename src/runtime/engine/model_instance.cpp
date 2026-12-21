@@ -1369,8 +1369,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const auto& stats = instance->model->storage_stats();
     if (stats.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "host experts: %.0f MiB pinned, %.0f MiB read from the artifact's files%s",
-                           double(stats.pinned_bytes) / 1048576, double(stats.files_bytes) / 1048576,
+                           "host experts: %.0f MiB pinned, %.0f MiB outside the pinned block%s",
+                           double(stats.pinned_or_files_bytes) / 1048576, double(stats.files_bytes) / 1048576,
                            pinned_block_end_note(stats).c_str());
     }
     LoadSummary summary;

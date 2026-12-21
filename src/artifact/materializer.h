@@ -127,7 +127,7 @@ enum class PinnedBlockEnd : std::uint8_t {
     Complete,  // it holds every such object, or there is none
     Cap,       // MaterializeOptions::files_after_bytes
     Available, // the host's available memory, MaterializationStats::pinned_block_limit_bytes
-    Pinnable,  // what the GPU's shared memory segment can still lock, pinned_block_limit_bytes,
+    Pinnable,  // the registration allowance per adapter, pinned_block_limit_bytes,
                // less kPinnedHeadroomBytes
     Refused,   // the host refused to pin the next part, and up to kPinnedHeadroomBytes of the
                // parts before it went back
@@ -148,6 +148,8 @@ struct MaterializationStats {
     std::uint64_t retained_host_bytes   = 0;
     std::uint64_t owned_value_bytes     = 0;
     std::uint64_t pinned_bytes          = 0; // pinned and mapped blocks plus registered Host objects
+    // Payload admitted under files_after_bytes. Excludes required pins, mappings and padding.
+    std::uint64_t pinned_or_files_bytes = 0;
     std::uint64_t mapped_bytes          = 0; // the mapped block alone
     std::uint64_t peak_staging_bytes    = 0;
     std::size_t device_object_count     = 0;

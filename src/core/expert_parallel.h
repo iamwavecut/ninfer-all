@@ -15,6 +15,10 @@
 
 namespace ninfer {
 
+// Assign host or disk experts after each rank has reserved its model and workspace.
+[[nodiscard]] std::vector<double> rank_delivery_shares(const DeviceContext& device,
+                                                       std::span<const double> room, double bytes);
+
 // Whether one download of rank 0's input serves the ranks on other cards, `devices` by rank. A
 // StageLink stages through the host between two cards, with or without peer access, and copies
 // inside the card between two ranks of one, so from two ranks on other cards their links would
