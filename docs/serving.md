@@ -201,3 +201,21 @@ their own headers (a WebUI's `x-conversation-id`) pass the preflight.
 After the listening line, startup prints the URLs to open: the API base (`/v1`) and the WebUI when
 one is served. A wildcard bind address (`0.0.0.0`, `::`) is announced through loopback, since a
 browser does not accept it as a destination.
+
+## Active LoRA adapters
+
+When the selected model has [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html)
+loaded, the server sends `X-NInfer-LoRA` on generation responses for Chat Completions,
+Responses, Anthropic Messages, text completions and llama.cpp completion.
+Read the HTTP header once, including for a stream. The JSON array lists the adapters
+with nonzero scales in load order.
+
+```http
+X-NInfer-LoRA: [{"id":0,"name":"Muse-Glimmer-1.5-30B-OpenUncensored.gguf","scale":1.0,"source":"default"}]
+```
+
+Each entry gives the adapter ID, filename without directories, effective scale and source.
+`default` means the request inherited the server settings. `request` means the request supplied
+its own list. If an ID occurs more than once, its last scale wins. The header value is `[]`
+when all loaded adapters are off, including after `"lora": []`. The server omits the header
+when the model has no external LoRA adapters. An embedded ablation has no adapter ID.

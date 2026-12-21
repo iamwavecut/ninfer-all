@@ -419,7 +419,15 @@ hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all Muse-Glimmer-1.5-30B-N
 ninfer-serve --config configs/muse-glimmer.ini
 ```
 
-For [OpenUncensored's runtime ablation](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all), download `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` from it and use `configs/muse-glimmer-uncensored.ini`.
+To apply the [OpenUncensored adapter](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all) by default, keep the base model above and run
+the following commands. Send `"lora": []` to skip the edit for one request.
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all Muse-Glimmer-1.5-30B-OpenUncensored.gguf muse-glimmer-openuncensored.ini --local-dir models
+ninfer-serve --config models/muse-glimmer-openuncensored.ini
+```
+
+For the model with [OpenUncensored's runtime ablation](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all), download `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` from it and use `configs/muse-glimmer-uncensored.ini`.
 
 ## Flint
 

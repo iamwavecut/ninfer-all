@@ -607,7 +607,8 @@ void HttpServer::register_routes() {
     if (options_.enable_cors) {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
-             {"Access-Control-Expose-Headers", "x-request-id, request-id, Retry-After"},
+             {"Access-Control-Expose-Headers",
+              "x-request-id, request-id, Retry-After, X-NInfer-LoRA"},
              {"Access-Control-Allow-Headers", std::string(kCorsAllowedHeaders)},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
@@ -1225,7 +1226,7 @@ void HttpServer::handle_lora_adapters(const httplib::Request& req, httplib::Resp
         const ninfer::LoraAdapterSource& adapter = steering.lora_adapters[id];
         adapters.push_back({{"id", id},
                             {"path", adapter.path.string()},
-                            {"scale", steering.lora_init_without_apply ? 0.0F : adapter.scale}});
+                            {"scale", steering.startup_lora_scale(id)}});
     }
     res.set_content(adapters.dump(), "application/json");
 }

@@ -29,10 +29,14 @@ struct SteeringFlags {
     std::vector<ControlVectorSource> control_vectors;
     std::optional<ControlVectorLayers> control_vector_layers;
 
+    [[nodiscard]] float startup_lora_scale(std::size_t id) const {
+        return lora_init_without_apply ? 0.0F : lora_adapters[id].scale;
+    }
+
     void apply(EngineOptions& options) const {
         options.lora_adapters = lora_adapters;
-        if (lora_init_without_apply) {
-            for (LoraAdapterSource& adapter : options.lora_adapters) { adapter.scale = 0.0F; }
+        for (std::size_t id = 0; id < options.lora_adapters.size(); ++id) {
+            options.lora_adapters[id].scale = startup_lora_scale(id);
         }
         options.control_vectors       = control_vectors;
         options.control_vector_layers = control_vector_layers;

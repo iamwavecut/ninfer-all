@@ -129,23 +129,35 @@ control vector on one layer 0.1%.
 
 ### LoRA adapters on Muse Glimmer
 
-Use one [OpenUncensored edit](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)
-with Muse Glimmer 1.5 30B NVFP4 and INT4. Use the base model for serving.
-An artifact with an embedded ablation already applies its own edit and rejects `--lora`.
+Download the [OpenUncensored LoRA](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all) once. Use it with Muse Glimmer 1.5 30B NVFP4,
+INT4 or any fine-tune that the engine loads with the same layer and projection dimensions.
+The effect can vary across fine-tunes. A model with an embedded ablation already applies
+its own edit and rejects `--lora`.
 
-Convert the edit once with the NVFP4 text artifact. Start the server with the adapter off.
+Start with the [base model](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#run)
+and enable the adapter by default.
 
 ```bash
-BASE=Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer
-EDIT=Muse-Glimmer-1.5-30B-OpenUncensored.gguf
-python3.11 -m tools.convert.muse_glimmer_lora --model "$BASE" \
-  --edit abliteration_edit.safetensors --out "$EDIT"
-ninfer-serve "$BASE" --lora "$EDIT" --lora-init-without-apply
+BASE=models/Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer
+EDIT=models/Muse-Glimmer-1.5-30B-OpenUncensored.gguf
+hf download WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all Muse-Glimmer-1.5-30B-OpenUncensored.gguf --local-dir models
+ninfer-serve "$BASE" --lora "$EDIT"
 ```
 
-Add `"lora": [{"id": 0, "scale": 1.0}]` to a request for the full edit, or use 0.5 for
-half the projection. Send `"lora": []` for the base model. Without the field, requests use
-the startup scales. The CLI and scoring tool also accept `--lora` and `--lora-scaled`.
+In a server INI file, set `lora = models/Muse-Glimmer-1.5-30B-OpenUncensored.gguf`.
+Send `"lora": []` to use the base for one request. Omit the field to use the startup scales.
+The [response header](https://iamwavecut.github.io/ninfer-all/docs/serving.html#active-lora-adapters)
+lists the active adapters. To start with the edit off, add `--lora-init-without-apply`
+and send `"lora": [{"id": 0, "scale": 1.0}]` for the full edit or use 0.5 for half the projection.
+The CLI and scoring tool also accept `--lora` and `--lora-scaled`.
+
+To build the GGUF yourself, use the NVFP4 text artifact and
+[OpenUncensored's source file](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/blob/main/abliteration_edit.safetensors).
+
+```bash
+python3.11 -m tools.convert.muse_glimmer_lora --model "$BASE" \
+  --edit abliteration_edit.safetensors --out "$EDIT"
+```
 
 The GGUF declares `general.architecture` as `muse_glimmer`. Each adapter can supply a
 different rank-one direction at each `blk.N.attn_output.weight` and `blk.N.ffn_down.weight`.
