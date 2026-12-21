@@ -31,6 +31,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
 | RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
 | RTX 5090, 32 GB | Linux | Mistral 5 Nano Preview MXFP4 | experts in host memory, four 262,144-token sequences: prompts to 128K with and without MTP 2, concurrent sessions, a coding eval | [RTX 5090: Mistral 5 Nano](#rtx-5090-mistral-5-nano-with-host-experts) |
+| RTX PRO 6000 Blackwell Workstation Edition, 96 GB | Windows 11, WSL2 | Mistral 5 Nano Uncensored MXFP4 | per-slot and paired CUDA graphs, two concurrent requests and a million-token prompt | [Mistral 5 Nano on RTX PRO 6000](#mistral-5-nano-on-rtx-pro-6000) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -949,6 +950,37 @@ caches and 114.5 with paging on the RTX 3090, and at 193.2 and 201.8 on the RTX 
 reporter put the latter difference within run variation. Seven prompts gave identical output
 bytes on each card. These measurements cover the contributor's builds. The integrated
 [shared pool](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool) uses a single budget and the engine's queue.
+
+## Mistral 5 Nano on RTX PRO 6000
+
+@lirexxx linked [the measurements and patches](https://github.com/kim-opensourcer/mistral-nano-cuda-graphs/tree/c95286f38616498f937e73186bddf16cd00bd3b2)
+in [#1170](https://github.com/iamwavecut/ninfer-all/issues/1170). The test ran the Uncensored v2
+MXFP4 artifact on one 96 GB RTX PRO 6000 Blackwell Workstation Edition at 600 W, with Docker
+under WSL2 on Windows 11, CUDA 13.4.3 and `sm_120a`. Both slots had a 1,048,576-token BF16
+cache. Experts and vision weights stayed on the GPU. The server used 8,192-token prompt
+chunks, two MTP drafts and an eight-token lookup.
+
+Both builds started from [2a09a2a47](https://github.com/iamwavecut/ninfer-all/commit/2a09a2a47c817749c933f63f0f14568b1c89aaac).
+E2 already captured CUDA graphs for each slot. B2 also captured verification of one draft
+per request in both slot orders. The rates below count both requests over their shared wall
+time, with ten pairs per workload. The prompts had 39 and 52 tokens. In each build, 36 of
+40 requests reused a prefix.
+
+| Workload | E2 tok/s | B2 tok/s |
+|---|---:|---:|
+| Prose | 268.11 | 393.40 |
+| Code | 233.75 | 421.09 |
+| Combined | 261.07 | 398.20 |
+
+Both builds generated 37,469 tokens and all 40 visible answer hashes matched. The paired
+runs took 143.519 s with E2 and 94.096 s with B2. With only one request active, the mean
+server decode rate over 12 requests was 327.64 tok/s with B2 and 326.24 and 327.97 tok/s
+in the two E2 controls. The reporter estimated about 10 MiB for the extra pair graphs.
+
+In a separate B2 test with an empty cache, a 1,000,207-token prompt took 94.29 s to process.
+The first token arrived at 94.65 s and the answer finished at 95.78 s. Both million-token
+prompts in the concurrent cold test finished in 192.31 s together. The reporter observed
+only one request ready to decode at a time in that test.
 
 ## RTX 5090: Mistral 5 Nano with host experts
 
