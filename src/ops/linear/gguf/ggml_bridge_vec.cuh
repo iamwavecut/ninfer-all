@@ -1307,17 +1307,18 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
             break;
         }
     }
-    // The format schedule covers single, unfused products of up to eight columns only.
-    if constexpr (type == GGML_TYPE_Q8_0 && !Fused && !Wide) {
+    // The format schedules cover single products of up to eight columns (unfused and fused).
+    if constexpr (type == GGML_TYPE_Q8_0 && !Wide) {
         if (device_facts().cc < 900) {
-            const auto schedule = device_route_schedule("gguf_vector/q8_0", T);
+            const auto schedule = device_route_schedule(
+                Fused ? "gguf_vector_fused/q8_0" : "gguf_vector/q8_0", T);
             if (schedule == "w1") {
-                return launch<type, T, false, 0, Cooperative, 2, D, false, 1>(args, stream);
+                return launch<type, T, Fused, 0, Cooperative, 2, D, false, 1>(args, stream);
             }
             if (schedule == "aligned_w1" &&
                 (reinterpret_cast<std::uintptr_t>(args.weight) & 1) == 0 &&
                 (args.row_bytes & 1) == 0) {
-                return launch<type, T, false, 0, Cooperative, 2, AlignedQ8, false, 1>(args, stream);
+                return launch<type, T, Fused, 0, Cooperative, 2, AlignedQ8, false, 1>(args, stream);
             }
         }
     }

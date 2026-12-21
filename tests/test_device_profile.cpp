@@ -138,11 +138,17 @@ void test_compiled_table_names_catalog_schedules() {
         expect(ninfer::calibration::calibration_candidates("gguf_vector/q8_0", tier) ==
                    std::vector<std::string>{"w1", "aligned_w1"},
                "Q8_0 single-warp schedules are available below sm_90");
+        expect(ninfer::calibration::calibration_candidates("gguf_vector_fused/q8_0", tier) ==
+                   std::vector<std::string>{"w1", "aligned_w1"},
+               "Q8_0 fused single-warp schedules are available below sm_90");
     }
     const auto& blackwell = ninfer::calibration::calibration_route_catalog(DeviceTier::Blackwell);
     expect(std::none_of(blackwell.begin(), blackwell.end(),
-                        [](const auto& entry) { return entry.key == "gguf_vector/q8_0"; }),
-           "Blackwell keeps the compiled four-warp Q8_0 vector route");
+                        [](const auto& entry) {
+                            return entry.key == "gguf_vector/q8_0" ||
+                                   entry.key == "gguf_vector_fused/q8_0";
+                        }),
+           "Blackwell keeps the compiled four-warp Q8_0 vector routes");
     const auto compiled = ninfer::runtime::parse_device_route_profiles(
         ninfer::runtime::compiled_device_route_profiles_json(), "compiled");
     for (const auto& entry : compiled) {

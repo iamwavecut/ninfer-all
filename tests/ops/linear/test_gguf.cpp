@@ -1207,10 +1207,11 @@ int run_mapped_table(const TypeCase& c, std::uint32_t seed, std::int32_t vocabul
 
 int q8_vector_warps() {
     namespace g        = ops::gguf;
-    constexpr auto key = "gguf_vector/q8_0";
+    constexpr auto key       = "gguf_vector/q8_0";
+    constexpr auto fused_key = "gguf_vector_fused/q8_0";
     for (const int k : {32, 96, 288, 1056, 2304}) {
         const int stride = (k / 32) * 34;
-        std::vector<std::uint8_t> bytes(255 * stride + 2);
+        std::vector<std::uint8_t> bytes(2 * 255 * stride + 2);
         for (std::size_t i = 0; i < bytes.size(); ++i) {
             bytes[i] = i % 34 == 3 ? 0x34 : static_cast<std::uint8_t>(i * 73 + i / 37);
         }
@@ -1238,6 +1239,24 @@ int q8_vector_warps() {
                     if (!*name) { reference = values; }
                     if (std::memcmp(values.data(), reference.data(), size) != 0) {
                         std::cerr << "FAIL " << key << " " << name << " " << rows << "x" << k
+                                  << " T=" << t << '\n';
+                        return 1;
+                    }
+                }
+                const std::size_t fused_size = rows * t * sizeof(std::uint16_t);
+                DeviceBuffer fused_out(fused_size);
+                std::vector<std::uint16_t> fused_ref(rows * t), fused_val(rows * t);
+                for (const char* name : {"", "w1", "aligned_w1"}) {
+                    const ops::DeviceRouteForce force(fused_key, name);
+                    fused_out.fill(*name ? 0xff : 0);
+                    g::vector_swiglu(g::GgmlType::Q8_0,
+                                     static_cast<const std::uint8_t*>(weights.p) + 2, stride, rows,
+                                     k, act.p, t, static_cast<__nv_bfloat16*>(fused_out.p), rows,
+                                     nullptr);
+                    fused_out.copy_to_host(fused_val.data(), fused_size);
+                    if (!*name) { fused_ref = fused_val; }
+                    if (std::memcmp(fused_val.data(), fused_ref.data(), fused_size) != 0) {
+                        std::cerr << "FAIL " << fused_key << " " << name << " " << rows << "x" << k
                                   << " T=" << t << '\n';
                         return 1;
                     }
@@ -1449,6 +1468,7 @@ int main() {
             constexpr std::array<std::int32_t, 7> widths{1, 2, 3, 5, 7, 8, 9};
             for (const char* route : {"w1", "aligned_w1"}) {
                 const ops::DeviceRouteForce force("gguf_vector/q8_0", route);
+                const ops::DeviceRouteForce force_fused("gguf_vector_fused/q8_0", route);
                 failures += run_type(c, seed, 2048, 256, widths);
             }
         }
