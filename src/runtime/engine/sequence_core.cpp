@@ -537,6 +537,11 @@ struct SequenceCore<Instance>::Impl {
         CUDA_CHECK(ninfer::copy_and_wait(sample_config.p, &greedy, sizeof(greedy),
                                          cudaMemcpyHostToDevice));
         CUDA_CHECK(ninfer::fill_and_wait(sample_position.p, 0, sizeof(std::int32_t)));
+        CUDA_CHECK(ninfer::fill_and_wait(token_counts.p, 0, token_counts.bytes));
+        const Tensor scratch = instance.executor->logits(drafts + 1);
+        CUDA_CHECK(ninfer::fill_and_wait(scratch.data, 0,
+                                         std::size_t(scratch.ne[0]) * std::size_t(scratch.ne[1]) *
+                                             dtype_size(scratch.dtype)));
         const auto* config  = static_cast<const ops::SamplingConfig*>(sample_config.p);
         const auto vocab    = static_cast<std::int32_t>(domain);
         const Tensor flag(logprob_flag.p, DType::I32, {1});
