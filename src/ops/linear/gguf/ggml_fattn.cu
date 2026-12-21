@@ -4,9 +4,8 @@
 
 #include "ggml_fattn.h"
 #include "ggml_bridge_internal.cuh"
-#include "ggml_fattn_pascal.cuh"
-
 #include "ggml-cuda/fattn-mma-f16.cuh"
+#include "ggml_fattn_pascal.cuh"
 // This archive's include path holds only the bridge and ggml (sources.cmake); the tier header
 // includes nothing of NInfer's.
 #include "../../common/device_tier.h"
@@ -226,10 +225,18 @@ std::size_t workspace_for(int query_heads, int kv_heads, int max_tokens) {
 template <int D, DeviceTier Tier>
 void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_bytes,
          cudaStream_t stream) {
+    const int history = a.window ? std::min(a.first_position, a.window - 1) : a.first_position;
+    if (history > a.slots - a.tokens) {
+        throw std::invalid_argument("gguf flash attention: KV span exceeds the cache");
+    }
+    const unsigned first = (a.first_position - history) % a.slots;
+    const unsigned count = history + a.tokens;
+    const ggml_cuda_fattn_kv_span span{first, count, first + count > unsigned(a.slots)
+                                                        ? first + count - a.slots : 0U};
     if constexpr (Tier == DeviceTier::Pascal) {
         (void)workspace;
         (void)workspace_bytes;
-        pascal::launch_flash_attention<D>(a, stream);
+        pascal::launch_flash_attention<D>(a, span, stream);
         return;
     } else {
     constexpr int ncols1 = Shape<D, Tier>::ncols1;
@@ -265,7 +272,7 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
         static_cast<std::int32_t>(a.head_bytes), a.head_bytes * a.kv_heads,
         static_cast<std::int32_t>(a.row_bytes), static_cast<std::int32_t>(a.head_bytes),
         a.head_bytes * a.kv_heads, a.tokens, 1, 1, nb31, nb31 * a.tokens,
-        std::int64_t(nb31) * a.tokens);
+        std::int64_t(nb31) * a.tokens, span);
     check(cudaGetLastError(), "flash attention launch");
     if (!g.fixup) { return; }
     const int gqa = a.query_heads / a.kv_heads;
@@ -438,6 +445,7 @@ void flash_attention(const FlashAttentionArgs& args, void* workspace, std::size_
                      cudaStream_t stream) {
     if (args.q == nullptr || args.k == nullptr || args.v == nullptr || args.mask == nullptr ||
         args.out == nullptr || args.tokens <= 0 || args.kv_heads <= 0 || args.slots <= 0 ||
+        args.first_position < 0 || args.window < 0 ||
         args.slots % FATTN_KQ_STRIDE != 0 || args.mask_row_halves < args.slots ||
         args.row_bytes % 16 != 0 || args.head_bytes % 16 != 0 ||
         (args.q_token_stride * sizeof(float)) % 16 != 0 || args.mask_row_halves % 8 != 0) {
