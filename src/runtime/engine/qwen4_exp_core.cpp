@@ -2203,12 +2203,13 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
-    // Loads the stored image of `tokens` and `media` into sequence `s`, reading it from the disk
-    // tier when it is only there; false when the store no longer holds it.
+    // The store's identity of sequence `s`'s state: the LoRA scales it was computed with.
     [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s, std::nullptr_t) const {
         return instance.executor->lora_key(s);
     }
 
+    // Loads the stored image of `tokens` and `media` into sequence `s`, reading it from the disk
+    // tier when it is only there; false when the store no longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;

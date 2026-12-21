@@ -80,9 +80,8 @@ OperandLayout operand_layout(std::uint32_t k, std::uint32_t rows) {
     return o;
 }
 
-// Pinned staging: a proposal's inputs (4 x kMaxRows I32), then its drafts and confidences.
-// A proposal's inputs, its drafts and confidences back, then its rows' sampling configs (256
-// aligned).
+// Pinned staging: a proposal's inputs (4 x kMaxRows I32), its drafts and confidences back, then
+// its rows' sampling configs (256 aligned).
 std::size_t staging_bytes(std::uint32_t k, std::uint32_t rows) {
     return aligned(4 * kMaxRows * 4 + 2 * std::size_t(k) * rows * 4) +
            std::size_t(rows) * sizeof(ops::SamplingConfig);
