@@ -394,6 +394,7 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         }
         lifecycle->done(outcome);
         try {
+            set_lora_header(res, service->options().steering, request.generation);
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
             set_owned_json_content(res, make_text_completion_response(context, outcome),
                                    prepared.lifetime);
@@ -415,6 +416,7 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         auto stream                = std::make_shared<HttpGenerationStream>(std::move(prepared));
         auto encoder               = std::make_shared<TextCompletionStream>(std::move(context));
 
+        set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",

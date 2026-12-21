@@ -763,6 +763,8 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "STEERING (a request's \"lora\": [{\"id\": N, \"scale\": S}] sets its scales)\n" +
            std::string(product::kSteeringHelp) +
+           "  Send \"lora\": [] to disable all adapters for one request. The X-NInfer-LoRA\n"
+           "  response header lists the active adapters and their scales.\n"
            "\n"
            "API BEHAVIOR\n"
            "  --structured-output           enforce response formats (JSON, JSON Schema,\n"

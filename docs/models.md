@@ -200,6 +200,10 @@ Tencent's [DSpine drafter for Qwen3.8-27B](https://huggingface.co/WaveCut/Qwen3.
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all) | 17.98 | NVFP4, MXFP8 and BF16 vision tower | ✓ | DFlash2 | Meta's [NVFP4 checkpoint](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html) as stored with its vision tower and Meta's DFlash2 drafter. Fits one 24 GB GPU and supports tensor parallelism |
 | [Muse Glimmer 1.5 30B Uncensored NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all) | 17.98 | as the NVFP4 artifact | ✓ | DFlash2 | The same weights with OpenUncensored's [runtime ablation](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#uncensored) |
 
+For a switchable edit, use the [OpenUncensored LoRA](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all) (7.79 MB)
+with the base model or a compatible fine-tune. The [adapter guide](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer)
+shows how to set a server default and override it for one request.
+
 ## Dexter-1
 
 | Model | Size, GiB | Weights | Notes |

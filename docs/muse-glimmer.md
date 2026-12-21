@@ -1781,8 +1781,9 @@ in this sample. The published layout remains the only NVFP4 recipe.
 
 ## Uncensored
 
-To switch the edit on or off per request, load the [direction LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer)
-on a base NVFP4 or INT4 model. The Uncensored artifact below always applies its edit.
+To switch the edit on or off per request, download the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all)
+and [load it with `--lora`](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer)
+on the base NVFP4 or INT4 model or a compatible fine-tune. The Uncensored artifact below always applies its edit.
 
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) is a
 directional ablation (abliteration): for each layer's attention and MLP a unit vector v and a
