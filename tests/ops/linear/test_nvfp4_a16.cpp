@@ -63,15 +63,13 @@ int run_nvfp4_a16() {
     return failures;
 }
 
-// Muse Glimmer's projections, which no table row names, on the runtime-shape route: a GEMV at one
-// token, the two-token SIMT kernel and the sliced-K MMA with K known at compile time up to 16 (its
-// 8-token tile to 8, the 16-token tile past it), the runtime-K schedules past that. Its q, k, v and
-// gate rows, the attention output, gate and up, and down into FP32, as the model writes them, and
-// the attention output into BF16 as well.
+// Muse Glimmer writes its projections into FP32. Test the attention output into BF16 too.
+// At 17 to 64 tokens the FP32 route uses two row tiles with static K on selected GPUs.
+// The other routes use runtime K at these widths.
 int run_nvfp4_a16_static_k() {
     std::vector<Invocation> invocations;
     // Cover a full gate/up plane and a prompt with one more token in a partial tile.
-    for (int t : {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 33, 65, 129, 512, 513}) {
+    for (int t : {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65, 129, 512, 513}) {
         invocations.push_back({t});
     }
     for (int t : {1, 2, 8, 16}) {

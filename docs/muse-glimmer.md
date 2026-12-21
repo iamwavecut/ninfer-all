@@ -1383,6 +1383,45 @@ At 64 clients, both settings took more than twice as long as the default
 to generate the same number of tokens. The ID counts measure agreement
 only. They give no ranking of answer quality.
 
+#### Batched NVFP4 projections
+
+On the RTX 3090, 4090 and 5090, each thread block reuses the same activations
+for two groups of 16 output rows at 17 to 64 tokens. This applies to the
+FP32 outputs of QKVG, attention output and the vocabulary head. The RTX 3090
+and 4090 use it for gate/up and down too. With 33 to 48 tokens these two
+cards process 48 columns per block instead of 64. Each output keeps the same order
+of addition. The number of warps that split the input stays at four through
+32 tokens and two from 33 to 64.
+
+Each cell shows aggregate decode tokens/s with the previous and current
+schedules. The Linux CUDA 13.4.92 builds targeted each card at its default
+power limit. The NVFP4 v4 executor used CUDA Graphs, F16 KV, 64 slots of
+1,024 tokens and a distinct 128-token prefix per slot. Each step supplied
+the same input IDs to both builds. Rates are medians of three groups of
+16 steps after four warmup steps. They exclude prefill, sampling and HTTP.
+The complete final BF16 logits matched bit for bit at every width on each card.
+
+| Active slots | RTX 3090, 350 W | RTX 4090, 450 W | RTX 5090, 575 W |
+|---:|---:|---:|---:|
+| 17 | 304 → 415 | 334 → 448 | 1,398 → 1,462 |
+| 24 | 394 → 546 | 459 → 607 | 1,890 → 1,971 |
+| 31 | 438 → 634 | 544 → 743 | 2,331 → 2,453 |
+| 32 | 436 → 644 | 553 → 760 | 2,399 → 2,532 |
+| 33 | 266 → 512 | 260 → 544 | 1,936 → 2,242 |
+| 40 | 314 → 598 | 312 → 651 | 2,324 → 2,688 |
+| 48 | 367 → 682 | 370 → 763 | 2,739 → 3,180 |
+| 56 | 422 → 640 | 430 → 685 | 3,124 → 3,594 |
+| 63 | 463 → 706 | 480 → 766 | 3,454 → 3,979 |
+| 64 | 469 → 715 | 487 → 776 | 3,492 → 4,024 |
+
+A separate RTX 5090 run used the [concurrent raw completions](#concurrent-raw-completions-on-a-575-w-rtx-5090)
+workload with 64 slots for both groups. With the two-tile prototype, one
+group of 32 clients went from 1,876 to 1,935 tok/s and one of 64 from 2,402
+to 2,637 tok/s. Complete token sequences matched for 26 of 32 and 61 of 64
+clients. The server can change batch membership between steps. This test
+does not isolate the cause of the nine differences. All 96 visible answers
+matched in a separate short arithmetic chat test.
+
 ### Arithmetic on one RTX 3090
 
 The [P2 prompt](https://github.com/alesha-pro/Strata/blob/3ab42c3f42caae9b621348fddaffc254471c1150/engine/src/glimmer15/tests/test_serve_e2e.py#L21-L32)

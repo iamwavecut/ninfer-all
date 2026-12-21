@@ -101,6 +101,37 @@ bool launch_static_k(const Nvfp4A16Operands& p, Output output, cudaStream_t stre
     return true;
 }
 
+// Two 16-row tiles share the activation loads. Keep four K warps through 32
+// columns and two thereafter, exactly as Sliced32 and Sliced64 reduce each row.
+// At 33 to 48 tokens the smaller tile saves a quarter of the column work on
+// the measured Ampere and Ada devices. Keep the measured 64 columns on Blackwell.
+template <int K>
+void launch_wide_decode(const Nvfp4A16Operands& p, LinearFp32Output output, cudaStream_t stream) {
+    using Rows32 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<32, 4, 2, 2, 2>, K>;
+    using Rows48 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<48, 2, 2, 2, 2>, K>;
+    using Rows64 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<64, 2, 2, 2, 2>, K>;
+    const LinearIdentityEpilogue epilogue{};
+    if (p.tokens <= 32) {
+        return launch_nvfp4_a16_sliced_k_mma<Rows32>(p, output, epilogue, stream);
+    }
+    if (p.tokens <= 48 && current_device_compute_capability(0) < 100) {
+        return launch_nvfp4_a16_sliced_k_mma<Rows48>(p, output, epilogue, stream);
+    }
+    launch_nvfp4_a16_sliced_k_mma<Rows64>(p, output, epilogue, stream);
+}
+
+bool use_wide_decode(const Nvfp4A16Operands& p) {
+    const bool attention = (p.k == 6656 && p.rows == 8704) || (p.k == 4096 && p.rows == 6656);
+    const bool head      = p.k == 6656 && p.rows == 202112;
+    const bool mlp       = (p.k == 6656 && p.rows == 39936) || (p.k == 19968 && p.rows == 6656);
+    if (!attention && !head && !mlp) return false;
+
+    const int cc = current_device_compute_capability(0);
+    const int sm = current_device_multiprocessors(0);
+    if (cc == 120 && sm == 170) return !mlp;
+    return (cc == 89 && sm == 128) || (cc == 86 && sm == 82);
+}
+
 template <class Output>
 void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream) {
     const auto p     = nvfp4_a16_operands(x, w);
@@ -112,6 +143,13 @@ void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream
     }
     if (tokens <= 8) return launch_nvfp4_a16_sliced_k_mma<Sliced8>(p, output, epilogue, stream);
     if (tokens <= 16) return launch_nvfp4_a16_sliced_k_mma<Sliced16>(p, output, epilogue, stream);
+    if constexpr (std::is_same_v<Output, LinearFp32Output>) {
+        if (tokens <= 64 && use_wide_decode(p)) {
+            if (p.k == 6656) return launch_wide_decode<6656>(p, output, stream);
+            if (p.k == 19968) return launch_wide_decode<19968>(p, output, stream);
+            return launch_wide_decode<4096>(p, output, stream);
+        }
+    }
     if (tokens <= 32) return launch_nvfp4_a16_sliced_k_mma<Sliced32>(p, output, epilogue, stream);
     if (tokens <= 64) return launch_nvfp4_a16_sliced_k_mma<Sliced64>(p, output, epilogue, stream);
     if (tokens <= 128) return launch_nvfp4_a16_mma<Mma128>(p, output, epilogue, stream);
