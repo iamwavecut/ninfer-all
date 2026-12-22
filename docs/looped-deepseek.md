@@ -19,7 +19,8 @@ export (`sushi-dsv41-loop-v1`, MIT):
 
 The first repository holds `r5a-000300` at its root and `r5a-000250`, `r5a-000225` and
 `r4bp-000200` under `checkpoints/`. Both 1214 releases loop only while the model thinks and run one
-pass after `</think>`; NInfer runs the same passes for every token of a request. The transcription
+pass after `</think>`; NInfer runs every token through the same passes unless
+[`--loop-scope thinking`](#loops-inside-the-reasoning-only) is set. The transcription
 follows the releases' vLLM plugins (`vllm_loop/dsv41_loop` and `vllm_loop_next/dsv41_loop`:
 `plugin.py`, `math_ops.py` and `phase_gate.py`) and Sushi's looped decoder
 ([beamivalice/sushi#280](https://github.com/beamivalice/sushi/pull/280)).
@@ -75,6 +76,33 @@ halted, so an answer also depends on the drafts and on the requests that decode 
 The option is off by default ([speed and cost](#the-1214-adapters)). Prompts run every pass, so
 perplexity is the same with it. A drafter that reads a core block's last pass refuses it; DSpark's
 blocks 37-39 do not.
+
+#### Loops inside the reasoning only
+
+`--loop-scope thinking` runs the adapter's passes on the reasoning and one pass on the rest of what
+the model generates, as both 1214 releases do. The last marker a sequence has read decides:
+`<think>` starts the passes, and `</think>`, `<｜User｜>` or the end of a turn stops them, that token
+included. The final answer and its tool calls then decode at about the base model's speed
+([measurements](#the-1214-adapters)). A token of one pass runs as in the base model: no LoopCD, no
+low-rank updates in the core or the coda, no halting head. Its window latents of the first pass also
+fill the later passes' rings, so a reasoning that opens again finds every position there.
+
+Prompts run every pass, as in the releases. So does the guidance that a reached thinking budget
+writes, up to and including its `</think>`. A request with thinking off generates every token in one
+pass, after a prompt of every pass. The answers of earlier turns take one pass while the context
+cache serves them as they were generated, and every pass where a prompt computes them again, so the
+next turn's logits can depend on what the cache holds; the releases share this.
+
+A step whose every token takes one pass runs 40 block visits. A step that holds both kinds, from
+several requests or from drafts across `</think>`, runs every pass and keeps the first one's state
+for the tokens outside the reasoning, so a request's tokens do not depend on the requests beside it
+or on its drafts. The option's CUDA graphs take device memory that the expert cache gives up: 88 MiB
+with one request and three lookup drafts, 488 MiB with eight requests. A draft that would open a
+reasoning after tokens of one pass waits for the next round. The context cache keeps the states of
+the two scopes apart. Perplexity and scoring run every pass on every token and ignore the option. It
+works with the 1017 adapters too, whose release loops on every token. The other looped families
+refuse it: their core layers keep recurrent states and keys and values in every pass, their
+adapters' releases loop on every token, and nothing defines what a skipped pass would keep.
 
 #### Precision and memory
 
@@ -296,7 +324,10 @@ with its Engram table and host experts.
 **The real-artifact test** passed its 21 checks with both adapters: the checks of the 1017 adapter,
 and that every token halted at the head's first pass gives a run of that many passes, that no token
 halted gives three passes without the head, and that decode steps, a verification's rows, two
-sequences and eager execution halt the same tokens. `r5a-000300` passes its 16 checks on the 1214
+sequences and eager execution halt the same tokens. With `--loop-scope thinking` a row of one pass and
+the rows beside it give the same bits alone, in one step, in a verification across `</think>` and
+without CUDA graphs, with the early exit too, and a request of the Engine gives the same tokens alone
+and beside another. `r5a-000300` passes its 16 checks on the 1214
 artifact.
 
 **Against the FP64 reference**, on the 81 targets above, with BF16 KV and without the Engram table on
@@ -378,5 +409,33 @@ own NLL by 0.028 and 0.032 nats on average. Greedy answers differ from those wit
 prompt rate does not gain. Not measured with the option: answer quality, batches of several requests
 and drafters.
 
-Not run with the 1214 adapters: answer quality (AIME and the like), a card other than the RTX 4090,
-the IQ1_M artifact, expert parallelism over several devices, images and drafters.
+**`--loop-scope thinking`** on one L40S (350 W, PCIe 4.0 x16), December 22, 2026, with the options of
+the speed table above and each adapter's defaults. With thinking off the whole answer lies outside the
+reasoning; with thinking on the 256 tokens are a reasoning and the start of the answer. Decode, one
+run a row:
+
+| Run | Input tokens | Thinking off, `all` | Thinking off, `thinking` | Thinking on, `all` | Thinking on, `thinking` |
+|---|---:|---:|---:|---:|---:|
+| Base model | 4,096 | 28.6 tok/s | | 28.7 tok/s | |
+| Base model | 64,000 | 26.8 tok/s | | 27.7 tok/s | |
+| 0xMagnus (`T = 3`) | 4,096 | 20.5 tok/s | 27.2 tok/s | 21.5 tok/s | 23.5 tok/s |
+| 0xMagnus (`T = 3`) | 64,000 | 19.1 tok/s | 29.0 tok/s | 20.5 tok/s | 21.6 tok/s |
+| Jason Titus (`T = 2`) | 4,096 | 23.1 tok/s | 28.0 tok/s | 24.5 tok/s | 25.7 tok/s |
+| Jason Titus (`T = 2`) | 64,000 | 22.2 tok/s | 26.9 tok/s | 22.1 tok/s | 23.5 tok/s |
+
+The prompt rates do not change (557-1,878 tok/s with 0xMagnus's adapter, 673-2,132 with Jason
+Titus's, 819-2,384 without one). The rows answer different texts, so a row's expert cache misses
+differ too.
+
+With the DSpark drafter (`--spec dspark --expert-cache-mib 4096`) two short questions with thinking
+on, 362-759 tokens of reasoning and answer, decode at 37.1 and 31.7 tok/s without an adapter, at 27.6
+and 27.8 tok/s with 0xMagnus's in every token and at 28.1 and 31.0 tok/s with `--loop-scope thinking`.
+
+Quality on given tokens fed one decode step at a time, four WikiText windows, each a 512-token prompt
+that takes every pass and 1,024 steps, against the base model (mean NLL 0.683986 over the 4,096
+tokens): perplexity changes by +0.32% with 0xMagnus's adapter in every step (standard error 0.17%)
+and by -0.04% with every step in one pass (0.04%), by +1.86% (0.42%) and 0.00% (0.04%) with Jason
+Titus's.
+
+Not run with the 1214 adapters: answer quality (AIME and the like), the IQ1_M artifact, expert
+parallelism over several devices and images.

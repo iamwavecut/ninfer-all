@@ -1763,8 +1763,10 @@ struct RingPairs {
 // Block per pair and row, one 16-byte word of the packed row per thread.
 __global__ void ring_mirror_kernel(RingPairs pairs, int ring, std::int64_t stride,
                                    const std::int32_t* __restrict__ sequences,
-                                   const std::int32_t* __restrict__ positions) {
-    const int r           = blockIdx.y;
+                                   const std::int32_t* __restrict__ positions,
+                                   const std::int32_t* __restrict__ flags) {
+    const int r = blockIdx.y;
+    if (flags != nullptr && flags[r] == 0) { return; }
     const std::int64_t at = std::int64_t(sequences[r]) * stride +
                             std::int64_t(positions[r] % ring) * kWindowRowBytes;
     const RingPair pair   = pairs.at[blockIdx.x];
@@ -2328,15 +2330,15 @@ void ring_copy(const std::uint8_t* src, int src_ring, std::uint8_t* dst, int dst
 }
 
 void ring_mirror(std::span<const RingPair> pairs, int ring, std::int64_t stride,
-                 const std::int32_t* sequences, const std::int32_t* positions, int rows,
-                 cudaStream_t stream) {
+                 const std::int32_t* sequences, const std::int32_t* positions,
+                 const std::int32_t* flags, int rows, cudaStream_t stream) {
     if (rows <= 0) { return; }
     while (!pairs.empty()) {
         const auto count = std::min<std::size_t>(pairs.size(), kRingPairs);
         RingPairs part{};
         std::copy_n(pairs.begin(), count, part.at);
         ring_mirror_kernel<<<dim3(static_cast<unsigned>(count), rows), kWindowRowBytes / 16, 0,
-                             stream>>>(part, ring, stride, sequences, positions);
+                             stream>>>(part, ring, stride, sequences, positions, flags);
         check_launch("ring_mirror");
         pairs = pairs.subspan(count);
     }

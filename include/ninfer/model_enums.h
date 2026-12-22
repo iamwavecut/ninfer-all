@@ -237,10 +237,19 @@ enum class LoopCdMode : std::uint8_t {
     Adaptive,
 };
 
+// The generated tokens a loop adapter's passes apply to (--loop-scope).
+enum class LoopScope : std::uint8_t {
+    // Every token.
+    All,
+    // The tokens of the reasoning, from <think> up to the last one before </think>. The others
+    // take one pass, as the base model runs, without LoopCD. A prompt takes every pass.
+    Thinking,
+};
+
 // How a Qwen3.5-core, Qwen3.8-Flash-Next or DeepSeek-V4.1 model with a loop adapter runs it: the
 // adapter, passes over its core layers and LoopCD's form, weight and reference. Unset values take
 // the artifact's (--loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref,
-// --loop-halt-threshold, --loop-early-exit).
+// --loop-halt-threshold, --loop-early-exit, --loop-scope).
 // Inkling 2 takes the LoopCD values only: unset, it runs without LoopCD, and Artifact names its
 // first pass.
 struct LoopDepthOptions {
@@ -262,12 +271,14 @@ struct LoopDepthOptions {
     // left, and their attention keeps the last pass's window rows of its tokens (--loop-early-exit).
     // Later tokens that take those passes read other rows than without it.
     bool early_exit = false;
+    // A DeepSeek-V4.1 adapter: the tokens that take its passes.
+    LoopScope scope = LoopScope::All;
 
     bool operator==(const LoopDepthOptions&) const = default;
     [[nodiscard]] bool defaulted() const noexcept {
         return adapter.empty() && passes == 0 && !cd_omega &&
                cd_reference == LoopCdReference::Artifact && cd_mode == LoopCdMode::Hidden &&
-               !halt_threshold && !early_exit;
+               !halt_threshold && !early_exit && scope == LoopScope::All;
     }
 };
 

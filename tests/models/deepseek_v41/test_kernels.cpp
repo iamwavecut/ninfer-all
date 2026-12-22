@@ -2439,28 +2439,32 @@ void copies(std::mt19937& rng) {
            "ring_copy between rings of 256 and 768: " + std::to_string(wrong) + " wrong");
 
     // ring_mirror: each row's window row alone, from every pair's rings to its other's. More pairs
-    // than one launch takes, three sequences, positions past the ring's end.
-    {
+    // than one launch takes, three sequences, positions past the ring's end. With flags, the rows
+    // they name alone.
+    for (const bool flagged : {false, true}) {
         constexpr int pairs = 130, sequences = 3, rows = 5;
         constexpr std::int64_t stride = std::int64_t(small) * row;
-        const std::vector<std::int32_t> seq{2, 0, 2, 1, 2}, pos{255, 256, 256, 1023, 257};
+        const std::vector<std::int32_t> seq{2, 0, 2, 1, 2}, pos{255, 256, 256, 1023, 257},
+            flags{1, 0, 0, 1, 1};
         const std::size_t rings = std::size_t(sequences) * stride;
         std::vector<std::uint8_t> from; // two sources, which the pairs take in turn
         for (int i = 0; i < 2 * sequences; ++i) {
             const auto part = random_window_rows(small, rng);
             from.insert(from.end(), part.begin(), part.end());
         }
-        DeviceBuffer df = upload(from), dq = upload(seq), dp = upload(pos),
+        DeviceBuffer df = upload(from), dq = upload(seq), dp = upload(pos), dg = upload(flags),
                      dt = upload(std::vector<std::uint8_t>(rings * pairs, kSentinelByte));
         std::vector<k::RingPair> list;
         for (int i = 0; i < pairs; ++i) {
             list.push_back({as<std::uint8_t>(df) + std::size_t(i % 2) * rings,
                             as<std::uint8_t>(dt) + std::size_t(i) * rings});
         }
-        k::ring_mirror(list, small, stride, as<std::int32_t>(dq), as<std::int32_t>(dp), rows, nullptr);
+        k::ring_mirror(list, small, stride, as<std::int32_t>(dq), as<std::int32_t>(dp),
+                       flagged ? as<std::int32_t>(dg) : nullptr, rows, nullptr);
         sync("ring_mirror");
         std::vector<std::uint8_t> want(2 * rings, kSentinelByte);
         for (int r = 0; r < 2 * rows; ++r) {
+            if (flagged && flags[std::size_t(r % rows)] == 0) { continue; }
             const std::size_t at = std::size_t(r / rows) * rings +
                                    std::size_t(seq[r % rows]) * stride +
                                    std::size_t(pos[r % rows] % small) * row;
@@ -2469,7 +2473,8 @@ void copies(std::mt19937& rng) {
         const auto to       = download<std::uint8_t>(dt, rings * pairs);
         std::size_t differ = 0;
         for (std::size_t i = 0; i < to.size(); ++i) { differ += to[i] != want[i % (2 * rings)] ? 1 : 0; }
-        report(differ == 0, "ring_mirror of " + std::to_string(pairs) + " ring pairs: " +
+        report(differ == 0, "ring_mirror of " + std::to_string(pairs) + " ring pairs" +
+                                (flagged ? ", three of five rows: " : ": ") +
                                 std::to_string(differ) + " wrong");
     }
 

@@ -258,7 +258,8 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                (options.loop_depth.halt_threshold
                     ? std::to_string(*options.loop_depth.halt_threshold)
                     : std::string("auto")) +
-               (options.loop_depth.early_exit ? ",exit" : "");
+               (options.loop_depth.early_exit ? ",exit" : "") +
+               (options.loop_depth.scope == LoopScope::Thinking ? ",think" : "");
     }
     return out;
 }

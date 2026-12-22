@@ -288,6 +288,13 @@ EngineOptions with_family_attention(EngineOptions options) {
         throw std::invalid_argument("--loop-early-exit applies to DeepseekV41ForCausalLM "
                                     "artifacts with a loop adapter that has a halting head");
     }
+    if (options.loop_depth.scope != LoopScope::All &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-scope thinking applies to DeepseekV41ForCausalLM "
+                                    "artifacts with a loop adapter: the other models' looped "
+                                    "layers keep state in every pass that a token of one pass "
+                                    "would leave undefined");
+    }
     // LoopCD-Logits runs the coda and head a second time a token: Inkling 2 implements it; a
     // Qwen3.5-core loop adapter takes LoopCD-Hidden (docs/looped-qwen.md#loopcd-logits).
     if (options.loop_depth.cd_mode != LoopCdMode::Hidden) {
