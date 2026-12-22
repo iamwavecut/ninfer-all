@@ -167,9 +167,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                                reader.directory().expert_counts);
         }
     }
-    auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      hybrid.locked_bytes, mtp, draft_head, options.enable_vision, stream_vision,
-                      host_embedding, device, &options.startup_observer, split, counts);
+    auto model = load(reader, options.artifact_path, options.expert_residency,
+                      {.files_after_bytes  = hybrid.host_bytes,
+                       .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
+                       .locked_after_bytes = hybrid.locked_bytes},
+                      mtp, draft_head, options.enable_vision, stream_vision, host_embedding,
+                      device, &options.startup_observer, split, counts);
     device.synchronize();
     materialize.complete();
     // --lora: the adapters' directions for the executor, and what the frontend resolves a

@@ -569,9 +569,11 @@ struct HybridExpertOptions {
     // Host experts: at most this many bytes pinned in host memory; the rest are read from the
     // artifact's files. The routing profile (`routing_profile`, or the family's own) chooses the
     // pinned ones, else the artifact's order. Unset (default): as many as fit the host's available
-    // memory. On Windows and WSL2, divide the tightest remaining shared budget by the number
-    // of physical GPUs in the group and keep 4 GiB free. A value overrides this estimate.
-    // Available RAM and the first registration refusal still limit the block.
+    // memory. On Windows and WSL2 every physical GPU of the group maps them and the mappings share
+    // the tightest shared budget: divide what is left of it by the number of GPUs and keep 4 GiB
+    // and the host tiers of a given size (host_cache_budget_bytes, kv_host_tier) free. A value
+    // overrides this estimate. Available RAM and the first registration refusal still limit the
+    // block.
     std::optional<std::uint64_t> host_bytes;
     // Host experts the pinned block does not hold: at most this many bytes of them, the next in
     // the same order, are read at startup into ordinary host memory, locked where the host allows,

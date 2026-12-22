@@ -1045,7 +1045,7 @@ public:
             const bool drafts = options.speculative.automatic &&
                                 options.speculative.backend != SpeculativeBackend::None;
             if (!tower && !drafts) {
-                construct_family();
+                attempt_family();
                 return;
             }
             // The attempt's failed phases end the startup only where the Engine does not load
@@ -1071,7 +1071,7 @@ public:
                 }
             };
             try {
-                construct_family();
+                attempt_family();
                 options.startup_observer = observer;
                 return;
             } catch (const DeviceMemoryExhausted& error) {
@@ -1081,7 +1081,12 @@ public:
                     replay();
                     throw;
                 }
-                release_family();
+                // CUDA keeps some errors for the rest of the process, so no other attempt can
+                // start: the first one's error is the report.
+                if (!release_family()) {
+                    replay();
+                    throw;
+                }
                 if (tower && resident) {
                     runtime::publish_diagnostic(
                         options.diagnostic_observer, DiagnosticLevel::Warning,
@@ -1125,8 +1130,28 @@ public:
         }
     }
 
-    // Frees a construction attempt's core and instance, and with them their device memory.
-    void release_family() {
+    // construct_family(). When it throws on Windows or WSL2, the log gets what the process then held
+    // of every GPU's memory.
+    void attempt_family() {
+        try {
+            construct_family();
+        } catch (...) {
+            if (const std::string memory = video_memory_report(device); !memory.empty()) {
+                runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                            "WDDM memory when the start failed: %s",
+                                            memory.c_str());
+            }
+            throw;
+        }
+        if (const std::string memory = video_memory_report(device); !memory.empty()) {
+            runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Debug,
+                                        "WDDM memory: %s", memory.c_str());
+        }
+    }
+
+    // Frees a construction attempt's core and instance, and with them their device memory. False
+    // when a GPU then refuses to wait for its work.
+    [[nodiscard]] bool release_family() {
         core.emplace<std::monostate>();
         active.reset();
         flash.reset();
@@ -1137,7 +1162,7 @@ public:
         deepseek.reset();
         hy4.reset();
         inkling.reset();
-        device.synchronize();
+        return device.try_synchronize() == cudaSuccess;
     }
 
     // The instance and core of the artifact's family under options.

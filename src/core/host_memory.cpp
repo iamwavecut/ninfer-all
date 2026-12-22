@@ -1,6 +1,7 @@
 #include "core/host_memory.h"
 
 #include "core/device.h"
+#include "core/pinned_memory.h"
 
 #include <algorithm>
 #include <fstream>
@@ -226,12 +227,6 @@ std::optional<DxgSegmentUsage> wsl_segment_usage(const void* luid, std::uint32_t
     return matched ? matched : tightest_adapter;
 }
 
-std::optional<std::uint64_t> wsl_pinnable_bytes(const void* luid) {
-    if (const auto sample = wsl_segment_usage(luid, kDxgSegmentGroupNonLocal, true)) {
-        return sample->budget > sample->usage ? sample->budget - sample->usage : 0ULL;
-    }
-    return std::nullopt;
-}
 #endif
 
 #if defined(_WIN32)
@@ -314,36 +309,82 @@ std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
     } catch (...) { return std::nullopt; }
 }
 
-std::optional<std::uint64_t> pinnable_host_memory_bytes(const void* luid) noexcept {
+std::optional<SharedVideoMemory> shared_video_memory_bytes(const void* luid) noexcept {
 #if defined(_WIN32)
     try {
         if (const auto sample = dxgi_segment_usage(luid, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) {
-            return sample->budget > sample->usage ? sample->budget - sample->usage : 0ULL;
+            return SharedVideoMemory{.usage_bytes = sample->usage, .budget_bytes = sample->budget};
         }
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof(status);
         if (!GlobalMemoryStatusEx(&status)) { return std::nullopt; }
         const std::uint64_t half = status.ullTotalPhys / 2;
-        return half > (8ULL << 30) ? half - (8ULL << 30) : 0;
+        return SharedVideoMemory{.usage_bytes  = 0,
+                                 .budget_bytes = half > (8ULL << 30) ? half - (8ULL << 30) : 0};
     } catch (...) { return std::nullopt; }
 #elif defined(__linux__)
     // WSL2 (/dev/dxg) charges a GPU's page-locked memory to the same WDDM segment, about half of
     // Windows' memory, whatever memory the guest has; without a budget from the driver the pins
     // stop at the first part the host refuses.
-    return wsl_pinnable_bytes(luid);
+    if (const auto sample = wsl_segment_usage(luid, kDxgSegmentGroupNonLocal, true)) {
+        return SharedVideoMemory{.usage_bytes = sample->usage, .budget_bytes = sample->budget};
+    }
+    return std::nullopt;
 #else
     (void)luid;
     return std::nullopt;
 #endif
 }
 
-std::optional<std::uint64_t> pinnable_host_memory_bytes(const DeviceContext& device) noexcept {
-    std::optional<std::uint64_t> out;
+namespace {
+
+// The first rank of every GPU of `device`.
+std::vector<const RankContext*> distinct_gpus(const DeviceContext& device) {
+    std::vector<const RankContext*> out;
     for (std::size_t rank = 0; rank < device.size(); ++rank) {
-        if (const auto room = pinnable_host_memory_bytes(device.rank(rank).props.luid)) {
-            out = out ? std::min(*out, *room) : *room;
+        const RankContext& context = device.rank(rank);
+        if (std::ranges::none_of(out, [&](const RankContext* seen) {
+                return seen->device == context.device;
+            })) {
+            out.push_back(&context);
         }
     }
+    return out;
+}
+
+} // namespace
+
+std::optional<std::uint64_t> pinnable_host_memory_bytes(const DeviceContext& device) noexcept {
+    try {
+        std::vector<SharedVideoMemory> adapters;
+        for (const RankContext* gpu : distinct_gpus(device)) {
+            if (const auto shared = shared_video_memory_bytes(gpu->props.luid)) {
+                adapters.push_back(*shared);
+            }
+        }
+        if (adapters.empty()) { return std::nullopt; }
+        return shared_pin_room(adapters, pinned_host_bytes());
+    } catch (...) { return std::nullopt; }
+}
+
+std::string video_memory_report(const DeviceContext& device) {
+    std::string out;
+    const auto mib = [](std::uint64_t bytes) { return std::to_string(bytes >> 20U); };
+    for (const RankContext* gpu : distinct_gpus(device)) {
+        const auto local  = local_video_memory_bytes(gpu->props.luid);
+        const auto shared = shared_video_memory_bytes(gpu->props.luid);
+        if (!local && !shared) { continue; }
+        out += (out.empty() ? "CUDA device " : "; CUDA device ") + std::to_string(gpu->device) + ":";
+        if (local) {
+            out += " dedicated " + mib(local->usage_bytes) + " of " + mib(local->budget_bytes) +
+                   " MiB";
+        }
+        if (shared) {
+            out += std::string(local ? "," : "") + " shared " + mib(shared->usage_bytes) + " of " +
+                   mib(shared->budget_bytes) + " MiB";
+        }
+    }
+    if (!out.empty()) { out += "; " + mib(pinned_host_bytes()) + " MiB pinned for all of them"; }
     return out;
 }
 

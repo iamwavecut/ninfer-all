@@ -948,6 +948,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 .suspendable       = options.suspend.enabled,
                 .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
                 .files_after_bytes  = options.hybrid_experts.host_bytes,
+                .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
                 .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
         // An automatic Host budget is sized now that the weights are in place, from what the host
@@ -1209,11 +1210,15 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         if (options.kv_host_tier.automatic) {
             // Pinned host memory left once the hybrid cache's Host tier and the media caches
             // have theirs, less the headroom every pinned allocation keeps.
-            const std::optional<std::uint64_t> available = available_host_memory_bytes();
+            std::optional<std::uint64_t> available = available_host_memory_bytes();
             if (!available) {
                 throw std::runtime_error(
                     "--kv-host-mib auto needs the host's available memory, which this platform "
                     "does not report; give the tier in MiB");
+            }
+            // Windows and WSL2 charge the tier to every GPU's shared memory segment.
+            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+                available = std::min(*available, *pinnable);
             }
             std::uint64_t taken = artifact::kPinnedHeadroomBytes +
                                   options.context_cache.host_cache_budget_bytes.value_or(0) +

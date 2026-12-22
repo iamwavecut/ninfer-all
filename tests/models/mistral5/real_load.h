@@ -15,7 +15,7 @@ inline std::unique_ptr<models::mistral5::Model> load_mistral5(const artifact::Re
                                                              const char* path,
                                                              ExpertResidency place,
                                                              DeviceContext& device) {
-    return models::mistral5::load(reader, path, place, std::nullopt, std::nullopt, false, false,
+    return models::mistral5::load(reader, path, place, {}, false, false,
                                   false, false, false, device, nullptr);
 }
 

@@ -223,7 +223,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                     .experts           = options.expert_residency,
                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
                                     .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-                                    .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
+                                    .expert_pinning = models::expert_pinning(options),
                                     .vision            = vision,
                                     .dspark   = dspark,
                                     .dflash2  = dflash2};

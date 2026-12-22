@@ -298,9 +298,10 @@ Pin at most `N` MiB of host experts. The remaining experts stay in [locked host 
 or in the artifact files. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit)
 determines the order when available. Otherwise the engine uses artifact order.
 
-On Windows and WSL2 the automatic allowance is the smallest remaining shared memory budget
-divided by the number of physical GPUs in use, less 4 GiB for later allocations. An explicit
-`N` overrides this allowance. Available RAM and the first failed registration still limit the block.
+On Windows and WSL2 every GPU in use maps the pinned memory, and all these mappings share one
+budget. The automatic allowance is what remains of it divided by the number of physical GPUs, less
+4 GiB and the sizes that `--host-cache-mib N` and `--kv-host-mib N` ask for. An explicit `N`
+overrides this allowance. Available RAM and the first failed registration still limit the block.
 Requires `--expert-residency host`.
 
 #### `--expert-locked-mib`
