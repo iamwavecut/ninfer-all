@@ -11,6 +11,7 @@
 #include "core/pinned_memory.h"
 #include "core/tensor_parallel.h"
 #include "core/tensor_split.h"
+#include "core/cpu_spin_pool.h"
 #include "core/vmm.h"
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
@@ -189,6 +190,8 @@ struct Core {
     // A hot placement (Model::owners) first numbers the routes in its order (`place`).
     struct Peer {
         cudaStream_t stream = nullptr;
+        // Its CPU share of a narrow call's misses (outlives `delivery`, whose service calls it).
+        std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
     };
@@ -731,8 +734,15 @@ struct Core {
                 throw std::invalid_argument(
                     "Mistral 5: the DMA share must be 0..1 and CPU threads 0..256");
             }
-            // Under expert parallelism every device copies its misses.
-            if (dma_share < 1 && ranges.empty()) {
+            // Under expert parallelism every device leaves a share of a narrow call's misses to
+            // CPU threads too, each with a pool of its own on cores of its own: the pools divide
+            // the physical cores unless --expert-cpu-threads sizes each.
+            const std::uint32_t pools = std::uint32_t(std::max<std::size_t>(peers.size(), 1));
+            const std::uint32_t threads =
+                options.expert_cpu_threads ? options.expert_cpu_threads
+                : pools > 1                ? std::max(2U, pool_cpu_count() / pools)
+                                           : 0U;
+            if (dma_share < 1) {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
                 cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes);
                 transport.cpu.products      = cpu_experts.get();
@@ -740,7 +750,7 @@ struct Core {
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
                 transport.cpu.share         = 1.0 - double(dma_share);
                 transport.cpu.balance       = !options.expert_dma_share;
-                transport.cpu.threads       = options.expert_cpu_threads;
+                transport.cpu.threads       = threads;
             }
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
                                                         transport);
@@ -748,6 +758,18 @@ struct Core {
                 RankBinding bind(device, r);
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
+                if (dma_share < 1) {
+                    const int most       = (kernels::grouped_pairs - 1) / routes;
+                    peers[r].cpu         = std::make_unique<CpuExperts>(latent, width, routes);
+                    peer.cpu.products      = peers[r].cpu.get();
+                    peer.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
+                    peer.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
+                    peer.cpu.share         = 1.0 - double(dma_share);
+                    peer.cpu.balance       = !options.expert_dma_share;
+                    peer.cpu.threads       = threads;
+                    // Each pool on cores of its own, the first device's first.
+                    peer.cpu.first_core = threads * std::uint32_t(r);
+                }
                 peer.elastic               = false; // the caches live on the first device
                 peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
                 // The delivery serves the calls on the rank's own stream.
@@ -1618,10 +1640,19 @@ struct Core {
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
                 continue;
             }
-            const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
+            // A narrow call's input reaches the CPU's share of its misses, whose rows join the
+            // part before the reply (the other devices' pairs' rows there are not read).
+            const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
+            const auto c = peer.delivery->begin(
+                l.bank, mine, std::uint32_t(pairs), peer.stream,
+                peer.cpu && narrow(n) ? std::span(&in, 1) : std::span<const ExpertDelivery::Input>());
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), static_cast<B*>(peer.intermediate.p),
                           static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream);
+            if (c.cpu) {
+                kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
+                                      c.missing_ids, c.cpu, n, routes, peer.stream);
+            }
             exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
         }
     }

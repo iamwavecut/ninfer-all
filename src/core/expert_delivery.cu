@@ -840,7 +840,8 @@ struct ExpertDelivery::Impl {
             cpu_flag.fill();
             allocation.metadata_bytes += products.backing_bytes() + cpu_flag.backing_bytes();
             pool = std::make_unique<CpuSpinPool>(
-                options.cpu.threads != 0 ? options.cpu.threads : pool_cpu_count(), true);
+                options.cpu.threads != 0 ? options.cpu.threads : pool_cpu_count(), true,
+                options.cpu.first_core);
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(max_experts * 4)));

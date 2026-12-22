@@ -246,7 +246,7 @@ void spin_hint() noexcept {
 #endif
 }
 
-CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin) {
+CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin, std::uint32_t first) {
     std::vector<int> cpus;
     if (pin) {
         cpus = physical_core_cpus();
@@ -254,7 +254,10 @@ CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin) {
         threads = std::min(threads, std::uint32_t(cpus.size()));
 #endif
     }
-    const auto cpu_of = [&](std::size_t i) { return i < cpus.size() ? cpus[i] : -1; };
+    const auto cpu_of = [&](std::size_t i) {
+        i += first;
+        return i < cpus.size() ? cpus[i] : -1;
+    };
     caller_cpu_ = cpu_of(0);
     for (std::uint32_t i = 1; i < std::max(1U, threads); ++i) {
         const int cpu = cpu_of(i);

@@ -107,7 +107,9 @@ struct RowTask {
 class CpuSpinPool {
 public:
     // `threads` counts the calling thread: threads - 1 workers. `pin`: one physical core each.
-    CpuSpinPool(std::uint32_t threads, bool pin);
+    // Pinned, its threads take the physical cores from the `first`-th on (another pool takes the
+    // ones before).
+    CpuSpinPool(std::uint32_t threads, bool pin, std::uint32_t first = 0);
     ~CpuSpinPool();
     CpuSpinPool(const CpuSpinPool&)            = delete;
     CpuSpinPool& operator=(const CpuSpinPool&) = delete;

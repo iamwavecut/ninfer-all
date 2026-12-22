@@ -67,11 +67,6 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 runs on one GPU, or divides its routed experts "
                                     "over several with --tensor-parallel");
     }
-    if (options.tensor_parallel && (hybrid.dma_share || hybrid.cpu_threads != 0)) {
-        throw std::invalid_argument("--tensor-parallel divides Mistral 5's experts over the "
-                                    "devices, every device holding or copying its own (no "
-                                    "--expert-dma-share or --expert-cpu-threads)");
-    }
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (hot && (!options.tensor_parallel || options.expert_residency != ExpertResidency::Device)) {
         throw std::invalid_argument("--expert-placement hot deals Mistral 5's experts over the "
