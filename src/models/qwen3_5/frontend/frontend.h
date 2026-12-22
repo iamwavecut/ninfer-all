@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -103,6 +104,10 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] std::unique_ptr<NgramArchive::Request> bind_ngram(NgramArchive& archive,
                                                                     const NgramSessionHints& hints);
+    // Keeps the reply's tokens for the prompts that repeat it (ContextCacheHints::
+    // keep_sampled_tokens). Empty when the prompt keeps none; the prompt gives it up.
+    using ReplyKeeper = std::function<void(std::span<const TokenId>)>;
+    [[nodiscard]] ReplyKeeper take_reply_keeper() noexcept;
 
 private:
     explicit PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept;
