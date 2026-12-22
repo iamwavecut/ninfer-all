@@ -145,14 +145,16 @@ struct SpeculativeOptions {
     // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
     // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
     // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact at max_concurrency 1
-    // on one Volta or newer device, the dense model on Ampere and newer with its DFlash2 drafter
-    // where the artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round),
+    // on one Volta or newer device, the dense model with its DFlash2 drafter where the
+    // artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round on Ampere and
+    // newer, kAutomaticVoltaDenseDFlash2Tokens on Volta except for a GGUF's blocks; not on
+    // Turing),
     // else with its MTP block (kAutomaticDraftTokens a round), with copy proposals of
     // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 at max_concurrency 1 on Volta and
     // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
     // (draft_confidence), unless lookup_ngram is set; Muse Glimmer with its DFlash2 drafter at
-    // max_concurrency 1 or 2. One request on a single Turing or newer GPU uses up to
+    // max_concurrency 1 or 2. One request on a single Volta or newer GPU uses up to
     // kAutomaticMuseDFlash2Tokens drafts, other cases and a GGUF's text blocks up to
     // kAutomaticDFlash2Tokens. At
     // max_concurrency 1 a lookup of kAutomaticLookupNgram tokens runs beside the drafter
@@ -171,6 +173,7 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
     static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens       = 5;
+    static constexpr std::uint32_t kAutomaticVoltaDenseDFlash2Tokens  = 7;
     // The copy proposals' width beside a Qwen3.5-core drafter (ngram_draft_tokens).
     static constexpr std::uint32_t kDefaultNgramDraftTokens = 15;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;

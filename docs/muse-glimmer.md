@@ -144,7 +144,7 @@ output. A round drafts a block of up to 15 tokens in one pass, and the target ve
 call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB beside its weights.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
-Turing or newer GPU, and 4 on older GPUs, across devices and with [GGUF blocks](#gsq-rco-iq3_xxs).
+Volta or newer GPU, and 4 on older GPUs, across devices and with [GGUF blocks](#gsq-rco-iq3_xxs).
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
 has no drafter. At
@@ -167,7 +167,9 @@ a cell: the NVFP4 artifact, Linux, F16 KV, an 8,192-token context; the RTX 4090 
 2026-12-19.10, the others on master builds of 21 December 2026. The queue
 and the story use `--no-thinking`, the recurrence and the summary high effort; 512 greedy tokens,
 the sampled story 384 at temperature 0.7 and seed 7. Seven drafts change these rates by −10.2% to
-+31.7%. The [workload measurements](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/workloads.csv)
++31.7%. On a Tesla V100 at 300 W, with a 16,384-token context, low effort and 256 greedy tokens (CUDA 12.9,
+22 December 2026), 4 and 7 drafts decode a 4,097-token summary at 37.9 and 38.3 tok/s, code at 52.0 and
+59.4 and a story at 31.9 and 33.1, with the same text. The [workload measurements](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/workloads.csv)
 hold other widths, cutoffs and INT8 KV.
 
 Drafted runs on two RTX 4090 hosts ended with non-finite logits or a CUDA memory access error
@@ -661,7 +663,7 @@ ninfer "$MODEL" --messages "$DOCUMENT" --max-context 65536 --temperature 0 --max
 ```
 
 Set `--draft-tokens 15` for the wider window. Add `--draft-min-p 0.7` for either cutoff column.
-These explicit settings also test 7 on the V100 and P40, where the default is 4.
+These explicit settings also test 7 on the P40, where the default is 4.
 
 ### Parallel requests
 

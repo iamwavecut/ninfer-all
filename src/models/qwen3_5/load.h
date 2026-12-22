@@ -69,6 +69,9 @@ private:
 // artifact::kPinnedHeadroomBytes, beside every routed expert where they are off the device (host
 // experts pin the same RAM and disk experts read through its page cache).
 [[nodiscard]] bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& options);
+// Whether the stored object behind matrix parameter `name` holds a GGUF's blocks: such a block's
+// projections are matrices of their own, each in its own format.
+[[nodiscard]] bool stored_as_gguf(const artifact::Reader& reader, const std::string& name);
 // How many layers each of `free_bytes.size()` pipeline stages should own so that the most KV cache
 // fits on every device at once, given the bytes free on each. Sized from the artifact's stored
 // layers; the head stage (rank 0) also carries the embedding, head and round buffers, and as

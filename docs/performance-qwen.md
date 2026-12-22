@@ -391,8 +391,8 @@ RTX 5060 Ti.
 ### Drafter choice
 
 Without `--spec`, one request on one Ampere or newer card drafts with DFlash2 5 beside the copy
-proposals `--spec dflash2` gives; Volta and Turing draft with MTP 3, which decoded faster there
-([above](#server), [engine rates](#engine-and-cli-rates-1)). One RTX 3090 at its stock 350 W,
+proposals `--spec dflash2` gives, on Volta with DFlash2 7 ([rates](#drafts-on-volta)). Turing, and a GGUF such as IQ3_S on Volta
+([above](#server)), draft with MTP 3 ([engine rates](#engine-and-cli-rates-1)). One RTX 3090 at its stock 350 W,
 `ninfer-serve`, a 16,384-token window, 512 tokens each of code, prose, arithmetic and a file edit
 with thinking off, December 18, 2026; tok/s, greedy and at the model's sampling (seed 7):
 
@@ -429,6 +429,22 @@ except for the code:
 |---|---:|---:|---:|---:|
 | `mtp --draft-tokens 3` | 59.3 | 65.8 | 39.4 | 41.5 |
 | `dflash2 --draft-tokens 5` | 67.4 | 76.6 | 30.8 | 37.0 |
+
+#### Drafts on Volta
+
+One Tesla V100-SXM2 32 GB at its stock 300 W, the same artifact, texts and settings, CUDA 12.9,
+December 22, 2026; decode tok/s of one run (second runs of three texts were within 1%):
+
+| `--spec` | code | reasoning | story | document | arithmetic | list |
+|---|---:|---:|---:|---:|---:|---:|
+| `none` | 16.2 | 16.3 | 16.3 | — | — | — |
+| `mtp --draft-tokens 3` | 43.8 | 51.8 | 29.8 | 30.1 | 43.0 | 35.1 |
+| `dflash2 --draft-tokens 5` | 51.4 | 69.6 | 26.4 | 27.5 | 55.9 | 41.2 |
+| `dflash2 --draft-tokens 6` | 56.5 | 74.7 | 29.0 | 26.8 | 58.4 | 40.1 |
+| `dflash2 --draft-tokens 7` | 62.0 | 86.4 | 29.2 | 28.1 | 60.7 | 39.8 |
+
+Seven drafts are 23% faster than MTP 3 in the geometric mean and 2 to 7% slower on the story and the
+document. A round of the story takes 82 ms with seven drafts, 80 with four and 75 with MTP 3. The replies to reasoning, the document and the list are the same text in every row.
 
 DFlash2's 2.5 GiB of weights leave the KV less memory: on the RTX 3090 the artifact kept 124,928
 tokens of BF16 KV beside DFlash2, 149,120 beside the MTP block and 178,368 without drafts. A
