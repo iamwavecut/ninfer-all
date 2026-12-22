@@ -42,11 +42,11 @@ int run() {
         }
         CUDA_CHECK(status);
         ninfer::DeviceContext device;
-        ninfer::models::LoadOptions selected;
-        selected.vision        = true;
-        selected.speculative   = ninfer::SpeculativeBackend::Mtp;
-        selected.proposal_head = ninfer::ProposalHead::Optimized;
-        auto model             = qwen::load_model(artifact, selected, device);
+        ninfer::EngineOptions with_vision;
+        with_vision.enable_vision             = true;
+        with_vision.speculative.backend       = ninfer::SpeculativeBackend::Mtp;
+        with_vision.speculative.proposal_head = ninfer::ProposalHead::Optimized;
+        auto model = qwen::load_model(artifact, ninfer::models::load_options(with_vision), device);
         const qwen::execution::Parameters parameters(*model);
         const auto capacity = [&](std::uint32_t max_context) {
             ninfer::EngineOptions options;
