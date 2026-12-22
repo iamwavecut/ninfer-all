@@ -233,7 +233,7 @@ Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncac
 
 `--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, under a container's CPU quota as many cores as the quota's share of the mask's CPUs covers, and one usable CPU in eight stays free. A 16-core/32-thread desktop gives 16 threads, a 30-CPU quota on such cores 15, a 24-core processor without hyper-threading 21
 
-Host or disk experts with a CPU share: `1..256` CPU threads including the caller. On Windows the pool uses at most one thread per physical core in the allowed affinity mask of the calling group, even with an explicit count.
+Host or disk experts with a CPU share: `1..256` CPU threads including the caller. On Windows the pool uses at most one thread per physical core in the allowed affinity mask of the calling group, even with an explicit count. Under `--tensor-parallel` (Mistral 5 Nano, DeepSeek-V4.1) the count is the total of every GPU's pool, divided among them.
 
 #### `--expert-cache-adaptive`
 

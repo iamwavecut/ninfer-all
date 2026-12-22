@@ -1575,8 +1575,9 @@ struct Executor::Impl {
         }
         // The CPU's share of a call's missing experts, on every rank that copies them: under
         // expert parallelism each rank's delivery has a pool of its own on cores of its own, the
-        // pools dividing the physical cores unless --expert-cpu-threads sizes each. Disk experts
-        // need the same read for CPU compute as for copying. Only split them at an explicit share.
+        // pools dividing the threads one rank's pool takes alone (shared_pool_threads()); a rank
+        // past them copies all its misses. Disk experts need the same read for CPU compute as for
+        // copying. Only split them at an explicit share.
         std::vector<CpuExpertLayer> cpu_layers;
         bool computes = false;
         for (const auto& b : model.expert_banks()) {
@@ -1591,13 +1592,14 @@ struct Executor::Impl {
                              : model.expert_residency() == ExpertResidency::Host);
         const bool root = last > first;
         const std::uint32_t pools =
-            (root ? 1U : 0U) + std::uint32_t(expert_peers.empty() ? 0 : expert_peers.size() - 1);
-        const std::uint32_t cpu_threads =
-            options.expert_cpu_threads ? options.expert_cpu_threads
-            : pools > 1                ? std::max(2U, pool_cpu_count() / pools)
-                                       : 0U;
+            std::max(1U, (root ? 1U : 0U) +
+                             std::uint32_t(expert_peers.empty() ? 0 : expert_peers.size() - 1));
+        const std::vector<std::uint32_t> cpu_threads =
+            pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
+                      : std::vector<std::uint32_t>{options.expert_cpu_threads};
         const auto give_cpu = [&](ExpertDeliveryOptions& to, std::unique_ptr<CpuExperts>& cpu,
                                   std::uint32_t pool) {
+            if (pools > 1 && cpu_threads[pool] == 0) { return; }
             cpu = std::make_unique<CpuExperts>(cpu_layers, hidden, width,
                                                int(config.top_k_experts), config.swiglu_limit);
             to.cpu.products      = cpu.get();
@@ -1605,8 +1607,9 @@ struct Executor::Impl {
             to.cpu.product_bytes = cpu->product_bytes();
             to.cpu.share         = 1.0 - double(dma_share);
             to.cpu.balance       = !options.expert_dma_share;
-            to.cpu.threads       = cpu_threads;
-            to.cpu.first_core    = cpu_threads * pool;
+            to.cpu.threads       = cpu_threads[pool];
+            to.cpu.first_core    = std::accumulate(cpu_threads.begin(),
+                                                   cpu_threads.begin() + std::ptrdiff_t(pool), 0U);
         };
         if (root) {
             std::vector<ExpertDeliveryLayer> sources = delivery_sources(first, last);

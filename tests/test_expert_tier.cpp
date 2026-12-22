@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -499,6 +500,28 @@ void pool() {
     require(pool_cpu_count(1, 1, 1) == 1 && pool_cpu_count(1, 2, 2) == 1 &&
                 pool_cpu_count(2, 2, 2) == 1,
             "the smallest machines keep one thread");
+    {
+        using Split = std::vector<std::uint32_t>;
+        const auto sum = [](const Split& v) { return std::accumulate(v.begin(), v.end(), 0U); };
+        require(divide_pool_threads(2, 12) == Split{6, 6} &&
+                    divide_pool_threads(4, 6) == Split{2, 2, 1, 1} &&
+                    divide_pool_threads(4, 3) == Split{1, 1, 1, 0} &&
+                    divide_pool_threads(1, 5) == Split{5},
+                "pools divide their threads as evenly as they go, the first pools first");
+        for (std::uint32_t pools = 2; pools <= 8; ++pools) {
+            require(sum(shared_pool_threads(pools, 0)) == pool_cpu_count() &&
+                        shared_pool_threads(pools, 0).front() >= 1,
+                    "devices' pools together take one pool's default threads");
+#ifdef _WIN32
+            const auto cores = std::uint32_t(physical_core_cpus().size());
+            require(sum(shared_pool_threads(pools, 256)) == std::min(256U, cores),
+                    "on Windows an explicit count keeps to the physical cores among all pools");
+#else
+            require(sum(shared_pool_threads(pools, 7)) == 7,
+                    "an explicit count is the pools' total");
+#endif
+        }
+    }
     require(!physical_core_cpus().empty(), "every machine has a core");
     require(parse_cpu_list("0-3,8,10-11") == std::vector<int>{0, 1, 2, 3, 8, 10, 11} &&
                 parse_cpu_list("5") == std::vector<int>{5} && parse_cpu_list("").empty(),

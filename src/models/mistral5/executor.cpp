@@ -736,12 +736,12 @@ struct Core {
             }
             // Under expert parallelism every device leaves a share of a narrow call's misses to
             // CPU threads too, each with a pool of its own on cores of its own: the pools divide
-            // the physical cores unless --expert-cpu-threads sizes each.
+            // the threads one device's pool takes alone (shared_pool_threads()), and a device
+            // past them copies all its misses.
             const std::uint32_t pools = std::uint32_t(std::max<std::size_t>(peers.size(), 1));
-            const std::uint32_t threads =
-                options.expert_cpu_threads ? options.expert_cpu_threads
-                : pools > 1                ? std::max(2U, pool_cpu_count() / pools)
-                                           : 0U;
+            const std::vector<std::uint32_t> threads =
+                pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
+                          : std::vector<std::uint32_t>{options.expert_cpu_threads};
             if (dma_share < 1) {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
                 cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes);
@@ -750,7 +750,7 @@ struct Core {
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
                 transport.cpu.share         = 1.0 - double(dma_share);
                 transport.cpu.balance       = !options.expert_dma_share;
-                transport.cpu.threads       = threads;
+                transport.cpu.threads       = threads[0];
             }
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
                                                         transport);
@@ -758,7 +758,7 @@ struct Core {
                 RankBinding bind(device, r);
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
-                if (dma_share < 1) {
+                if (dma_share < 1 && threads[r] != 0) {
                     const int most       = (kernels::grouped_pairs - 1) / routes;
                     peers[r].cpu         = std::make_unique<CpuExperts>(latent, width, routes);
                     peer.cpu.products      = peers[r].cpu.get();
@@ -766,9 +766,10 @@ struct Core {
                     peer.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
                     peer.cpu.share         = 1.0 - double(dma_share);
                     peer.cpu.balance       = !options.expert_dma_share;
-                    peer.cpu.threads       = threads;
+                    peer.cpu.threads       = threads[r];
                     // Each pool on cores of its own, the first device's first.
-                    peer.cpu.first_core = threads * std::uint32_t(r);
+                    peer.cpu.first_core =
+                        std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(r), 0U);
                 }
                 peer.elastic               = false; // the caches live on the first device
                 peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
