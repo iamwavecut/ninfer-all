@@ -338,12 +338,14 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, false, prec),
             if (j0 + nwarps * warp_size > J && j >= J) { break; }
             ids_dst_shared[j] = jt * J + j < col_diff ? sorted[col_low + jt * J + j] : 0;
         }
+        ggml_cuda_mmq_fill_grid<type, J, false, true>(
+            ids_dst_shared + J + GGML_PAD(J * MMQ_TILE_Y_K, nwarps * warp_size));
         __syncthreads();
         const int offset_y     = (col_low + jt * J) * int(sizeof(block_q8_1_mmq) / sizeof(int));
         const int tile_x_max_i = rows - it * I - 1;
         const int tile_y_max_j = col_diff - jt * J - 1;
         mul_mat_q_process_tile<type, J, false, false, prec, float, false, async,
-                               kMoePartialTiles<type, J>>(
+                               kMoePartialTiles<type, J>, true>(
             static_cast<const char*>(experts[expert]), it * I * stride_row_x, y + offset_y,
             ids_dst_shared, dst + it * I, nullptr,
             prec == GGML_PREC_Q4 ? y_scale + col_low + jt * J : nullptr, stride_row_x, ncols_y,
@@ -375,13 +377,13 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
         const bool steps =
             k % config.K_vram == 0 || (tail && tail_step && k % qk == 0 && k % 32 == 0);
         return rows % config.I == 0 && steps &&
-               mmq_get_nbytes_shared(config, device.cc) <= device.shared_per_block_optin;
+               mmq_get_nbytes_shared(config, device.cc, false, true) <= device.shared_per_block_optin;
     };
     MatrixLaunch best;
     const auto async_bytes = [&](int J) -> std::size_t {
         const auto config = ggml_cuda_mmq_get_config(type, J, false, device.cc, prec);
         return ggml_cuda_mmq_async_tiles_supported(type, J, false) && fits(config)
-                   ? mmq_get_nbytes_shared(config, device.cc, true)
+                   ? mmq_get_nbytes_shared(config, device.cc, true, true)
                    : std::numeric_limits<std::size_t>::max();
     };
     bool async = false;
@@ -411,7 +413,7 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
         const ggml_cuda_mmq_config config =
             ggml_cuda_mmq_get_config(type, J, false, device.cc, prec);
         if (!fits(config)) { continue; }
-        const std::size_t shared = mmq_get_nbytes_shared(config, device.cc);
+        const std::size_t shared = mmq_get_nbytes_shared(config, device.cc, false, true);
         if (async && !forced_tile && async_bytes(J) > device.shared_per_block_optin) { continue; }
         if (!even && !forced_tile && J == 64 &&
             fits(ggml_cuda_mmq_get_config(type, 128, false, device.cc, prec))) {
