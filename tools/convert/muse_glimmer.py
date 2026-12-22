@@ -53,12 +53,23 @@ the GGUF's FP32 gains, 1 + w but for the final norm's w.
         --source gguf=Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \\
         --source dflash2=Muse-Glimmer-1.5-30B-NVFP4-assistant \\
         --components text,vision,dflash2 --out muse-glimmer-1.5-30b-GSQ-RCO-IQ3_XXS.ninfer
+
+`muse_glimmer_nvfp4_bf16` quantises a BF16 checkpoint, such as a fine-tune without an NVFP4 release,
+to the NVFP4 artifact's formats: the text matrices and the tower's fc1 become NVFP4 (nvfp4_absmax),
+the tower's attention and fc2 MXFP8 (mxfp8_absmax). No activation scales come with such a checkpoint.
+
+With any recipe but `muse_glimmer_int4`, `--source dflash2=FILE.gguf` takes the drafter from a
+llama.cpp `dflash` GGUF: its block matrices stay as stored, the norms, convolution bases and
+codebooks become BF16.
+
+    python -m tools.convert --model Muse-Glimmer-1.5-30B-Unbound --recipe muse_glimmer_nvfp4_bf16 \\
+        --source dflash2=dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \\
+        --components text,vision,dflash2 --out muse-glimmer-1.5-30b-Unbound-NVFP4.ninfer
 """
 
 from __future__ import annotations
 
 import json
-from math import prod
 from pathlib import Path
 
 import numpy as np
@@ -67,8 +78,7 @@ import torch
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 from .gguf_blocks import bf16_source, block_source
-from .methods import cast_direct, grouped_absmax, import_encoded, mxfp8_absmax, nvfp4_absmax
-from .model import Parameter
+from .methods import cast_direct, import_encoded, mxfp8_absmax, nvfp4_absmax
 from .resources import token_domain
 from .sources.gguf import TYPE_BF16, GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
@@ -322,6 +332,30 @@ def _fractional(store: SafetensorsSource) -> bool:
     return True
 
 
+def _plain(store: SafetensorsSource, prefix: str) -> bool:
+    """Whether the checkpoint stores a matrix as BF16 values, which the recipe quantises."""
+
+    return store.describe(prefix + ".weight").dtype == "BF16"
+
+
+def plain_source(store: SafetensorsSource, prefix: str, shape: tuple[int, int],
+                 rows: int | None = None) -> LogicalSource:
+    """A BF16 matrix's values, zero rows after its own up to `rows`."""
+
+    source = _bf16(store, prefix + ".weight", shape)
+    if rows is None or rows == shape[0]:
+        return source
+    if rows < shape[0]:
+        raise ValueError(f"{prefix}: cannot store {shape[0]} rows in {rows}")
+    stored = shape[0] * shape[1]
+
+    def values(begin: int, end: int) -> torch.Tensor:
+        first = source.values(min(begin, stored), min(end, stored))
+        return torch.cat((first, first.new_zeros(end - begin - first.numel())))
+
+    return LogicalSource((rows, shape[1]), source.label, values)
+
+
 def rotation_rows(head_dim: int) -> RowMap:
     """The GGUF row of each query or key row: llama.cpp interleaves the halves of a head, whose
     pairs the release rotates as (j, j + D/2)."""
@@ -359,6 +393,22 @@ def gguf_gain(gguf: GGUFFile, tensor: str, shape: tuple[int]) -> LogicalSource:
                          f"{list(info.shape)}")
     return array_source(torch.from_numpy(np.array(gguf.read_direct(tensor), dtype=np.float32)),
                         tensor)
+
+
+def gguf_values(gguf: GGUFFile, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
+    """A stored tensor's values: the decoded blocks of a matrix, or direct words."""
+
+    info = gguf.info(tensor)
+    if tuple(info.shape) != shape:
+        raise ValueError(f"{tensor}: stored {info.shape}, expected {shape}")
+    if info.type_id in GGUF_FORMATS_BY_TYPE:
+        return block_source(gguf, tensor, shape, rows_as_stored())
+    if info.type_id == TYPE_BF16:
+        return bf16_source(gguf, tensor, shape) if len(shape) == 2 else array_source(
+            torch.from_numpy(np.frombuffer(gguf.tensor_bytes(tensor), dtype="<i2").copy())
+            .view(torch.bfloat16).reshape(shape), tensor)
+    return array_source(torch.from_numpy(np.array(gguf.read_direct(tensor), dtype=np.float32))
+                        .reshape(shape), tensor)
 
 
 def validate_gguf(gguf: GGUFFile, config: dict) -> None:
@@ -523,6 +573,80 @@ def dflash2_config(source: dict, config: dict) -> dict:
     return out
 
 
+# A llama.cpp `dflash` GGUF's name of each of the release's drafter tensors; {i} is a layer.
+DFLASH2_GGUF = {
+    "fc.weight": "fc.weight",
+    "hidden_norm.weight": "enc.output_norm.weight",
+    "norm.weight": "output_norm.weight",
+    "candidate_selector.hidden_projection.weight": "selector_hidden.weight",
+    "candidate_selector.predecessor_codebook": "selector_predecessor.weight",
+    "candidate_selector.successor_codebook": "selector_successor.weight",
+}
+DFLASH2_GGUF_LAYER = {
+    "input_layernorm.weight": "attn_norm.weight",
+    "post_attention_layernorm.weight": "ffn_norm.weight",
+    "self_attn.q_norm.weight": "attn_q_norm.weight",
+    "self_attn.k_norm.weight": "attn_k_norm.weight",
+    "self_attn.q_proj.weight": "attn_q.weight",
+    "self_attn.k_proj.weight": "attn_k.weight",
+    "self_attn.v_proj.weight": "attn_v.weight",
+    "self_attn.o_proj.weight": "attn_output.weight",
+    "mlp.gate_proj.weight": "ffn_gate.weight",
+    "mlp.up_proj.weight": "ffn_up.weight",
+    "mlp.down_proj.weight": "ffn_down.weight",
+    "attention_conv.base_kernel": "attn_conv_base",
+    "attention_conv.kernel_projection.weight": "attn_conv_proj.weight",
+    "mlp_conv.base_kernel": "ffn_conv_base",
+    "mlp_conv.kernel_projection.weight": "ffn_conv_proj.weight",
+}
+
+
+def dflash2_gguf_config(gguf: GGUFFile, config: dict) -> dict:
+    """The `dflash2` component's config from a llama.cpp `dflash` GGUF's metadata, whose
+    target_layers already count the token rows' layer input."""
+
+    kv, m = gguf.kv, "dflash."
+    if kv.get("general.architecture") != "dflash":
+        raise ValueError(f"{gguf.path}: expected a llama.cpp dflash GGUF")
+    out = {"architectures": [DFLASH2_ARCHITECTURE], "model_type": "muse_glimmer_dflash2"}
+    for name, key in (("hidden_size", "embedding_length"),
+                      ("intermediate_size", "feed_forward_length"),
+                      ("num_hidden_layers", "block_count"),
+                      ("num_attention_heads", "attention.head_count"),
+                      ("num_key_value_heads", "attention.head_count_kv"),
+                      ("head_dim", "attention.key_length"),
+                      ("sliding_window", "attention.sliding_window"),
+                      ("block_size", "block_size"), ("conv_kernel_size", "conv_kernel_size"),
+                      ("conv_group_size", "conv_group_size"), ("selector_rank", "selector_rank"),
+                      ("selector_top_k", "selector_top_k")):
+        out[name] = _int(kv.get(m + key), m + key)
+    out["mask_token_id"] = _int(kv.get("tokenizer.ggml.mask_token_id"),
+                                "tokenizer.ggml.mask_token_id")
+    out["vocab_size"] = config["vocab_size"]
+    out["rms_norm_eps"] = _real(kv.get(m + "attention.layer_norm_rms_epsilon"),
+                                m + "attention.layer_norm_rms_epsilon")
+    out["rope_theta"] = _real(kv.get(m + "rope.freq_base"), m + "rope.freq_base")
+    if float(kv.get(m + "final_logit_softcapping", 0.0)) != 0.0:
+        raise ValueError(f"{m}final_logit_softcapping: the release's selector is uncapped")
+    out["selector_softcap"] = 0.0
+    layers = config["num_hidden_layers"]
+    taps = [int(v) for v in kv.get(m + "target_layers", [])]
+    if not taps or taps != sorted(set(taps)) or not 0 <= taps[0] <= taps[-1] <= layers:
+        raise ValueError(f"{m}target_layers must name distinct layer inputs in order")
+    out["target_layer_ids"] = taps
+    out["num_target_layers"] = layers + 1
+    if out["hidden_size"] != config["hidden_size"]:
+        raise ValueError(f"{m}embedding_length is {out['hidden_size']}, the target's "
+                         f"{config['hidden_size']}")
+    if out["mask_token_id"] >= config["vocab_size"]:
+        raise ValueError("tokenizer.ggml.mask_token_id lies outside the vocabulary")
+    if out["selector_top_k"] > config["vocab_size"]:
+        raise ValueError(f"{m}selector_top_k exceeds the vocabulary")
+    if out["hidden_size"] % out["conv_group_size"]:
+        raise ValueError(f"{m}conv_group_size must divide the width")
+    return out
+
+
 def ablation_config(edit: SafetensorsSource, layers: int, metadata: dict | None) -> dict:
     """The `ablation` component's config: each layer's attention and MLP strengths s."""
 
@@ -551,18 +675,20 @@ def _safetensors_metadata(path: Path) -> dict | None:
 
 
 def build_model(base: SafetensorsSource, *, vision: bool = False,
-                dflash2: SafetensorsSource | None = None,
+                dflash2: SafetensorsSource | GGUFFile | None = None,
                 ablation: SafetensorsSource | None = None, gguf: GGUFFile | None = None,
-                resource_overrides=None, bf16: bool = False):
+                resource_overrides=None):
     """Muse Glimmer's text component from checkpoint `base`, or its weights from `gguf`, with `vision`
-    `base`'s vision tower, with `dflash2` the release's drafter from its -assistant directory and with `ablation`
-    the directional ablation of an edit file."""
+    `base`'s vision tower, with `dflash2` the release's drafter from its -assistant directory or a llama.cpp GGUF and
+    with `ablation` the directional ablation of an edit file. A BF16 checkpoint's matrices carry
+    the format their recipe quantises them to."""
 
     from .model import Model, Parameter
 
     config = text_config(base.config)
     fractional = _fractional(base)
-    if dflash2 is not None and _fractional(dflash2) != fractional:
+    drafter_gguf = isinstance(dflash2, GGUFFile)
+    if dflash2 is not None and fractional != (not drafter_gguf and _fractional(dflash2)):
         raise ValueError("Muse Glimmer text and DFlash2 must use the same release format")
     if gguf is not None:
         if fractional:
@@ -584,7 +710,9 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
                              "resources": refs}
         payloads |= data
     if dflash2 is not None:
-        records["dflash2"] = {"config": dflash2_config(dflash2.config, config), "target": "text"}
+        records["dflash2"] = {
+            "config": (dflash2_gguf_config(dflash2, config) if drafter_gguf
+                       else dflash2_config(dflash2.config, config)), "target": "text"}
     if ablation is not None:
         records["ablation"] = {"config": ablation_config(
             ablation, config["num_hidden_layers"], _safetensors_metadata(ablation.path)),
@@ -596,24 +724,12 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
                             residency=residency))
 
     def matrix(name, prefix, shape, inputs=(), store=base, residency="text", padded=None):
-        if bf16:
-            src = tensor_source(store, prefix + ".weight", shape)
-            if padded is not None and padded != shape[0]:
-                real = prod(shape)
-                inner = src
-                src = LogicalSource((padded, shape[1]), src.label,
-                                    lambda b, e: torch.cat(
-                                        [inner.values(min(b, real), min(e, real)),
-                                         torch.zeros(max(0, e - min(e, real)),
-                                                     dtype=inner.values(0, 1).dtype)]))
-            add(name, (padded or shape[0], shape[1]), src, inputs, residency, "bf16")
-            return
         if fractional:
             mma = name != "text/token_embedding"  # its rows are decoded whole, in column order
             source = fractional_q4_source(store, prefix, shape, padded, mma=mma)
             fmt = "fractional_q4_g256_mma" if mma else "fractional_q4_g256"
         else:
-            source = nvfp4_source(store, prefix, shape, padded)
+            source = (plain_source if _plain(store, prefix) else nvfp4_source)(store, prefix, shape, padded)
             fmt = "nvfp4"
         add(name, (padded or shape[0], shape[1]), source, inputs, residency, fmt)
 
@@ -664,7 +780,7 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
         text_matrix(p + "mlp/up", g + "mlp.up_proj", (width, h), (p + "mlp_input",))
         text_matrix(p + "mlp/down", g + "mlp.down_proj", (h, width), (p + "mlp_product",))
     if vision:
-        _vision(model, base, records["vision"]["config"], add, matrix, bf16=bf16)
+        _vision(model, base, records["vision"]["config"], add, matrix)
     if dflash2 is not None:
         _dflash2(model, dflash2, records["dflash2"]["config"], add, matrix)
     if ablation is not None:
@@ -682,7 +798,7 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
     return model
 
 
-def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4, bf16: bool = False) -> None:
+def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4) -> None:
     """The tower as stored: MXFP8 attention and fc2 matrices, NVFP4 fc1, BF16 patch embedding,
     position table, adapter and projection, FP32 norms and biases."""
 
@@ -691,7 +807,7 @@ def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4, bf16: bool = 
     cells = vc["pos_emb_height"] * vc["pos_emb_width"]
     merged, hidden = vc["out_hidden_size"], vc["projector_hidden_size"]
 
-    def bf16_matrix(name, tensor, shape, inputs=()):
+    def bf16(name, tensor, shape, inputs=()):
         add(name, shape, _bf16(store, tensor, shape), inputs, "vision", "bf16")
 
     def fp32(name, tensor, shape):
@@ -699,14 +815,13 @@ def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4, bf16: bool = 
                                       tensor), (), "vision", "fp32")
 
     def mxfp8(name, prefix, shape, inputs):
-        source = (tensor_source(store, prefix + ".weight", shape) if bf16
-                  else mxfp8_source(store, prefix, shape))
-        add(name, shape, source, inputs, "vision", "mxfp8")
+        add(name, shape, (plain_source if _plain(store, prefix) else mxfp8_source)(store, prefix, shape),
+            inputs, "vision", "mxfp8")
 
     v = "vision/"
-    bf16_matrix(v + "patch_embedding", VISION + "patch_embedder.patch_embedding.weight", (vh, patch),
+    bf16(v + "patch_embedding", VISION + "patch_embedder.patch_embedding.weight", (vh, patch),
          (v + "patches",))
-    bf16_matrix(v + "position_table", VISION + "patch_embedder.position_embedding_table.weight",
+    bf16(v + "position_table", VISION + "patch_embedder.position_embedding_table.weight",
          (cells, vh))
     for norm in ("ln_pre", "ln_post"):
         fp32(f"{v}{norm}/weight", f"{VISION}{norm}.weight", (vh,))
@@ -725,15 +840,15 @@ def _vision(model, store: SafetensorsSource, vc: dict, add, nvfp4, bf16: bool = 
         fp32(p + "mlp/fc1_bias", g + "mlp.fc1.bias", (inner,))
         mxfp8(p + "mlp/fc2", g + "mlp.fc2", (vh, inner), (p + "mlp_product",))
         fp32(p + "mlp/fc2_bias", g + "mlp.fc2.bias", (vh,))
-    bf16_matrix(v + "adapter/fc1", "model.vision_adapter.fc1.weight", (hidden, merged),
+    bf16(v + "adapter/fc1", "model.vision_adapter.fc1.weight", (hidden, merged),
          (v + "merged",))
-    bf16_matrix(v + "adapter/fc2", "model.vision_adapter.fc2.weight", (hidden, hidden),
+    bf16(v + "adapter/fc2", "model.vision_adapter.fc2.weight", (hidden, hidden),
          (v + "adapter/hidden",))
-    bf16_matrix(v + "projection", "model.vision_projection.weight", (vc["text_hidden_size"], hidden),
+    bf16(v + "projection", "model.vision_projection.weight", (vc["text_hidden_size"], hidden),
          (v + "adapter/output",))
 
 
-def _dflash2(model, store: SafetensorsSource, drafter: dict, add, project) -> None:
+def _dflash2(model, store: SafetensorsSource | GGUFFile, drafter: dict, add, project) -> None:
     """The release's drafter: packed matrices as stored (W4A16), the convolution and selector
     projections, norms, convolution bases [side][tap][hidden] and the selector's codebooks
     [vocab][rank] BF16."""
@@ -744,27 +859,46 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict, add, project) -> No
     taps, conv = len(drafter["target_layer_ids"]), drafter["conv_kernel_size"]
     coefficients = 2 * conv * (h // drafter["conv_group_size"])
 
-    def bf16_matrix(name, tensor, shape, inputs=()):
-        add(name, shape, _bf16(store, tensor, shape), inputs, "dflash2", "bf16")
+    if isinstance(store, GGUFFile):
+        names = dict(DFLASH2_GGUF)
+        for i in range(drafter["num_hidden_layers"]):
+            names |= {f"layers.{i}.{ours}": f"blk.{i}.{theirs}"
+                      for ours, theirs in DFLASH2_GGUF_LAYER.items()}
+        if left := sorted(set(store.tensors) - set(names.values())):
+            raise ValueError(f"{store.path}: the recipe would leave out {left[:4]}")
 
-    def matrix(name, prefix, shape, inputs):
-        project(name, prefix, shape, inputs, store=store, residency="dflash2")
+        def matrix(name, prefix, shape, inputs):
+            source = gguf_matrix(store, names[prefix + ".weight"], shape)
+            fmt = "bf16" if source.read_encoded is None else source.read_encoded(0, 1).format
+            add(name, shape, source, inputs, "dflash2", fmt)
+
+        def bf16(name, tensor, shape, inputs=()):
+            if inputs:
+                matrix(name, tensor.removesuffix(".weight"), shape, inputs)
+            else:
+                add(name, shape, gguf_values(store, names[tensor], shape), (), "dflash2", "bf16")
+    else:
+        def bf16(name, tensor, shape, inputs=()):
+            add(name, shape, _bf16(store, tensor, shape), inputs, "dflash2", "bf16")
+
+        def matrix(name, prefix, shape, inputs):
+            project(name, prefix, shape, inputs, store=store, residency="dflash2")
 
     n = "dflash2/"
     matrix(n + "feature_projection", "fc", (h, taps * h), (n + "target_features",))
-    bf16_matrix(n + "context_norm", "hidden_norm.weight", (h,))
-    bf16_matrix(n + "final_norm", "norm.weight", (h,))
-    bf16_matrix(n + "candidate_selector/hidden_projection", "candidate_selector.hidden_projection.weight",
+    bf16(n + "context_norm", "hidden_norm.weight", (h,))
+    bf16(n + "final_norm", "norm.weight", (h,))
+    bf16(n + "candidate_selector/hidden_projection", "candidate_selector.hidden_projection.weight",
          (rank, h), (n + "final_hidden",))
     for role in ("predecessor_codebook", "successor_codebook"):
-        bf16_matrix(n + "candidate_selector/" + role, "candidate_selector." + role, (vocab, rank))
+        bf16(n + "candidate_selector/" + role, "candidate_selector." + role, (vocab, rank))
     for i in range(drafter["num_hidden_layers"]):
         g, p = f"layers.{i}.", f"{n}layers/{i}/"
         a = p + "attention/"
-        bf16_matrix(p + "input_norm", g + "input_layernorm.weight", (h,))
-        bf16_matrix(p + "post_attention_norm", g + "post_attention_layernorm.weight", (h,))
-        bf16_matrix(a + "query_norm", g + "self_attn.q_norm.weight", (d,))
-        bf16_matrix(a + "key_norm", g + "self_attn.k_norm.weight", (d,))
+        bf16(p + "input_norm", g + "input_layernorm.weight", (h,))
+        bf16(p + "post_attention_norm", g + "post_attention_layernorm.weight", (h,))
+        bf16(a + "query_norm", g + "self_attn.q_norm.weight", (d,))
+        bf16(a + "key_norm", g + "self_attn.k_norm.weight", (d,))
         matrix(a + "query", g + "self_attn.q_proj", (q, h), (p + "attention_input",))
         matrix(a + "key", g + "self_attn.k_proj", (kv, h), (p + "attention_input",))
         matrix(a + "value", g + "self_attn.v_proj", (kv, h), (p + "attention_input",))
@@ -773,28 +907,32 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict, add, project) -> No
         matrix(p + "mlp/up", g + "mlp.up_proj", (inner, h), (p + "mlp_input",))
         matrix(p + "mlp/down", g + "mlp.down_proj", (h, inner), (p + "mlp_product",))
         for branch, norm in (("attention_conv", "attention_norm"), ("mlp_conv", "mlp_norm")):
-            bf16_matrix(p + branch + "/base_kernel", g + branch + ".base_kernel", (2, conv, h))
-            bf16_matrix(p + branch + "/kernel_projection", g + branch + ".kernel_projection.weight",
+            bf16(p + branch + "/base_kernel", g + branch + ".base_kernel", (2, conv, h))
+            bf16(p + branch + "/kernel_projection", g + branch + ".kernel_projection.weight",
                  (coefficients, h), (p + norm,))
 
 
-def _assign(model, recipe, stored: str, sources: dict):
-    """Every parameter as its source holds it; `stored` is the text matrices' format, "gguf" for a
-    GGUF's own."""
+def _assign(model, recipe, stored: str, *, quantize: bool = False):
+    """Every parameter as its source holds it, or with `quantize` a BF16 source's matrices in their
+    formats; `stored` is the text matrices' format, "gguf" for a GGUF's own."""
 
     # A GGUF's token table is BF16, so its head tells.
     probe = model.parameters["text/output_head" if stored == "gguf" else "text/token_embedding"]
     if (model.config.get("architectures") != [TEXT_ARCHITECTURE] or
             not (probe.direct_format.startswith("gguf_") if stored == "gguf"
-                 else probe.direct_format == stored)):
-        raise ValueError(f"expected a Muse Glimmer checkpoint with {stored} text weights")
+                 else probe.direct_format == stored) or
+            (stored != "gguf" and (probe.source.read_encoded is None) != quantize)):
+        raise ValueError("expected a Muse Glimmer checkpoint with "
+                         f"{'BF16' if quantize else stored} text weights")
     for name, parameter in model.parameters.items():
         fmt = parameter.direct_format
         if (fmt in ("nvfp4", "mxfp8", "fractional_q4_g256", "fractional_q4_g256_mma") or
                 fmt.startswith("gguf_")):
             a4 = fmt == "nvfp4" and name.startswith("text/layers/") and "/mlp/" in name
             policy = "AllowA8" if fmt.startswith("gguf_") else "AllowA4" if a4 else "A16Only"
-            recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
+            method = (import_encoded if parameter.source.read_encoded is not None else
+                      {"nvfp4": nvfp4_absmax, "mxfp8": mxfp8_absmax}[fmt])
+            recipe.assign(name, format=fmt, method=method, source=parameter.source,
                           **({"activation_policy": policy}
                              if parameter.projection else {}))
         elif parameter.projection:
@@ -813,199 +951,29 @@ def _assign(model, recipe, stored: str, sources: dict):
         for i in range(model.components["vision"]["config"]["num_hidden_layers"]):
             a = f"vision/layers/{i}/attention/"
             recipe.group([a + "query", a + "key", a + "value"])
-    if "dflash2" in sources:
-        gg = sources["dflash2"]
-        cfg = dflash2_config_gguf(gg, model.config)
-        model.components["dflash2"] = {"config": cfg, "target": "text"}
-        h, d = cfg["hidden_size"], cfg["head_dim"]
-        q, kv = cfg["num_attention_heads"] * d, cfg["num_key_value_heads"] * d
-        inner, rank, vocab = cfg["intermediate_size"], cfg["selector_rank"], cfg["vocab_size"]
-        taps, conv = len(cfg["target_layer_ids"]), cfg["conv_kernel_size"]
-        coef = 2 * conv * (h // cfg["conv_group_size"])
-
-        def dm(name, tensor, shape, inputs=()):
-            src = block_source(gg, tensor, shape, _identity_rows())
-            model.add(Parameter(name, shape, src, inputs=tuple(inputs), residency="dflash2"))
-            recipe.add_parameter(name)
-            recipe.assign(name, format=GGUF_FORMATS_BY_TYPE[gg.info(tensor).type_id].name,
-                          method=import_encoded, source=src)
-
-        def dv(name, tensor, shape):
-            src = (block_source(gg, tensor, shape, _identity_rows())
-                   if gg.info(tensor).type_id == 8 else _gguf_direct(gg, tensor, shape))
-            model.add(Parameter(name, shape, src, residency="dflash2"))
-            recipe.add_parameter(name)
-            recipe.assign(name, format="bf16", method=cast_direct, source=src)
-
-        dm("dflash2/feature_projection", "fc.weight", (h, taps * h), ("dflash2/target_features",))
-        dm("dflash2/candidate_selector/hidden_projection", "selector_hidden.weight", (rank, h),
-           ("dflash2/final_hidden",))
-        for role, t in (("predecessor_codebook", "selector_predecessor.weight"),
-                        ("successor_codebook", "selector_successor.weight")):
-            dv(f"dflash2/candidate_selector/{role}", t, (vocab, rank))
-        for i in range(cfg["num_hidden_layers"]):
-            g, p = f"blk.{i}.", f"dflash2/layers/{i}/"
-            a = p + "attention/"
-            for role, t, n in (("query", "attn_q", q), ("key", "attn_k", kv), ("value", "attn_v", kv)):
-                dm(a + role, g + t + ".weight", (n, h), (p + "attention_input",))
-            dm(a + "output", g + "attn_output.weight", (h, q), (a + "output_input",))
-            dm(p + "mlp/gate", g + "ffn_gate.weight", (inner, h), (p + "mlp_input",))
-            dm(p + "mlp/up", g + "ffn_up.weight", (inner, h), (p + "mlp_input",))
-            dm(p + "mlp/down", g + "ffn_down.weight", (h, inner), (p + "mlp_product",))
-            for br, proj in (("attention_conv", "attn_conv_proj"), ("mlp_conv", "ffn_conv_proj")):
-                dm(f"{p}{br}/kernel_projection", g + proj + ".weight", (coef, h),
-                   (p + ("attention_norm" if br == "attention_conv" else "mlp_norm"),))
-        for i in range(cfg["num_hidden_layers"]):
-            g, p = f"blk.{i}.", f"dflash2/layers/{i}/"
-            for nm, t in (("input_norm", "attn_norm.weight"), ("post_attention_norm", "ffn_norm.weight")):
-                dv(p + nm, g + t, (h,))
-        dv("dflash2/context_norm", "enc.output_norm.weight", (h,))
-        dv("dflash2/final_norm", "output_norm.weight", (h,))
-        for i in range(cfg["num_hidden_layers"]):
-            g, p = f"blk.{i}.", f"dflash2/layers/{i}/"
-            dv(p + "attention/query_norm", g + "attn_q_norm.weight", (d,))
-            dv(p + "attention/key_norm", g + "attn_k_norm.weight", (d,))
-            dv(p + "attention_conv/base_kernel", g + "attn_conv_base", (2, conv, h))
-            dv(p + "mlp_conv/base_kernel", g + "ffn_conv_base", (2, conv, h))
-
-
-def muse_glimmer_int4(model, recipe, sources):
-    """Keep the original fractional INT4 words and BF16 inputs throughout."""
-    _assign(model, recipe, "fractional_q4_g256", sources)
-
-
-def _identity_rows():
-    import numpy as np
-    return lambda begin, end: np.arange(begin, end, dtype=np.int64)
-
-
-def _gguf_direct(gg, tensor, shape):
-    import numpy as np
-    values = gg.read_direct(tensor).astype("float32").reshape(shape)
-    return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor)
-
-
-def dflash2_config_gguf(gg, config):
-    kv = gg.kv
-    f = "dflash."
-    out = {"architectures": ["MuseGlimmerDFlash2"], "model_type": "muse_glimmer_dflash2"}
-    for key, name in (("embedding_length", "hidden_size"), ("feed_forward_length", "intermediate_size"),
-                      ("block_count", "num_hidden_layers"), ("attention.head_count", "num_attention_heads"),
-                      ("attention.head_count_kv", "num_key_value_heads"), ("attention.key_length", "head_dim"),
-                      ("attention.sliding_window", "sliding_window"), ("block_size", "block_size"),
-                      ("conv_kernel_size", "conv_kernel_size"), ("conv_group_size", "conv_group_size"),
-                      ("selector_rank", "selector_rank"), ("selector_top_k", "selector_top_k")):
-        out[name] = kv[f + key]
-    out["vocab_size"] = config["vocab_size"]
-    out["rms_norm_eps"] = kv[f + "attention.layer_norm_rms_epsilon"]
-    out["rope_theta"] = kv[f + "rope.freq_base"]
-    out["mask_token_id"] = kv["tokenizer.ggml.mask_token_id"]
-    out["target_layer_ids"] = list(kv[f + "target_layers"])
-    out["num_target_layers"] = config["num_hidden_layers"] + 1
-    out["selector_softcap"] = 0.0
-    return out
+    # The drafter's projections stay one object each: the shared DFlash2 drafter reads its query,
+    # key and value (the context's keys and values go through the key and value alone), gate and
+    # up one at a time, and an NVFP4 object cannot be read a slice at a time.
 
 
 def muse_glimmer_nvfp4(model, recipe, sources):
     """Preserve ModelOpt words and calibrated A4 permissions for the text MLPs."""
-    _assign(model, recipe, "nvfp4", sources)
+    _assign(model, recipe, "nvfp4")
 
 
 def muse_glimmer_nvfp4_bf16(model, recipe, sources):
-    """The NVFP4 recipe for a BF16 checkpoint: the text matrices are quantised to NVFP4
-    (grouped absmax, A4 on the MLPs), everything else keeps its stored format."""
-    if model.config.get("architectures") != [TEXT_ARCHITECTURE]:
-        raise ValueError("the muse_glimmer_nvfp4_bf16 recipe requires a Muse Glimmer model")
-    for name, parameter in model.parameters.items():
-        if name == "text/token_embedding":
-            # The engine gathers the embedding as an NVFP4/fractional-Q4 table, not a matmul.
-            recipe.assign(name, format="nvfp4", method=nvfp4_absmax, source=parameter.source)
-        elif parameter.projection and name.startswith("text/"):
-            a4 = "/mlp/" in name
-            recipe.assign(name, format="nvfp4", method=nvfp4_absmax, source=parameter.source,
-                          **({"activation_policy": "AllowA4"} if a4 else
-                             {"activation_policy": "A16Only"}))
-        elif parameter.projection:
-            vis = name.startswith("vision/")
-            mxf = vis and ("/attention/" in name or name.endswith("/mlp/fc2"))
-            if vis and name.endswith("/mlp/fc1"):
-                recipe.assign(name, format="nvfp4", method=nvfp4_absmax, source=parameter.source,
-                              activation_policy="A16Only")
-            else:
-                recipe.assign(name, format="mxfp8" if mxf else parameter.direct_format,
-                              method=mxfp8_absmax if mxf else cast_direct, source=parameter.source,
-                              activation_policy="A16Only")
-        else:
-            recipe.assign(name, format=parameter.direct_format, method=cast_direct,
-                          source=parameter.source)
-    for i in range(model.config["num_hidden_layers"]):
-        p = f"text/layers/{i}/"
-        a = p + "attention/"
-        recipe.group([a + "query", a + "key", a + "value", a + "gate"])
-        recipe.group([p + "mlp/gate", p + "mlp/up"])
-    if "vision" in model.components:
-        for i in range(model.components["vision"]["config"]["num_hidden_layers"]):
-            a = f"vision/layers/{i}/attention/"
-            recipe.group([a + "query", a + "key", a + "value"])
-    if "dflash2" in sources:
-        gg = sources["dflash2"]
-        cfg = dflash2_config_gguf(gg, model.config)
-        model.components["dflash2"] = {"config": cfg, "target": "text"}
-        h, d = cfg["hidden_size"], cfg["head_dim"]
-        q, kv = cfg["num_attention_heads"] * d, cfg["num_key_value_heads"] * d
-        inner, rank, vocab = cfg["intermediate_size"], cfg["selector_rank"], cfg["vocab_size"]
-        taps, conv = len(cfg["target_layer_ids"]), cfg["conv_kernel_size"]
-        coef = 2 * conv * (h // cfg["conv_group_size"])
+    """Quantise a BF16 checkpoint to the NVFP4 artifact's formats."""
+    _assign(model, recipe, "nvfp4", quantize=True)
 
-        def dm(name, tensor, shape, inputs=()):
-            src = block_source(gg, tensor, shape, _identity_rows())
-            model.add(Parameter(name, shape, src, inputs=tuple(inputs), residency="dflash2"))
-            recipe.add_parameter(name)
-            recipe.assign(name, format=GGUF_FORMATS_BY_TYPE[gg.info(tensor).type_id].name,
-                          method=import_encoded, source=src)
 
-        def dv(name, tensor, shape):
-            src = (block_source(gg, tensor, shape, _identity_rows())
-                   if gg.info(tensor).type_id == 8 else _gguf_direct(gg, tensor, shape))
-            model.add(Parameter(name, shape, src, residency="dflash2"))
-            recipe.add_parameter(name)
-            recipe.assign(name, format="bf16", method=cast_direct, source=src)
-
-        dm("dflash2/feature_projection", "fc.weight", (h, taps * h), ("dflash2/target_features",))
-        dm("dflash2/candidate_selector/hidden_projection", "selector_hidden.weight", (rank, h),
-           ("dflash2/final_hidden",))
-        for role, t in (("predecessor_codebook", "selector_predecessor.weight"),
-                        ("successor_codebook", "selector_successor.weight")):
-            dv(f"dflash2/candidate_selector/{role}", t, (vocab, rank))
-        for i in range(cfg["num_hidden_layers"]):
-            g, p = f"blk.{i}.", f"dflash2/layers/{i}/"
-            a = p + "attention/"
-            for role, t, n in (("query", "attn_q", q), ("key", "attn_k", kv), ("value", "attn_v", kv)):
-                dm(a + role, g + t + ".weight", (n, h), (p + "attention_input",))
-            dm(a + "output", g + "attn_output.weight", (h, q), (a + "output_input",))
-            dm(p + "mlp/gate", g + "ffn_gate.weight", (inner, h), (p + "mlp_input",))
-            dm(p + "mlp/up", g + "ffn_up.weight", (inner, h), (p + "mlp_input",))
-            dm(p + "mlp/down", g + "ffn_down.weight", (h, inner), (p + "mlp_product",))
-            for br, proj in (("attention_conv", "attn_conv_proj"), ("mlp_conv", "ffn_conv_proj")):
-                dm(f"{p}{br}/kernel_projection", g + proj + ".weight", (coef, h),
-                   (p + ("attention_norm" if br == "attention_conv" else "mlp_norm"),))
-        for i in range(cfg["num_hidden_layers"]):
-            g, p = f"blk.{i}.", f"dflash2/layers/{i}/"
-            for nm, t in (("input_norm", "attn_norm.weight"), ("post_attention_norm", "ffn_norm.weight")):
-                dv(p + nm, g + t, (h,))
-        dv("dflash2/context_norm", "enc.output_norm.weight", (h,))
-        dv("dflash2/final_norm", "output_norm.weight", (h,))
-        for i in range(cfg["num_hidden_layers"]):
-            g, p = f"blk.{i}.", f"dflash2/layers/{i}/"
-            dv(p + "attention/query_norm", g + "attn_q_norm.weight", (d,))
-            dv(p + "attention/key_norm", g + "attn_k_norm.weight", (d,))
-            dv(p + "attention_conv/base_kernel", g + "attn_conv_base", (2, conv, h))
-            dv(p + "mlp_conv/base_kernel", g + "ffn_conv_base", (2, conv, h))
+def muse_glimmer_int4(model, recipe, sources):
+    """Keep the original fractional INT4 words and BF16 inputs throughout."""
+    _assign(model, recipe, "fractional_q4_g256")
 
 
 def muse_glimmer_gguf(model, recipe, sources):
     """Keep the GGUF's blocks, its BF16 token table and its FP32 norms."""
-    _assign(model, recipe, "gguf", sources)
+    _assign(model, recipe, "gguf")
 
 
 RECIPES = {"muse_glimmer_nvfp4": muse_glimmer_nvfp4, "muse_glimmer_int4": muse_glimmer_int4,
