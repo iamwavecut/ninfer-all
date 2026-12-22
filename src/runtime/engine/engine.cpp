@@ -105,7 +105,7 @@ EngineOptions with_family_context_cache(EngineOptions options) {
 // The host token embedding is a load placement of Qwen3.5, of Flash-Next's family, of Mistral 5
 // Nano and of Muse Glimmer; the other families bind their own tables on the device, which `auto`
 // selects for them and for Flash-Next. Nano's 1.5 GiB table goes beside its host or disk experts,
-// whose device cache takes the memory.
+// whose device cache takes the memory, and Muse Glimmer's BF16 table of 2.5 GiB to the host.
 EngineOptions with_family_embedding(EngineOptions options) {
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
@@ -120,9 +120,9 @@ EngineOptions with_family_embedding(EngineOptions options) {
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
             "Qwen3.8-Flash-Next's family, Mistral 5 Nano and Muse Glimmer");
     }
-    options.embedding_residency =
-        mistral5 && options.expert_residency != ExpertResidency::Device ? EmbeddingResidency::Host
-                                                                        : EmbeddingResidency::Device;
+    const bool host = (mistral5 && options.expert_residency != ExpertResidency::Device) ||
+                      (muse && runtime::muse_glimmer_host_embedding(options.artifact_path));
+    options.embedding_residency = host ? EmbeddingResidency::Host : EmbeddingResidency::Device;
     return options;
 }
 
@@ -405,7 +405,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         // A single request already reserves seven lookup drafts. On Ampere and newer,
         // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
-        // Two requests share their prompt passes with the drafter and keep four drafts each.
+        // Two requests share their prompt passes with the drafter and keep four drafts each. So
+        // does a GGUF's text model, whose verification costs more a row: after 4,096 tokens the
+        // IQ3_XXS build decoded 281 tok/s with four drafts and 268 with seven on an RTX 5090, 126
+        // and 120 on an RTX 3090, a story 214 and 190, 91 and 77.
         if (options.max_concurrency > 2) { return options; }
         if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
@@ -414,7 +417,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
         const auto& components = reader.directory().components;
         if (const auto it = components.find("dflash2"); it != components.end()) {
             const bool wide  = options.max_concurrency == 1 && options.devices.size() <= 1 &&
-                               !options.tensor_parallel && head_compute_major(options) >= 8;
+                               !options.tensor_parallel && head_compute_major(options) >= 8 &&
+                               !models::muse_glimmer::has_gguf_text(reader);
             const auto width = wide ? SpeculativeOptions::kAutomaticMuseDFlash2Tokens
                                     : SpeculativeOptions::kAutomaticDFlash2Tokens;
             // Leave malformed blocks to the model's config validation.

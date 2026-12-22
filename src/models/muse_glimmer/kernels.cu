@@ -123,7 +123,7 @@ __device__ __forceinline__ void store_normed(const float4 (&v)[kRowSteps],
     }
 }
 
-// ---- Packed token rows ---------------------------------------------------------------------------
+// ---- Stored token rows ---------------------------------------------------------------------------
 
 __device__ __forceinline__ float e2m1(unsigned nibble) {
     constexpr float kValues[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -148,6 +148,16 @@ __device__ __forceinline__ std::int64_t scale_byte(int row, int group, int k) {
 // Group g of a row: its 16 values, decoded.
 __device__ __forceinline__ void decode_group(const TokenRows& table, int id, int g,
                                              float (&out)[16]) {
+    if (table.bf16) {
+        const uint4 words[2] = {
+            reinterpret_cast<const uint4*>(table.codes)[(std::int64_t(id) * table.k + 16 * g) / 8],
+            reinterpret_cast<const uint4*>(table.codes)[(std::int64_t(id) * table.k + 16 * g) / 8 +
+                                                        1]};
+        const auto* values = reinterpret_cast<const __nv_bfloat16*>(words);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) { out[j] = __bfloat162float(values[j]); }
+        return;
+    }
     if (table.fractional) {
         const auto* blocks = reinterpret_cast<const FractionalQ4Block*>(table.codes);
         const auto& block = blocks[std::int64_t(id) * (table.k / 256) + g / 16];

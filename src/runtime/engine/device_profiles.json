@@ -3679,7 +3679,7 @@
         "unified/nvfp4_linear_add": [[4, ""], [6, "unified"], [7, ""], [32, "unified"], [1024, ""]],
         "unified/nvfp4_linear_swiglu": [[5, ""], [16, "unified"]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-4080-super-sm89", "multiprocessors": 80, "origin": "built in: RTX 4080 SUPER at 320 W, 2026-11-23; MoE vector columns at 320 W, 2026-11-24; ternary small-T 33-64 columns at 320 W, 2026-11-28",
+    {"hardware_class": "nvidia-geforce-rtx-4080-super-sm89", "multiprocessors": 80, "origin": "built in: RTX 4080 SUPER at 320 W, 2026-11-23; MoE vector columns at 320 W, 2026-11-24; ternary small-T 33-64 columns at 320 W, 2026-11-28; gguf_grouped_columns, gguf_matrix, gguf_projection, gguf_vector, moe_dense_rows, moe_route, q6_head, t2_i8_small keys at 320 W, 2026-12-22",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, "4x2x32e"], [65536, "4x2x32"], [1048576, "4x2x32e"]],
@@ -3839,7 +3839,25 @@
         "gguf_moe_columns/q6_k/spread": [[8, ""]],
         "gguf_moe_columns/q6_k/whole": [[8, ""]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[8, ""]]
+        "gguf_moe_columns/q8_0/whole": [[8, ""]],
+        "gguf_grouped_columns/q5_k": [[2, ""], [4, "four"], [8, "eight"]],
+        "gguf_matrix/ptq1_0": [[17, ""], [4096, "async"]],
+        "gguf_projection/q5_k/12288x2048": [[3, "static_k"], [4, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[3, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x10240": [[8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x2048": [[6, "aligned_r2"], [7, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x4096": [[3, "static_k"], [4, "aligned_r2"], [5, "static_k"], [6, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x6144": [[3, "static_k"], [4, "aligned_r2"], [5, "aligned_r4"], [6, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/256x2048": [[3, ""], [4, "static_k"], [5, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[4, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/6144x2048": [[3, ""], [4, "aligned_r2"], [5, ""], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_vector/q8_0": [[7, ""], [8, "w1"]],
+        "moe_dense_rows/bf16": [[512, ""], [2048, "simt"], [16384, ""]],
+        "moe_dense_rows/mxfp8": [[512, ""], [1024, "simt"], [16384, ""]],
+        "moe_route/bf16/2048": [[5, ""], [8, "two_columns"]],
+        "moe_route/bf16/2560": [[3, "two_columns"], [4, ""], [8, "two_columns"]],
+        "q6_head/248320x2048": [[3, ""], [6, "small_t"], [8, ""]],
+        "t2_i8_small/248320x5120": [[16, ""]]
      }},
     {"hardware_class": "nvidia-l4-sm89", "multiprocessors": 58, "origin": "built in: L4 at 72 W, 2026-11-23; MoE vector columns at 72 W, 2026-11-24; ternary small-T 33-64 columns at 72 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head, t2_i8_small keys at 72 W, 2026-12-14",
      "routes": {

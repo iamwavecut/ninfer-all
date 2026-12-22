@@ -65,6 +65,8 @@ struct ConstructedMuseGlimmer {
 };
 
 [[nodiscard]] bool is_muse_glimmer_artifact(const std::filesystem::path& path);
+// What `--embedding-residency auto` selects for that artifact (muse_glimmer::host_embedding_suits).
+[[nodiscard]] bool muse_glimmer_host_embedding(const std::filesystem::path& path);
 [[nodiscard]] ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options,
                                                             DeviceContext& device);
 

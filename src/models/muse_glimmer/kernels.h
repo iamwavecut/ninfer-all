@@ -20,16 +20,18 @@ namespace ninfer::models::muse_glimmer::kernels {
 // An NVFP4 matrix as stored: E2M1 codes [rows][k / 2] (the even value in the low nibble), E4M3
 // scales of 16 values in the K16M128x4 tiles (ops/linear/nvfp4/nvfp4_layout.h), value =
 // e2m1 * e4m3 * inverse_divisor. A fractional Q4 table holds its scale and offset in each
-// 132-byte block instead and rounds to BF16 before the embedding norm.
+// 132-byte block instead and rounds to BF16 before the embedding norm; a BF16 table (a GGUF's)
+// holds its values.
 struct TokenRows {
     const std::uint8_t* codes  = nullptr;
     const std::uint8_t* scales = nullptr;
     int rows = 0, k = 0;
     float inverse_divisor = 1.0f;
     bool fractional = false;
+    bool bf16       = false;
 };
 
-// Token rows of a packed table: for ids[t] (< table.rows), its decoded row e. With h,
+// Token rows of a stored table: for ids[t] (< table.rows), its decoded row e. With h,
 // h[t] = e * rsqrt(mean(e^2) + eps) (the weightless norm of the release's embedding); with raw,
 // raw[t] = bf16(e) (the rows a DFlash2 drafter reads).
 void embed(const TokenRows& table, const std::int32_t* ids, int tokens, float eps, float* h,

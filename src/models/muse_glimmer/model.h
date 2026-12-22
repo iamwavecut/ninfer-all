@@ -4,7 +4,8 @@
 // The text matrices keep the release's NVFP4 codes, block scales and FP32 divisor (the MLPs with
 // their calibrated activation divisors); the vision tower's attention and fc2 matrices keep their
 // MXFP8 codes and exponents, its fc1 NVFP4, the rest BF16; norms, biases and the ablation vectors
-// are FP32. The frontend resources are the release's tokenizer and chat template, which the shared
+// are FP32. An artifact of a GGUF keeps each text matrix in its own ggml blocks and the token table
+// in BF16. The frontend resources are the release's tokenizer and chat template, which the shared
 // frontend serves in its Muse Glimmer dialect.
 
 #include "artifact/materializer.h"
@@ -39,8 +40,10 @@ using qwen3_5::WeightId;
 struct LayerWeights {
     // The centered norms' gains 1 + w, FP32: before and after the attention and the MLP.
     WeightId input_norm, post_attention_norm, ffn_norm, post_ffn_norm;
-    WeightId query, key, value, gate, output; // one [Q; K; V; gate] parent, and O
-    WeightId mlp_gate, mlp_up, mlp_down;      // one [gate; up] parent, and down
+    // One [Q; K; V; gate] parent, and O; one [gate; up] parent, and down. A GGUF's are a matrix
+    // each.
+    WeightId query, key, value, gate, output;
+    WeightId mlp_gate, mlp_up, mlp_down;
 };
 
 struct TextWeights {
@@ -99,7 +102,7 @@ struct LoadOptions {
     // Applies the artifact's ablation (its `ablation` component) when it has one; false runs the
     // release's model from an artifact that carries one (the real-artifact tests compare both).
     bool ablation = true;
-    // Keeps the NVFP4 token table in pinned host memory mapped into the device, which the gathers
+    // Keeps the token table in pinned host memory mapped into the device, which the gathers
     // read in place over the bus (--embedding-residency host), instead of in device memory.
     bool host_embedding = false;
     // Tensor parallelism over the device context's ranks: each rank's relative share, one positive
@@ -190,6 +193,13 @@ private:
 [[nodiscard]] bool has_vision(const artifact::Reader& reader);
 [[nodiscard]] bool has_dflash2(const artifact::Reader& reader);
 [[nodiscard]] bool has_ablation(const artifact::Reader& reader);
+// Whether the text blocks keep a GGUF's blocks.
+[[nodiscard]] bool has_gguf_text(const artifact::Reader& reader);
+
+// What `--embedding-residency auto` selects: host memory for a GGUF's BF16 table (2.5 GiB; a step
+// reads one 13 KiB row of it a token) where this host holds it (qwen3_5::host_embedding_suits), the
+// device for the release's packed tables.
+[[nodiscard]] bool host_embedding_suits(const artifact::Reader& reader);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,

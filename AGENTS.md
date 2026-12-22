@@ -155,7 +155,8 @@ divide its routed experts (`--tensor-parallel`, on the devices or from host or d
 Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,
 `runtime/engine/muse_glimmer_core`, `docs/muse-glimmer.md`) is an eighth explicit family, Meta's
 dense model converted from Meta's NVFP4 checkpoint with its E2M1 codes, E4M3 scales and FP32
-multipliers kept as stored: 52 blocks, three of each four over a 2048-token sliding window with
+multipliers kept as stored, or with its text model from a llama.cpp GGUF (ISTA-DASLab's GSQ-RCO
+IQ3_XXS) in the GGUF's own blocks: 52 blocks, three of each four over a 2048-token sliding window with
 rotary positions and the fourth over the whole context without them, gated attention and capped
 logits. It shares the Qwen3.5 frontend in a Muse dialect (messages that name their recipient,
 reasoning in `self` messages, ATEM tool calls, reasoning efforts), runs one to 64 sequences in
