@@ -412,7 +412,7 @@
         "fractional_q4/matrix": [[12, ""], [16, "prefetch4"]],
         "fractional_q4/vector": [[1, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; calibrated route catalog at 575 W, 2026-11-23; MoE vector columns at 575 W, 2026-11-24; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15; full catalog re-measured at 600 W, 2026-12-19; paired Muse INT8 rows, 2026-12-20; two full catalog runs at 575 W, 2026-12-22",
+    {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; calibrated route catalog at 575 W, 2026-11-23; MoE vector columns at 575 W, 2026-11-24; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15; full catalog re-measured at 600 W, 2026-12-19; paired Muse INT8 rows, 2026-12-20; two full catalog runs at 575 W, 2026-12-22; fractional_q4 keys at 575 W, 2026-12-22",
      "routes": {
         "gguf_projection/q5_k/12288x2048": [[3, ""], [4, "static_k"], [5, ""], [6, "static_k"], [7, ""], [8, "static_k"]],
         "gguf_projection/q8_0/1024x2048": [[4, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
@@ -619,7 +619,9 @@
         "nvfp4_general_prefill/6656x19968": [[4096, ""]],
         "nvfp4_general_prefill/6656x4096": [[4096, ""]],
         "nvfp4_general_prefill/7168x5120": [[4096, ""]],
-        "nvfp4_general_prefill/8704x6656": [[4096, ""]]
+        "nvfp4_general_prefill/8704x6656": [[4096, ""]],
+        "fractional_q4/matrix": [[8, "prefetch4"], [16, ""]],
+        "fractional_q4/vector": [[1, "r2"]]
      }},
     {"hardware_class": "nvidia-rtx-pro-6000-blackwell-max-q-workstation-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Max-Q Workstation Edition at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; ternary small-T 33-64 columns at 300 W, 2026-11-28",
      "routes": {

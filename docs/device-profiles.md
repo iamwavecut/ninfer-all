@@ -46,6 +46,8 @@ Up to three layers answer, per route key:
    December 7, 2026, at each card's default power limit, by a `120a` build of the change that added
    them: the RTX 5060, 5060 Ti, 5070, 5070 Ti, 5080 and 5090 and the RTX PRO 4000 and 5000. These
    entries also took the other keys they lacked from that run and kept the bands they had.
+   The RTX 5090's packed INT4 products (`fractional_q4/*`) were measured on December 22, 2026 at
+   575 W with CUDA 13.4, in one full calibration.
    The RTX PRO 5000 entry adds nine GGUF projections, two BF16 routers and the Q6 head
    with 2,048 inputs, measured on December 14, 2026 at 300 W with CUDA 13.4. It keeps
    the 169 earlier keys and their bands. The [six RTX cards in the GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#hardware)
