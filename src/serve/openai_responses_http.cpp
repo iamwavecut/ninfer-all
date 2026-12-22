@@ -1,6 +1,7 @@
 #include "serve/http_server.h"
 
 #include "serve/http_transport.h"
+#include "serve/json_dump.h"
 #include "serve/openai_common.h"
 #include "serve/openai_responses.h"
 #include "serve/request_validation.h"
@@ -359,7 +360,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         try {
             set_lora_header(res, service->options().steering, resolved.generation);
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
-            set_owned_json_content(res, response->body.dump(), prepared.lifetime);
+            set_owned_json_content(res, dump_response(response->body), prepared.lifetime);
         } catch (const std::exception& exception) {
             lifecycle->response_failure(make_internal_request_failure(
                 RequestFailurePhase::ResponseRender, exception.what()));
@@ -560,7 +561,7 @@ void HttpServer::handle_response_get(const httplib::Request& req, httplib::Respo
         write_openai_error(res, response_not_found(id));
         return;
     }
-    res.set_content(stored->response.dump(), "application/json");
+    res.set_content(dump_response(stored->response), "application/json");
 }
 
 void HttpServer::handle_response_delete(const httplib::Request& req, httplib::Response& res) {
@@ -581,7 +582,8 @@ void HttpServer::handle_response_input_items(const httplib::Request& req, httpli
         return;
     }
     try {
-        res.set_content(paginated_input_items(req, stored->input_items).dump(), "application/json");
+        res.set_content(dump_response(paginated_input_items(req, stored->input_items)),
+                        "application/json");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 

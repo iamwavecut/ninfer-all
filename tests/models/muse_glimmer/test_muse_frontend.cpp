@@ -494,6 +494,14 @@ void test_prompt_and_output() {
                         streamed);
         expect(turn.content == "One.\n\nTwo." && turn.reasoning.empty(),
                "commentary then answer: " + turn.content);
+        // Bytes that are not UTF-8, as a model that repeats raw byte tokens writes them.
+        turn = generate(frontend, prompt,
+                        joined({to("self"), {kMessageId}, {0xC0, 0xC0}, {kEomId}, next_header(),
+                                to("user"), {kMessageId}, {0xC0, 'a', 0xE4, 0xBD}}),
+                        streamed);
+        expect(turn.reasoning == "\xEF\xBF\xBD\xEF\xBF\xBD" &&
+                   turn.content == "\xEF\xBF\xBD" "a\xEF\xBF\xBD",
+               "bytes that are not UTF-8 became U+FFFD");
     }
     {
         // Reasoning, commentary and two calls: the commentary is content, the calls structured with

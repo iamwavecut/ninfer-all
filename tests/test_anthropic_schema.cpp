@@ -876,6 +876,12 @@ int test_aggregate_and_errors() {
                           response["usage"]["output_tokens_details"]["thinking_tokens"] == 5,
                       "aggregate cache/reasoning usage was fabricated or lost");
 
+    GenerationOutcome malformed = outcome;
+    malformed.text              = "\xC0" "a";
+    failures += check(Json::parse(make_anthropic_messages_response(identity, malformed))["content"][1]
+                                 ["text"] == "\xEF\xBF\xBD" "a",
+                      "a message with bytes that are not UTF-8 failed to render");
+
     outcome.prompt_tokens                   = 10;
     outcome.metrics.prefix_cache_hit_tokens = 1000;
     const Json clamped = Json::parse(make_anthropic_messages_response(identity, outcome));

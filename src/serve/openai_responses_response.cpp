@@ -1,6 +1,7 @@
 #include "serve/openai_responses.h"
 
 #include "serve/generation_service.h"
+#include "serve/json_dump.h"
 #include "serve/openai_common.h"
 
 #include <algorithm>
@@ -280,7 +281,7 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
 }
 
 std::string sse(const Json& event) {
-    return "event: " + event.at("type").get<std::string>() + "\n" + "data: " + event.dump() +
+    return "event: " + event.at("type").get<std::string>() + "\n" + "data: " + dump_response(event) +
            "\n\n";
 }
 

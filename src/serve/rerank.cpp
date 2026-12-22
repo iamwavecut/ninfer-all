@@ -1,6 +1,7 @@
 #include "serve/rerank.h"
 
 #include "serve/generation_service.h"
+#include "serve/json_dump.h"
 #include "serve/request_validation.h"
 
 #include <nlohmann/json.hpp>
@@ -165,11 +166,8 @@ std::string make_rerank_response(const RerankRequest& request, std::vector<Reran
         }
         results.push_back(std::move(result));
     }
-    const auto dump = [](const OutJson& value) {
-        return value.dump(-1, ' ', false, OutJson::error_handler_t::replace);
-    };
-    if (request.tei) { return dump(results); }
-    return dump(
+    if (request.tei) { return dump_response(results); }
+    return dump_response(
         OutJson{{"model", request.model},
                 {"object", "list"},
                 {"usage", {{"prompt_tokens", prompt_tokens}, {"total_tokens", prompt_tokens}}},
