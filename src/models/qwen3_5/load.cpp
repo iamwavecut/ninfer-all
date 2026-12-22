@@ -603,6 +603,13 @@ RankBytes rank_bytes(const artifact::Reader& reader, const LoadOptions& options,
 
 } // namespace
 
+bool stored_as_gguf(const artifact::Reader& reader, const std::string& name) {
+    const auto& bindings = reader.directory().bindings;
+    const auto found     = bindings.find(name);
+    return found != bindings.end() && !found->second.parts.empty() &&
+           is_gguf(reader.geometry(found->second.parts.front().object).format);
+}
+
 bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& options) {
     if (options.embedding_q4 || options.embedding_q6 || options.overlay_vision() ||
         serialized_copy_queue()) {

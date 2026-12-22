@@ -21,6 +21,7 @@ namespace {
 
 using qwen3_5::loading::Bindings;
 using qwen3_5::loading::ParameterPiece;
+using qwen3_5::stored_as_gguf;
 using Range = std::pair<std::uint64_t, std::uint64_t>;
 
 ParameterPiece rows_of(std::vector<Range> ranges) {
@@ -35,15 +36,6 @@ WeightId replica(Bindings& b, const std::string& name, const artifact::Shape& sh
                  std::optional<QType> format, std::size_t rank) {
     return b.piece(name, shape, {}, format, rank,
                    shape.size() == 2 ? rows_of({{0, shape[0]}}) : columns_of({{0, shape[0]}}));
-}
-
-// Whether the stored object behind matrix parameter `name` holds a GGUF's blocks: such a block's
-// projections are matrices of their own, each in its own format.
-bool stored_as_gguf(const artifact::Reader& reader, const std::string& name) {
-    const auto& bindings = reader.directory().bindings;
-    const auto found     = bindings.find(name);
-    return found != bindings.end() && !found->second.parts.empty() &&
-           is_gguf(reader.geometry(found->second.parts.front().object).format);
 }
 
 // The MLP rows that a rank's run of a GGUF's blocks is a whole number of: 128-row tiles of the gate
