@@ -257,18 +257,29 @@ _NVFP4_KVALUES = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2
 
 def nvfp4_absmax(request: PrepareRequest) -> PreparedMethod:
     """Quantise BF16 values to NVFP4: per 16-value group an E4M3 scale (amax / 6) and E2M1
-    codes at the nearest kvalue, packed low-nibble-even. The weight divisor is 1.0."""
+    codes at the nearest kvalue, packed low-nibble-even. The whole matrix is first rescaled
+    by 2688 / max|w| and that factor is stored as the weight divisor, so the decoded values
+    come back to their original scale while the group scales round better."""
     if request.target.format != "nvfp4" or len(request.target.shape) != 2:
         raise ValueError("nvfp4_absmax requires a rank-2 nvfp4 target")
     _preflight(request)
     n, k = request.target.shape
     groups = k // 16
-    divisor = struct.pack("<f", 1.0)
 
     def produce(output):
+        # First pass: find the matrix-wide maximum so the rescale factor is global.
+        peak = torch.tensor(0.0)
+        for begin in range(0, n, request.rows_per_chunk):
+            end = min(n, begin + request.rows_per_chunk)
+            chunk = request.values(begin * k, end * k).reshape(end - begin, k)
+            peak = torch.maximum(peak, chunk.abs().amax())
+        if float(peak) == 0.0:
+            peak = torch.tensor(1.0)
+        divisor = struct.pack("<f", 2688.0 / float(peak))
         for begin in range(0, n, request.rows_per_chunk):
             end = min(n, begin + request.rows_per_chunk)
             values = request.values(begin * k, end * k).reshape(end - begin, k)
+            values = values * (2688.0 / float(peak))
             rows = end - begin
             g = values.reshape(rows, groups, 16)
             amax = g.abs().amax(dim=-1)

@@ -471,3 +471,35 @@ def test_mxfp8_absmax_preserves_the_sign_of_the_largest_value():
         torch.ones(scales.shape), scales.to(torch.int32) - 127).repeat_interleave(32, 1)
     assert bool(((decoded > 0) == (values.to(torch.float32) > 0)).all()), "sign flips after quantization"
     assert decoded[0, 3] < -0.8 and decoded[0, 7] > 0.8
+
+
+def test_nvfp4_absmax_scales_by_2688_over_the_matrix_peak():
+    import struct
+
+    from tools.artifact.schema import TensorSpec
+    from tools.convert.methods import MethodInput, PrepareRequest, nvfp4_absmax
+    from tools.convert.sources.logical import array_source
+
+    torch.manual_seed(0)
+    values = torch.randn(3, 32).bfloat16()
+    values[0, 1] = -0.5
+    values[1, 2] = 0.5
+    spec = TensorSpec(id="t", shape=tuple(values.shape), format="nvfp4",
+                       layout="row_split_k128_v1")
+    request = PrepareRequest(target=spec,
+                              inputs=(MethodInput("t", array_source(values, "t"), ()),),
+                              policies={}, parameters={})
+    prepared = nvfp4_absmax(request)
+
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def write_codes(self, begin, codes, scales, weight_divisor=None, packed=False):
+            self.calls.append((begin, codes.clone(), scales.clone(), weight_divisor))
+
+    recorder = Recorder()
+    prepared.produce(recorder)
+    begin, codes, scales, divisor = recorder.calls[0]
+    assert begin == 0
+    assert abs(struct.unpack("<f", divisor)[0] - 2688.0 / float(values.abs().max())) < 1e-3
