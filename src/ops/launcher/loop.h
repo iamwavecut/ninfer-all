@@ -60,6 +60,13 @@ void loop_stack_mix_apply_launch(Tensor& x, std::int32_t streams, const Tensor& 
                                  cudaStream_t stream);
 void loop_stack_cd_hidden_launch(Tensor& m, const Tensor& reference, std::int32_t groups,
                                  const LoopLaneOmega& omega, bool rms_match, cudaStream_t stream);
+void loop_stack_halt_launch(const Tensor& state, const LoopHaltHead& head, float threshold,
+                            std::int32_t pass, bool starts, Tensor& depth, cudaStream_t stream);
+// A null `source` clears the selected columns.
+void loop_columns_launch(const float* source, const LoopDepthColumns& columns, Tensor& destination,
+                         cudaStream_t stream);
+void loop_column_lanes_launch(const LoopLaneOmega& omega, const LoopDepthColumns& columns,
+                              Tensor& rows, cudaStream_t stream);
 // Bytes of loop_cd_logits' per-split statistics of `columns` columns (the adaptive form's).
 [[nodiscard]] std::size_t loop_cd_logits_partial_bytes(std::int32_t columns);
 void loop_cd_logits_launch(Tensor& z, const Tensor& reference, const LoopLaneOmega& omega,

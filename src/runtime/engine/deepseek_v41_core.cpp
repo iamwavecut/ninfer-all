@@ -510,6 +510,12 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                           loop->cd_reference_first && loop->passes >= 3 ? 1U : loop->passes - 1);
             contrast = line;
         }
+        if (loop->halts()) {
+            char line[96];
+            std::snprintf(line, sizeof(line), ", halting head from pass %u with threshold %g",
+                          loop->halt_min_depth, double(loop->halt_threshold));
+            contrast += line;
+        }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: loop adapter, core blocks %u-%u in %u pass(es), %zu "
                            "block visits a token%s",
@@ -1034,12 +1040,16 @@ struct DeepSeekV41Core::Impl {
             auto* executor            = i.executor.get();
             const auto* spine_model   = i.model->dspine();
             // A loop adapter (in the artifact identity, an overlay's included) changes the states
-            // with its passes and LoopCD-Hidden's weight and reference.
+            // with its passes, LoopCD-Hidden's weight and reference and its halting threshold.
             std::string loop;
             if (const auto& run = i.model->config().loop; run && run->looping()) {
                 loop = "-loop" + std::to_string(run->passes) + "-cd" +
                        std::to_string(std::bit_cast<std::uint32_t>(run->cd_omega)) +
                        (run->cd_reference_first ? "f" : "p");
+                if (run->halts()) {
+                    loop += "-halt" +
+                            std::to_string(std::bit_cast<std::uint32_t>(run->halt_threshold));
+                }
             }
             const std::string profile = context_image_profile(
                 "deepseek_v41", i.model->info().artifact_id, options.kv_cache,

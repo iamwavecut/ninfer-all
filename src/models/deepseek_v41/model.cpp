@@ -76,7 +76,17 @@ LoopWeights bind_loop(Bindings& b, const TextConfig& c) {
         const std::string p = "entry/" + std::to_string(slot) + "/";
         out.entries.push_back({fp32(p + "state_gate", {width}), fp32(p + "mix_gate", {width}),
                                fp32(p + "down", {loop.entry_rank, 2 * h}),
-                               fp32(p + "up", {h, loop.entry_rank})});
+                               fp32(p + "up", {h, loop.entry_rank}), std::nullopt, std::nullopt});
+        if (loop.horizon) {
+            const std::uint64_t rows = loop.horizon_rows(slot);
+            out.entries.back().state_gate_remaining =
+                fp32(p + "state_gate_remaining", {rows, width});
+            out.entries.back().mix_gate_remaining = fp32(p + "mix_gate_remaining", {rows, width});
+        }
+    }
+    if (loop.halting) {
+        out.halt = LoopHaltWeights{fp32("halt/weight", {h}), fp32("halt/streams", {c.hc_mult}),
+                                   fp32("halt/bias", {1})};
     }
     // An update the artifact stores: down [rank, inputs], up [outputs, rank].
     const auto lora = [&](const std::string& name, std::uint64_t inputs,

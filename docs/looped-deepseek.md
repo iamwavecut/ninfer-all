@@ -6,16 +6,23 @@ Run repeated core blocks on DeepSeek-V4.1.
 
 ## Looped DeepSeek-V4.1
 
-Jason Titus's [Looped DeepSeek-V4.1-Flash](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/)
-([sliderforthewin/Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash),
-revision `fd4a6945`, MIT) runs blocks 24-35 of DeepSeek-V4.1-Flash-1017's 40 again a token. The
-adapter (35,405,824 FP32 parameters) comes as kforge's sushi export (`sushi-dsv41-loop-v1`): the
-repository's root holds checkpoint `r5a-000300`, which the release runs on full-precision weights
-with two passes and no LoopCD; `checkpoints/` adds `r5a-000250`, which it runs on Sushi's 1.75-bit
-STQ pack with two passes and LoopCD 0.3, and `r5a-000225` and `r4bp-000200`. NInfer runs such an
-adapter as the `loop` component of a [DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html) artifact. The transcription
-follows the release's vLLM plugin (`vllm_loop/dsv41_loop`: `plugin.py` and `math_ops.py`) and
-Sushi's looped decoder ([beamivalice/sushi#280](https://github.com/beamivalice/sushi/pull/280)).
+A loop adapter runs blocks 24-35 of DeepSeek-V4.1-Flash's 40 again a token. NInfer runs one as the
+`loop` component of a [DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html)
+artifact. Each published adapter is trained on one release of the model and comes as kforge's sushi
+export (`sushi-dsv41-loop-v1`, MIT):
+
+| Adapter | Trained on | Revision | Parameters | Its release runs |
+|---|---|---|---:|---|
+| Jason Titus's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) ([article](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/)) | 1017 | `fd4a6945` | 35,405,824 | checkpoint `r5a-000300` with two passes; `r5a-000250` with two passes and LoopCD 0.3 on Sushi's 1.75-bit STQ pack |
+| 0xMagnus's [Looped-DeepSeek-V4.1-Flash-1214](https://huggingface.co/0xMagnus/Looped-DeepSeek-V4.1-Flash-1214) | 1214 | `6f869ec5` | 35,378,205 | three passes, LoopCD 0.3 and its [halting head](#the-halting-head) at 0.5 |
+| Jason Titus's [Looped-DeepSeek-V4.1-Flash-1214](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214) ([article](https://blog.tiltastech.com/projects/looped-deepseek-v41-1214-recurrent-depth/)) | 1214 | `ff3424b7` | 35,378,181 | two passes and LoopCD 0.3; three passes with its halting head at 0.5 as an option |
+
+The first repository holds `r5a-000300` at its root and `r5a-000250`, `r5a-000225` and
+`r4bp-000200` under `checkpoints/`. Both 1214 releases loop only while the model thinks and run one
+pass after `</think>`; NInfer runs the same passes for every token of a request. The transcription
+follows the releases' vLLM plugins (`vllm_loop/dsv41_loop` and `vllm_loop_next/dsv41_loop`:
+`plugin.py`, `math_ops.py` and `phase_gate.py`) and Sushi's looped decoder
+([beamivalice/sushi#280](https://github.com/beamivalice/sushi/pull/280)).
 
 ### The DeepSeek-V4.1 adapter's mathematics
 
@@ -30,32 +37,54 @@ passes over the core blocks 24-35:
    `a + tanh(g_s) (n(m_{p-1}) rms(a) / rms(n(m_{p-1})) - a) + g_m B (A [n(m_{p-1}); n(a)])` per
    stream: `n(x) = x / rms(x)` and `rms` over the stream's 5,120 values (epsilon 1e-6), `A` (10,240
    by 128) and `B` (128 by 5,120) one projection every stream shares, `g_s` and `g_m` a row of
-   5,120 per stream; entry `p` of the two trained ones (`min(p, 2)`). Its first block collapses the
-   streams with the anchor's pre mix. Inside each core block rank-16 updates (alpha 32, the factor
-   2) add to the attention's query latent and key/value projections before their norms, the query
-   projection before its rotation, each of the eight groups of the grouped output projection, the
-   output projection, and the shared expert's gate, up and down projections. The routed experts
-   and the router take no update. Each pass's window attention reads its own pass's latents, and
-   blocks 24, 28 and 32 select the compressed positions from their own pass's queries. The pass
-   leaves `m_p`.
+   5,120 per stream; entry `p` of the two trained ones (`min(p, 2)`). 0xMagnus's adapter adds to
+   `g_s` and `g_m` one value per stream for the passes left after `p`: its rows are (entry 1, none
+   left), (1, one left) and (2, none left), so entry 1 runs with other gates at `T = 2` than at
+   `T = 3`. The pass's first block collapses the streams with the anchor's pre mix. Inside each core
+   block low-rank updates (rank 16 in the 1017 adapters, 24 in the 1214 adapters, the factor 2) add
+   to the attention's query latent and key/value projections before their norms, the query
+   projection before its rotation, each of the eight groups of the grouped output projection (the
+   1017 adapters only), the output projection, and the shared expert's gate, up and down
+   projections. The routed experts and the router take no update. Each pass's window attention reads
+   its own pass's latents, and blocks 24, 28 and 32 select the compressed positions from their own
+   pass's queries. The pass leaves `m_p`.
 3. LoopCD-Hidden before the coda: `h = m + omega (m - m_ref)`, RMS-matched to `m` per stream,
    `m_ref` the pass before the last (`prev`) or the first (`first`). The coda's first block
    collapses the streams with the last pass's pre mix.
 4. The coda, blocks 36-39; with `T > 1` they add the same updates (their own).
 
+#### The halting head
+
+The 1214 adapters have a head that stops a token's looping: after a core pass that is not the last,
+`c = sum_s v_s m[s]` collapses the pass's four streams, and `sigmoid(w . n(c) + b)` is the
+probability that another pass would not help the token. A token whose probability reaches the
+threshold (`--loop-halt-threshold`, 0.5 in both) keeps the state it has: the coda reads that pass's
+streams and pre mix, with LoopCD against the pass before it, whatever the later passes compute. A
+token halted after the first pass takes neither LoopCD nor the coda's updates, so its coda is the
+base model's. 0xMagnus's head runs from the first pass on, with `v` the softmax of its four stream
+weights; Jason Titus's from the second, with the weights as they are. Every pass still runs for
+every token, as the releases' CUDA graphs run them, so the threshold changes the answers and not
+the speed. A threshold of 0 turns the head off. With `--loop-passes` at the head's first pass or
+below, the head has no token to halt.
+
+#### Precision and memory
+
 `T = 1` is the base model. A token runs 40 + 12 (T - 1) visits, 52 at `T = 2`, each core visit with
 window latents of its own: 12 window rings more a sequence for each pass past the first (a ring
-holds 256 positions), and the compressed caches stay as many as without the adapter. Every visit
-of a block reads that block's experts through the same tables: host and disk experts, the expert
-cache, its profile, the CPU share and expert parallelism serve the passes as they serve the base
-model, and the cache counts each visit's routes toward its stored block. The adapter's matrices
-stay FP32. The updates add their FP32 sums into the projections' FP32 outputs where the model keeps
-them (the query latent and key/value, the grouped output, the output, the shared expert), and into
-the BF16 queries with one rounding; each reads its projection's own input before a guard of the
-GGUF products scales it, and the grouped output's updates read it as the products do, rounded to
-FP8 as the release's model rounds it (the vLLM plugin feeds them the unrounded output). The release
-computes the entry and LoopCD in FP32 and rounds the streams to BF16, where NInfer keeps its FP32
-streams.
+holds 256 positions), and the compressed caches stay as many as without the adapter. Every visit of
+a block reads that block's experts through the same tables: host and disk experts, the expert cache,
+its profile, the CPU share and expert parallelism serve the passes as they serve the base model, and
+the cache counts each visit's routes toward its stored block. The adapter's matrices stay FP32, as
+does the halting head, whose BF16 values are kept exactly. The updates add their FP32 sums into the
+projections' FP32 outputs where the model keeps them (the query latent and key/value, the grouped
+output, the output, the shared expert), and into the BF16 queries with one rounding; each reads its
+projection's own input before a guard of the GGUF products scales it, and the grouped output's
+updates read it as the products do, rounded to FP8 as the release's model rounds it (the vLLM plugin
+feeds them the unrounded output). The release computes the entry, LoopCD and the halting head in
+FP32 and rounds the streams to BF16, where NInfer keeps its FP32 streams. An export's `lora_round`
+names the BF16 rounding its trainer gave each updated projection, once after the sum (`trainer`) or
+the projection and the update apart (`sushi`); the releases' vLLM plugins read neither, and NInfer
+takes both the same way.
 
 ### The published DeepSeek-V4.1 overlays
 
@@ -75,8 +104,9 @@ artifact.
 
 ### Converting the DeepSeek-V4.1 adapter
 
-The recipe `loop_adapter` reads the export's directory: `loop.json`, `entry.safetensors`, `core/`
-and `coda/`, each file checked against the digests `loop.json` records. `--model` names a
+The recipe `loop_adapter` reads the export's directory: `loop.json`, `entry.safetensors`, `core/`,
+`coda/` and, where the export has them, `halt_head.safetensors` and `halt_head.json`, each file
+checked against the digests `loop.json` records. `--model` names a
 directory with DeepSeek-V4.1's `config.json`. The export records no run settings: the release's
 README names them per checkpoint, and `--loop-passes`, `--loop-cd-omega` and `--loop-cd-ref` set the
 overlay's defaults (two passes, no LoopCD, `prev` when not given):
@@ -95,15 +125,37 @@ python3 -m tools.convert --model DeepSeek-V4.1-Flash-1017 --recipe loop_adapter 
   --out models/Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer
 ```
 
+The 1214 adapters convert the same way, with the passes and LoopCD their releases run. The halting
+head's threshold and first pass come from `halt_head.json`, or are 0.5 and the first pass as the
+releases' loader takes them without the file:
+
+```bash
+hf download 0xMagnus/Looped-DeepSeek-V4.1-Flash-1214 --revision 6f869ec5cbde21527b6e0b90abc17cdbf73b33f1 \
+  --include 'loop.json' 'entry.safetensors' 'halt_head.*' 'core/*' 'coda/*' --local-dir loop-1214-magnus
+hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214 --revision ff3424b7825e0ddbb5646e75cbdd5dd76516df62 \
+  --include 'loop.json' 'entry.safetensors' 'halt_head.*' 'core/*' 'coda/*' --local-dir loop-1214-titus
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 config.json --local-dir DeepSeek-V4.1-Flash-1214
+python3 -m tools.convert --model DeepSeek-V4.1-Flash-1214 --recipe loop_adapter --components loop \
+  --source loop=loop-1214-magnus --loop-passes 3 --loop-cd-omega 0.3 --device cpu \
+  --name Looped-DeepSeek-V4.1-Flash-1214-0xMagnus-adapter-ninfer-v3 \
+  --out models/Looped-DeepSeek-V4.1-Flash-1214-0xMagnus-adapter-ninfer-v3.ninfer
+python3 -m tools.convert --model DeepSeek-V4.1-Flash-1214 --recipe loop_adapter --components loop \
+  --source loop=loop-1214-titus --loop-cd-omega 0.3 --device cpu \
+  --name Looped-DeepSeek-V4.1-Flash-1214-adapter-ninfer-v3 \
+  --out models/Looped-DeepSeek-V4.1-Flash-1214-adapter-ninfer-v3.ninfer
+```
+
 The converter refuses an export the engine cannot run: a control export (its adapters at one
 pass), updates of the routed experts, a core that writes compressed caches or does not start at an
-index source, and another stream or group geometry.
+index source, a halting head of another form than the two above, and another stream or group
+geometry.
 
 ### Running DeepSeek-V4.1 with the adapter
 
-The options are those of [running](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running). The overlay's LoopCD weight applies from two passes
-on (`--loop-cd-omega auto`), as the release runs its 1.75-bit recipe; a request with thinking off
-runs without LoopCD, as Sushi's does:
+The options are those of
+[running](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running). The overlay's
+LoopCD weight applies from two passes on (`--loop-cd-omega auto`), as the release runs its 1.75-bit
+recipe; a request with thinking off runs without LoopCD, as Sushi's does:
 
 ```bash
 M=WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all
@@ -114,6 +166,9 @@ ninfer $M --ngram-table models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfe
   --loop-adapter $A:Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
+
+A 1214 adapter attaches to a 1214 artifact the same way. `--loop-passes 3` runs Jason Titus's with
+its halting head, and `--loop-halt-threshold 0` runs either adapter's passes without the head.
 
 Everything else the base model does runs with the loop: prompt chunks and spans, the prefill tail
 (the decoder blocks' visits reach 12 (T - 1) windows further back: 3,938 rows at `T = 2` against
@@ -200,3 +255,80 @@ instead of 6,694 MiB (940).
 Not run with the adapter: answer quality (AIME and the like), the Coder IQ2_XXS artifact, a card
 other than the RTX 4090, every expert pinned, expert parallelism over several devices, images,
 DSpine, context lookup, and more than two sequences at once.
+
+#### The 1214 adapters
+
+One RTX 4090 (450 W, PCIe 4.0 x16, a 48 GB board), December 22, 2026: the 1214 artifact
+([GSQ-RCO IQ2_XXS](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#deepseek-v41-flash-1214))
+with its Engram table and host experts.
+
+**The real-artifact test** passed its 21 checks with both adapters: the checks of the 1017 adapter,
+and that every token halted at the head's first pass gives a run of that many passes, that no token
+halted gives three passes without the head, and that decode steps, a verification's rows, two
+sequences and eager execution halt the same tokens. `r5a-000300` passes its 16 checks on the 1214
+artifact.
+
+**Against the FP64 reference**, on the 81 targets above, with BF16 KV and without the Engram table on
+both sides. The quantized products put the per-token NLL 0.216 nats from the reference on average at
+`T = 1` (mean 3.016114 against 3.084147), so the comparison is again of each change token by token:
+
+| Change against `T = 1` | Reference, mean NLL change | NInfer | Per-token correlation |
+|---|---:|---:|---:|
+| 0xMagnus, `T = 2`, LoopCD 0.3 | -0.005150 | +0.000268 | 0.651 |
+| 0xMagnus, `T = 3`, LoopCD 0.3 | +0.017890 | +0.016388 | 0.683 |
+| 0xMagnus, `T = 3`, LoopCD 0.3, halting at 0.5 | +0.018451 | +0.015221 | 0.677 |
+| Jason Titus, `T = 2`, LoopCD 0.3 | +0.022272 | +0.046137 | 0.676 |
+| Jason Titus, `T = 3`, LoopCD 0.3 | +0.024571 | +0.045788 | 0.756 |
+| Jason Titus, `T = 3`, LoopCD 0.3, halting at 0.5 | +0.025399 | +0.032792 | 0.681 |
+
+The correlations are lower than the 1017 adapter's (0.908-0.919), whose artifact's noise is 0.126
+nats. The heads agree on where to halt: NInfer and the reference keep the same
+number of passes for 79 of the 81 tokens with 0xMagnus's head and for 76 with Jason Titus's. The
+effect of 0xMagnus's head on these tokens' NLL is below the noise, since the reference halts two of
+the 81.
+
+**Perplexity**, 20 disjoint 2,048-token windows of WikiText (40,940 scored tokens):
+
+| Run | Mean NLL | Perplexity | Against the base |
+|---|---:|---:|---:|
+| Base model | 1.277426 | 3.5874 | |
+| 0xMagnus, `T = 1` | 1.277426 (identical) | 3.5874 | 0 |
+| 0xMagnus, `T = 2` | 1.290734 | 3.6355 | +1.34% |
+| 0xMagnus, `T = 2`, LoopCD 0.3 | 1.291472 | 3.6381 | +1.41% |
+| 0xMagnus, `T = 3`, LoopCD 0.3 | 1.290458 | 3.6345 | +1.31% |
+| 0xMagnus, its defaults (`T = 3`, LoopCD 0.3, halting at 0.5) | 1.288608 | 3.6277 | +1.12% |
+| Jason Titus, `T = 2` | 1.298639 | 3.6643 | +2.14% |
+| Jason Titus, its defaults (`T = 2`, LoopCD 0.3) | 1.302523 | 3.6786 | +2.54% |
+| Jason Titus, `T = 3`, LoopCD 0.3 | 1.306425 | 3.6929 | +2.94% |
+| Jason Titus, `T = 3`, LoopCD 0.3, halting at 0.5 | 1.304383 | 3.6854 | +2.73% |
+| `r5a-000300` (trained on 1017), `T = 2` | 1.232640 | 3.4303 | -4.38% |
+
+Both 1214 adapters raise the perplexity of plain text, which their releases run with one pass: they
+loop only inside `<think>`. Halting takes back 0.18-0.21% of it. On this text 0xMagnus's head halts
+42.9% of the tokens after the first pass and 10.4% after the second, more of them as a window goes
+on (23% of its first 81 positions after the first pass, 47% of its second half); Jason Titus's halts
+73.9% after the second, against 74.6% on its author's validation set.
+
+**Speed**, `ninfer-serve --expert-residency host --expert-cache-mib 6912 --max-context 70000 --spec
+none`, every expert pinned, thinking on, one request at a time, 256 greedy tokens, one run a row:
+
+| Run | Input tokens | Time to first token | Prompt | Decode | GPU memory |
+|---|---:|---:|---:|---:|---:|
+| Base model | 4,096 | 5.6 s | 727 tok/s | 28.7 tok/s | 23,978 MiB |
+| Base model | 64,000 | 31.3 s | 2,050 tok/s | 27.8 tok/s | 23,978 MiB |
+| 0xMagnus, its defaults (`T = 3`) | 4,096 | 8.9 s | 460 tok/s | 23.0 tok/s | 25,338 MiB |
+| 0xMagnus, its defaults (`T = 3`) | 64,000 | 37.5 s | 1,709 tok/s | 20.3 tok/s | 25,338 MiB |
+| Jason Titus, its defaults (`T = 2`) | 4,096 | 7.2 s | 568 tok/s | 27.4 tok/s | 26,686 MiB |
+| Jason Titus, its defaults (`T = 2`) | 64,000 | 33.3 s | 1,923 tok/s | 24.4 tok/s | 26,686 MiB |
+| Jason Titus, `T = 3`, halting at 0.5 | 4,096 | 7.7 s | 531 tok/s | 24.1 tok/s | 25,338 MiB |
+| Jason Titus, `T = 3`, halting at 0.5 | 64,000 | 38.0 s | 1,688 tok/s | 22.5 tok/s | 25,338 MiB |
+
+With the adapters the device holds larger workspaces beside the same expert cache, so these runs take
+1.3-2.6 GiB more than the base model's and do not fit a 24 GB card: there the engine gives the expert
+cache less, and the rates are lower. At `T = 3` with 4,096 tokens of context and prompt spans of
+4,097 tokens the workspace takes 2,426 MiB instead of 1,465 MiB, and the latent caches 22 MiB instead
+of 15 MiB. The halting head costs no measurable time: answers of 468-493 tokens after a 54-token
+prompt decode at 25.9 tok/s with 0xMagnus's head and at 25.8 tok/s without it.
+
+Not run with the 1214 adapters: answer quality (AIME and the like), a card other than the RTX 4090,
+the IQ1_M artifact, expert parallelism over several devices, images and drafters.

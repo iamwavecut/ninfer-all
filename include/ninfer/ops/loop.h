@@ -314,6 +314,45 @@ void loop_stack_mix_apply(Tensor& x, std::int32_t streams, const Tensor& u,
 void loop_stack_cd_hidden(Tensor& m, const Tensor& reference, std::int32_t groups,
                           const LoopLaneOmega& omega, bool rms_match, cudaStream_t stream);
 
+/**
+ * The halting head of a recurrent-depth adapter over a stack (DeepSeek-V4.1's,
+ * docs/looped-deepseek.md): after pass `pass` (1 for the first) it settles the columns that need no
+ * further pass. With x_s the H values of stream s of state[:, t] (FP32 [S H, T]):
+ *
+ *   c = sum_s streams[s] * x_s,   l(t) = sum_i weight[i] * c[i] / rms(c) + bias
+ *
+ * with rms(c) = sqrt(mean(c^2) + 1e-6), column t halts when l(t) >= threshold (the logit of the
+ * halting probability). `depth` (I32 [T]) holds the pass each column settled at, 0 while it runs: a
+ * halting column at 0 takes `pass`, and every other value stays. With `starts`, the head's first
+ * pass of a call, every column starts at 0 whatever `depth` held. weight FP32 [H], streams FP32
+ * [S], bias FP32 [1], all read alone; one column's result does not depend on the others.
+ */
+struct LoopHaltHead {
+    Tensor weight;
+    Tensor streams;
+    Tensor bias;
+};
+void loop_stack_halt(const Tensor& state, const LoopHaltHead& head, float threshold,
+                     std::int32_t pass, bool starts, Tensor& depth, cudaStream_t stream);
+
+// The columns t of a call whose depth[t] (I32 [T], loop_stack_halt's) lies in [first, last].
+struct LoopDepthColumns {
+    Tensor depth;
+    std::int32_t first = 0;
+    std::int32_t last  = 0;
+};
+// destination[:, t] = source[:, t] for the selected columns, bit for bit; the others stay. FP32
+// [N, T] contiguous each, apart from one another.
+void loop_copy_columns(const Tensor& source, const LoopDepthColumns& columns, Tensor& destination,
+                       cudaStream_t stream);
+// u[:, t] = 0 for the selected columns of a low-rank product (FP32 [R, T] contiguous), whose
+// expansion then adds exactly nothing to them; the others stay.
+void loop_clear_columns(Tensor& u, const LoopDepthColumns& columns, cudaStream_t stream);
+// rows[t] = the lane omega gives column t (LoopLaneOmega) for the selected columns and -1 for the
+// others, a row of one column each: LoopCD-Hidden over them leaves every other column as it is.
+void loop_column_lanes(const LoopLaneOmega& omega, const LoopDepthColumns& columns, Tensor& rows,
+                       cudaStream_t stream);
+
 // The workspace of loop_cd_logits for a call of T columns.
 [[nodiscard]] std::size_t loop_cd_logits_workspace_bytes(std::int32_t columns);
 
