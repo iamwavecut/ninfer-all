@@ -77,7 +77,13 @@ enum class QType : std::uint16_t {
     // 128 low-nibble-first bytes followed by a binary16 scale and a fractional offset.
     // The represented value is BF16((code + offset) * scale), with both operations in FP32.
     FRACTIONAL_Q4_G256 = 38,
+    // Transpose each 4 x 4 array of code bytes for one K32 MMA fragment.
+    FRACTIONAL_Q4_G256_MMA = 39,
 };
+
+[[nodiscard]] constexpr bool is_fractional_q4(QType q) {
+    return q == QType::FRACTIONAL_Q4_G256 || q == QType::FRACTIONAL_Q4_G256_MMA;
+}
 
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||

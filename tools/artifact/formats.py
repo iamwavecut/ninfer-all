@@ -202,9 +202,11 @@ GGUF_FORMATS_BY_TYPE = MappingProxyType(
 CODED_BF16_FORMATS = MappingProxyType(
     {item.name: item for item in (BF16_C12_G256, BF16_C12_G320)}
 )
+FRACTIONAL_Q4_G256_MMA = RowBlockFormat("fractional_q4_g256_mma", 256, 132)
 FRACTIONAL_Q4_G256 = RowBlockFormat("fractional_q4_g256", 256, 132)
 ROW_BLOCK_FORMATS = MappingProxyType({
     **CODED_BF16_FORMATS,
+    FRACTIONAL_Q4_G256_MMA.name: FRACTIONAL_Q4_G256_MMA,
     FRACTIONAL_Q4_G256.name: FRACTIONAL_Q4_G256,
 })
 NUMERIC_FORMATS = MappingProxyType(
@@ -310,6 +312,7 @@ __all__ = [
     "ROW_BLOCK_FORMATS",
     "RowBlockFormat",
     "FRACTIONAL_Q4_G256",
+    "FRACTIONAL_Q4_G256_MMA",
     "GGUF_FORMATS_BY_TYPE",
     "NUMERIC_FORMATS",
     "DirectFormat",

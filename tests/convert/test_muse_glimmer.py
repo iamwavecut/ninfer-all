@@ -402,12 +402,17 @@ def test_fractional_q4_preserves_group_words_and_pads_rows(tmp_path, monkeypatch
             ("dflash2/feature_projection", draft.values["fc"]),
         ):
             parent, begin, end = _parts(artifact, name)
-            assert artifact.object(parent).format == "fractional_q4_g256"
+            mma = name != "text/token_embedding"
+            fmt = "fractional_q4_g256_mma" if mma else "fractional_q4_g256"
+            assert artifact.object(parent).format == fmt
             raw = bytearray(artifact.read_object(parent))
             blocks = torch.frombuffer(raw, dtype=torch.uint8).view(-1, 132)[begin // 256:end // 256]
             params = blocks[:, 128:].view(torch.float16).float()
             columns = torch.arange(256)
-            q = (blocks[:, columns // 2] >> (4 * (columns % 2))) & 15
+            byte = columns // 2
+            if mma:
+                byte = 16 * (byte // 16) + 4 * (byte % 4) + (byte // 4) % 4
+            q = (blocks[:, byte] >> (4 * (columns % 2))) & 15
             values = ((q + params[:, 1:]) * params[:, :1]).bfloat16().view(-1, ref.size(1))
             assert torch.equal(values[:len(ref)].view(torch.int16), ref.view(torch.int16))
             assert not values[len(ref):].count_nonzero()

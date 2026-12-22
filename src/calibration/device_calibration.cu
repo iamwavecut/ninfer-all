@@ -33,6 +33,7 @@
 #include "ops/linear/gguf/grouped_q5.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_general_routes.h"
+#include "ops/linear/q4/fractional.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 #include "ops/linear_add/q4/q4_linear_add_dispatch.h"
@@ -51,6 +52,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <exception>
 #include <limits>
 #include <map>
@@ -186,6 +188,38 @@ SyntheticWeight row_split_weight(QType qtype, std::int32_t n, std::int32_t k) {
     w.group             = group;
     w.layout            = QuantLayout::RowSplit;
     w.scale_dtype       = DType::FP16;
+    return result;
+}
+
+// Muse Glimmer's packed INT4 weight for the tensor cores: blocks of 256 codes, an FP16 scale and an
+// FP16 offset.
+SyntheticWeight fractional_q4_weight(std::int32_t n, std::int32_t k) {
+    constexpr std::size_t kBlock = 132;
+    std::vector<std::uint8_t> bytes(std::size_t(n) * (std::size_t(k) / 256) * kBlock);
+    std::mt19937 random(0xf4u);
+    for (std::size_t at = 0; at < bytes.size(); at += kBlock) {
+        for (std::size_t word = 0; word < 128; word += 4) {
+            const std::uint32_t codes = random();
+            std::memcpy(bytes.data() + at + word, &codes, 4);
+        }
+        const std::uint16_t params[2] = {0x1400, 0xc780}; // 2^-10 and -7.5
+        std::memcpy(bytes.data() + at + 128, params, 4);
+    }
+    SyntheticWeight result{DeviceBuffer(bytes.size()), {}};
+    CUDA_CHECK(ninfer::copy_and_wait(result.storage.p, bytes.data(), bytes.size(),
+                                     cudaMemcpyHostToDevice));
+    Weight& w       = result.weight;
+    w.payload       = result.storage.p;
+    w.payload_bytes = bytes.size();
+    w.qtype         = QType::FRACTIONAL_Q4_G256_MMA;
+    w.shape[0]      = n;
+    w.shape[1]      = k;
+    w.ndim          = 2;
+    w.qdata         = result.storage.p;
+    w.n             = n;
+    w.k             = k;
+    w.group         = 256;
+    w.layout        = QuantLayout::RowBlocks;
     return result;
 }
 
@@ -2227,6 +2261,44 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+// The packed INT4 products (ops/linear/q4/fractional.h) at the gate/up projection of Muse Glimmer.
+// A candidate must give the compiled route's bits.
+void calibrate_fractional_q4(ops::DeviceRouteProfile& profile, Timer& timer,
+                             const CalibrationOptions& options) {
+    const auto wanted = [&](std::string_view key) { return key.starts_with(options.only); };
+    if (!wanted(ops::detail::kFractionalQ4VectorRoute) &&
+        !wanted(ops::detail::kFractionalQ4MatrixRoute)) {
+        return;
+    }
+    constexpr std::int32_t rows = 39936, k = 6656, most = 16;
+    SyntheticWeight weight = fractional_q4_weight(rows, k);
+    const DeviceBuffer input = bf16_buffer(std::size_t(k) * most);
+    const DeviceBuffer output(std::size_t(rows) * most * sizeof(float));
+    const auto run = [&](std::int32_t cols, cudaStream_t stream) {
+        const Tensor x(input.p, DType::BF16, {k, cols});
+        Tensor out(output.p, DType::FP32, {rows, cols});
+        ops::linear(x, weight.weight, out, stream);
+    };
+    const auto result = [&](std::int32_t cols) {
+        return std::pair<const void*, std::size_t>{output.p, std::size_t(rows) * cols};
+    };
+    const bool tensor_cores = ops::current_device_compute_capability() >= 80;
+    std::vector<Family> families = {
+        {std::string(ops::detail::kFractionalQ4VectorRoute),
+         tensor_cores ? std::vector<std::int32_t>{1} : std::vector<std::int32_t>{1, 8, 16}, run,
+         result, {}, true}};
+    if (tensor_cores) {
+        families.push_back({std::string(ops::detail::kFractionalQ4MatrixRoute), {4, 8, 12, 16}, run,
+                            result, {}, true});
+    }
+    for (const Family& family : families) {
+        auto bands = sweep(family, timer, options);
+        if (bands.empty()) { continue; }
+        profile.routes[family.key] = std::move(bands);
+        ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+    }
+}
+
 // The cuBLAS prefill route's width gate (--prefill-cublas) per Op, through the public Ops under
 // AllowPrefillCublas, at the 27B's registered shapes. Each Op is timed twice: at widths the integer
 // A8 mainloop cannot take, where the A16 mainloop is the alternative, and at multiples of its
@@ -2856,6 +2928,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         calibrate_nvfp4_fused(profile, timer, options);
         if (!ops::turing_shapes_here()) { calibrate_nvfp4_general(profile, timer, options); }
     }
+    if (projections && !gguf_only) { calibrate_fractional_q4(profile, timer, options); }
     if (options.linear_attention && !gguf_only && !ops::current_device_pascal()) {
         calibrate_linear_attention(profile, timer, options);
     }

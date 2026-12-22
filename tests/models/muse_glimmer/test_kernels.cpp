@@ -29,6 +29,7 @@
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/kv_format.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/device_route.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -158,6 +159,13 @@ void fractional_case() {
                 __float2bfloat16((float(code) + __half2float(params[1])) * __half2float(params[0]));
         }
     }
+    auto packed = bytes;
+    for (int i = 0; i < n * groups; ++i) {
+        for (int j = 0; j < 128; ++j) {
+            packed[132 * i + 16 * (j / 16) + 4 * (j % 4) + (j / 4) % 4] = bytes[132 * i + j];
+        }
+    }
+    auto tiles = upload(packed);
     auto data = upload(bytes);
     const std::vector<std::int32_t> ids{79, 0, 7};
     auto indices = upload(ids);
@@ -194,6 +202,8 @@ void fractional_case() {
                                                            {width, 65},
                                                            {4096, 65},
                                                            {19968, 16}}) {
+        weight.qtype = QType::FRACTIONAL_Q4_G256;
+        weight.qdata = data.p;
         weight.k          = k_in;
         weight.n          = std::min(n, int(decoded.size()) / k_in / 16 * 16);
         const int outputs = weight.n * t;
@@ -208,6 +218,24 @@ void fractional_case() {
         Tensor rounded(y.p, DType::BF16, {weight.n, t});
         ops::linear(input, weight, rounded, nullptr);
         const auto half = download<__nv_bfloat16>(y, outputs);
+        weight.qtype = QType::FRACTIONAL_Q4_G256_MMA;
+        weight.qdata = tiles.p;
+        ops::linear(input, weight, out, nullptr);
+        const auto reordered = download<float>(y, outputs);
+        report(reordered == actual, "fractional Q4 MMA matches row order T=" + std::to_string(t));
+        for (const auto& [key, route] : {std::pair<std::string, std::string>{"vector", "r2"},
+                                         {"vector", "r4"},
+                                         {"vector", "r8"},
+                                         {"matrix", "prefetch4"}}) {
+            const ops::DeviceRouteForce force("fractional_q4/" + key, route);
+            for (const bool mma : {false, true}) {
+                weight.qtype = mma ? QType::FRACTIONAL_Q4_G256_MMA : QType::FRACTIONAL_Q4_G256;
+                weight.qdata = mma ? tiles.p : data.p;
+                ops::linear(input, weight, out, nullptr);
+                report(download<float>(y, outputs) == actual,
+                       "fractional Q4 " + route + (mma ? " MMA" : "") + " T=" + std::to_string(t));
+            }
+        }
         bool rounded_ok = true;
         double error = 0, power = 0;
         for (int i = 0; i < outputs; ++i) {

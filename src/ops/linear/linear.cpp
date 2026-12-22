@@ -114,7 +114,7 @@ bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream,
                      const void* vector_input = nullptr) {
-    if (w.qtype == QType::FRACTIONAL_Q4_G256) {
+    if (is_fractional_q4(w.qtype)) {
         detail::fractional_q4(x, w, out, policy, stream);
         return;
     }
@@ -233,7 +233,7 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         throw std::invalid_argument("linear workspace: invalid token interval");
     }
 
-    if (qtype == QType::FRACTIONAL_Q4_G256) {
+    if (is_fractional_q4(qtype)) {
         detail::validate_fractional_q4(output_rows, input_rows, policy);
         return 0;
     }
@@ -361,6 +361,7 @@ bool linear_writes_fp32(QType format) noexcept {
     case QType::FP8_E4M3FN_ROW_BF16:
     case QType::NVFP4:
     case QType::FRACTIONAL_Q4_G256:
+    case QType::FRACTIONAL_Q4_G256_MMA:
         return true;
     default:
         return is_gguf(format);
@@ -385,6 +386,7 @@ LinearShareUnits linear_share_units(QType format) noexcept {
     case QType::FP8_E4M3FN_ROW_BF16:
         return detail::kFp8ShareUnits;
     case QType::FRACTIONAL_Q4_G256:
+    case QType::FRACTIONAL_Q4_G256_MMA:
         return {16, 256};
     case QType::NVFP4:
         return detail::kNvfp4ShareUnits;
