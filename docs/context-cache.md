@@ -61,10 +61,11 @@ and gives them back to the prompt where the returned text is the same:
   text, a tool call whose JSON the client wrote again in another form, a reply another server
   wrote.
 - Only the runs that differ from the tokenizer's are kept, in up to 16 MiB of host memory, the least
-  recently used going first. A restart empties it, so the first turn after one can still read a
-  reply again.
-- With `cache_prompt` set to `false`, or with `--no-prefix-reuse`, a prompt takes the tokenizer's
-  tokens only. So do the prompts of `/v1/completions`.
+  recently used going first. A restart or `POST /v1/cache/clear` empties it, so the first turn
+  after one can still read a reply again.
+- A prompt that fits the context only in the tokenizer's tokens takes those.
+- With `--no-prefix-reuse` a prompt takes the tokenizer's tokens only. So do the prompts of
+  `/completion` and `/v1/completions`.
 
 `sampled_tokens` in the [request log](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log) counts the prompt tokens taken this way.
 

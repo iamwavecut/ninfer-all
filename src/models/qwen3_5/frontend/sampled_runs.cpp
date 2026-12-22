@@ -48,6 +48,13 @@ void SampledRuns::forget(TextHash end, std::size_t bytes) {
     }
 }
 
+void SampledRuns::clear() {
+    const std::lock_guard lock(mutex_);
+    index_.clear();
+    entries_.clear();
+    bytes_ = 0;
+}
+
 std::size_t SampledRuns::size() const {
     const std::lock_guard lock(mutex_);
     return entries_.size();

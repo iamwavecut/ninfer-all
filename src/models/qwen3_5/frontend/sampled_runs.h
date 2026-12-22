@@ -48,6 +48,7 @@ public:
     [[nodiscard]] std::shared_ptr<const std::vector<int>> find(TextHash end, std::size_t bytes);
     void keep(TextHash end, std::size_t bytes, std::vector<int> tokens);
     void forget(TextHash end, std::size_t bytes);
+    void clear();
     [[nodiscard]] std::size_t size() const;
 
 private:

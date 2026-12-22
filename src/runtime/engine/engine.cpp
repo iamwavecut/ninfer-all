@@ -2269,7 +2269,7 @@ void Engine::clear_context_cache() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::scoped_lock io(impl_->slot_io_mutex);
     if (impl_->with_own_core([](auto& core) { core.clear_context_cache(); })) {
-        impl_->frontend().clear_media_cache();
+        impl_->frontend().clear_caches();
         return;
     }
     std::visit(
@@ -2284,7 +2284,7 @@ void Engine::clear_context_cache() {
             }
         },
         impl_->core);
-    impl_->frontend().clear_media_cache();
+    impl_->frontend().clear_caches();
 }
 
 std::vector<SlotState> Engine::slot_states() const {

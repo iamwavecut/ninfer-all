@@ -138,7 +138,8 @@ const Vocabulary& vocabulary() {
     return value;
 }
 
-q::Frontend make_frontend(ninfer::models::Architecture architecture, const std::string& chat) {
+q::Frontend make_frontend(ninfer::models::Architecture architecture, const std::string& chat,
+                          std::uint32_t max_context = std::numeric_limits<std::uint32_t>::max()) {
     const Vocabulary& v = vocabulary();
     q::FrontendResources resources{.tokenizer_json         = v.tokenizer,
                                    .tokenizer_config_json  = v.config,
@@ -149,7 +150,7 @@ q::Frontend make_frontend(ninfer::models::Architecture architecture, const std::
     q::FrontendOptions options;
     options.architecture   = architecture;
     options.vision_enabled = false;
-    options.max_context    = std::numeric_limits<std::uint32_t>::max();
+    options.max_context    = max_context;
     return q::make_frontend(resources, options);
 }
 
@@ -284,6 +285,35 @@ void test_opened_reasoning() {
     expect(ids_of(frontend.prepare(input(turns))) == before, "the latest reply is the one kept");
 }
 
+// A reply in more tokens than the tokenizer's, in a context that holds the next prompt only in the
+// tokenizer's: the prompt is accepted as it was, and the count agrees with it.
+void test_context_limit() {
+    const std::string chat = read_source("tools/chat_templates/qwen3_8.jinja");
+    const auto user        = message(User, "ab?");
+    const Ids reply = joined({by_byte("ab ab ab"), by_byte("\n"), {marker("</think>")},
+                              by_byte("\n\nab"), {marker("<|im_end|>")}});
+    const std::vector<ninfer::ChatMessage> turns = {user, message(Assistant, "ab", "ab ab ab"),
+                                                    message(User, "more")};
+    const auto wide = make_frontend(ninfer::models::Architecture::Qwen3_5, chat);
+    const Ids plain = ids_of(wide.prepare(input(turns, false)));
+    wide.prepare(input({user})).take_reply_keeper()(reply);
+    const std::size_t longer = ids_of(wide.prepare(input(turns))).size();
+    expect(longer > plain.size(), "the reply's own tokens are more");
+    for (std::size_t context = plain.size(); context <= longer; ++context) {
+        const auto frontend = make_frontend(ninfer::models::Architecture::Qwen3_5, chat,
+                                            static_cast<std::uint32_t>(context));
+        frontend.prepare(input({user})).take_reply_keeper()(reply);
+        auto prompt = frontend.prepare(input(turns));
+        expect(context < longer ? ids_of(prompt) == plain : ids_of(prompt).size() == longer,
+               "the prompt fits the context");
+        expect(static_cast<bool>(prompt.take_reply_keeper()), "its reply is still kept");
+        expect(frontend.count_tokens(input(turns)) == ids_of(prompt).size(),
+               "the count is the prompt's at the limit");
+    }
+    wide.clear_caches();
+    expect(ids_of(wide.prepare(input(turns))) == plain, "a cleared cache forgets the replies");
+}
+
 void test_tool_call() {
     const auto frontend = make_frontend(ninfer::models::Architecture::Mistral5,
                                         read_source("tools/chat_templates/mistral5.jinja"));
@@ -371,6 +401,7 @@ int main() {
     try {
         test_encoder();
         test_opened_reasoning();
+        test_context_limit();
         test_tool_call();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

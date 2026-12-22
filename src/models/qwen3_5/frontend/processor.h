@@ -298,6 +298,13 @@ encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                      MediaPads pads             = kQwenMediaPads,
                      SampledRuns* sampled       = nullptr);
 
+// The tokens a prompt of at most `maximum_prompt_tokens` takes with `sampled` runs; a longer one
+// counts in the tokenizer's tokens.
+[[nodiscard]] std::size_t count_rendered_chat(const Tokenizer& tokenizer,
+                                              const RenderedChat& rendered,
+                                              std::size_t maximum_prompt_tokens, MediaPads pads,
+                                              SampledRuns* sampled);
+
 class Processor {
 public:
     Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& chat_template,
@@ -306,7 +313,9 @@ public:
     [[nodiscard]] std::size_t count_tokens(std::vector<ChatMessage> messages,
                                            ChatRenderOptions render_options  = {},
                                            const PreparationControl& control = {},
-                                           SampledRuns* sampled              = nullptr) const;
+                                           std::size_t maximum_prompt_tokens =
+                                               std::numeric_limits<std::size_t>::max(),
+                                           SampledRuns* sampled = nullptr) const;
 
     ProcessedInput
     process(std::vector<ChatMessage> messages, ChatRenderOptions render_options = {},

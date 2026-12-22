@@ -2049,6 +2049,8 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         input.context_cache.keep_sampled_tokens ? impl_->sampled_runs.get() : nullptr;
     const PromptGraft* graft              = impl_->find_graft(options.graft);
     const std::size_t graft_tokens        = graft ? graft_context_slots(*graft) : 0U;
+    const std::size_t prompt_context =
+        impl_->max_context > graft_tokens ? impl_->max_context - graft_tokens : 0U;
     std::vector<fi::ChatMessage> messages = convert_messages(std::move(input.messages));
     const bool has_media =
         std::any_of(messages.begin(), messages.end(),
@@ -2060,10 +2062,8 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, impl_->tool_call_syntax()), control);
         const std::uint32_t count = checked_token_count(
-            graft_tokens + fi::encode_rendered_chat(*impl_->tokenizer, rendered,
-                                                    std::numeric_limits<std::size_t>::max(),
-                                                    fi::kQwenMediaPads, sampled)
-                               .input_ids.size());
+            graft_tokens + fi::count_rendered_chat(*impl_->tokenizer, rendered, prompt_context,
+                                                   fi::kQwenMediaPads, sampled));
         fi::check_preparation_control(control, "tokenization");
         return count;
     }
@@ -2075,7 +2075,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
             graft_tokens + processor.count_tokens(
                                std::move(messages),
                                render_options(options, impl_->tool_call_syntax()), control,
-                               sampled));
+                               prompt_context, sampled));
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
 }
 
@@ -2083,8 +2083,10 @@ runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept
     return impl_ ? impl_->media_cache.get() : nullptr;
 }
 
-void Frontend::clear_media_cache() const noexcept {
-    if (impl_ && impl_->media_cache) { impl_->media_cache->clear(); }
+void Frontend::clear_caches() const noexcept {
+    if (!impl_) { return; }
+    impl_->sampled_runs->clear();
+    if (impl_->media_cache) { impl_->media_cache->clear(); }
 }
 
 std::shared_ptr<PreparedMediaPayload>

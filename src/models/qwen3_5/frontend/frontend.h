@@ -157,7 +157,8 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
-    void clear_media_cache() const noexcept;
+    // Forgets the prepared media and the tokens of earlier replies.
+    void clear_caches() const noexcept;
     // Borrowed from the model frontend; the executor does not own it.
     [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
     // Request-owned temporary BF16 output; no eviction or blocking on the media budget.
