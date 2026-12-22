@@ -145,7 +145,8 @@ call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB bes
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
 Volta or newer GPU, and 4 on older GPUs and across devices. With [GGUF blocks](#gsq-rco-iq3_xxs) a single
-Ada or Blackwell GPU uses 4 and an older one 3.
+Ampere or newer GPU [adapts the width](#gsq-rco-iq3_xxs) of each round between 1 and 15 drafts
+(`--adaptive-mtp`), and an older one uses 3.
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
 has no drafter. At
@@ -981,11 +982,24 @@ is the faster one for replies, 22.0 and 19.6 tok/s with 7 drafts in the [documen
 | Tesla P40, 250 W | story | 11.3 | 11.2 | 9.7 | — | 8.0 |
 | Tesla P40, 250 W | C++ queue | 12.4 | 12.6 | 11.6 | — | 9.1 |
 
-A GGUF verification costs more for each added row than an NVFP4 one. Without `--spec` a lone request takes 4
-drafts a round on Ada and Blackwell and 3 on older cards, where three were faster than four in all nine
-requests, by 0.5–16%. On the RTX 4090 four were faster in every request, on the RTX 5090 three in two of
-three. The A100 and Turing cards follow the older cards' rule without a measurement of their own.
-`--spec dflash2 --draft-tokens N --lookup-ngram 8` sets another width.
+These widths ran on releases of 22 December 2026. A GGUF verification of up to eight rows costs more for each
+added row than an NVFP4 one, and little more past them: 15 drafts gain on code and lose on prose. Without `--spec` a
+lone request on Ampere and newer therefore adapts each round between 1 and 15 drafts (`--adaptive-mtp`) to
+how far the drafts survive and what the rounds of each width cost. Before Ada it steps over 5 to 7 drafts, whose
+six to eight rows take longer than nine. The fixed widths before it (4 on the RTX 5090 and 4090, 3 on the
+RTX 3090) and the adaptive one, greedy, low effort, tok/s:
+
+| Card | C++ queue | Recurrence | Story | Explanation in Russian | 8,191-token summary |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090, 575 W | 255.9, 279.4 | 324.4, 383.7 | 157.3, 162.6 | 144.5, 152.9 | 179.6, 185.6 |
+| RTX 4090, 450 W | 187.4, 193.3 | 248.0, 322.1 | 125.0, 123.8 | 105.0, 106.3 | 141.5, 140.2 |
+| RTX 3090, 350 W | 97.9, 105.0 | 124.8, 165.4 | 71.3, 70.0 | 62.2, 62.3 | 79.0, 79.3 |
+
+Older cards take 3 drafts, where three were faster than four in all nine requests above, by 0.5–16%. The A100
+follows the RTX 3090's rule and Turing the older cards' without a measurement of their own. The width follows
+measured times, so where two tokens' logits nearly tie a greedy reply can differ between two runs; a fixed width
+with `--no-draft-probes` repeats.
+`--spec dflash2 --draft-tokens N --lookup-ngram 8` sets a fixed width.
 
 **Numerical checks.** All 627 text tensors of the artifact were compared with the GGUF, rows in the
 release's order: every byte is equal. An FP64 run of the stored weights

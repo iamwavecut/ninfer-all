@@ -155,7 +155,8 @@ struct SpeculativeOptions {
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
     // (draft_confidence), unless lookup_ngram is set; Muse Glimmer with its DFlash2 drafter at
     // max_concurrency 1 or 2. One request on a single Volta or newer GPU uses up to
-    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on a card before Ada
+    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on Ampere and newer an
+    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card
     // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. At
     // max_concurrency 1 a lookup of kAutomaticLookupNgram tokens runs beside the drafter
     // unless lookup_ngram is set, or alone without the drafter. Others run without drafts.
@@ -173,6 +174,7 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
     static constexpr std::uint32_t kAutomaticGgufDFlash2Tokens        = 3;
+    static constexpr std::uint32_t kAutomaticGgufAdaptiveDFlash2Tokens = 15;
     static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens       = 5;
     static constexpr std::uint32_t kAutomaticVoltaDenseDFlash2Tokens  = 7;
     // The copy proposals' width beside a Qwen3.5-core drafter (ngram_draft_tokens).

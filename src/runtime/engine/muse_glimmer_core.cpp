@@ -258,6 +258,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     // --nvfp4-w4a8-int name every pass's route themselves.
     // A GGUF's text blocks have no NVFP4 projection for either route.
     const bool gguf_text    = mg::has_gguf_text(reader);
+    // Before Ada the vector kernels take six to eight rows of these blocks slower than the matrix
+    // kernels take nine: with fixed widths of 4, 5, 7 and 8 drafts an RTX 3090 decoded code at
+    // 102.1, 94.9, 92.1 and 105.1 tok/s and a story at 66.2, 57.5, 50.7 and 55.3.
+    if (gguf_text && device.compute_capability() < 89) { instance->costly_drafts = {5, 7}; }
     const bool int8_prompts = fast_prefill_int8(device.compute_capability());
     executor.fast_prefill   = options.fast_prefill && int8_prompts && !gguf_text &&
                             !options.nvfp4_w4a16 &&

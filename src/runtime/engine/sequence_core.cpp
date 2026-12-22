@@ -402,6 +402,9 @@ struct SequenceCore<Instance>::Impl {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
             mtp_controller->reset(model_drafts, 1);
+            if constexpr (requires { i.costly_drafts; }) {
+                mtp_controller->avoid(i.costly_drafts.first, i.costly_drafts.second);
+            }
         }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
