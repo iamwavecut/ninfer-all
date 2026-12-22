@@ -409,12 +409,14 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         // A single request already reserves seven lookup drafts. On Volta and newer,
         // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
-        // Two requests share their prompt passes with the drafter and keep four drafts each. So
-        // does a GGUF's text model, whose verification costs more a row. The IQ3_XXS build decoded
-        // a 4,097-token document's summary at 309, 281 and 268 tok/s with three, four and seven
-        // drafts on an RTX 5090, 208, 216 and 216 on an RTX 4090, 135, 126 and 120 on an RTX 3090;
-        // a story at 217, 214 and 190, 148, 148 and 141, 99, 91 and 77; code at 250, 259 and 241,
-        // 174, 190 and 192, 110, 109 and 93.
+        // Two requests share their prompt passes with the drafter and keep four drafts each. A
+        // GGUF's text model costs more a verified row: a lone request takes four drafts on Ada and
+        // Blackwell and three on older cards. The IQ3_XXS build decoded a 4,097-token document's
+        // summary at 309, 281 and 268 tok/s with three, four and seven drafts on an RTX 5090, 208,
+        // 216 and 216 on an RTX 4090, 135, 126 and 120 on an RTX 3090, 93, 92 and 80 on a Tesla
+        // V100, 14.8, 12.8 and 10.8 on a P40; a story at 217, 214 and 190, 148, 148 and 141, 99, 91
+        // and 77, 69, 62 and 54, 11.2, 9.7 and 8.0; code at 250, 259 and 241, 174, 190 and 192,
+        // 110, 109 and 93, 76, 73 and 63, 12.6, 11.6 and 9.1.
         if (options.max_concurrency > 2) { return options; }
         if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
@@ -422,11 +424,16 @@ EngineOptions with_family_speculation(EngineOptions options) {
         const artifact::Reader reader(options.artifact_path);
         const auto& components = reader.directory().components;
         if (const auto it = components.find("dflash2"); it != components.end()) {
-            const bool wide  = options.max_concurrency == 1 && options.devices.size() <= 1 &&
-                               !options.tensor_parallel && head_compute_capability(options) >= 70 &&
-                               !models::muse_glimmer::has_gguf_text(reader);
-            const auto width = wide ? SpeculativeOptions::kAutomaticMuseDFlash2Tokens
-                                    : SpeculativeOptions::kAutomaticDFlash2Tokens;
+            auto width = SpeculativeOptions::kAutomaticDFlash2Tokens;
+            if (options.max_concurrency == 1 && options.devices.size() <= 1 &&
+                !options.tensor_parallel) {
+                const int capability = head_compute_capability(options);
+                if (models::muse_glimmer::has_gguf_text(reader)) {
+                    if (capability < 89) { width = SpeculativeOptions::kAutomaticGgufDFlash2Tokens; }
+                } else if (capability >= 70) {
+                    width = SpeculativeOptions::kAutomaticMuseDFlash2Tokens;
+                }
+            }
             // Leave malformed blocks to the model's config validation.
             const auto block         = it->second.config.value("block_size", 0U);
             speculative.backend      = SpeculativeBackend::DFlash2;

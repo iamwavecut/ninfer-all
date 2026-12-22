@@ -258,13 +258,16 @@ void check_drafting(const char* artifact) {
         automatic.speculative.automatic = true;
         Engine engine(automatic);
         const SpeculativeOptions& chosen = engine.options().speculative;
-        int major                        = 0;
+        int major = 0, minor = 0;
         expect(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                      automatic.device) == cudaSuccess,
+                                      automatic.device) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                                          automatic.device) == cudaSuccess,
                "read the device compute capability");
-        // A GGUF's text blocks take four drafts on every card.
-        const bool gguf           = models::muse_glimmer::has_gguf_text(artifact::Reader(artifact));
-        const std::uint32_t width = major >= 8 && !gguf ? 7U : 4U;
+        const int capability = 10 * major + minor;
+        const bool gguf      = models::muse_glimmer::has_gguf_text(artifact::Reader(artifact));
+        const std::uint32_t width =
+            gguf ? (capability >= 89 ? 4U : 3U) : (capability >= 70 ? 7U : 4U);
         expect(chosen.backend == SpeculativeBackend::DFlash2 && chosen.draft_tokens == width &&
                    !chosen.draft_min_p &&
                    chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,
