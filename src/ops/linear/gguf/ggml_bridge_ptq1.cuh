@@ -6,7 +6,8 @@
 // values 80 + 8 t + 4 g ..), so walking a word's five base-3 digits in turn yields the words of the
 // activation's four 32-value slices in turn, and no lane ever decodes a digit it does not use.
 //
-// The staged sm_86 schedule copies single-column weights to shared memory with cp.async.cg.
+// Where the card's profile names it, the staged schedule copies single-column weights to shared
+// memory with cp.async.cg (sm_80 and newer).
 // Both schedules use the same reduction groups and sum the same slices in the same order.
 
 #include "../../common/device_route_lookup.h"
@@ -30,9 +31,10 @@ inline constexpr int kBlockWords      = kBlockBytes / 4;
 // Columns this kernel takes in one launch.
 inline constexpr int kMaxColumns      = 8;
 
-[[nodiscard]] inline bool use_sm86_staged(int columns) {
-    // A driver can JIT older PTX on an sm_86 card. That image has no cp.async.
-    return device_facts().cc == 860 && current_device_tier() == DeviceTier::Ampere &&
+[[nodiscard]] inline bool use_staged(int columns) {
+    // The tier is the loaded image's: a driver can JIT older PTX, which has no cp.async.
+    const DeviceTier tier = current_device_tier();
+    return (tier == DeviceTier::Ampere || tier == DeviceTier::Blackwell) &&
            device_route_schedule("gguf_vector/ptq1_0", columns) == "staged";
 }
 
@@ -220,7 +222,7 @@ __device__ __forceinline__ void slice(const VecArgs& p, int planes, int blk_inde
     }
 }
 
-// Helpers for the sm_86 T=1 SMEM-staged path (lazy tail unpack + fused dp4a).
+// Helpers for the T=1 staged path (lazy tail unpack + fused dp4a).
 __device__ __forceinline__ int4 load_plane1(const VecArgs& p, int planes, int blk_index,
                                             int plane) {
     const auto* q = reinterpret_cast<const int4*>(p.qs) + blk_index;
@@ -396,7 +398,7 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block,
 #endif
 }
 
-// Original zero-SMEM direct __ldg path (unchanged SASS for sm_89, sm_120, sm_80, RTX 3090, pre-sm_80).
+// The compiled route: direct __ldg reads, no shared memory.
 template <int T, bool Fused>
 __device__ __forceinline__ void rows(const VecArgs& p, int block, int blocks, int group) {
     const int warp = threadIdx.x >> 5;
@@ -485,10 +487,9 @@ __device__ __forceinline__ void rows(const VecArgs& p, int block, int blocks, in
 }
 
 template <int Group>
-__device__ __forceinline__ void issue_chunk_sm86(std::uint32_t (&smem_warp)[2][32 * kBlockWords],
-                                                 const std::uint8_t* base0,
-                                                 const std::uint8_t* base1, int b0, int nb,
-                                                 int g_id, int q, bool aligned16) {
+__device__ __forceinline__ void issue_chunk(std::uint32_t (&smem_warp)[2][32 * kBlockWords],
+                                            const std::uint8_t* base0, const std::uint8_t* base1,
+                                            int b0, int nb, int g_id, int q, bool aligned16) {
     const int blocks_left      = min(Group, nb - b0);
     const int smem_off         = g_id * Group * kBlockWords;
     const std::int64_t bo      = std::int64_t(b0) * kBlockBytes;
@@ -518,11 +519,10 @@ __device__ __forceinline__ void issue_chunk_sm86(std::uint32_t (&smem_warp)[2][3
     cp_async_commit();
 }
 
-// sm_86 T=1 cp.async.cg kernel with 7 KiB of shared memory.
+// The staged T=1 cp.async.cg kernel, with 7 KiB of shared memory.
 template <bool Fused, int Group>
-__launch_bounds__(kWarps * 32, 6) __global__ void kernel_sm86(VecArgs p) {
-// An sm_86 device can load the sm_80 image. Both implement cp.async.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
+__launch_bounds__(kWarps * 32, 6) __global__ void staged_kernel(VecArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int warp       = threadIdx.x >> 5;
     const int lane       = threadIdx.x & 31;
     constexpr int per    = 32 / Group;
@@ -542,7 +542,7 @@ __launch_bounds__(kWarps * 32, 6) __global__ void kernel_sm86(VecArgs p) {
     set_rows<Fused>(p, min(first_set0 + g_id, sets - 1), row);
     const std::uint8_t* base[2] = {p.weight + std::int64_t(row[0]) * p.row_bytes,
                                    p.weight + std::int64_t(row[1]) * p.row_bytes};
-    issue_chunk_sm86<Group>(smem[warp], base[0], base[1], 0, nb, g_id, q, aligned16);
+    issue_chunk<Group>(smem[warp], base[0], base[1], 0, nb, g_id, q, aligned16);
 
     for (int set0 = first_set0; set0 < sets; set0 += stride) {
         const int mine                   = set0 + g_id;
@@ -568,15 +568,15 @@ __launch_bounds__(kWarps * 32, 6) __global__ void kernel_sm86(VecArgs p) {
             }
             __syncwarp();
             if (b0 + Group < nb) {
-                issue_chunk_sm86<Group>(smem[warp], base[0], base[1], b0 + Group, nb, g_id, q,
-                                        aligned16);
+                issue_chunk<Group>(smem[warp], base[0], base[1], b0 + Group, nb, g_id, q,
+                                   aligned16);
             } else if (has_next_set) {
                 int nrow[2];
                 set_rows<Fused>(p, min(set0 + stride + g_id, sets - 1), nrow);
                 next_base[0] = p.weight + std::int64_t(nrow[0]) * p.row_bytes;
                 next_base[1] = p.weight + std::int64_t(nrow[1]) * p.row_bytes;
-                issue_chunk_sm86<Group>(smem[warp], next_base[0], next_base[1], 0, nb, g_id, q,
-                                        aligned16);
+                issue_chunk<Group>(smem[warp], next_base[0], next_base[1], 0, nb, g_id, q,
+                                   aligned16);
             }
             if (b < nb) { compute_block_pair1(p, nb, b, a, tail, acc); }
         }
@@ -651,13 +651,13 @@ int resident_blocks(Kernel kernel) {
 }
 
 template <bool Fused, int Group>
-void launch_sm86_group(const VecArgs& args, cudaStream_t stream) {
-    static const int resident = resident_blocks(kernel_sm86<Fused, Group>);
+void launch_staged_group(const VecArgs& args, cudaStream_t stream) {
+    static const int resident = resident_blocks(staged_kernel<Fused, Group>);
     const int blocks =
         std::min(launch_blocks(args.rows, Fused, Group), resident * device_facts().sm_count);
     VecArgs a  = args;
     a.prefetch = false;
-    ninfer::pdl::launch_arch(blocks, kWarps * 32, 0, stream, kernel_sm86<Fused, Group>, a);
+    ninfer::pdl::launch_arch(blocks, kWarps * 32, 0, stream, staged_kernel<Fused, Group>, a);
     check(cudaGetLastError(), "ptq1 vector product launch");
 }
 
@@ -665,11 +665,11 @@ template <int T, bool Fused>
 void launch(const VecArgs& args, cudaStream_t stream) {
     const int group = group_lanes(args.k, row_sets(args.rows, Fused));
     if constexpr (T == 1) {
-        if (use_sm86_staged(T)) {
+        if (use_staged(T)) {
             switch (group) {
-            case 8: return launch_sm86_group<Fused, 8>(args, stream);
-            case 16: return launch_sm86_group<Fused, 16>(args, stream);
-            default: return launch_sm86_group<Fused, 32>(args, stream);
+            case 8: return launch_staged_group<Fused, 8>(args, stream);
+            case 16: return launch_staged_group<Fused, 16>(args, stream);
+            default: return launch_staged_group<Fused, 32>(args, stream);
             }
         }
     }

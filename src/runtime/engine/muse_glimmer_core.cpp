@@ -242,7 +242,6 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.draft_tokens  = draft_tokens;
     executor.lookup_tokens = lookup_drafts;
     executor.dflash2       = dflash2;
-    executor.draft_probes  = speculative.draft_probes;
     executor.draft_tree    = speculative.draft_tree;
     executor.draft_gemv_order = speculative.draft_gemv_order;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
