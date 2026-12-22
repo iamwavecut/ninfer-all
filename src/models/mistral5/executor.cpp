@@ -1105,6 +1105,22 @@ struct Core {
         return {};
     }
 
+    // A prompt call's borrowed memory, the first device's and every other device's, given back
+    // when the call ends, also by an error: the next call finds every expert cache whole and no
+    // pointer into memory given back. The call gives it back itself when it completes, so that
+    // an error there reaches it.
+    struct Loan {
+        Core& core;
+        DeviceBuffer& borrowed;
+        ~Loan() {
+            core.span_rows      = nullptr;
+            core.prompt_scratch = nullptr;
+            try {
+                core.give_back(borrowed);
+            } catch (...) {} // a failed wait, under the error that ends the call
+        }
+    };
+
     // After the call: its memory back to the expert cache, once the call's work is done.
     void give_back(DeviceBuffer& borrowed) {
         give_back_peers();
@@ -2135,6 +2151,7 @@ struct Core {
         }
         back(seq, seq.position + std::uint32_t(input.size()));
         DeviceBuffer borrowed;
+        Loan loan{*this, borrowed};
         if (borrows && input.size() > kept_tokens) {
             borrowed = borrow(std::uint32_t(input.size()));
             if (borrowed.p && !lend_peers(std::uint32_t(input.size()))) {

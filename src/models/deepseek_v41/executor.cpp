@@ -4386,6 +4386,20 @@ struct Executor::Impl {
         }
     };
 
+    // A prompt call's borrowed memory, rank 0's span buffers and every other rank's workspace,
+    // given back when the call ends, also by an error: the next call finds every expert cache
+    // whole. The call gives it back itself when it completes, so that an error there reaches it.
+    struct Loans {
+        Impl& impl;
+        DeviceBuffer* borrowed = nullptr;
+        ~Loans() {
+            try {
+                impl.give_back_peers();
+                if (borrowed != nullptr) { impl.give_back(*borrowed); }
+            } catch (...) {} // a failed wait, under the error that ends the call
+        }
+    };
+
     // Checks a step's images against its t rows and stages their flags.
     void stage_images(std::span<const ImageRows> images, int t) {
         if (images.empty()) { return; }
@@ -4467,6 +4481,7 @@ struct Executor::Impl {
         read_engram_rows(tokens, std::vector<std::uint32_t>(std::size_t(t), sequence), true, step_dead,
                          true);
         read_ahead(sequence, first + std::uint32_t(t), next);
+        Loans loans{*this};
         lend_peers_or_throw(t);
         Pass s;
         s.t            = t;
@@ -4512,6 +4527,7 @@ struct Executor::Impl {
         }
         back(sequence, first + std::uint32_t(n));
         DeviceBuffer borrowed;
+        Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
             borrowed = borrow_span(std::uint32_t(n));
             if (!borrowed.p) {
@@ -4803,7 +4819,11 @@ struct Executor::Impl {
         // Each piece's rows continue its sequence's Engram history; the read-ahead holds one
         // sequence's next call, which a shared pass does not use.
         read_engram_rows(tokens, owners, true);
+        // A pass of several pieces reaches up to a chunk's tokens, as forward() does.
+        Loans loans{*this};
+        lend_peers_or_throw(t);
         run_pieces(parts, tap_at, spine_at, t, logit_rows);
+        give_back_peers();
         for (std::size_t i = 0; i < parts.size(); ++i) {
             const Pass& s = parts[i];
             if (s.spine_row < s.t) {
