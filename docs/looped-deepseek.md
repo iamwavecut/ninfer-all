@@ -111,6 +111,17 @@ each):
 pruned experts take them as well. The [measurements](#deepseek-v41-measurements) ran the IQ1_M
 artifact.
 
+[WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all)
+holds the two 1214 adapters, every tensor in FP32 (0.13 GiB each), for release `2026-12-22.4` or
+newer:
+
+| File | Adapter | Defaults |
+|---|---|---|
+| `Looped-DeepSeek-V4.1-Flash-1214-0xMagnus-adapter-ninfer-v3.ninfer` | 0xMagnus's | three passes, LoopCD 0.3, halting at 0.5 |
+| `Looped-DeepSeek-V4.1-Flash-1214-adapter-ninfer-v3.ninfer` | Jason Titus's | two passes, LoopCD 0.3; its halting head works from three passes on |
+
+They attach to the 1214 GSQ-RCO IQ2_XXS artifact, which the [measurements](#the-1214-adapters) ran.
+
 ### Converting the DeepSeek-V4.1 adapter
 
 The recipe `loop_adapter` reads the export's directory: `loop.json`, `entry.safetensors`, `core/`,
@@ -176,8 +187,18 @@ ninfer $M --ngram-table models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfe
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
 
-A 1214 adapter attaches to a 1214 artifact the same way. `--loop-passes 3` runs Jason Titus's with
-its halting head, and `--loop-halt-threshold 0` runs either adapter's passes without the head.
+A 1214 adapter attaches to a 1214 artifact the same way:
+
+```bash
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all \
+  DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
+ninfer-serve WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all \
+  --ngram-table models/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --expert-residency host \
+  --loop-adapter WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all:Looped-DeepSeek-V4.1-Flash-1214-0xMagnus-adapter-ninfer-v3.ninfer
+```
+
+`--loop-passes 3` runs Jason Titus's with its halting head, and `--loop-halt-threshold 0` runs
+either adapter's passes without the head.
 
 Everything else the base model does runs with the loop: prompt chunks and spans, the prefill tail
 (the decoder blocks' visits reach 12 (T - 1) windows further back: 3,938 rows at `T = 2` against
