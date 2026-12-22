@@ -130,6 +130,10 @@ struct ExecutorOptions {
     // --gumbel-sampling: the DSpark draft() may take a sampler, whose Markov chain then draws its
     // drafts (runtime/contract/draft_sampling.h).
     bool sampled_drafts = false;
+    // A loop adapter's halting head: a decode or verification step whose every row has halted skips
+    // the passes left (LoopDepthOptions::early_exit). Not beside a drafter whose taps read a core
+    // block's last pass.
+    bool loop_early_exit = false;
     // The Engram table's rows and how they are read; none runs the model without its Engram (a
     // non-standard mode that degrades the output).
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
@@ -269,6 +273,13 @@ public:
     // (loop_cd_off) and restoring them sets it. No effect without LoopCD-Hidden.
     void set_loop_cd(std::uint32_t sequence, bool on);
     [[nodiscard]] bool loop_cd_off(std::uint32_t sequence) const;
+    // With loop_early_exit: the decode and verification steps since warm_up(), and those of them
+    // that skipped passes.
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> loop_exits() const noexcept;
+    // The packed window latents of `position` that block `layer` keeps for pass `pass`.
+    [[nodiscard]] std::vector<std::uint8_t> window_row(std::uint32_t sequence, std::uint32_t layer,
+                                                       std::uint32_t pass,
+                                                       std::uint32_t position) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();

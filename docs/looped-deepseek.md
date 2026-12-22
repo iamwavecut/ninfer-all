@@ -62,10 +62,19 @@ threshold (`--loop-halt-threshold`, 0.5 in both) keeps the state it has: the cod
 streams and pre mix, with LoopCD against the pass before it, whatever the later passes compute. A
 token halted after the first pass takes neither LoopCD nor the coda's updates, so its coda is the
 base model's. 0xMagnus's head runs from the first pass on, with `v` the softmax of its four stream
-weights; Jason Titus's from the second, with the weights as they are. Every pass still runs for
-every token, as the releases' CUDA graphs run them, so the threshold changes the answers and not
-the speed. A threshold of 0 turns the head off. With `--loop-passes` at the head's first pass or
+weights; Jason Titus's from the second, with the weights as they are. Every pass runs for every
+token by default, as the releases' CUDA graphs run them, so the threshold changes the answers and
+not the speed. A threshold of 0 turns the head off. With `--loop-passes` at the head's first pass or
 below, the head has no token to halt.
+
+`--loop-early-exit on` lets a decode or verification step skip the passes left once each of its
+tokens has halted, as the releases' eager mode does. The skipped passes' window attention keeps the
+last run pass's latents of those tokens, so a later token that takes a skipped pass reads other
+latents than without the option and the answers change. A step leaves only when all its tokens have
+halted, so an answer also depends on the drafts and on the requests that decode in the same steps.
+The option is off by default ([speed and cost](#the-1214-adapters)). Prompts run every pass, so
+perplexity is the same with it. A drafter that reads a core block's last pass refuses it; DSpark's
+blocks 37-39 do not.
 
 #### Precision and memory
 
@@ -329,6 +338,23 @@ cache less, and the rates are lower. At `T = 3` with 4,096 tokens of context and
 4,097 tokens the workspace takes 2,426 MiB instead of 1,465 MiB, and the latent caches 22 MiB instead
 of 15 MiB. The halting head costs no measurable time: answers of 468-493 tokens after a 54-token
 prompt decode at 25.9 tok/s with 0xMagnus's head and at 25.8 tok/s without it.
+
+**`--loop-early-exit on`**, the same runs with three passes and halting at 0.5:
+
+| Run | Input tokens | Decode, option off | Decode, option on |
+|---|---:|---:|---:|
+| 0xMagnus | 4,096 | 23.0 tok/s | 28.8 tok/s |
+| 0xMagnus | 64,000 | 20.3 tok/s | 23.4 tok/s |
+| Jason Titus | 4,096 | 24.1 tok/s | 26.2 tok/s |
+| Jason Titus | 64,000 | 22.5 tok/s | 24.0 tok/s |
+
+Its cost was measured on given tokens fed one decode step at a time: four WikiText windows, each a
+512-token prompt and 1,024 steps. 85% of the steps left early with 0xMagnus's adapter and 76% with
+Jason Titus's. The mean NLL over the 4,096 tokens moved from 0.693435 to 0.693526 (perplexity
++0.01%, standard error 0.13%) and from 0.710826 to 0.709020 (-0.18%, standard error 0.17%), a token's
+own NLL by 0.028 and 0.032 nats on average. Greedy answers differ from those without the option. The
+prompt rate does not gain. Not measured with the option: answer quality, batches of several requests
+and drafters.
 
 Not run with the 1214 adapters: answer quality (AIME and the like), a card other than the RTX 4090,
 the IQ1_M artifact, expert parallelism over several devices, images and drafters.

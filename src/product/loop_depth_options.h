@@ -48,7 +48,13 @@ inline constexpr const char* kLoopDepthHelp =
     "                                token keeps the state of the pass where the\n"
     "                                head's probability reaches X, 0 < X < 1 (auto:\n"
     "                                the artifact's, 0.5 for the 1214 adapters; 0\n"
-    "                                lets every token take every pass)\n";
+    "                                lets every token take every pass)\n"
+    "  --loop-early-exit on|off      With that head: a decode step whose every\n"
+    "                                token has halted skips the passes left. Not\n"
+    "                                exact: later tokens read other attention rows\n"
+    "                                in those passes, so an answer also depends on\n"
+    "                                the drafts and on the requests beside it\n"
+    "                                (default off)\n";
 
 [[nodiscard]] inline const char* loop_cd_reference_name(LoopCdReference reference) {
     switch (reference) {
@@ -120,6 +126,14 @@ bool parse_loop_depth_option(std::string_view option, LoopDepthOptions& out, Val
             throw std::invalid_argument("--loop-halt-threshold must lie in [0, 1) or be auto");
         }
         out.halt_threshold = threshold;
+        return true;
+    }
+    if (option == "--loop-early-exit") {
+        const std::string_view text(value());
+        if (text != "on" && text != "off") {
+            throw std::invalid_argument("--loop-early-exit must be on or off");
+        }
+        out.early_exit = text == "on";
         return true;
     }
     if (option == "--loop-cd-mode") {

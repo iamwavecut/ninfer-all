@@ -257,7 +257,8 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                std::to_string(static_cast<int>(options.loop_depth.cd_mode)) + "," +
                (options.loop_depth.halt_threshold
                     ? std::to_string(*options.loop_depth.halt_threshold)
-                    : std::string("auto"));
+                    : std::string("auto")) +
+               (options.loop_depth.early_exit ? ",exit" : "");
     }
     return out;
 }

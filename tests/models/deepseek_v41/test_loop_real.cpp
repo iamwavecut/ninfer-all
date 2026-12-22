@@ -13,7 +13,8 @@
 // state that ran with it in the context cache. An adapter with a halting head also runs three
 // passes at several thresholds: every token halted as early as the head allows gives the base model
 // (a head from the first pass on) or, where the entries are the same at both depths, two passes
-// (from the second on) bit for bit, none halted the run without the head.
+// (from the second on) bit for bit, none halted the run without the head. With the early exit those
+// two ends hold bit for bit too, the first with every step leaving at the head's first pass.
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/device_launch.h"
@@ -174,23 +175,48 @@ const std::vector<std::int32_t> kText{
 // Three passes with LoopCD and the halting head at `threshold` over kText and its decode steps.
 struct Halted {
     std::vector<Logits> logits;
+    double left = 0; // the share of the decode steps that left the core early
     // With `verify`: the rows of the first four steps as a verification, and as steps of two
     // sequences with the same prompt.
     std::vector<Logits> verified, paired;
+    bool mirrored = true; // the skipped passes hold the last run pass's window rows
 };
 
 Halted halted_run(DeviceContext& device, const char* artifact, const char* adapter,
-                  std::int32_t domain, float threshold, bool graphs = true, bool verify = false) {
+                  std::int32_t domain, float threshold, bool graphs = true, bool exit = false,
+                  bool verify = false) {
     const Loaded m = load(device, artifact, adapter,
                           {.passes         = 3,
                            .cd_omega       = 0.3F,
-                           .halt_threshold = threshold});
+                           .halt_threshold = threshold,
+                           .early_exit     = exit});
     auto options            = executor_options(m, artifact);
     options.cuda_graphs     = graphs;
+    options.loop_early_exit = exit;
     ds::Executor executor(*m.model, device, options);
     executor.warm_up();
     Halted out;
     out.logits               = generate(executor, 0, kText, kSteps, domain);
+    const auto [steps, left] = executor.loop_exits();
+    out.left                 = double(left) / double(std::max<std::uint64_t>(steps, 1));
+    const auto& loop         = *m.model->config().loop;
+    if (exit && left == steps) {
+        // Every step left at the head's first pass.
+        for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+            for (std::uint32_t at = 0; at < std::uint32_t(kSteps); ++at) {
+                const auto position = std::uint32_t(kText.size()) + at;
+                const auto run = executor.window_row(0, layer, loop.halt_min_depth - 1, position);
+                for (std::uint32_t pass = loop.halt_min_depth; pass < loop.passes; ++pass) {
+                    out.mirrored = out.mirrored && executor.window_row(0, layer, pass, position) == run;
+                }
+                // A prompt runs every pass, each with latents of its own.
+                out.mirrored = out.mirrored &&
+                               executor.window_row(0, layer, loop.passes - 1, position - kSteps) !=
+                                   executor.window_row(0, layer, loop.halt_min_depth - 1,
+                                                       position - kSteps);
+            }
+        }
+    }
     if (verify) {
         (void)generate(executor, 0, kText, 0, domain);
         std::vector<std::int32_t> next;
@@ -211,8 +237,8 @@ Halted halted_run(DeviceContext& device, const char* artifact, const char* adapt
 
 void halting_checks(DeviceContext& device, const char* artifact, const char* adapter,
                     const ds::LoopConfig& loop, std::int32_t domain) {
-    const auto run = [&](float threshold, bool graphs = true, bool verify = false) {
-        return halted_run(device, artifact, adapter, domain, threshold, graphs, verify);
+    const auto run = [&](float threshold, bool graphs = true, bool exit = false, bool verify = false) {
+        return halted_run(device, artifact, adapter, domain, threshold, graphs, exit, verify);
     };
     const auto rows = [](const Halted& h) {
         bool same = h.verified.size() == 4 && h.paired.size() == 8 &&
@@ -238,7 +264,7 @@ void halting_checks(DeviceContext& device, const char* artifact, const char* ada
     float some = 0;
     Halted half;
     for (const float threshold : {0.5F, 0.4F, 0.6F, 0.3F, 0.7F, 0.9F, 0.1F}) {
-        half = run(threshold, true, true);
+        half = run(threshold, true, false, true);
         if (half.logits != every.logits && half.logits != early.logits) {
             some = threshold;
             break;
@@ -249,6 +275,18 @@ void halting_checks(DeviceContext& device, const char* artifact, const char* ada
     if (some <= 0) { return; }
     check(rows(half), "a verification's rows and steps of two sequences halt as steps of one do");
     check(run(some, false).logits == half.logits, "the head halts the same tokens without CUDA Graphs");
+    const auto left = run(1e-30F, true, true, true);
+    check(left.logits == early.logits && left.left == 1.0,
+          "with the early exit every step leaves at the head's first pass and keeps its logits");
+    check(left.mirrored, "the skipped passes take the last run pass's window rows");
+    check(rows(left), "a verification and steps of two sequences leave as steps of one do");
+    const auto stay = run(0.9999999F, true, true);
+    check(stay.logits == every.logits && stay.left == 0.0,
+          "with the early exit no step leaves while no token halts");
+    const auto part = run(some, true, true);
+    std::cout << "     at " << some << " a share of " << part.left << " of the steps leaves early\n";
+    check(part.logits[0] == half.logits[0], "the early exit leaves the prompt as it is");
+    check(run(some, false, true).logits == part.logits, "the early exit is the same without CUDA Graphs");
 }
 
 void executor_checks(DeviceContext& device, const char* artifact, const char* adapter) {

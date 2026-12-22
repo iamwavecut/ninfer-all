@@ -363,6 +363,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
+    executor.loop_early_exit    = options.loop_depth.early_exit;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_dma_share   = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
@@ -515,6 +516,9 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
             std::snprintf(line, sizeof(line), ", halting head from pass %u with threshold %g",
                           loop->halt_min_depth, double(loop->halt_threshold));
             contrast += line;
+            if (options.loop_depth.early_exit) {
+                contrast += ", decode steps leave the core once every token has halted";
+            }
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: loop adapter, core blocks %u-%u in %u pass(es), %zu "
@@ -1048,7 +1052,8 @@ struct DeepSeekV41Core::Impl {
                        (run->cd_reference_first ? "f" : "p");
                 if (run->halts()) {
                     loop += "-halt" +
-                            std::to_string(std::bit_cast<std::uint32_t>(run->halt_threshold));
+                            std::to_string(std::bit_cast<std::uint32_t>(run->halt_threshold)) +
+                            (options.loop_depth.early_exit ? "-exit" : "");
                 }
             }
             const std::string profile = context_image_profile(

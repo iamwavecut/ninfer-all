@@ -146,6 +146,13 @@ void check_second_version() {
     refuses(magnus_1214(), with_passes(9), "more passes than the adapter's eight");
     refuses(magnus_1214(), with_threshold(1.0F), "a threshold of one");
     refuses(magnus_1214(), with_threshold(-0.5F), "a negative threshold");
+    LoopDepthOptions leaving;
+    leaving.early_exit = true;
+    require(looped(magnus_1214(), leaving).halts(), "an early exit beside the head");
+    refuses(slider_1214(), leaving, "an early exit with no pass after the head's first");
+    refuses(r5a_1017(), leaving, "an early exit without a halting head");
+    leaving.halt_threshold = 0.0F;
+    refuses(magnus_1214(), leaving, "an early exit with the head off");
     refuses(adapter(24, true, 2, 0.0), {}, "eight grouped updates of rank 24 past 128 rows");
     refuses(adapter(68, false, 2, 0.0), {}, "a query and key/value update past 128 rows");
     refuses(adapter(18, false, 2, 0.0), {}, "a rank off four-row steps");
