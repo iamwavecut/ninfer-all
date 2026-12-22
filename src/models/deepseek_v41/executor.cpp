@@ -382,9 +382,17 @@ struct Executor::Impl {
 
     struct ExpertPeer {
         cudaStream_t stream = nullptr;
+        // Beside an elastic expert cache (elastic, peer_elastic()) the workspace takes
+        // kept_moe_tokens()' parts, enough for decoding and verification; a prompt call wider
+        // than that borrows the workspace of its chunk from this rank's own cache (lend_peers(),
+        // give_back_peers()), `lent_space` over `lent` while it runs.
         std::unique_ptr<WorkspaceArena> workspace;
         std::unique_ptr<ExpertDelivery> delivery;
         ExpertDeliveryStats startup;
+        bool elastic = false;
+        DeviceBuffer lent;
+        std::unique_ptr<WorkspaceArena> lent_space;
+        [[nodiscard]] WorkspaceArena& space() const { return lent_space ? *lent_space : *workspace; }
     };
 
     std::vector<ExpertPeer> expert_peers; // by rank; rank 0's is unused
@@ -1643,6 +1651,9 @@ struct Executor::Impl {
             peer.top_k           = transport.top_k;
             peer.cache_bytes     = options.expert_cache_bytes;
             peer.keep_free_bytes = launch_reserve();
+            // The compressed caches live on rank 0: no headroom for their growth here, and the
+            // cache gives memory back only to a prompt chunk's workspace (lend_peers()).
+            peer.elastic         = expert_peers[r].elastic;
             peer.disk            = options.expert_disk;
             peer.device_waits    = options.cuda_graphs;
             // The delivery serves the calls on the rank's expert-parallel stream.
@@ -1740,6 +1751,81 @@ struct Executor::Impl {
     [[nodiscard]] int max_moe_tokens() const {
         return std::max({int(options.prefill_chunk), int(options.sequences),
                          gguf::kMaxVectorColumns});
+    }
+
+    // The most tokens of one MoE call outside a prompt chunk: a decode step's or a verification's
+    // rows, a vector call's, and at least kKeptMoeTokens (as for rank 0's kept rows elsewhere).
+    // Another rank's workspace beside an elastic expert cache holds this many tokens' part.
+    static constexpr int kKeptMoeTokens = 2048;
+    [[nodiscard]] int kept_moe_tokens() const {
+        const int verify = int(options.sequences) * int(verify_drafts + 1);
+        return std::min(max_moe_tokens(),
+                        std::max({kKeptMoeTokens, verify, int(options.sequences),
+                                  gguf::kMaxVectorColumns}));
+    }
+
+    // Whether device rank r's expert cache is elastic: beside rank 0's, where the rank's device
+    // maps VMM granules.
+    [[nodiscard]] bool peer_elastic(std::size_t r) const {
+        return growing && vmm::granularity(device.rank(r).device) != 0;
+    }
+
+    // Under expert parallelism beside elastic expert caches, before a prompt call whose chunks
+    // reach `t` tokens, more than kept_moe_tokens(): every other elastic rank's workspace for the
+    // part of such a call, its own cache giving memory back as borrow_span() does on rank 0, so
+    // that those caches keep the memory while the sequences decode. False, every cache whole
+    // again, when one has no more to give. A call already lent keeps its loan. Outside capture.
+    bool lend_peers(int t) {
+        if (t <= kept_moe_tokens()) { return true; }
+        const std::size_t bytes = expert_part_bytes(t), need = bytes + launch_reserve();
+        for (std::size_t r = 1; r < expert_peers.size(); ++r) {
+            ExpertPeer& peer = expert_peers[r];
+            if (!peer.elastic || !peer.delivery || peer.lent.p) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            while (free < need && peer.delivery->shrink_cache(
+                                      std::max(need - free, std::size_t(64) << 20)) != 0) {
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            if (free >= need) {
+                try {
+                    peer.lent = DeviceBuffer(bytes);
+                } catch (const std::runtime_error&) {
+                    (void)cudaGetLastError(); // the failed allocation's error
+                }
+            }
+            if (!peer.lent.p) {
+                peer.delivery->grow_cache();
+                give_back_peers();
+                return false;
+            }
+            peer.lent_space = std::make_unique<WorkspaceArena>(DeviceSpan{peer.lent.p, bytes});
+        }
+        return true;
+    }
+
+    // After the call: every other rank's borrowed workspace back to its expert cache.
+    void give_back_peers() {
+        for (std::size_t r = 1; r < expert_peers.size(); ++r) {
+            ExpertPeer& peer = expert_peers[r];
+            if (!peer.lent.p) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            peer.lent_space.reset();
+            peer.lent = DeviceBuffer();
+            peer.delivery->grow_cache();
+        }
+    }
+
+    // lend_peers(t), else the error that a prompt chunk of `t` tokens has no memory on another
+    // rank.
+    void lend_peers_or_throw(int t) {
+        if (lend_peers(t)) { return; }
+        throw InsufficientMemory("DeepSeek-V4.1: no device memory left on another device for the "
+                                 "experts' workspace of a " + std::to_string(t) +
+                                 "-token prompt chunk; lower --prefill-chunk");
     }
 
     // Workspace of one rank's part of a call of up to `t` tokens (expert_part()).
@@ -1927,8 +2013,12 @@ struct Executor::Impl {
         expert_peers.resize(device.size());
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);
-            CUDA_CHECK(cudaStreamCreateWithFlags(&expert_peers[r].stream, cudaStreamNonBlocking));
-            expert_peers[r].workspace = std::make_unique<WorkspaceArena>(expert_part_bytes(t));
+            ExpertPeer& peer = expert_peers[r];
+            CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+            // Beside an elastic cache, kept_moe_tokens()' parts; a wider chunk borrows its own.
+            peer.elastic   = peer_elastic(r);
+            peer.workspace = std::make_unique<WorkspaceArena>(
+                expert_part_bytes(peer.elastic ? kept_moe_tokens() : t));
         }
         if (can_use_fast_exchange()) { select_fast_exchange(); }
         // Before the deliveries take what memory is left for their caches.
@@ -2308,6 +2398,8 @@ struct Executor::Impl {
             if (expert_peers[r].stream == nullptr) { continue; }
             RankBinding bind(device, r);
             ninfer::wait_for_stream(expert_peers[r].stream);
+            expert_peers[r].lent_space.reset();
+            expert_peers[r].lent = DeviceBuffer();
             expert_peers[r].delivery.reset();
             expert_peers[r].workspace.reset();
             cudaStreamDestroy(expert_peers[r].stream);
@@ -3574,7 +3666,7 @@ struct Executor::Impl {
                         reinterpret_cast<const float*>(input + layout.scale),
                         reinterpret_cast<const std::int32_t*>(input + layout.ids),
                         reinterpret_cast<const float*>(input + layout.weights), t,
-                        fixed_part, *peer.workspace, peer.stream);
+                        fixed_part, peer.space(), peer.stream);
             if (mapped) {
                 fast_exchange->reply_fixed(r, fixed_part, std::size_t(t) * hidden, peer.stream);
             } else {
@@ -3829,7 +3921,7 @@ struct Executor::Impl {
                 static_cast<__nv_bfloat16*>(logits_bf16.p) + std::int64_t(first) * vocab, streams,
                 [&](std::size_t r, const void* input, const Weight& piece, int columns,
                     float* plane, __nv_bfloat16* out, cudaStream_t on) {
-                    WorkspaceArena& space = r == 0 ? *workspace : *expert_peers[r].workspace;
+                    WorkspaceArena& space = r == 0 ? *workspace : expert_peers[r].space();
                     auto inner            = space.scope();
                     Tensor rows_in(const_cast<void*>(input), DType::BF16, {hidden, columns});
                     project_on(rows_in, piece, plane, space, on);
@@ -4375,6 +4467,7 @@ struct Executor::Impl {
         read_engram_rows(tokens, std::vector<std::uint32_t>(std::size_t(t), sequence), true, step_dead,
                          true);
         read_ahead(sequence, first + std::uint32_t(t), next);
+        lend_peers_or_throw(t);
         Pass s;
         s.t            = t;
         s.chunk        = true;
@@ -4391,6 +4484,7 @@ struct Executor::Impl {
             spine->commit(spine->lane(sequence), first + std::uint32_t(s.spine_row), 0,
                           std::uint32_t(t - s.spine_row), stream);
         }
+        give_back_peers();
         decoder_ran(sequence, first + std::uint32_t(t), decoder_row, t);
         positions[sequence] = first + std::uint32_t(t);
     }
@@ -4444,6 +4538,12 @@ struct Executor::Impl {
                         state_at, next);
                 return;
             }
+        }
+        if (!lend_peers(std::min(n, int(options.prefill_chunk)))) {
+            give_back(borrowed);
+            throw InsufficientMemory("DeepSeek-V4.1: no device memory left on another device for "
+                                     "the experts' workspace of a prompt span; lower "
+                                     "--prefill-chunk");
         }
         // The span's rows the decoder blocks run (all of them but under a prefill tail) and the
         // rows the drafter taps: those within the window before the state the caller keeps.
@@ -4570,6 +4670,7 @@ struct Executor::Impl {
             read_head(row, t);
             score.hand(std::size_t(row), row_logits(std::size_t(t)));
         }
+        give_back_peers();
         give_back(borrowed);
         decoder_ran(sequence, first + std::uint32_t(n), decoder_row, n);
         positions[sequence] = first + std::uint32_t(n);
