@@ -384,7 +384,13 @@ LoopCD's reference: the pass before the last or the first.
 
 `--loop-halt-threshold X|auto` · **Default** `auto`: the adapter's (0.5 for the DeepSeek-V4.1-Flash-1214 adapters)
 
-A DeepSeek-V4.1 adapter with a [halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head): a token keeps the state of the pass where the head's probability reaches X (0 < X < 1); 0 lets every token run every pass. Every pass still runs, so the value changes the answers and not the speed.
+A DeepSeek-V4.1 adapter with a [halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head): a token keeps the state of the pass where the head's probability reaches X (0 < X < 1); 0 lets every token run every pass. Every pass still runs unless [`--loop-early-exit`](#--loop-early-exit) is on, so the value changes the answers and not the speed.
+
+#### `--loop-early-exit`
+
+`--loop-early-exit on|off` · **Default** `off`
+
+DeepSeek-V4.1 with a loop adapter whose [halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head) can halt a token before the last pass: a decode step skips the passes left once every token in it has halted. Not exact: an answer then also depends on the drafts and on the requests that decode beside it.
 
 ### Speculative decoding
 
