@@ -202,16 +202,23 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
         layers_.push_back(layer);
     }
     if (model.vision_overlay()) {
-        // Each block matrix's stored object goes whole to its place in the slot, and the block's
-        // pointers move from the pinned copy to the slot's.
+        // Each stored object of a block goes whole to its place in the slot, once for all the
+        // matrices it holds (the query, key and value rows share one), and the block's pointers
+        // move from the pinned copy to the slot's.
         std::vector<std::vector<const WeightParent*>> parents(w.layers.size());
+        std::vector<std::vector<std::size_t>> places(w.layers.size());
         copies_.resize(w.layers.size());
         for (std::size_t i = 0; i < w.layers.size(); ++i) {
             const VisionLayerWeights& lw = w.layers[i];
             std::size_t offset           = 0;
             for (const WeightId id : {lw.query, lw.key, lw.value, lw.output, lw.fc1, lw.fc2}) {
                 const WeightParent* parent = contiguous_weight_region(model.weight(id).view).parent;
+                const auto held = std::find(parents[i].begin(), parents[i].end(), parent);
+                const bool copied = held != parents[i].end();
+                places[i].push_back(copied ? places[i][std::size_t(held - parents[i].begin())]
+                                           : offset);
                 parents[i].push_back(parent);
+                if (copied) { continue; }
                 copies_[i].push_back({parent->data, offset, std::size_t(parent->geometry.bytes)});
                 pinned_bytes_ += std::size_t(parent->geometry.bytes);
                 offset += round_up(std::size_t(parent->geometry.bytes));
@@ -222,7 +229,7 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
         for (std::size_t i = 0; i < layers_.size(); ++i) {
             auto* slot   = static_cast<std::byte*>(slots_[i % 2].p);
             Layer& layer = layers_[i];
-            const auto at = [&](std::size_t m) { return slot + copies_[i][m].offset; };
+            const auto at = [&](std::size_t m) { return slot + places[i][m]; };
             std::size_t m = 0;
             for (Mxfp8* x : {&layer.query, &layer.key, &layer.value, &layer.output}) {
                 relocate(x->codes, *parents[i][m], at(m));
