@@ -56,7 +56,8 @@ the GGUF's FP32 gains, 1 + w but for the final norm's w.
 
 `muse_glimmer_nvfp4_bf16` quantises a BF16 checkpoint, such as a fine-tune without an NVFP4 release,
 to the NVFP4 artifact's formats: the text matrices and the tower's fc1 become NVFP4 (nvfp4_absmax),
-the tower's attention and fc2 MXFP8 (mxfp8_absmax). No activation scales come with such a checkpoint.
+the tower's attention and fc2 MXFP8 (mxfp8_absmax). No activation scales come with such a checkpoint,
+so its MLPs permit BF16 activations alone.
 
 With any recipe but `muse_glimmer_int4`, `--source dflash2=FILE.gguf` takes the drafter from a
 llama.cpp `dflash` GGUF: its block matrices stay as stored, the norms, convolution bases and
@@ -928,7 +929,9 @@ def _assign(model, recipe, stored: str, *, quantize: bool = False):
         fmt = parameter.direct_format
         if (fmt in ("nvfp4", "mxfp8", "fractional_q4_g256", "fractional_q4_g256_mma") or
                 fmt.startswith("gguf_")):
-            a4 = fmt == "nvfp4" and name.startswith("text/layers/") and "/mlp/" in name
+            # NVFP4 activations need the release's calibrated input scale.
+            a4 = (fmt == "nvfp4" and name.startswith("text/layers/") and "/mlp/" in name and
+                  parameter.source.input_divisor is not None)
             policy = "AllowA8" if fmt.startswith("gguf_") else "AllowA4" if a4 else "A16Only"
             method = (import_encoded if parameter.source.read_encoded is not None else
                       {"nvfp4": nvfp4_absmax, "mxfp8": mxfp8_absmax}[fmt])

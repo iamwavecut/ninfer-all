@@ -623,6 +623,11 @@ def test_a_gguf_drafter_keeps_its_blocks_beside_stored_or_quantised_weights(tmp_
             words = np.frombuffer(artifact.read_object(parent), "<i2")[begin:end].copy()
             assert torch.equal(torch.from_numpy(words).view(torch.bfloat16),
                                torch.from_numpy(drafter[tensor]).bfloat16().reshape(-1))
+        # NVFP4 activations need the release's input scale, which a BF16 checkpoint lacks.
+        for use in artifact.directory.uses:
+            if use["parameter"].startswith("text/layers/") and "/mlp/" in use["parameter"]:
+                assert use["activation_policy"] == ("A16Only" if plain else "AllowA4")
+                assert ("activation_input_divisor" in use.get("auxiliaries", {})) != plain
         if not plain:
             return
         # Every matrix close to its BF16 values, the padding rows zero.
