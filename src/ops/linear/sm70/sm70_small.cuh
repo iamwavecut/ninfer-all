@@ -43,7 +43,7 @@ inline constexpr int kSmallChunk     = 64; // the K granularity every format's c
 
 __device__ __forceinline__ void hmma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0,
                                         unsigned b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750)
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),

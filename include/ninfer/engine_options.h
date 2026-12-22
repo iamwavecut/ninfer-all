@@ -152,7 +152,7 @@ struct SpeculativeOptions {
     // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
     // (draft_confidence), unless lookup_ngram is set; Muse Glimmer with its DFlash2 drafter at
-    // max_concurrency 1 or 2. One request on a single Ampere or newer GPU uses up to
+    // max_concurrency 1 or 2. One request on a single Turing or newer GPU uses up to
     // kAutomaticMuseDFlash2Tokens drafts, other cases and a GGUF's text blocks up to
     // kAutomaticDFlash2Tokens. At
     // max_concurrency 1 a lookup of kAutomaticLookupNgram tokens runs beside the drafter

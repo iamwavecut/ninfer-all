@@ -29,6 +29,8 @@
 #include <vector>
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 
 std::int64_t checked_numel(const Tensor& tensor, const char* label) {
@@ -107,7 +109,8 @@ bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
                                      x.ne[1] <= gguf::kWideVectorColumns)) {
         return false;
     }
-    return policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, x.ne[1]) &&
+    return policy != LinearPolicy::AllowNvfp4Int8 &&
+           detail::sm70::covers(w, x.ne[1], Product::Linear) &&
            (workspace != nullptr || detail::sm70::direct_tokens(x.ne[1]));
 }
 
@@ -246,8 +249,8 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     };
     // Every width of a dense format takes an sm_70 route there, except the NVFP4 int8 family.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
-    return detail::sm70::capacity(qtype, output_rows, input_rows, min_tokens, max_tokens, policy,
-                                  routes);
+    return detail::sm70::capacity(Product::Linear, qtype, output_rows, input_rows, min_tokens,
+                                  max_tokens, policy, routes);
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
@@ -339,7 +342,7 @@ bool linear_columns_alone(const Weight& w, std::int32_t columns) {
 }
 
 bool linear_columns_together(const Weight& w, std::int32_t columns) {
-    if (columns <= 0 || detail::sm70::covers(w, columns)) { return false; }
+    if (columns <= 0 || detail::sm70::covers(w, columns, Product::Linear)) { return false; }
     switch (w.qtype) {
     case QType::Q8_G32_FP16:
         return detail::q8_rows_route(w, columns);

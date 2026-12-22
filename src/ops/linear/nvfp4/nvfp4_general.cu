@@ -177,6 +177,8 @@ void nvfp4_general_a16(const Tensor& x, const Weight& w, Tensor& out, cudaStream
 } // namespace ninfer::ops::detail
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 using namespace detail;
 using namespace detail::unified;
@@ -242,10 +244,10 @@ void nvfp4_decode_rows(const Tensor& x, const Weight& w, Tensor& out, cudaStream
     if (w.k != 4096 && w.k != 6656 && w.k != 19968) {
         throw std::invalid_argument("NVFP4 decode requires K of 4096, 6656 or 19968");
     }
-    // Pascal and Volta use the small-column products even for a single token.
+    // Pascal, Volta and Turing use the small-column products even for a single token.
     // Keep Volta's one-tile warp count and direct BF16 input path. On Pascal
     // this also avoids the large accumulator array of the 16-column kernel.
-    if (current_device_pre_turing()) {
+    if (detail::sm70::covers(w, x.ne[1], Product::Linear)) {
         detail::sm70::Destination dst{nullptr, w.n, 0, 0, w.n, false, static_cast<float*>(out.data)};
         const auto project = current_device_pascal() ? detail::sm60::small_project
                                                      : detail::sm70::small_project;

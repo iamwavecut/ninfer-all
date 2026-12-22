@@ -33,6 +33,8 @@
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 
 void require_tensor(const Tensor& t, DType dtype, std::int32_t n0, std::int32_t columns,
@@ -217,8 +219,8 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
     };
     // Every width of a dense format takes an sm_70 route there, except the NVFP4 int8 family.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
-    return detail::sm70::capacity(qtype, output_rows, input_rows, min_tokens, max_tokens, policy,
-                                  routes);
+    return detail::sm70::capacity(Product::Add, qtype, output_rows, input_rows, min_tokens,
+                                  max_tokens, policy, routes);
 }
 
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, WorkspaceArena& ws,
@@ -242,7 +244,18 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
         return;
     }
 
-    if (policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, t)) {
+    // --prefill-cublas's route: about 1.9x the integer one at 4096 tokens on an RTX 3090. Below its
+    // width gate it loses, because the dequantise pass costs the same whatever the token count. It
+    // takes any token count, so unlike the integer route it is not gated on a 128-token tile: an
+    // unaligned final chunk is where it is furthest ahead. The device profile places the gate
+    // (cublas_prefill_gate.h).
+    const auto* cublas_family = detail::cublas_linear_add_family(w.k);
+    const bool int8_prompt    = allows_cublas_prefill(policy) && cublas_family != nullptr &&
+                                (w.qtype == QType::Q4_G64_FP16 || w.qtype == QType::Q5_G64_FP16) &&
+                                w.n == 5120 && detail::cublas_prefill_takes(*cublas_family, t) &&
+                                detail::w4_cublas_prefill_supported(w, t);
+    if (policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, t, Product::Add) &&
+        (!int8_prompt || detail::sm70::precedes_int8_prompts())) {
         auto scope            = ws.scope();
         const auto activation = detail::sm70::prepare_for(
             x, w.n, ws, stream, detail::sm70::integer_takes(w, t, policy));
@@ -288,11 +301,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
             throw std::invalid_argument(
                 "linear_add: Q4 requires 16-byte x/residual/code/scale alignment");
         }
-        // The same prefill routes as Q5 below, in the same order.
-        const auto* cublas_family = detail::cublas_linear_add_family(w.k);
-        if (allows_cublas_prefill(policy) && cublas_family != nullptr && w.n == 5120 &&
-            detail::cublas_prefill_takes(*cublas_family, t) &&
-            detail::w4_cublas_prefill_supported(w, t)) {
+        if (int8_prompt) {
             detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
             return;
         }
@@ -313,14 +322,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
             throw std::invalid_argument(
                 "linear_add: Q5 requires 16-byte x/residual/code/high/scale alignment");
         }
-        // About 1.9x the integer route at 4096 tokens; below the width gate it loses, because the
-        // dequantise pass costs the same whatever the token count. The shape was checked above and
-        // the route takes any token count, so unlike the integer route below it is not gated on a
-        // 128-token tile -- an unaligned final chunk is where it is furthest ahead. The device
-        // profile places the gate (cublas_prefill_gate.h).
-        if (allows_cublas_prefill(policy) &&
-            detail::cublas_prefill_takes(*detail::cublas_linear_add_family(w.k), t) &&
-            detail::w4_cublas_prefill_supported(w, t)) {
+        if (int8_prompt) {
             detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
             return;
         }
