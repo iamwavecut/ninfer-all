@@ -84,6 +84,17 @@ struct CpuCore {
 [[nodiscard]] std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical,
                                            std::uint32_t usable);
 
+// The threads of each of `pools` CPU pools pinned side by side (several devices' expert
+// deliveries), the first pool's first: together what one pool takes alone, `threads` when the
+// caller sizes it (on Windows at most one per physical core, as a pinned pool takes there), else
+// pool_cpu_count(). They divide as evenly as they go; a pool past them has none.
+[[nodiscard]] std::vector<std::uint32_t> shared_pool_threads(std::uint32_t pools,
+                                                             std::uint32_t threads);
+
+// `total` threads divided among `pools` pools as evenly as they go, the first pools' first.
+[[nodiscard]] std::vector<std::uint32_t> divide_pool_threads(std::uint32_t pools,
+                                                             std::uint32_t total);
+
 // One turn of a spin wait: the processor's pause hint where it has one, a yield elsewhere.
 void spin_hint() noexcept;
 
@@ -107,7 +118,9 @@ struct RowTask {
 class CpuSpinPool {
 public:
     // `threads` counts the calling thread: threads - 1 workers. `pin`: one physical core each.
-    CpuSpinPool(std::uint32_t threads, bool pin);
+    // Pinned, its threads take the physical cores from the `first`-th on (another pool takes the
+    // ones before).
+    CpuSpinPool(std::uint32_t threads, bool pin, std::uint32_t first = 0);
     ~CpuSpinPool();
     CpuSpinPool(const CpuSpinPool&)            = delete;
     CpuSpinPool& operator=(const CpuSpinPool&) = delete;

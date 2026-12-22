@@ -717,9 +717,11 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   DeepSeek runs a prompt in spans as on one device
   ([prompt spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)): the span's buffers stay on rank 0, every MoE
   call keeps a chunk's width, and each rank's delivery fills a block's bank once for all of the
-  span's chunks; so does Nano. Refused: Gemma 4's, Flint's and Inkling 2's host or disk experts,
-  DeepSeek's device experts, and DeepSeek's and Nano's CPU share (`--expert-dma-share`,
-  `--expert-cpu-threads`).
+  span's chunks; so does Nano. Every rank's delivery takes its CPU share of a narrow call's
+  misses as on one device (`ExpertCpuOptions`), each with a `CpuSpinPool` whose pinned threads
+  start at its own `first_core`, so the pools take separate physical cores; the CPU's rows join
+  the rank's part before the reply. Refused: Gemma 4's, Flint's and Inkling 2's host or disk
+  experts, and DeepSeek's device experts.
 - **Mistral 5 Nano's rows.** Nano's routed experts end in a latent combine that normalizes each
   token's weighted sum, so its ranks reply with their pairs' BF16 product rows (`[pairs][768]`, the
   rows of other ranks' pairs left as they were) in place of a weighted part. Rank 0 sends the call's

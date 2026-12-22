@@ -90,6 +90,7 @@ struct ExpertCpuOptions {
     double share = 0;          // the share of a call's missing experts the CPU computes
     bool balance = false;      // instead, the split whose copies and products end soonest
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
+    std::uint32_t first_core = 0; // the pool's first physical core (another pool holds those before)
 };
 
 struct ExpertDeliveryOptions {

@@ -213,6 +213,22 @@ std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical, std::ui
     return std::max(1U, std::min(share, usable - spare));
 }
 
+std::vector<std::uint32_t> shared_pool_threads(std::uint32_t pools, std::uint32_t threads) {
+    std::uint32_t total = threads != 0 ? threads : pool_cpu_count();
+#ifdef _WIN32
+    total = std::min(total, std::max(1U, std::uint32_t(physical_core_cpus().size())));
+#endif
+    return divide_pool_threads(pools, total);
+}
+
+std::vector<std::uint32_t> divide_pool_threads(std::uint32_t pools, std::uint32_t total) {
+    std::vector<std::uint32_t> out(pools);
+    for (std::uint32_t i = 0; i < pools; ++i) {
+        out[i] = total / pools + (i < total % pools ? 1 : 0);
+    }
+    return out;
+}
+
 std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum) {
     constexpr double kPerThread = 3;
     quantum                     = std::max(1, quantum);
@@ -246,15 +262,20 @@ void spin_hint() noexcept {
 #endif
 }
 
-CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin) {
+CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin, std::uint32_t first) {
     std::vector<int> cpus;
     if (pin) {
         cpus = physical_core_cpus();
 #ifdef _WIN32
-        threads = std::min(threads, std::uint32_t(cpus.size()));
+        // At most the physical cores from `first` on, which another pool holds none of.
+        threads = std::min(
+            threads, std::uint32_t(cpus.size() - std::min<std::size_t>(first, cpus.size())));
 #endif
     }
-    const auto cpu_of = [&](std::size_t i) { return i < cpus.size() ? cpus[i] : -1; };
+    const auto cpu_of = [&](std::size_t i) {
+        i += first;
+        return i < cpus.size() ? cpus[i] : -1;
+    };
     caller_cpu_ = cpu_of(0);
     for (std::uint32_t i = 1; i < std::max(1U, threads); ++i) {
         const int cpu = cpu_of(i);
