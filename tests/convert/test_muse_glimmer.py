@@ -444,6 +444,72 @@ def test_direction_gguf_preserves_each_projection(tmp_path):
                 np.testing.assert_allclose(b @ a, -strength * v @ (v.T @ w), atol=2e-6, rtol=2e-6)
 
 
+def test_mxfp8_absmax_preserves_the_sign_of_the_largest_value():
+    from tools.artifact.schema import TensorSpec
+    from tools.convert.methods import MethodInput, PrepareRequest, mxfp8_absmax
+    from tools.convert.sources.logical import array_source
+
+    torch.manual_seed(0)
+    # A vision-tower-shaped BF16 row: large positive and negative extremes in one group.
+    values = torch.randn(1, 64).bfloat16()
+    values[0, 3] = -0.9
+    values[0, 7] = 0.9
+    spec = TensorSpec(id="t", shape=tuple(values.shape), format="mxfp8",
+                       layout="row_split_k128_v1")
+    request = PrepareRequest(target=spec,
+                              inputs=(MethodInput("t", array_source(values, "t"), ()),),
+                              policies={}, parameters={})
+    prepared = mxfp8_absmax(request)
+
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def write_codes(self, begin, codes, scales, weight_divisor=None, packed=False):
+            self.calls.append((begin, codes.clone(), scales.clone(), packed))
+
+    recorder = Recorder()
+    prepared.produce(recorder)
+    begin, codes, scales, packed = recorder.calls[0]
+    assert begin == 0 and packed and codes.dtype == torch.uint8 and scales.dtype == torch.uint8
+    decoded = codes.view(torch.float8_e4m3fn).to(torch.float32) * torch.ldexp(
+        torch.ones(scales.shape), scales.to(torch.int32) - 127).repeat_interleave(32, 1)
+    assert bool(((decoded > 0) == (values.to(torch.float32) > 0)).all()), "sign flips after quantization"
+    assert decoded[0, 3] < -0.8 and decoded[0, 7] > 0.8
+
+
+def test_nvfp4_absmax_scales_by_2688_over_the_matrix_peak():
+    import struct
+
+    from tools.artifact.schema import TensorSpec
+    from tools.convert.methods import MethodInput, PrepareRequest, nvfp4_absmax
+    from tools.convert.sources.logical import array_source
+
+    torch.manual_seed(0)
+    values = torch.randn(3, 32).bfloat16()
+    values[0, 1] = -0.5
+    values[1, 2] = 0.5
+    spec = TensorSpec(id="t", shape=tuple(values.shape), format="nvfp4",
+                       layout="row_split_k128_v1")
+    request = PrepareRequest(target=spec,
+                              inputs=(MethodInput("t", array_source(values, "t"), ()),),
+                              policies={}, parameters={})
+    prepared = nvfp4_absmax(request)
+
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def write_codes(self, begin, codes, scales, weight_divisor=None, packed=False):
+            self.calls.append((begin, codes.clone(), scales.clone(), weight_divisor))
+
+    recorder = Recorder()
+    prepared.produce(recorder)
+    begin, codes, scales, divisor = recorder.calls[0]
+    assert begin == 0
+    assert abs(struct.unpack("<f", divisor)[0] - 2688.0 / float(values.abs().max())) < 1e-3
+
+
 def _write_gguf(path, blocks: dict, norms: dict, **overrides) -> None:
     """A llama.cpp muse-glimmer GGUF: `blocks` its matrices as (type name, encoded rows)."""
 
