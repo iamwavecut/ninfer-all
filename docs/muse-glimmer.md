@@ -4,8 +4,9 @@
 30-billion-parameter model that reads text, images and video (`MuseGlimmerForConditionalGeneration`,
 released on 2026-12-18 under Apache-2.0). NInfer runs it on one CUDA GPU from Meta's
 [NVFP4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), its weights as
-stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, or the
-[packed INT4 text checkpoint](#packed-int4). The family has its executor (`src/models/muse_glimmer`) and Engine core
+stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, the
+[packed INT4 text checkpoint](#packed-int4), or a [BF16 checkpoint](#bf16-checkpoints) such as a
+fine-tune, quantised to NVFP4. The family has its executor (`src/models/muse_glimmer`) and Engine core
 (`src/runtime/engine/muse_glimmer_core`), with the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols.
 
@@ -1089,6 +1090,37 @@ recipe moves those whole rows back to the release's order, which changes no bloc
 norms of a layer are FP32 gains 1 + w in the GGUF already. The head and the BF16 token table gain 64
 zero rows. The recipe checks the GGUF's metadata against the release's config and refuses a GGUF
 with learned query or key norms, a token table in a block format, or tensors it would leave out.
+
+### BF16 checkpoints
+
+`muse_glimmer_nvfp4_bf16` quantises a BF16 checkpoint of the release's geometry, such as a fine-tune
+without an NVFP4 release, to the formats of the NVFP4 artifact. The example takes
+[Muse Glimmer 1.5 30B Unbound](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound):
+
+```bash
+hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound --local-dir Muse-Glimmer-1.5-30B-Unbound
+hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf --local-dir .
+python3.11 -m tools.convert --model Muse-Glimmer-1.5-30B-Unbound --recipe muse_glimmer_nvfp4_bf16 \
+  --device cpu --source dflash2=dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --components text,vision,dflash2 --name 'Muse Glimmer 1.5 30B Unbound NVFP4' \
+  --out Muse-Glimmer-1.5-30B-Unbound-NVFP4-ninferall-v4.ninfer
+```
+
+The text matrices, the token table, the head and the vision tower's first MLP matrices become NVFP4:
+one FP32 divisor a matrix that brings its largest weight to 2,688, the largest NVFP4 value, one E4M3
+scale per 16 weights from their largest magnitude, and the nearest E2M1 code. The tower's attention
+and second MLP matrices become MXFP8, one power of two per 32 weights. The rounding uses the weights
+alone, without the calibration of Meta's release. The artifact holds no input scales, so its MLPs
+run with BF16 activations on Blackwell too, or in INT8 with `--nvfp4-w4a8-int`.
+
+The Unbound artifact takes 20,477,917,440 bytes (19.07 GiB) with the drafter in Q8_0. On an RTX 4090
+it answered text, image and tool-call requests; DFlash2 had 50 % of its drafts accepted on a coding
+request and 40 % on an image description. Its perplexity has not been compared with the BF16
+checkpoint's.
+
+With every recipe but `muse_glimmer_int4`, `--source dflash2=` also takes a llama.cpp `dflash` GGUF
+of the drafter: its block matrices stay as stored, and its norms, convolution bases and codebooks
+become BF16.
 
 ## Uncensored
 
