@@ -428,8 +428,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // A single request already reserves seven lookup drafts. On Volta and newer,
         // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
         // Two requests share their prompt passes with the drafter and keep four drafts each. A
-        // GGUF's text model costs more a verified row: a lone request takes four drafts on Ada and
-        // Blackwell and three on older cards. The IQ3_XXS build decoded a 4,097-token document's
+        // GGUF's text model costs more a verified row up to eight rows and little more past them, so
+        // on Ampere and newer a lone request's rounds adapt between one and fifteen drafts; older
+        // cards take three. The IQ3_XXS build decoded a 4,097-token document's
         // summary at 309, 281 and 268 tok/s with three, four and seven drafts on an RTX 5090, 208,
         // 216 and 216 on an RTX 4090, 135, 126 and 120 on an RTX 3090, 93, 92 and 80 on a Tesla
         // V100, 14.8, 12.8 and 10.8 on a P40; a story at 217, 214 and 190, 148, 148 and 141, 99, 91
@@ -447,7 +448,12 @@ EngineOptions with_family_speculation(EngineOptions options) {
                 !options.tensor_parallel) {
                 const int capability = head_compute_capability(options);
                 if (models::muse_glimmer::has_gguf_text(reader)) {
-                    if (capability < 89) { width = SpeculativeOptions::kAutomaticGgufDFlash2Tokens; }
+                    if (capability >= 80) {
+                        width = SpeculativeOptions::kAutomaticGgufAdaptiveDFlash2Tokens;
+                        speculative.mtp_policy = MtpDraftPolicy::Adaptive;
+                    } else {
+                        width = SpeculativeOptions::kAutomaticGgufDFlash2Tokens;
+                    }
                 } else if (capability >= 70) {
                     width = SpeculativeOptions::kAutomaticMuseDFlash2Tokens;
                 }

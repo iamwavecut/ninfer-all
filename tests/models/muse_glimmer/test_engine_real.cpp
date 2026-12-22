@@ -267,9 +267,10 @@ void check_drafting(const char* artifact) {
         const int capability = 10 * major + minor;
         const bool gguf      = models::muse_glimmer::has_gguf_text(artifact::Reader(artifact));
         const std::uint32_t width =
-            gguf ? (capability >= 89 ? 4U : 3U) : (capability >= 70 ? 7U : 4U);
+            gguf ? (capability >= 80 ? 15U : 3U) : (capability >= 70 ? 7U : 4U);
+        const auto policy = gguf && capability >= 80 ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
         expect(chosen.backend == SpeculativeBackend::DFlash2 && chosen.draft_tokens == width &&
-                   !chosen.draft_min_p &&
+                   chosen.mtp_policy == policy && !chosen.draft_min_p &&
                    chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,
                "automatic drafting chooses DFlash2 without a floor, a context lookup beside it");
         const auto result = engine.generate(engine.prepare(prompt), greedy(128, false));
