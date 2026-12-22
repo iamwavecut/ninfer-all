@@ -673,11 +673,11 @@ struct Executor::Impl {
         // a wave of the kernel.
         decode_splits_full    = std::clamp(2 * sms / std::max(1, kv_heads), 1, 128);
         decode_splits_sliding = 16;
-        // Both KV heads on one device: the rows the card's profile pairs.
+        // Both KV heads on one device: pairs, unless the card's profile keeps single rows.
         if (team == nullptr && kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64) {
             for (const int rows : {8, 16}) {
                 paired_rows[rows / 16] =
-                    ops::device_route_schedule("muse_paired_rows/int8", rows) == "pair";
+                    ops::device_route_schedule("muse_paired_rows/int8", rows) != "single";
             }
         }
         const std::size_t rows = staging_rows();
