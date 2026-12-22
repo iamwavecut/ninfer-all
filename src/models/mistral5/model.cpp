@@ -72,7 +72,8 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     out.flash         = std::is_same_v<G, Flash>;
     out.placement     = placement;
     out.identity.name = reader.directory().metadata.value("name", std::string(G::name));
-    out.identity.artifact_id = reader.artifact_id();
+    out.identity.artifact_id      = reader.artifact_id();
+    out.identity.base_artifact_id = reader.base_artifact_id();
     artifact::Binder binder(reader);
     const auto resource = [&](std::string_view role) {
         const auto bytes = binder.host_object(binder.resource("text", role));

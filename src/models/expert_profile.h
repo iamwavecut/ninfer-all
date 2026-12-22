@@ -3,7 +3,8 @@
 // Routing profiles of MoE models with host or disk experts: how often each layer's experts were
 // routed, which fills a device expert cache at startup and sizes each layer's share of its slots.
 // A recorded profile (--expert-profile-out) names its artifact and bank widths, so it cannot rank
-// another model's experts. The built-in profiles were recorded on a family's release and serve
+// another model's experts; the name is the base artifact's (Reader::base_artifact_id), so the
+// artifact takes it with and without a loop adapter's overlay. The built-in profiles were recorded on a family's release and serve
 // every artifact of the same family and bank geometry: a profile only seeds the cache, whose tier
 // then follows the conversation, so it never changes a result.
 

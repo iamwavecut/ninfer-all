@@ -1291,10 +1291,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         models::qwen3_5::execution::NativeExpertProfile profile;
         const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
         profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
-                                                instance->model->info().artifact_id, "qwen3.5-moe",
+                                                instance->model->info().base_artifact_id, "qwen3.5-moe",
                                                 widths, instance->model->info().expert_counts);
         profile.record   = options.hybrid_experts.record_profile;
-        profile.artifact = instance->model->info().artifact_id;
+        profile.artifact = instance->model->info().base_artifact_id;
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
             *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,

@@ -221,7 +221,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
                                                   std::size_t(text_cfg.num_experts));
             load.expert_counts =
-                models::placement_profile(hybrid.routing_profile, reader.artifact_id(), "hy4-flash",
+                models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(), "hy4-flash",
                                           widths, reader.directory().expert_counts);
         }
     }
@@ -289,7 +289,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id, "hy4-flash",
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id, "hy4-flash",
                                    widths, model->info().expert_counts);
     }
     executor.checkpoints = (options.context_cache.enabled || options.structured_output) &&
@@ -1726,7 +1726,7 @@ struct Hy4FlashCore::Impl {
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
     void save_expert_profile() {
         if (instance.record_profile.empty()) { return; }
-        models::write_expert_profile(instance.record_profile, instance.model->info().artifact_id,
+        models::write_expert_profile(instance.record_profile, instance.model->info().base_artifact_id,
                                      instance.executor->expert_totals());
     }
 

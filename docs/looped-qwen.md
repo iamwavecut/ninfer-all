@@ -145,7 +145,8 @@ ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adap
 
 `ninfer`, `ninfer-serve` and `ninfer-perplexity` take them. The overlay joins the artifact's
 identity, and the other values enter the context cache's, so a cache made without the overlay or
-with other values does not load. A request with thinking off runs without
+with other values does not load. An `--expert-profile` names the artifact without its overlay: one
+recorded with or without the adapter serves both. A request with thinking off runs without
 LoopCD, as the author's evaluations do: every decode lane carries its own weight. The pass count is
 fixed at startup because the keys, values and states are laid out per visit.
 

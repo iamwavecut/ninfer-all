@@ -5579,7 +5579,7 @@ struct Executor::Impl {
                 std::vector<std::size_t> widths;
                 for (const auto& layer : host_layers) { widths.push_back(layer.experts.size()); }
                 auto counts = *expert_profile(options.hybrid_experts.routing_profile,
-                                              model.info().artifact_id, kExpertProfileFamily,
+                                              model.info().base_artifact_id, kExpertProfileFamily,
                                               widths, model.info().expert_counts);
                 for (std::size_t layer = 0; layer < host_layers.size(); ++layer) {
                     host_layers[layer].route_counts = std::move(counts[layer]);
@@ -5669,7 +5669,7 @@ struct Executor::Impl {
         std::vector<std::size_t> widths;
         for (const auto& [plan, moe] : expert) { widths.push_back(plan->moe.gate.pointers.size()); }
         auto& profile = cache_profile;
-        profile = expert_profile(options.hybrid_experts.routing_profile, model.info().artifact_id,
+        profile = expert_profile(options.hybrid_experts.routing_profile, model.info().base_artifact_id,
                                  config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily,
                                  widths, model.info().expert_counts);
         cache = std::make_unique<ExpertCache>(device, std::move(cache_layers), bytes,
@@ -14514,9 +14514,9 @@ void Executor::save_expert_profile() const {
     const auto& path = impl_->options.hybrid_experts.record_profile;
     if (path.empty()) { return; }
     if (impl_->hybrid) {
-        write_expert_profile(path, impl_->model.info().artifact_id, impl_->hybrid->route_counts());
+        write_expert_profile(path, impl_->model.info().base_artifact_id, impl_->hybrid->route_counts());
     } else if (impl_->cache) {
-        write_expert_profile(path, impl_->model.info().artifact_id, impl_->cache->totals());
+        write_expert_profile(path, impl_->model.info().base_artifact_id, impl_->cache->totals());
     }
 }
 void Executor::bind_cancellation(const std::atomic<bool>* cancelled) noexcept {

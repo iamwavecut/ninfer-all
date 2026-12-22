@@ -43,6 +43,8 @@ public:
 
     [[nodiscard]] const Directory& directory() const noexcept;
     [[nodiscard]] const ArtifactId& artifact_id() const noexcept;
+    // The base artifact's own identity, whatever overlays are attached.
+    [[nodiscard]] const ArtifactId& base_artifact_id() const noexcept;
     [[nodiscard]] std::uint64_t file_bytes() const noexcept;
     [[nodiscard]] WeightValues weights() const noexcept;
     [[nodiscard]] ObjectHandle find(std::string_view id) const;
