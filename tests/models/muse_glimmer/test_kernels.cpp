@@ -304,6 +304,38 @@ void embed_case(bool exact, std::mt19937& rng) {
                num(worst_h) + ", raw wrong " + std::to_string(wrong_raw));
 }
 
+// A GGUF's BF16 table: raw rows are its words, h their RMS-normed values.
+void bf16_embed_case(std::mt19937& rng) {
+    const int rows = 200, k = kHidden;
+    const auto drawn = gaussian(std::size_t(rows) * k, 0.02f, rng);
+    std::vector<__nv_bfloat16> words(drawn.size());
+    std::transform(drawn.begin(), drawn.end(), words.begin(),
+                   [](float v) { return __float2bfloat16(v); });
+    const std::vector<std::int32_t> ids = {0, 1, 127, 128, 199, 5, 128};
+    const int t                         = int(ids.size());
+    DeviceBuffer d_words = upload(words), d_ids = upload(ids), d_h(std::size_t(t) * k * 4),
+                 d_raw(std::size_t(t) * k * 2);
+    k::TokenRows table{.codes = ptr<std::uint8_t>(d_words), .rows = rows, .k = k, .bf16 = true};
+    k::embed(table, ptr<std::int32_t>(d_ids), t, 1e-5f, ptr<float>(d_h), ptr<__nv_bfloat16>(d_raw),
+             nullptr);
+    check(cudaDeviceSynchronize(), "embed");
+    const auto h   = download<float>(d_h, std::size_t(t) * k);
+    const auto raw = download<__nv_bfloat16>(d_raw, std::size_t(t) * k);
+    bool exact     = true;
+    double worst   = 0;
+    for (int i = 0; i < t; ++i) {
+        const auto* ref = words.data() + std::size_t(ids[i]) * k;
+        exact &= std::memcmp(raw.data() + std::size_t(i) * k, ref, std::size_t(k) * 2) == 0;
+        double sq = 0;
+        for (int j = 0; j < k; ++j) { sq += double(bf(ref[j])) * bf(ref[j]); }
+        const double inv = 1.0 / std::sqrt(sq / k + 1e-5);
+        for (int j = 0; j < k; ++j) {
+            worst = std::max(worst, std::fabs(h[std::size_t(i) * k + j] - bf(ref[j]) * inv));
+        }
+    }
+    report(exact && worst < 2e-5, "embed BF16 table h max err " + num(worst));
+}
+
 // ---- rows ----------------------------------------------------------------------------------------
 
 void norm_case(bool gain, std::mt19937& rng) {
@@ -1163,6 +1195,7 @@ int main() {
         fractional_case();
         embed_case(true, rng);
         embed_case(false, rng);
+        bf16_embed_case(rng);
         norm_case(true, rng);
         norm_case(false, rng);
         tail_case(true, rng);

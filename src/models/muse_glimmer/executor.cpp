@@ -27,6 +27,7 @@
 #include "ops/common/device_route_lookup.h"
 #include "ops/kv_cache/row128_rotate.h"
 #include "ops/linear/gguf/ggml_fattn.h"
+#include "ops/linear/gguf/gguf_linear.h"
 
 #include <cuda_fp16.h>
 
@@ -84,6 +85,33 @@ void route_nvfp4_int8(ops::SingleProjectionWeight& w) {
     if (takes_nvfp4_int8(w)) { w.policy = ops::LinearPolicy::AllowNvfp4Int8; }
 }
 
+// The rows of several projections of one input, one part after the other: one part where they are
+// rows of one stored parent (the release's formats), a part per projection where each is a matrix
+// of its own (a GGUF's blocks, whose format differs from matrix to matrix).
+struct JointProjection {
+    std::vector<ops::SingleProjectionWeight> parts;
+    int rows = 0;
+
+    [[nodiscard]] bool nvfp4() const {
+        return parts.size() == 1 && parts.front().weight.qtype == QType::NVFP4;
+    }
+};
+
+JointProjection joint_projection(const Model& model, std::initializer_list<WeightId> ids,
+                                 bool a16 = false) {
+    JointProjection out;
+    const bool blocks = std::all_of(ids.begin(), ids.end(), [&](WeightId id) {
+        return is_gguf(contiguous_weight_region(model.weight(id).view).parent->geometry.format);
+    });
+    if (blocks) {
+        for (const WeightId id : ids) { out.parts.push_back(projection(model, {id}, a16)); }
+    } else {
+        out.parts.push_back(projection(model, ids, a16));
+    }
+    for (const auto& part : out.parts) { out.rows += part.weight.n; }
+    return out;
+}
+
 // A context-sized cache plane: rows of `row_bytes`, `rows` of them for each owner (a sequence's
 // KV heads), `position_bytes` a position, zeroed. Owned whole, or a growable region whose granules
 // come from the shared KV page pool as far as each owner's grant reaches (Impl::back).
@@ -114,7 +142,8 @@ struct KvArea {
 
 struct LayerPlan {
     bool full = false;
-    ops::SingleProjectionWeight qkvg, output, gate_up, down;
+    JointProjection qkvg, gate_up;
+    ops::SingleProjectionWeight output, down;
     const float *input_norm = nullptr, *post_attention_norm = nullptr, *ffn_norm = nullptr,
                 *post_ffn_norm = nullptr;
     kernels::TailDirections attention_lora{}, mlp_lora{};
@@ -373,10 +402,12 @@ struct Executor::Impl {
             // Rows gathered, never multiplied: the stored matrix itself, without an input use.
             const Weight table = native_weight(model.weight(rw.token_embedding).view);
             const bool fractional = table.qtype == QType::FRACTIONAL_Q4_G256;
+            const bool bf16       = table.qtype == QType::BF16;
             const bool nvfp4 = table.qtype == QType::NVFP4 && table.scales != nullptr &&
                                table.weight_scale_divisor > 0;
-            if (table.n != padded_vocab || table.k != hidden || !(fractional || nvfp4)) {
-                throw std::invalid_argument("muse_glimmer: expected NVFP4 or fractional Q4 table [" +
+            if (table.n != padded_vocab || table.k != hidden || !(fractional || bf16 || nvfp4)) {
+                throw std::invalid_argument("muse_glimmer: expected NVFP4, fractional Q4 or BF16 "
+                                            "table [" +
                                             std::to_string(padded_vocab) + ", " +
                                             std::to_string(hidden) + "]");
             }
@@ -385,6 +416,7 @@ struct Executor::Impl {
             embedding.rows            = table.n;
             embedding.k               = table.k;
             embedding.fractional = fractional;
+            embedding.bf16            = bf16;
             if (nvfp4) { embedding.inverse_divisor = 1.0f / table.weight_scale_divisor; }
         }
         final_norm = fp32(model, rw.final_norm, hidden);
@@ -472,16 +504,16 @@ struct Executor::Impl {
             LayerPlan p;
             p.full = config.full_attention[i];
             if (kv_heads > 0) {
-                p.qkvg   = projection(model, {lw.query, lw.key, lw.value, lw.gate});
+                p.qkvg   = joint_projection(model, {lw.query, lw.key, lw.value, lw.gate});
                 p.output = projection(model, {lw.output});
             }
-            p.gate_up = projection(model, {lw.mlp_gate, lw.mlp_up}, !options.nvfp4_a4);
+            p.gate_up = joint_projection(model, {lw.mlp_gate, lw.mlp_up}, !options.nvfp4_a4);
             p.down    = projection(model, {lw.mlp_down}, !options.nvfp4_a4);
             if (options.draft_gemv_order &&
                 (!options.dflash2 || options.sequences != 1 || model.ranks() != 1 ||
                  options.nvfp4_int8 || kv.quantized() || kv.sealed() ||
-                 head.weight.qtype != QType::NVFP4 || p.qkvg.weight.qtype != QType::NVFP4 ||
-                 p.output.weight.qtype != QType::NVFP4 || p.gate_up.weight.qtype != QType::NVFP4 ||
+                 head.weight.qtype != QType::NVFP4 || !p.qkvg.nvfp4() ||
+                 p.output.weight.qtype != QType::NVFP4 || !p.gate_up.nvfp4() ||
                  p.down.weight.qtype != QType::NVFP4)) {
                 throw std::invalid_argument(
                     "--draft-gemv-order requires Muse DFlash2 with NVFP4 target weights, "
@@ -489,14 +521,14 @@ struct Executor::Impl {
             }
             if (options.nvfp4_int8) {
                 if (kv_heads > 0) {
-                    route_nvfp4_int8(p.qkvg);
+                    for (auto& part : p.qkvg.parts) { route_nvfp4_int8(part); }
                     route_nvfp4_int8(p.output);
                 }
-                route_nvfp4_int8(p.gate_up);
+                for (auto& part : p.gate_up.parts) { route_nvfp4_int8(part); }
                 route_nvfp4_int8(p.down);
             }
-            if ((kv_heads > 0 && (p.qkvg.weight.n != qkvg_rows || p.output.weight.n != hidden)) ||
-                p.gate_up.weight.n != 2 * width || p.down.weight.n != hidden) {
+            if ((kv_heads > 0 && (p.qkvg.rows != qkvg_rows || p.output.weight.n != hidden)) ||
+                p.gate_up.rows != 2 * width || p.down.weight.n != hidden) {
                 throw std::invalid_argument("muse_glimmer: block " + std::to_string(i) +
                                             "'s projections do not have the config's shapes");
             }
@@ -995,6 +1027,15 @@ struct Executor::Impl {
                                                     w.policy, 1, std::max(columns, 1));
     }
 
+    [[nodiscard]] static std::size_t linear_bytes(const JointProjection& w, int columns) {
+        if (w.parts.size() == 1) { return linear_bytes(w.parts.front(), columns); }
+        std::vector<ops::detail::GgufShape> shapes;
+        for (const auto& part : w.parts) {
+            shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
+        }
+        return ops::detail::gguf_project_workspace_bytes(shapes, 1, std::max(columns, 1));
+    }
+
     // A block projection's policy in a prompt pass under fast_prefill.
     [[nodiscard]] static ops::LinearPolicy prompt_policy(const ops::SingleProjectionWeight& w) {
         return takes_nvfp4_int8(w) ? ops::LinearPolicy::AllowNvfp4Int8 : w.policy;
@@ -1005,6 +1046,11 @@ struct Executor::Impl {
                                                          int columns) {
         return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
                                                     prompt_policy(w), 1, std::max(columns, 1));
+    }
+
+    [[nodiscard]] static std::size_t prompt_linear_bytes(const JointProjection& w, int columns) {
+        return w.parts.size() == 1 ? prompt_linear_bytes(w.parts.front(), columns)
+                                   : linear_bytes(w, columns);
     }
 
     std::size_t plan_workspace() const {
@@ -1045,15 +1091,17 @@ struct Executor::Impl {
             add(gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads, int(t)));
         }
         std::size_t linear = 0;
-        {
-            // A rank past the KV heads runs no attention projections; rank 0 alone the head.
-            const LayerPlan& p = layers.front();
-            linear = std::max(linear_bytes(p.gate_up, int(mlp_rows)), linear_bytes(p.down, int(t)));
+        // Rank 0 alone runs the head.
+        if (root()) { linear = linear_bytes(head, kHeadRows); }
+        // The blocks of a GGUF differ in their formats. A rank past the KV heads runs no attention
+        // projections.
+        for (const LayerPlan& p : layers) {
+            linear = std::max(
+                {linear, linear_bytes(p.gate_up, int(mlp_rows)), linear_bytes(p.down, int(t))});
             if (kv_heads > 0) {
                 linear = std::max({linear, linear_bytes(p.qkvg, int(t)),
                                    linear_bytes(p.output, int(t))});
             }
-            if (root()) { linear = std::max(linear, linear_bytes(head, kHeadRows)); }
             if (options.fast_prefill) {
                 const int chunk = int(options.prefill_chunk);
                 const int mlp   = int(std::min<std::size_t>(chunk, kMlpRows));
@@ -1192,6 +1240,24 @@ struct Executor::Impl {
         const ops::LinearPolicy policy =
             prompt_routes && &w != &head ? prompt_policy(w) : w.policy;
         ops::linear(in, w.weight, o, policy, *workspace, stream);
+    }
+
+    // The same of a joint projection: its parts' rows one after the other, the activation quantized
+    // once for all of a GGUF's.
+    void project(const __nv_bfloat16* x, const JointProjection& w, float* out, int t,
+                 bool gemv_order = false) {
+        if (w.parts.size() == 1) { return project(x, w.parts.front(), out, t, gemv_order); }
+        const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
+        std::vector<ops::detail::GgufProduct> products(w.parts.size());
+        std::int32_t row = 0;
+        for (std::size_t i = 0; i < products.size(); ++i) {
+            products[i].weight   = &w.parts[i].weight;
+            products[i].row      = row;
+            products[i].f32      = out;
+            products[i].f32_rows = w.rows;
+            row += w.parts[i].weight.n;
+        }
+        ops::detail::gguf_project(in, products, *workspace, stream);
     }
 
     // The attention sublayer's output y (FP32 [T][H]) into the residual: the ablation, the post

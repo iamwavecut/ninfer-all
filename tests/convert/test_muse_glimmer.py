@@ -442,3 +442,148 @@ def test_direction_gguf_preserves_each_projection(tmp_path):
                 rows, divisor = _nvfp4_rows(artifact, f"text/layers/{i}/{name}", width)
                 w = rows.double().numpy() / divisor
                 np.testing.assert_allclose(b @ a, -strength * v @ (v.T @ w), atol=2e-6, rtol=2e-6)
+
+
+def _write_gguf(path, blocks: dict, norms: dict, **overrides) -> None:
+    """A llama.cpp muse-glimmer GGUF: `blocks` its matrices as (type name, encoded rows)."""
+
+    import gguf
+
+    writer = gguf.GGUFWriter(str(path), "muse-glimmer")
+    values = {"block_count": LAYERS, "embedding_length": H, "feed_forward_length": WIDTH,
+              "attention.head_count": HEADS, "attention.head_count_kv": KV_HEADS,
+              "attention.key_length": D, "attention.value_length": D,
+              "attention.sliding_window": 64, "rope.freq_base": 500000.0,
+              "attention.layer_norm_rms_epsilon": 1e-5, "logit_scale": 0.19611613513818404,
+              "final_logit_softcapping": 20.0} | overrides
+    for key, value in values.items():
+        (writer.add_float32 if isinstance(value, float) else writer.add_uint32)(
+            "muse-glimmer." + key, value)
+    writer.add_array("muse-glimmer.attention.sliding_window_pattern", [True, False])
+    for name, (kind, rows) in blocks.items():
+        writer.add_tensor(name, rows, raw_dtype=gguf.GGMLQuantizationType[kind])
+    for name, value in norms.items():
+        writer.add_tensor(name, value)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def _gguf_release(monkeypatch, tmp_path):
+    for name, value in (("H", 256), ("WIDTH", 512), ("D", 128)):
+        monkeypatch.setitem(globals(), name, value)
+    _write_release(tmp_path / "base")
+    rng = np.random.default_rng(5)
+    row_bytes = {"IQ3_XXS": 98, "IQ1_M": 56, "IQ4_XS": 136, "Q8_0": 8 * 34, "Q2_K": 84}
+    blocks, norms = {}, {}
+
+    def matrix(name, n, k, kind):
+        shape = (n, 2 * k) if kind == "BF16" else (n, k // 256 * row_bytes[kind])
+        blocks[name] = (kind, rng.integers(0, 120, shape, dtype=np.uint8))
+
+    def norm(name, n, value=None):
+        norms[name] = (np.full(n, value, np.float32) if value is not None
+                       else rng.random(n, np.float32) + 1)
+
+    matrix("token_embd.weight", VOCAB, H, "BF16")
+    matrix("output.weight", VOCAB, H, "IQ4_XS")
+    norm("output_norm.weight", H)
+    for i in range(LAYERS):
+        g = f"blk.{i}."
+        for name, n, k, kind in (
+                ("attn_q", HEADS * D, H, "IQ1_M"), ("attn_k", KV_HEADS * D, H, "Q8_0"),
+                ("attn_v", KV_HEADS * D, H, "Q8_0"), ("attn_gate", HEADS * D, H, "Q2_K"),
+                ("attn_output", H, HEADS * D, "IQ3_XXS"), ("ffn_gate", WIDTH, H, "IQ3_XXS"),
+                ("ffn_up", WIDTH, H, "IQ1_M"), ("ffn_down", H, WIDTH, "IQ4_XS")):
+            matrix(f"{g}{name}.weight", n, k, kind)
+        for name in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
+            norm(f"{g}{name}.weight", H)
+        norm(g + "attn_q_norm.weight", D, 3.87)
+        norm(g + "attn_k_norm.weight", D, 1.0)
+    return blocks, norms
+
+
+def test_a_gguf_keeps_its_blocks_with_the_release_order_of_rotated_rows(tmp_path, monkeypatch):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.gguf import GGUFFile
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    pytest.importorskip("gguf")
+    blocks, norms = _gguf_release(monkeypatch, tmp_path)
+    _write_gguf(tmp_path / "text.gguf", blocks, norms)
+    out = tmp_path / "gguf.ninfer"
+    with (SafetensorsSource(tmp_path / "base") as base,
+          GGUFFile(tmp_path / "text.gguf") as stored):
+        model = muse_glimmer.build_model(base, vision=True, gguf=stored)
+        with pytest.raises(ValueError, match="nvfp4"):
+            muse_glimmer.muse_glimmer_nvfp4(model, Recipe(model), {})
+        recipe = Recipe(model)
+        muse_glimmer.muse_glimmer_gguf(model, recipe, {})
+        convert(model, recipe, out, device="cpu", rows_per_chunk=37)
+    # llama.cpp stores the pair (j, j + D/2) of a head at rows 2j and 2j + 1.
+    pairs = np.arange(D).reshape(D // 2, 2)
+    release_order = np.concatenate((pairs[:, 0], pairs[:, 1]))
+    with Artifact(out) as artifact:
+        def rows(name):
+            parent, _, _ = _parts(artifact, name)
+            info = artifact.object(parent)
+            return info.format, np.frombuffer(artifact.read_object(parent), np.uint8).reshape(
+                info.shape[0], -1)
+
+        for i in range(LAYERS):
+            p, g = f"text/layers/{i}/", f"blk.{i}."
+            for name, tensor, heads in (
+                    ("attention/query", "attn_q", HEADS), ("attention/key", "attn_k", KV_HEADS),
+                    ("attention/value", "attn_v", 0), ("attention/gate", "attn_gate", 0),
+                    ("attention/output", "attn_output", 0), ("mlp/gate", "ffn_gate", 0),
+                    ("mlp/up", "ffn_up", 0), ("mlp/down", "ffn_down", 0)):
+                kind, expected = blocks[f"{g}{tensor}.weight"]
+                if heads:
+                    expected = expected.reshape(heads, D, -1)[:, release_order].reshape(
+                        heads * D, -1)
+                fmt, found = rows(p + name)
+                assert fmt == "gguf_" + kind.lower()
+                assert np.array_equal(found, expected)
+            for name, tensor in (("input_norm", "attn_norm"), ("ffn_norm", "ffn_norm"),
+                                 ("post_attention_norm", "post_attention_norm"),
+                                 ("post_ffn_norm", "post_ffw_norm")):
+                parent, begin, end = _parts(artifact, p + name)
+                assert np.array_equal(np.frombuffer(artifact.read_object(parent), "<f4")[begin:end],
+                                      norms[f"{g}{tensor}.weight"])
+        for name, tensor, fmt in (("text/token_embedding", "token_embd", "bf16"),
+                                  ("text/output_head", "output", "gguf_iq4_xs")):
+            stored_format, found = rows(name)
+            assert stored_format == fmt and len(found) == 256
+            assert np.array_equal(found[:VOCAB], blocks[tensor + ".weight"][1])
+            assert not found[VOCAB:].any()
+        # The tower still comes from the release's directory.
+        parent, _, _ = _parts(artifact, "vision/layers/0/mlp/fc1")
+        assert artifact.object(parent).format == "nvfp4"
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"attention.sliding_window": 128}, "sliding_window"),
+    ({"logit_scale": 0.5}, "output_multiplier"),
+])
+def test_a_gguf_of_another_geometry_is_refused(tmp_path, monkeypatch, change, message):
+    from tools.convert.sources.gguf import GGUFFile
+
+    pytest.importorskip("gguf")
+    blocks, norms = _gguf_release(monkeypatch, tmp_path)
+    _write_gguf(tmp_path / "text.gguf", blocks, norms, **change)
+    with GGUFFile(tmp_path / "text.gguf") as stored, pytest.raises(ValueError, match=message):
+        muse_glimmer.validate_gguf(stored, muse_glimmer.text_config(_config()))
+
+
+def test_a_gguf_with_learned_query_norms_is_refused(tmp_path, monkeypatch):
+    from tools.convert.sources.gguf import GGUFFile
+
+    pytest.importorskip("gguf")
+    blocks, norms = _gguf_release(monkeypatch, tmp_path)
+    norms["blk.1.attn_q_norm.weight"][3] = 2.0
+    _write_gguf(tmp_path / "text.gguf", blocks, norms)
+    with GGUFFile(tmp_path / "text.gguf") as stored, pytest.raises(ValueError, match="learned"):
+        muse_glimmer.validate_gguf(stored, muse_glimmer.text_config(_config()))

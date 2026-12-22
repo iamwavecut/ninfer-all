@@ -43,6 +43,11 @@ bool is_muse_glimmer_artifact(const std::filesystem::path& path) {
     } catch (const std::exception&) { return false; }
 }
 
+bool muse_glimmer_host_embedding(const std::filesystem::path& path) {
+    const artifact::Reader reader(path);
+    return models::muse_glimmer::host_embedding_suits(reader);
+}
+
 ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, DeviceContext& device) {
     namespace mg     = models::muse_glimmer;
     const auto start = Clock::now();

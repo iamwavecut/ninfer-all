@@ -113,7 +113,7 @@ means the card calibrates once at its first start.
 | ✅ | RTX PRO 4000 Blackwell | 24 GB | Workstation | ✓ | Qwen3.8-27B NVFP4 and a 27B with FP8 layers, on one card and with tensor parallelism over two |
 | ⬜ | RTX PRO 4000 Blackwell SFF | 24 GB | Workstation | | |
 | ⬜ | RTX PRO 2000 Blackwell | 16 GB | Workstation | | |
-| ✅ | RTX PRO 6000 Blackwell Server Edition | 96 GB | Data center | ✓ | [Four models on Linux](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), Inkling 2 Mini |
+| ✅ | RTX PRO 6000 Blackwell Server Edition | 96 GB | Data center | ✓ | [Four models on Linux](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), Inkling 2 Mini, [Muse Glimmer IQ3_XXS](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs) |
 | ✅ | RTX PRO 4500 Blackwell Server Edition | 32 GB | Data center | ✓ | Inkling 2 Mini |
 
 ### Ada Lovelace (8.9, the image's `86` build or `89`)
@@ -122,7 +122,7 @@ means the card calibrates once at its first start.
 |:-:|---|---:|---|---|---|
 | ✅ | RTX 4090 | 24 GB | GeForce | ✓ | [Qwen drafting](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, Flint (experts in host memory), DeepSeek-V4.1-Flash (experts in host memory, on disk) and its loop adapter, Inkling 2 Mini; Swift 1.5 IQ3_S ([field reports](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-qwen-code-with-dflash2)); Qwen3.8-27B UD-Q3_K_XL ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-llmprobe-hard-suite)); Inkling 2 Mini under WSL2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-wsl2)), [Qwen4 Heretic V2 on a modified card](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-qwen4-heretic-v2), [Qwen4-35B-A3B FP8 with `--ada-fp8` on a modified 48 GB card](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-48-gb-qwen4-35b-a3b-fp8-with-ada-fp8), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
 | ✅ | RTX 4090 D | 24 GB | GeForce | | Edge0-145B NVFP4 under Windows on a 48 GB board (experts in host memory; [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-d-and-rtx-5090-edge0-under-windows)) |
-| ✅ | RTX 4080 Super | 16 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory); UD-Q3_K_XL with DSpark and DFlash2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4080-super-inkling-2-speculation)) |
+| ✅ | RTX 4080 Super | 16 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory); UD-Q3_K_XL with DSpark and DFlash2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4080-super-inkling-2-speculation)), [Muse Glimmer IQ3_XXS](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs) |
 | ✅ | RTX 4080 | 16 GB | GeForce | ✓ | IQ3_S ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4080-and-rtx-4090-windows-11)) |
 | ⬜ | RTX 4070 Ti Super | 16 GB | GeForce | ✓ | |
 | ⬜ | RTX 4070 Ti | 12 GB | GeForce | ✓ | |

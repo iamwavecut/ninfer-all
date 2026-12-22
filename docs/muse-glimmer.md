@@ -4,21 +4,26 @@
 30-billion-parameter model that reads text, images and video (`MuseGlimmerForConditionalGeneration`,
 released on 2026-12-18 under Apache-2.0). NInfer runs it on one CUDA GPU from Meta's
 [NVFP4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), its weights as
-stored, or the [packed INT4 text checkpoint](#packed-int4). The family has its executor (`src/models/muse_glimmer`) and Engine core
+stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, or the
+[packed INT4 text checkpoint](#packed-int4). The family has its executor (`src/models/muse_glimmer`) and Engine core
 (`src/runtime/engine/muse_glimmer_core`), with the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols.
 
-Two artifacts carry the text model, the vision tower and the release's
+Three artifacts carry the text model, the vision tower and the release's
 [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant):
 
 | Artifact | File | Bytes | Components |
 |---|---|---:|---|
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer` | 19,305,465,860 (17.98 GiB) | `text`, `vision`, `dflash2` |
 | [Muse Glimmer 1.5 30B Uncensored NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` | 19,308,251,140 (17.98 GiB) | `text`, `vision`, `dflash2`, `ablation` |
+| [Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer` | 16,247,476,992 (15.13 GiB) | `text`, `vision`, `dflash2` |
 
 The Uncensored artifact adds OpenUncensored's
 [runtime ablation](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) as its
-`ablation` component; its weights are the same bytes as the other's.
+`ablation` component; its weights are the same bytes as the NVFP4 artifact's. The GSQ-RCO IQ3_XXS
+artifact takes its text model from ISTA-DASLab's
+[3-bit GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
+([below](#gsq-rco-iq3_xxs)), the tower and the drafter from Meta's release.
 
 ## Run
 
@@ -59,6 +64,12 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   matrices on the int8 tensor cores with int8 activations (W4A8), the head W4A16
   ([measurements](#measurements)); `--fast-prefill` does so in prompt passes on Ada cards
   ([fast prefill](#fast-prefill)).
+- **GGUF blocks.** In the GSQ-RCO artifact every text matrix keeps the ggml block format its GGUF
+  gives it, a format of its own for each of a block's eight matrices. The products quantize their
+  activation to ggml's int8 `q8_1` numbers ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)):
+  a block's query, key, value and gate share one quantized input, as do its MLP's gate and up. The
+  token table keeps its BF16 words. `--nvfp4-w4a16`, `--nvfp4-w4a8-int`, `--fast-prefill` and
+  `--draft-gemv-order` do not apply to these matrices.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
   its own with the gate in its merge. On an RTX 3090 or RTX 5090, long INT8 verifications can
@@ -138,7 +149,7 @@ ran at 79.59 and 79.68 tok/s with the copy and 79.50 and 79.78 without it. The
 matched all 256 IDs. These runs show no consistent speed gain.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
-Ampere or newer GPU and 4 on older GPUs or across devices. The target checks every proposal
+Ampere or newer GPU, and 4 on older GPUs, across devices and with [GGUF blocks](#gsq-rco-iq3_xxs). The target checks every proposal
 without a confidence cutoff. A context lookup of 8 tokens (`--lookup-ngram 8`) proposes where
 the reply repeats its context. It runs alone if the artifact has no drafter. At
 `--max-concurrency 2` the Engine uses 4 drafts without the lookup. Above 2 it chooses no drafter.
@@ -1699,6 +1710,98 @@ mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes
 the int8 prompt passes took 52.7 s against the default's 49.6 s (three runs each, within 1%), and
 Blackwell's W4A4 MLPs are faster than both ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
+### GSQ-RCO IQ3_XXS
+
+ISTA-DASLab's build stores the text model in 3.00 bits a weight on average: twelve ggml formats
+from IQ1_S to Q4_K chosen matrix by matrix, Q8_0 for every key and value matrix and an IQ4_XS head. The artifact keeps
+those blocks and the BF16 token table, and adds Meta's vision tower and DFlash2 drafter.
+
+**Memory.** The text model takes 9.24 GiB of the GPU and the drafter 1.7 GiB. The 2.5 GiB token
+table stays in mapped host memory, from which a step reads one 13 KiB row a token: `--embedding-residency auto`
+selects this for a BF16 table on Linux where the host has the memory. On an RTX 4090 the table
+on the GPU gave the same tokens and the same speed at 4,096 tokens (193.4 and 193.2 tok/s with
+drafts). `configs/muse-glimmer-iq3_xxs.ini` serves 131,072 tokens with images and drafts.
+On an RTX 4080 SUPER with 16 GB it took 15.0 GiB, with the
+vision tower's blocks streamed from 2.2 GiB of pinned host memory, answered a question about an image, and read a
+109,997-token document in 59.7 s (1,840 tok/s).
+
+**Speed.** Each row is one greedy `ninfer` request with a document of the given length and 128 new
+tokens. The context is 65,536 tokens with an F16 cache, and 1,048,576 for the million-token document
+with the cache format the row names. Everything but the token table is on the GPU. Every card ran
+at its default power limit. The first token and the prompt rate are from the request without drafts.
+
+| Card | Cache | Input tokens | First token | Prompt tok/s | Decode tok/s | Four drafts, tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| RTX PRO 6000 Server, 600 W | F16 | 4,097 | 0.95 s | 4,320 | 119.2 | 243.4 |
+|  | F16 | 64,000 | 14.9 s | 4,300 | 109.3 | 214.7 |
+|  | F16 | 1,000,065 | 9 min 40 s | 1,730 | 49.0 | 50.2 |
+| RTX 5090, 600 W | F16 | 4,097 | 0.95 s | 4,320 | 134.3 | 273.6 |
+|  | F16 | 64,000 | 16.0 s | 4,010 | 123.2 | 241.9 |
+|  | F16 | 1,000,065 | 11 min 59 s | 1,390 | 54.1 | 42.9 |
+| RTX 4090, 450 W | F16 | 4,097 | 1.3 s | 3,230 | 91.2 | 193.1 |
+|  | F16 | 64,000 | 20.8 s | 3,070 | 85.7 | 172.3 |
+|  | `int8` | 1,000,065 | 14 min 30 s | 1,150 | 42.0 | — |
+| A100 PCIe 80 GB, 300 W | F16 | 4,097 | 3.4 s | 1,200 | 78.5 | 121.5 |
+| RTX 4080 SUPER 16 GB, 320 W | F16 | 4,097 | 1.9 s | 2,200 | 68.8 | 139.8 |
+|  | F16 | 64,000 | 32.0 s | 2,000 | 63.8 | 123.3 |
+| RTX 3090, 350 W | F16 | 4,097 | 2.7 s | 1,530 | 71.4 | — |
+|  | F16 | 64,000 | 46.1 s | 1,390 | 63.8 | — |
+
+A million-token prompt reads slower than a short one because the 13 full-attention blocks score
+every earlier position. At that length a verification of several rows costs far more than a single
+step: drafts gained 2% on the PRO 6000 and lost 21% on the RTX 5090. The million tokens take 13.1 GiB of
+cache in F16 and 6.8 GiB in `int8`, 27.0 and 21.7 GiB of the GPU with the weights and workspace.
+
+**Beside NVFP4.** The same build, documents and cards with the
+[NVFP4 artifact](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all), at its default of 7 drafts:
+
+| Card | Input tokens | First token, IQ3_XXS | NVFP4 | Decode, IQ3_XXS | NVFP4 | With drafts, IQ3_XXS | NVFP4 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 Server, 600 W | 4,097 | 0.95 s | 0.38 s | 119.2 | 104.9 | 243.4 | 239.5 |
+| RTX PRO 6000 Server, 600 W | 64,000 | 14.9 s | 6.9 s | 109.3 | 97.1 | 214.7 | 252.2 |
+| RTX 5090, 600 W | 4,097 | 0.95 s | 0.42 s | 134.3 | 117.2 | 273.6 | 280.7 |
+| RTX 5090, 600 W | 64,000 | 16.0 s | 8.1 s | 123.2 | 108.8 | 241.9 | 265.7 |
+| RTX 4090, 450 W | 4,097 | 1.3 s | 1.7 s | 91.2 | 68.1 | 193.1 | 173.4 |
+| RTX 4090, 450 W | 64,000 | 20.8 s | 28.6 s | 85.7 | 64.9 | 172.3 | 185.3 |
+| RTX 3090, 350 W | 4,097 | 2.7 s | 3.6 s | 71.4 | 57.3 | — | 127.5 |
+| RTX 3090, 350 W | 64,000 | 46.1 s | 1 min 2 s | 63.8 | 51.8 | — | 118.8 |
+
+The IQ3_XXS blocks decode 13–34% faster without drafts. With them they are 11% faster to 15% slower. They
+read a prompt faster on the RTX 4090 and RTX 3090 and at half the rate or less on the Blackwell cards, whose tensor cores
+multiply NVFP4 directly. On the WikiText passage below the NVFP4 artifact's mean NLL is 1.7407, against 1.9545.
+
+**Draft width.** 256 greedy tokens with the lookup of 8 beside the drafter, tok/s:
+
+| Card | Request | 2 | 3 | 4 | 5 | 7 |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 5090, 600 W | 4,097-token document | 254.7 | 308.7 | 281.1 | 278.9 | 267.6 |
+| RTX 5090, 600 W | story | 203.1 | 216.8 | 214.1 | 208.9 | 190.1 |
+| RTX 5090, 600 W | C++ queue | 226.3 | 250.4 | 258.7 | 248.0 | 241.0 |
+| RTX 4090, 450 W | 4,097-token document | — | 207.8 | 216.1 | 203.0 | 215.5 |
+| RTX 4090, 450 W | story | — | 147.5 | 148.4 | 143.1 | 140.9 |
+| RTX 4090, 450 W | C++ queue | — | 174.4 | 190.1 | 182.3 | 191.5 |
+| RTX 4080 SUPER 16 GB, 320 W | 4,097-token document | — | — | 160.9 | — | 161.4 |
+| RTX 4080 SUPER 16 GB, 320 W | story | — | — | 109.2 | — | 102.7 |
+| RTX 4080 SUPER 16 GB, 320 W | C++ queue | — | — | 137.1 | — | 131.6 |
+| RTX 3090, 350 W | 4,097-token document | 123.6 | 135.1 | 126.1 | 118.5 | 120.3 |
+| RTX 3090, 350 W | story | 95.8 | 98.9 | 91.3 | 82.4 | 76.7 |
+| RTX 3090, 350 W | C++ queue | 107.0 | 109.7 | 109.2 | 99.6 | 93.4 |
+
+A GGUF verification costs more for each added row than an NVFP4 one, so the default is 4 drafts here
+and 7 for the NVFP4 artifact. Three were fastest on the RTX 3090 (`--spec dflash2 --draft-tokens 3 --lookup-ngram 8`).
+
+**Numerical checks.** All 627 text tensors of the artifact were compared with the GGUF, rows in the
+release's order: every byte is equal. An FP64 run of the stored weights
+(`tools/reference/muse_glimmer.py --gguf`) gave a mean NLL of 1.9542 over the 2,309 scored
+tokens of a WikiText passage, the engine 1.9545. The largest sum of 32 activations in those tokens
+was 135, far below the FP16 limit of 65,504 that the products' block sums have. The engine test covers
+drafts, context reuse, images, video and parallel sequences on this artifact.
+`--tensor-parallel` with two ranks on one RTX 4090 gave one rank's text in a short answer; it has no measured speed on several cards.
+
+ISTA-DASLab [reports](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) for this GGUF in llama.cpp, at reasoning
+effort `xhigh`, AIME25 98.96, GPQA-Diamond 90.40 and LiveCodeBench v6 91.62, against 100.00, 90.74 and 91.05
+for the BF16 model. These benchmarks were not repeated in NInfer.
+
 ## Convert
 
 Download Meta's NVFP4 release and its DFlash2 assistant; for the Uncensored artifact also
@@ -1780,6 +1883,30 @@ In control, striped, striped, control order, mean model time rose from 3.204 to 
 seven drafts and from 3.403 to 3.457 s with 15 drafts. Mean decode time fell from 1.140 to
 1.134 s and from 1.229 to 1.208 s respectively. The extra prompt time outweighed those savings
 in this sample. The published layout remains the only NVFP4 recipe.
+
+### GGUF blocks
+
+`muse_glimmer_gguf` takes the text model's matrices from a llama.cpp `muse-glimmer` GGUF, block for
+block, and the other components from Meta's NVFP4 releases. `--model` names Meta's NVFP4 directory:
+its config, tokenizer and chat template, and the shard of its vision tower
+(`model-00005-of-00005.safetensors`); its text shards are not read.
+
+```bash
+hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf --local-dir .
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --exclude 'model-0000[1-4]-of-*' --local-dir Muse-Glimmer-1.5-30B-NVFP4
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir Muse-Glimmer-1.5-30B-NVFP4-assistant
+python3.11 -m tools.convert --model Muse-Glimmer-1.5-30B-NVFP4 --recipe muse_glimmer_gguf --device cpu \
+  --source gguf=Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \
+  --source dflash2=Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --components text,vision,dflash2 --name Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS \
+  --out Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer
+```
+
+llama.cpp's exporter interleaves the halves of each head's query and key rows for its rotation; the
+recipe moves those whole rows back to the release's order, which changes no block. The four centered
+norms of a layer are FP32 gains 1 + w in the GGUF already. The head and the BF16 token table gain 64
+zero rows. The recipe checks the GGUF's metadata against the release's config and refuses a GGUF
+with learned query or key norms, a token table in a block format, or tensors it would leave out.
 
 ## Uncensored
 

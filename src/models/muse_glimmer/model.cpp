@@ -6,10 +6,12 @@
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/qwen3_5/load.h"
 #include "models/qwen3_5/load/bindings.h"
 #include "ops/common/device_tier.h"
 
 #include <array>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -34,6 +36,19 @@ WeightId replica(Bindings& b, const std::string& name, const artifact::Shape& sh
     return b.piece(name, shape, {}, format, rank,
                    shape.size() == 2 ? rows_of({{0, shape[0]}}) : columns_of({{0, shape[0]}}));
 }
+
+// Whether the stored object behind matrix parameter `name` holds a GGUF's blocks: such a block's
+// projections are matrices of their own, each in its own format.
+bool stored_as_gguf(const artifact::Reader& reader, const std::string& name) {
+    const auto& bindings = reader.directory().bindings;
+    const auto found     = bindings.find(name);
+    return found != bindings.end() && !found->second.parts.empty() &&
+           is_gguf(reader.geometry(found->second.parts.front().object).format);
+}
+
+// The MLP rows that a rank's run of a GGUF's blocks is a whole number of: 128-row tiles of the gate
+// and up products and the matrix kernels' 512-value steps of the down product's input.
+constexpr std::uint64_t kGgufRunRows = 512;
 
 // Each rank's KV heads and MLP run, cut where every block's stored blocks allow: the KV heads over
 // the first ranks (at most one rank a head), the MLP's middle rows over every rank, both in
@@ -63,8 +78,10 @@ std::vector<TensorShare> plan_shares(Bindings& b, const TextConfig& c,
         const auto gate     = b.row_ends(p + "mlp/gate", {width, h});
         const auto up       = b.row_ends(p + "mlp/up", {width, h});
         const auto down     = b.column_ends(p + "mlp/down", {h, width}, {p + "mlp_product"});
+        const bool blocks   = stored_as_gguf(b.binder.reader(), p + "mlp/down");
         for (std::uint64_t at = 0; at <= width; ++at) {
-            allowed[at] = allowed[at] && gate[at] && up[at] && down[at];
+            allowed[at] = allowed[at] && gate[at] && up[at] && down[at] &&
+                          (!blocks || at % kGgufRunRows == 0);
         }
     }
     std::vector<std::uint64_t> run_ends;
@@ -104,6 +121,19 @@ LayerWeights bind_layer_share(Bindings& b, const TextConfig& c, std::uint32_t i,
     l.post_attention_norm = norm(p + "post_attention_norm");
     l.ffn_norm            = norm(p + "ffn_norm");
     l.post_ffn_norm       = norm(p + "post_ffn_norm");
+    // A row piece of each part: one selection of the parent they share, or of each GGUF matrix.
+    const auto rows_piece = [&](std::span<const Bindings::JointPart> parts,
+                                const std::vector<Range>& ranges) {
+        if (!stored_as_gguf(b.binder.reader(), parts.front().name)) {
+            return b.joint_piece(parts, rank, rows_of(ranges));
+        }
+        std::vector<WeightId> ids;
+        for (std::size_t j = 0; j < parts.size(); ++j) {
+            ids.push_back(b.piece(parts[j].name, parts[j].shape, parts[j].inputs, {}, rank,
+                                  rows_of({ranges.size() == 1 ? ranges[0] : ranges[j]})));
+        }
+        return ids;
+    };
     if (s.attends()) {
         const Range query{s.kv_head_begin * group * d, s.kv_head_end * group * d};
         const Range heads{s.kv_head_begin * d, s.kv_head_end * d};
@@ -112,7 +142,7 @@ LayerWeights bind_layer_share(Bindings& b, const TextConfig& c, std::uint32_t i,
                                                         {a + "key", {kv, h}, input},
                                                         {a + "value", {kv, h}, input},
                                                         {a + "gate", {q, h}, input}}};
-        const auto ids = b.joint_piece(parts, rank, rows_of({query, heads, heads, query}));
+        const auto ids = rows_piece(parts, {query, heads, heads, query});
         l.query        = ids[0];
         l.key          = ids[1];
         l.value        = ids[2];
@@ -124,7 +154,7 @@ LayerWeights bind_layer_share(Bindings& b, const TextConfig& c, std::uint32_t i,
     const std::vector<std::string> input{p + "mlp_input"};
     const std::array<Bindings::JointPart, 2> parts{
         {{p + "mlp/gate", {width, h}, input}, {p + "mlp/up", {width, h}, input}}};
-    const auto ids = b.joint_piece(parts, rank, rows_of({run}));
+    const auto ids = rows_piece(parts, {run});
     l.mlp_gate     = ids[0];
     l.mlp_up       = ids[1];
     l.mlp_down     = b.piece(p + "mlp/down", {h, width}, {p + "mlp_product"}, {}, rank,
@@ -199,6 +229,18 @@ bool has_dflash2(const artifact::Reader& reader) {
 
 bool has_ablation(const artifact::Reader& reader) {
     return is_muse_glimmer(reader) && component_is(reader, "ablation", "MuseGlimmerAblation");
+}
+
+bool has_gguf_text(const artifact::Reader& reader) {
+    return is_muse_glimmer(reader) && stored_as_gguf(reader, "text/layers/0/mlp/down");
+}
+
+bool host_embedding_suits(const artifact::Reader& reader) {
+    const auto& bindings = reader.directory().bindings;
+    const auto table     = bindings.find("text/token_embedding");
+    return is_muse_glimmer(reader) && table != bindings.end() && !table->second.parts.empty() &&
+           reader.geometry(table->second.parts.front().object).format == QType::BF16 &&
+           qwen3_5::host_embedding_suits(reader, models::LoadOptions{});
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,

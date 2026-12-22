@@ -14,11 +14,16 @@ NVFP4 matrices.
 
 `--a4` also rounds each MLP input as the checkpoint's static activation scales do (ModelOpt
 NVFP4: per 16 values an E4M3 scale e4m3(amax / (6 * input_scale)), values E2M1), the arithmetic its
-W4A4 MLPs declare. `--ablation EDIT` applies an OpenUncensored ablation edit: each layer's
+W4A4 MLPs declare. `--gguf FILE` takes the text weights from a llama.cpp GGUF of the model: its
+matrices decoded per ggml's format definitions, its gains (1 + w, the final norm's w) as stored, and
+its query and key rows left interleaved, rotated in ggml's pairs (2j, 2j + 1). A run over a GGUF also
+prints the largest magnitude of the sum of 32 consecutive inputs of each layer's matrices, which the
+engine's kernels for some block formats hold in FP16. `--ablation EDIT` applies an OpenUncensored ablation edit: each layer's
 attention and MLP output o becomes o - s V (V . o) before its post norm.
 
     python3.11 -m tools.reference.muse_glimmer --checkpoint NVFP4_DIR --tokens ids.json \\
-        [--layers 4] [--a4] [--ablation abliteration_edit.safetensors] [--out reference.npz]
+        [--layers 4] [--a4] [--gguf text.gguf] [--ablation abliteration_edit.safetensors] \\
+        [--out reference.npz]
 
 `ids.json` is the token ids to run (a JSON list). It prints the NLL of every target (token i + 1
 given tokens 0..i), their total and the greedy tokens; `--out` keeps every layer's output and the
@@ -34,6 +39,9 @@ from pathlib import Path
 
 import numpy as np
 
+from tools.convert.gguf_blocks import _dequantize
+from tools.convert.muse_glimmer import GGUF_GAINS, GGUF_MATRICES
+from tools.convert.sources.gguf import TYPE_BF16, GGUFFile
 from tools.convert.sources.nvfp4 import Nvfp4Matrix
 from tools.convert.sources.safetensors import SafetensorsSource
 
@@ -82,6 +90,46 @@ class Text:
     def scalar(self, name: str) -> float:
         return float(self.store.read_flat(name, 0, 1).float()[0])
 
+    def gain(self, name: str) -> np.ndarray:
+        """A centered norm's gain, 1 + w."""
+        return 1.0 + self.vector(name)
+
+
+class GgufText(Text):
+    """The text weights of a llama.cpp GGUF, under the release's names."""
+
+    def __init__(self, store: SafetensorsSource, gguf: GGUFFile):
+        super().__init__(store)
+        self.gguf = gguf
+        self.names = {TEXT + "embed_tokens": "token_embd.weight", "lm_head": "output.weight",
+                      TEXT + "norm.weight": "output_norm.weight"}
+        for i in range(self.config["num_hidden_layers"]):
+            p, g = f"{TEXT}layers.{i}.", f"blk.{i}."
+            self.names |= {p + ours: f"{g}{theirs}.weight" for theirs, ours in GGUF_MATRICES.items()}
+            self.names |= {f"{p}{ours}.weight": f"{g}{theirs}.weight"
+                           for theirs, ours in GGUF_GAINS.items()}
+
+    def matrix(self, prefix: str, shape: tuple[int, int], first: int = 0,
+               last: int | None = None) -> np.ndarray:
+        last = shape[0] if last is None else last
+        name = self.names[prefix]
+        if self.gguf.info(name).type_id == TYPE_BF16:
+            words = self.gguf.read_bf16_words(name, first, last)
+            values = (np.asarray(words, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+        else:
+            values = _dequantize(self.gguf, name, first, last).numpy()
+        return values.astype(np.float64).reshape(last - first, shape[1])
+
+    def vector(self, name: str) -> np.ndarray:
+        return np.array(self.gguf.read_direct(self.names[name]), dtype=np.float64).reshape(-1)
+
+    def gain(self, name: str) -> np.ndarray:
+        return self.vector(name)
+
+
+def sum32(x: np.ndarray) -> float:
+    return float(np.abs(x.reshape(-1, 32).sum(-1)).max())
+
 
 def ablation_vectors(path: Path, layers: int) -> dict[tuple[int, str], tuple[float, np.ndarray]]:
     edit = SafetensorsSource(path)
@@ -95,8 +143,8 @@ def ablation_vectors(path: Path, layers: int) -> dict[tuple[int, str], tuple[flo
 
 
 def forward(store: SafetensorsSource, ids: list[int], layers: int | None, a4: bool,
-            ablation: dict | None) -> dict[str, np.ndarray]:
-    w = Text(store)
+            ablation: dict | None, gguf: GGUFFile | None = None) -> dict[str, np.ndarray]:
+    w = Text(store) if gguf is None else GgufText(store, gguf)
     c = w.config
     h, heads, kv_heads, d = (c["hidden_size"], c["num_attention_heads"],
                              c["num_key_value_heads"], c["head_dim"])
@@ -115,6 +163,10 @@ def forward(store: SafetensorsSource, ids: list[int], layers: int | None, a4: bo
 
     def rope(t: np.ndarray) -> np.ndarray:
         half = t.shape[-1] // 2
+        if gguf is not None:
+            a, b = t[..., 0::2], t[..., 1::2]
+            c_, s_ = cos[..., :half], sin[..., :half]
+            return np.stack([a * c_ - b * s_, a * s_ + b * c_], axis=-1).reshape(t.shape)
         rotated = np.concatenate([-t[..., half:], t[..., :half]], axis=-1)
         return t * cos + rotated * sin
 
@@ -126,7 +178,7 @@ def forward(store: SafetensorsSource, ids: list[int], layers: int | None, a4: bo
     for il in range(blocks):
         p = f"{TEXT}layers.{il}."
         local = c["layer_types"][il] == "sliding_attention"
-        y = rms(x, eps) * (1.0 + w.vector(p + "input_layernorm.weight"))
+        y = rms(x, eps) * w.gain(p + "input_layernorm.weight")
         q = (y @ w.matrix(p + "self_attn.q_proj", (heads * d, h)).T).reshape(n, heads, d)
         k = (y @ w.matrix(p + "self_attn.k_proj", (kv_heads * d, h)).T).reshape(n, kv_heads, d)
         v = (y @ w.matrix(p + "self_attn.v_proj", (kv_heads * d, h)).T).reshape(n, kv_heads, d)
@@ -142,14 +194,15 @@ def forward(store: SafetensorsSource, ids: list[int], layers: int | None, a4: bo
             e = np.exp(s - s.max(-1, keepdims=True))
             attended[:, head, :] = (e / e.sum(-1, keepdims=True)) @ v[:, head // group, :]
         gate = y @ w.matrix(p + "self_attn.gate_proj", (heads * d, h)).T
-        o = (attended.reshape(n, heads * d) / (1.0 + np.exp(-gate))) @ \
-            w.matrix(p + "self_attn.o_proj", (h, heads * d)).T
+        gated = attended.reshape(n, heads * d) / (1.0 + np.exp(-gate))
+        o = gated @ w.matrix(p + "self_attn.o_proj", (h, heads * d)).T
+        sums = {"attention_input": sum32(y), "gated_output": sum32(gated)}
         if ablation is not None:
             s_, vec = ablation[(il, "attn")]
             o = o - s_ * np.outer(o @ vec, vec)
-        x = x + rms(o, post_eps) * (1.0 + w.vector(p + "post_attention_layernorm.weight"))
+        x = x + rms(o, post_eps) * w.gain(p + "post_attention_layernorm.weight")
 
-        y = rms(x, eps) * (1.0 + w.vector(p + "pre_feedforward_layernorm.weight"))
+        y = rms(x, eps) * w.gain(p + "pre_feedforward_layernorm.weight")
         gate_in = up_in = y
         if a4:
             gate_in = nvfp4_activation(y, w.scalar(p + "mlp.gate_proj.input_scale"))
@@ -158,13 +211,15 @@ def forward(store: SafetensorsSource, ids: list[int], layers: int | None, a4: bo
             (up_in @ w.matrix(p + "mlp.up_proj", (width, h)).T)
         if a4:
             middle = nvfp4_activation(middle, w.scalar(p + "mlp.down_proj.input_scale"))
+        sums |= {"mlp_input": sum32(y), "mlp_product": sum32(middle)}
         m = middle @ w.matrix(p + "mlp.down_proj", (h, width)).T
         if ablation is not None:
             s_, vec = ablation[(il, "mlp")]
             m = m - s_ * np.outer(m @ vec, vec)
-        x = x + rms(m, post_eps) * (1.0 + w.vector(p + "post_feedforward_layernorm.weight"))
+        x = x + rms(m, post_eps) * w.gain(p + "post_feedforward_layernorm.weight")
         out[f"l_out-{il}"] = x.copy()
-        print(json.dumps({"layer": il, "mean_abs": float(np.abs(x).mean())}), flush=True)
+        print(json.dumps({"layer": il, "mean_abs": float(np.abs(x).mean())} |
+                         ({} if gguf is None else {"sum32": sums})), flush=True)
 
     if blocks == c["num_hidden_layers"]:
         final = rms(x, eps) * w.vector(TEXT + "norm.weight")
@@ -200,6 +255,7 @@ def main() -> None:
     parser.add_argument("--tokens", required=True, type=Path, help="JSON list of token ids")
     parser.add_argument("--layers", type=int, default=None, help="run only the first N layers")
     parser.add_argument("--a4", action="store_true", help="round the MLP inputs to NVFP4")
+    parser.add_argument("--gguf", type=Path, default=None, help="take the text weights from a GGUF")
     parser.add_argument("--ablation", type=Path, default=None, help="ablation edit safetensors")
     parser.add_argument("--out", type=Path, default=None, help="write the tensors to this .npz")
     args = parser.parse_args()
@@ -207,8 +263,12 @@ def main() -> None:
     store = SafetensorsSource(args.checkpoint)
     layers = store.config.get("text_config", store.config)["num_hidden_layers"]
     edit = ablation_vectors(args.ablation, layers) if args.ablation is not None else None
-    result = forward(store, ids, args.layers, args.a4, edit)
-    report = {"tokens": len(ids), "a4": args.a4, "ablation": args.ablation is not None}
+    if args.a4 and args.gguf is not None:
+        parser.error("--a4 is the NVFP4 checkpoint's arithmetic; a GGUF declares none")
+    gguf = GGUFFile(args.gguf) if args.gguf is not None else None
+    result = forward(store, ids, args.layers, args.a4, edit, gguf)
+    report = {"tokens": len(ids), "a4": args.a4, "gguf": gguf is not None,
+              "ablation": args.ablation is not None}
     if "nll" in result:
         nll = result["nll"]
         report |= {"total_nll": float(nll.sum()), "mean_nll": float(nll.mean()),
