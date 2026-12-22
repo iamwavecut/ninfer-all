@@ -424,7 +424,7 @@ paired rows, with the same text:
 
 ## Images and video
 
-This section applies to NVFP4 artifacts with the vision component.
+This section applies to every artifact with the vision component.
 
 The 50-block vision tower runs on the GPU from its stored formats: the attention and fc2
 matrices MXFP8 (decoded to BF16 rows in the workspace), fc1 NVFP4, the rest BF16. It takes 14-pixel
@@ -884,7 +884,8 @@ those blocks and the BF16 token table, and adds Meta's vision tower and DFlash2 
 table stays in mapped host memory, from which a step reads one 13 KiB row a token: `--embedding-residency auto`
 selects this for a BF16 table on Linux where the host has the memory. Under Windows and WSL2 the automatic
 choice keeps the table on the GPU, and `--embedding-residency host` moves it. The configuration below sets
-`host` itself. No Windows run was made with this artifact. On an RTX 4090 the table
+`host` itself. Windows may still count mapped host memory against the card, and no Windows run was made with this
+artifact, so a 16 GB card is shown to suffice only under Linux. On an RTX 4090 the table
 on the GPU gave the same tokens and the same speed at 4,096 tokens (193.4 and 193.2 tok/s with
 drafts). `configs/muse-glimmer-iq3_xxs.ini` serves 131,072 tokens with images and drafts.
 On an RTX 4080 SUPER with 16 GB it took 15.0 GiB, with the
@@ -895,7 +896,7 @@ vision tower's blocks streamed from 1.5 GiB of pinned host memory, answered a qu
 tokens. The context is 65,536 tokens with an F16 cache, and 1,048,576 for the million-token document
 with the cache format the row names. Everything but the token table is on the GPU. Every card ran
 at its default power limit. The first token and the prompt rate are from the request without drafts.
-The builds are CUDA 13.4 ones of 22 December 2026.
+The builds are of 22 December 2026, CUDA 12.9 on the V100 and P40 and CUDA 13.4 on the other cards.
 
 | Card | Cache | Input tokens | First token | Prompt tok/s | Decode tok/s | Four drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
@@ -916,8 +917,13 @@ The builds are CUDA 13.4 ones of 22 December 2026.
 | RTX 3090, 350 W | F16 | 4,097 | 2.7 s | 1,530 | 71.4 | 112.1 |
 |  | F16 | 64,000 | 46.1 s | 1,390 | 63.8 | 95.1 |
 |  | `int8` | 1,000,065 | 32 min 23 s | 514.8 | 22.6 | 14.7 |
+| Tesla V100 SXM2 32 GB, 300 W | F16 | 4,097 | 4.6 s | 885.6 | 55.6 | 75.5 |
+|  | F16 | 64,000 | 1 min 20 s | 801.5 | 51.0 | 69.3 |
+|  | F16 | 1,000,065 | 1 h 22 min | 202.1 | 20.5 | — |
+| Tesla P40, 250 W | F16 | 4,097 | 16.6 s | 246.6 | 8.8 | 12.6 |
+|  | F16 | 64,000 | 5 min 56 s | 180.0 | 8.4 | 13.3 |
 
-A million-token prompt reads slower than a short one because the 13 full-attention blocks score
+A dash marks a run that was not completed. A million-token prompt reads slower than a short one because the 13 full-attention blocks score
 every earlier position. At that length a verification of several rows costs far more than a single
 step: drafts gained 2% on the PRO 6000, and lost 21% on the RTX 5090, 26% on the
 RTX 4090 and 35% on the RTX 3090. `--spec none` turns them off. The million
@@ -925,8 +931,8 @@ tokens take 13.1 GiB of cache in F16 and 6.8 GiB in `int8`. With the weights and
 and 21.7 GiB of the GPU without drafts, 28.8 and 21.1 GiB with them: on 24 GB the Engine halves the prompt
 chunk to 1,024 tokens to make room for the drafter.
 
-**Beside NVFP4.** The same build, documents and cards with the
-[NVFP4 artifact](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all), at its default of 7 drafts:
+**Beside NVFP4.** On each card the same build and documents with the
+[NVFP4 artifact](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all), at 7 drafts (4 on the V100):
 
 | Card | Input tokens | First token, IQ3_XXS | NVFP4 | Decode, IQ3_XXS | NVFP4 | With drafts, IQ3_XXS | NVFP4 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -940,10 +946,15 @@ chunk to 1,024 tokens to make room for the drafter.
 | A100 PCIe 80 GB, 300 W | 64,000 | 55.0 s | 39.7 s | 69.9 | 54.3 | 102.9 | 126.7 |
 | RTX 3090, 350 W | 4,097 | 2.7 s | 3.6 s | 71.4 | 57.3 | 112.1 | 127.5 |
 | RTX 3090, 350 W | 64,000 | 46.1 s | 1 min 2 s | 63.8 | 51.8 | 95.1 | 118.8 |
+| Tesla V100 SXM2 32 GB, 300 W | 4,097 | 4.6 s | 3.9 s | 55.6 | 20.5 | 75.5 | 49.3 |
+| Tesla V100 SXM2 32 GB, 300 W | 64,000 | 1 min 20 s | 1 min 11 s | 51.0 | 20.0 | 69.3 | 56.4 |
 
-The IQ3_XXS blocks decode 13–34% faster without drafts. With them they are 11% faster to 20% slower. They
-read a prompt 34–37% faster on the RTX 4090 and RTX 3090, at about 70% of the NVFP4 rate on the A100 and at about half or
-less on the Blackwell cards, whose tensor cores multiply NVFP4 directly. On the WikiText passage below the NVFP4 artifact's mean NLL is 1.7407, against 1.9545.
+Without drafts the IQ3_XXS blocks decode 13–34% faster, and 2.6–2.7 times as fast on the V100. With drafts they
+are 23–53% faster there and from 11% faster to 20% slower on the other cards. They
+read a prompt 34–37% faster on the RTX 4090 and RTX 3090, at about 70% of the NVFP4 rate on the A100, at 85–89% on
+the V100 and at about half or less on the Blackwell cards, whose tensor cores multiply NVFP4 directly. On the P40 the NVFP4 artifact
+is the faster one for replies, 22.0 and 19.6 tok/s with 7 drafts in the [document summaries](#document-summaries) against 12.6 and
+13.3 here with 4 (releases of 19 and 22 December), and the IQ3_XXS blocks read the prompt about twice as fast. On the WikiText passage below the NVFP4 artifact's mean NLL is 1.7407, against 1.9545.
 
 **Draft width.** 256 greedy tokens with the lookup of 8 beside the drafter, tok/s:
 
@@ -961,11 +972,18 @@ less on the Blackwell cards, whose tensor cores multiply NVFP4 directly. On the 
 | RTX 3090, 350 W | 4,097-token document | 123.6 | 135.1 | 126.1 | 118.5 | 120.3 |
 | RTX 3090, 350 W | story | 95.8 | 98.9 | 91.3 | 82.4 | 76.7 |
 | RTX 3090, 350 W | C++ queue | 107.0 | 109.7 | 109.2 | 99.6 | 93.4 |
+| Tesla V100 SXM2 32 GB, 300 W | 4,097-token document | — | 93.1 | 92.2 | — | 79.8 |
+| Tesla V100 SXM2 32 GB, 300 W | story | — | 68.9 | 62.4 | — | 53.5 |
+| Tesla V100 SXM2 32 GB, 300 W | C++ queue | — | 75.8 | 73.1 | — | 62.8 |
+| Tesla P40, 250 W | 4,097-token document | 13.3 | 14.8 | 12.8 | — | 10.8 |
+| Tesla P40, 250 W | story | 11.3 | 11.2 | 9.7 | — | 8.0 |
+| Tesla P40, 250 W | C++ queue | 12.4 | 12.6 | 11.6 | — | 9.1 |
 
-A GGUF verification costs more for each added row than an NVFP4 one, so the default is 4 drafts here
-and 7 for the NVFP4 artifact. Three were fastest in every request on the RTX 3090 and in two of three on the
-RTX 5090, and slower than four in every request on the RTX 4090; over the nine cells the two widths differ by 1%.
-`--spec dflash2 --draft-tokens 3 --lookup-ngram 8` selects three.
+A GGUF verification costs more for each added row than an NVFP4 one. Without `--spec` a lone request takes 4
+drafts a round on Ada and Blackwell and 3 on older cards, where three were faster than four in all nine
+requests, by 0.5–16%. On the RTX 4090 four were faster in every request, on the RTX 5090 three in two of
+three. The A100 and Turing cards follow the older cards' rule without a measurement of their own.
+`--spec dflash2 --draft-tokens N --lookup-ngram 8` sets another width.
 
 **Numerical checks.** All 627 text tensors of the artifact were compared with the GGUF, rows in the
 release's order: every byte is equal. An FP64 run of the stored weights
@@ -973,7 +991,9 @@ release's order: every byte is equal. An FP64 run of the stored weights
 tokens of a WikiText passage, the engine 1.9545. The largest sum of 32 activations in those tokens
 was 135, far below the FP16 limit of 65,504 that the products' block sums have. The engine test covers
 drafts, context reuse, images, video and parallel sequences on this artifact.
-`--tensor-parallel` with two ranks on one RTX 4090 gave one rank's text in a short answer; it has no measured speed on several cards.
+`--tensor-parallel` with two ranks on one RTX 4090 gave one rank's text in a short answer. On two Tesla V100 cards that
+exchanged data through host memory, decode without drafts rose from 55.6 to 68.3 tok/s after 4,097 tokens and from 51.0 to
+63.5 after 64,000, and prompts read at about half of one card's speed (450 and 427 tok/s).
 
 ISTA-DASLab [reports](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) for this GGUF in llama.cpp, at reasoning
 effort `xhigh`, AIME25 98.96, GPQA-Diamond 90.40 and LiveCodeBench v6 91.62, against 100.00, 90.74 and 91.05
