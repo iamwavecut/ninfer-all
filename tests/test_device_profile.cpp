@@ -138,11 +138,17 @@ void test_compiled_table_names_catalog_schedules() {
         expect(ninfer::calibration::calibration_candidates("gguf_vector/q8_0", tier) ==
                    std::vector<std::string>{"w1", "aligned_w1"},
                "Q8_0 single-warp schedules are available below sm_90");
+        expect(ninfer::calibration::calibration_candidates("gguf_vector_fused/q8_0", tier) ==
+                   std::vector<std::string>{"w1", "aligned_w1"},
+               "Q8_0 fused single-warp schedules are available below sm_90");
     }
     const auto& blackwell = ninfer::calibration::calibration_route_catalog(DeviceTier::Blackwell);
     expect(std::none_of(blackwell.begin(), blackwell.end(),
-                        [](const auto& entry) { return entry.key == "gguf_vector/q8_0"; }),
-           "Blackwell keeps the compiled four-warp Q8_0 vector route");
+                        [](const auto& entry) {
+                            return entry.key == "gguf_vector/q8_0" ||
+                                   entry.key == "gguf_vector_fused/q8_0";
+                        }),
+           "Blackwell keeps the compiled four-warp Q8_0 vector routes");
     const auto compiled = ninfer::runtime::parse_device_route_profiles(
         ninfer::runtime::compiled_device_route_profiles_json(), "compiled");
     for (const auto& entry : compiled) {
@@ -184,9 +190,15 @@ void test_compiled_table_names_catalog_schedules() {
     expect(calibration_route_catalog_digest(DeviceTier::Ampere, 120) ==
                calibration_route_catalog_digest(DeviceTier::Blackwell, 120),
            "a 12.0 card has one route catalog whichever tier runs it");
-    expect(calibration_route_catalog_digest(DeviceTier::Ampere, 86) !=
-               calibration_route_catalog_digest(DeviceTier::Ampere, 89),
-           "only sm_86 profiles include the staged PTQ1_0 vector schedule");
+    for (const DeviceTier tier : {DeviceTier::Ampere, DeviceTier::Blackwell}) {
+        const auto& ternary = ninfer::calibration::calibration_candidates("gguf_vector/ptq1_0", tier);
+        const auto& wide    = ninfer::calibration::calibration_candidates(
+            "nvfp4_general_prefill/8704x6656", tier);
+        expect(ternary == std::vector<std::string>{"staged"} &&
+                   wide == std::vector<std::string>{"packed"},
+               "every card with sm_80 tensor cores or newer measures the staged PTQ1_0 and the "
+               "packed NVFP4 schedules");
+    }
     expect(calibration_route_catalog_digest(DeviceTier::Ampere, 89) !=
                calibration_route_catalog_digest(DeviceTier::Ampere, 90),
            "only pre-sm_90 profiles include the Q8_0 vector schedules");

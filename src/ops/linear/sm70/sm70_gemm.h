@@ -1,20 +1,21 @@
 #pragma once
 
-// Wide products on Tesla V100 (sm_70). Volta's tensor cores multiply FP16 operands only: there are
-// no BF16 and no integer ones, so the A16 and A8 prefill kernels written for Ampere run there on
-// emulated warp primitives at a fraction of the card's rate. A wide product instead converts its
-// BF16 activations to FP16 once, dequantizes the weight to FP16 a slab of rows at a time, and hands
-// each slab to a cuBLAS FP16 GEMM with an FP32 accumulator (the card's full tensor rate, 125
-// TFLOP/s on an SXM2 part); an epilogue then stores the FP32 slab. The dequantization is
-// weight-sized and the GEMM token-sized, so the route pays from a width on, below which the
-// format's own kernels stay. llama.cpp makes the same choice on Volta (cuBLAS above 64 columns).
+// Wide products on Volta (sm_70) and Turing (sm_75, sm70::band). Volta's tensor cores multiply
+// FP16 operands only, and Turing's have no BF16 ones, so the A16 and A8 prefill kernels written
+// for Ampere run there on emulated warp primitives at a fraction of the card's rate. A wide
+// product instead converts its BF16 activations to FP16 once, dequantizes the weight to FP16 a
+// slab of rows at a time, and hands each slab to a cuBLAS FP16 GEMM with an FP32 accumulator (the
+// card's full tensor rate, 125 TFLOP/s on an SXM2 part); an epilogue then stores the FP32 slab.
+// The dequantization is weight-sized and the GEMM token-sized, so the route pays from a width on,
+// below which the format's own kernels stay. llama.cpp makes the same choice on Volta (cuBLAS
+// above 64 columns).
 //
 // FP16 holds every BF16 activation of magnitude below 65504 with at least BF16's precision; larger
 // values saturate at +-65504 in the FP16 operands. The routes then add what saturation took: the
-// conversion flags each column (or chunk of one) holding such a value, and for those the product of
-// the FP16 weights with x minus its saturated value is added in FP32 (saturated_excess). A product
-// therefore keeps BF16's range; values below FP16's normal range keep FP16's absolute precision
-// (2^-25).
+// conversion flags each column (or chunk of one) holding such a value, and for those the product
+// of the FP16 weights with x minus its saturated value is added in FP32 (saturated_excess). A
+// product therefore keeps BF16's range; values below FP16's normal range keep FP16's absolute
+// precision (2^-25).
 
 #include "ops/common/device_tier.h"
 
@@ -27,8 +28,14 @@
 
 namespace ninfer::ops::detail::sm70 {
 
-// Whether the calling thread's current device runs pre-Turing's (Pascal or Volta) linear routes.
+// Whether the calling thread's current device runs pre-Turing's (Pascal or Volta) linear routes,
+// which take every dense format at every width there.
 [[nodiscard]] inline bool enabled() { return current_device_pre_turing(); }
+
+// Whether the current device's tensor cores multiply FP16 operands but no BF16 ones: Volta and
+// Turing, and Pascal, whose routes below run without tensor cores. The FP16 routes run on all
+// three.
+[[nodiscard]] inline bool available() { return enabled() || current_device_turing(); }
 
 // The narrowest product the route takes: 65 columns, or NINFER_SM70_CUBLAS_MIN. Decode and verify
 // batches stay below it on the formats' own kernels, whose launches CUDA graphs capture.
@@ -37,7 +44,7 @@ inline constexpr std::int32_t kCublasMinTokens = 65;
 
 // Whether a product of `tokens` columns takes the route on the current device.
 [[nodiscard]] inline bool takes(std::int32_t tokens) {
-    return enabled() && tokens >= cublas_min_tokens();
+    return available() && tokens >= cublas_min_tokens();
 }
 
 // A workspace query over [min_tokens, max_tokens] for an Op whose widths from the route's gate up

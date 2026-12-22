@@ -2,8 +2,8 @@
 
 // PTQ1_0's products of 2 to 20 q8 activation columns on the integer tensor cores (sm_80 and newer;
 // ggml_bridge_ptq1.cuh's lane-per-block kernel takes one column, and up to eight on the older
-// targets). On sm_86 a measured profile can select a register ring for one tile
-// or a shared-memory ring for two or three tiles. The reduction order stays the same.
+// targets). A measured profile can select a register ring for one tile or a
+// shared-memory ring for two or three tiles. The reduction order stays the same.
 
 #include "ggml_bridge_ptq1.cuh"
 
@@ -44,7 +44,7 @@ __device__ __forceinline__ Words load_words(const std::uint8_t* row, int block, 
     return {__ldg(w + c), __ldg(w + 4 + h), __ldg(w + 6)};
 }
 
-// Original decode() preserved for sm_89 / sm_120 / sm_80 / RTX 3090 (keeps Tiles=1 at 81 regs = 3 CTAs/SM).
+// The compiled route's decode.
 __device__ __forceinline__ void decode(const Words& w, int h, int o, std::uint32_t (&a)[4],
                                        std::uint32_t (&b)[4]) {
     Walk own = start(w.own);
@@ -81,7 +81,7 @@ __device__ __forceinline__ float block_scale_tail(std::uint32_t tail) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(tail >> 16)));
 }
 
-// Fast algebraic decode helpers for sm_86 specializations.
+// Fast algebraic decode helpers of the staged schedules.
 template <bool Last = false>
 __device__ __forceinline__ std::uint32_t next_signed(Walk& w) {
     const std::uint32_t lo = w.lo * 3u + 0x7F007F00u;
@@ -259,7 +259,7 @@ __device__ __forceinline__ void step_slice(const VecArgs& p, int columns, int sl
     return fused ? (rows + 15) / 16 : (rows + 16 * tiles - 1) / (16 * tiles);
 }
 
-// Original product() preserved unchanged for sm_89 / sm_120 / sm_80 / RTX 3090.
+// The compiled route's product.
 template <int NT, bool Fused, int D, int kTiles>
 __device__ __forceinline__ void product(const VecArgs& p, int group, int columns) {
     static_assert(!Fused || kTiles == 2, "a fused group is a gate tile and its up tile");
@@ -418,9 +418,9 @@ __device__ __forceinline__ void product(const VecArgs& p, int group, int columns
     }
 }
 
-// sm_86 NT=1 register-ring path (D=2, Tiles=2, fast algebraic decode, 128 regs = 2 CTAs/SM).
+// The staged schedule's NT=1 register-ring path (D=2, Tiles=2, fast algebraic decode, 128 regs = 2 CTAs/SM).
 template <bool Fused>
-__device__ __forceinline__ void product_reg_sm86(const VecArgs& p, int group, int columns) {
+__device__ __forceinline__ void product_register_ring(const VecArgs& p, int group, int columns) {
     constexpr int kTiles = 2;
     constexpr int D      = 2;
     __shared__ float partial[kWarps][kTiles][32][4];
@@ -561,9 +561,9 @@ __device__ __forceinline__ void product_reg_sm86(const VecArgs& p, int group, in
     }
 }
 
-// sm_86 NT>=2 SMEM-staged path.
+// The staged schedule's NT>=2 shared-memory ring.
 template <int NT, bool Fused>
-__device__ __forceinline__ void product_smem_sm86(const VecArgs& p, int group, int columns) {
+__device__ __forceinline__ void product_shared_ring(const VecArgs& p, int group, int columns) {
     constexpr int kTiles = 2;
     union Shared {
         StageTile ring[kWarps][kStages][kTiles];
@@ -725,9 +725,8 @@ __launch_bounds__(kThreads, NT == 1 && D <= 2 ? 2 : 1) __global__ void kernel(Ve
 }
 
 template <int NT, bool Fused>
-__launch_bounds__(kThreads, NT <= 2 ? 2 : 1) __global__ void kernel_sm86(VecJobs p, int columns) {
-// The runtime selects by device. An sm_80 image also serves sm_86.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
+__launch_bounds__(kThreads, NT <= 2 ? 2 : 1) __global__ void staged_kernel(VecJobs p, int columns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int b = blockIdx.x;
     int j       = 0;
 #pragma unroll
@@ -744,9 +743,9 @@ __launch_bounds__(kThreads, NT <= 2 ? 2 : 1) __global__ void kernel_sm86(VecJobs
         }
     }
     if constexpr (NT == 1) {
-        product_reg_sm86<Fused>(job, b - first, columns);
+        product_register_ring<Fused>(job, b - first, columns);
     } else {
-        product_smem_sm86<NT, Fused>(job, b - first, columns);
+        product_shared_ring<NT, Fused>(job, b - first, columns);
     }
 #else
     (void)p;
@@ -768,7 +767,7 @@ void launch(const VecJobs& args, int columns, cudaStream_t stream) {
 }
 
 template <int NT, bool Fused>
-void launch_sm86(const VecJobs& args, int columns, cudaStream_t stream) {
+void launch_staged(const VecJobs& args, int columns, cudaStream_t stream) {
     VecJobs part  = args;
     part.first[0] = 0;
     for (int i = 0; i < part.count; ++i) {
@@ -776,23 +775,23 @@ void launch_sm86(const VecJobs& args, int columns, cudaStream_t stream) {
         part.first[i + 1]    = part.first[i] + groups(part.job[i].rows, Fused, 2);
     }
     ninfer::pdl::launch_arch(part.first[part.count], kThreads, 0, stream,
-                             kernel_sm86<NT, Fused>, part, columns);
+                             staged_kernel<NT, Fused>, part, columns);
     check(cudaGetLastError(), "ptq1 tensor-core product launch");
 }
 
 template <int NT>
 void launch_form(const VecJobs& args, int columns, bool fused, cudaStream_t stream) {
-    if (use_sm86_staged(columns)) {
-        if (fused) { return launch_sm86<NT, true>(args, columns, stream); }
+    if (use_staged(columns)) {
+        if (fused) { return launch_staged<NT, true>(args, columns, stream); }
         if constexpr (NT == 1) {
             int total_t2 = 0;
             for (int i = 0; i < args.count; ++i) { total_t2 += groups(args.job[i].rows, false, 2); }
             if (total_t2 >= 4 * device_facts().sm_count) {
-                return launch_sm86<1, false>(args, columns, stream);
+                return launch_staged<1, false>(args, columns, stream);
             }
             return launch<1, false, 2, 1>(args, columns, stream);
         }
-        return launch_sm86<NT, false>(args, columns, stream);
+        return launch_staged<NT, false>(args, columns, stream);
     }
     if (fused) {
         if constexpr (NT <= 2) { return launch<NT, true, 4, 2>(args, columns, stream); }

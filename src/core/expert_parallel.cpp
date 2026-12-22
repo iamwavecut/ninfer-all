@@ -2,12 +2,23 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/gpu_socket.h"
+#include "core/tensor_parallel.h"
+#include "core/tensor_split.h"
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer {
+
+std::vector<double> rank_delivery_shares(const DeviceContext& device, std::span<const double> room,
+                                         double bytes) {
+    return delivery_shares(room, bytes, [&](DeliveryBandwidth kind) {
+        return kind == DeliveryBandwidth::Bus ? rank_host_copy_bandwidth(device)
+                                               : rank_copy_bandwidth(device);
+    });
+}
+
 namespace {
 
 void create_fence(cudaEvent_t& event) {

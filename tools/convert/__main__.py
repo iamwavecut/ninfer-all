@@ -584,9 +584,11 @@ def main(argv=None):
             wanted = (args.components or "text").split(",")
             if (args.layers or wanted[0] != "text" or len(set(wanted)) != len(wanted)
                     or not set(wanted) <= {"text", "vision", "dflash2", "ablation"}
-                    or set(paths) != set(wanted) - {"text", "vision"}):
+                    or set(paths) - {"gguf"} != set(wanted) - {"text", "vision"}
+                    or ("gguf" in paths) != (args.recipe == "muse_glimmer_gguf")):
                 raise ValueError("Muse Glimmer converts its text component from --model, Meta's "
-                                 "NVFP4 or INT4 directory. --components text,vision adds its vision tower "
+                                 "NVFP4 or INT4 directory, or with muse_glimmer_gguf from --source "
+                                 "gguf=FILE beside the NVFP4 directory. --components text,vision adds its vision tower "
                                  "from the same directory, text,dflash2 its DFlash2 drafter from "
                                  "--source dflash2=DIR (the -assistant directory) and "
                                  "text,ablation a directional ablation from --source "
@@ -597,18 +599,20 @@ def main(argv=None):
                              if "dflash2" in paths else None))
             ablation = (stack.enter_context(SafetensorsSource(paths["ablation"]))
                         if "ablation" in paths else None)
+            gguf = stack.enter_context(GGUFFile(paths["gguf"])) if "gguf" in paths else None
             dflash2_build = dflash2 if not (dflash2 is not None and str(paths.get("dflash2", "")).endswith(".gguf")) else None
             model = build_muse_glimmer(base, vision="vision" in wanted, dflash2=dflash2_build,
-                                       ablation=ablation, resource_overrides=overrides,
+                                       ablation=ablation, gguf=gguf, resource_overrides=overrides,
                                        bf16=args.recipe == "muse_glimmer_nvfp4_bf16")
             recipe = Recipe(model)
             muse_sources = ({"base": base} | ({"dflash2": dflash2} if dflash2 else {})
-                            | ({"ablation": ablation} if ablation else {}))
+                            | ({"ablation": ablation} if ablation else {})
+                            | ({"gguf": gguf} if gguf else {}))
             _function(args.recipe)(model, recipe, muse_sources)
             if args.override:
                 _function(args.override)(model, recipe, muse_sources)
             source_paths = {"base": {"path": str(args.model)}}
-            for name in ("dflash2", "ablation"):
+            for name in ("gguf", "dflash2", "ablation"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(

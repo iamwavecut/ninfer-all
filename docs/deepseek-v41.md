@@ -11,7 +11,7 @@ model family next to Qwen3.5, Flash-Next, Gemma 4 and Flint: its own executor
 (`src/models/deepseek_v41`) and Engine core
 (`src/runtime/engine/deepseek_v41_core`), sharing the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols in a DeepSeek dialect. `--loop-adapter`
-attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a token
+attaches a loop adapter, which runs blocks 24-35 two or three times a token
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
 
 | Reference | Use this page to |
@@ -118,9 +118,8 @@ and n-gram copy drafts, DSpark drafts while several requests decode, rotation sc
 and the CPU vision tower, pipeline stages, and of the context cache the shared paged KV pool.
 Several GPUs divide the routed experts instead (`--devices 0,1
 --tensor-parallel` with host or disk experts: each device its own banks, cache and copies, no CPU
-share, prompts in [spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) as on one device; without `--tensor-split` the first
-device, which also holds the model, serves fewer experts, so that every device's misses take the
-same time over its bus; a device whose cache holds its whole share loads it at startup; with
+share, prompts in [spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) as on one device; the [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
+uses cache room and measured bandwidth to balance transfer times across devices; a device whose cache holds its whole share loads it at startup; with
 `--tensor-split 0,1` the first device holds no routed experts; [expert
 parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 
@@ -358,8 +357,9 @@ release's encoder.
 
 The built-in expert routing profile (`--expert-placement hot`, the device cache's first contents)
 and the drafter's expert ranking (`--draft-experts`) were counted on 1017; 1214 routes differently,
-so they rank 1214's experts less well until they are counted for it. Jason Titus's loop adapter was
-trained on 1017's weights and is not meant for 1214.
+so they rank 1214's experts less well until they are counted for it. The
+[loop adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41) trained on 1214 are not those of 1017: each
+belongs with the release it was trained on.
 
 ### Uncensored
 

@@ -746,6 +746,19 @@ void test_tool_calls() {
                    terminal.tool_calls[1].name == "a&b\"c",
                "values and names: " + streamed);
     }
+    {
+        // A namespaced name is the declared tool, its values read by that tool's types.
+        std::string streamed;
+        const auto terminal = run(
+            atem_call("get_weather.get_weather",
+                      city + "<atem:parameter name=\"days\">3</atem:parameter>\n"),
+            streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "get_weather" &&
+                   Json::parse(terminal.tool_calls[0].arguments_json) ==
+                       Json({{"city", "Oslo"}, {"days", 3}}),
+               "a namespaced tool name");
+    }
     for (const std::string body :
          {std::string("<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo"),
           std::string("<atem:invoke name=\"get_weather\">\n</atem:parameter>"),

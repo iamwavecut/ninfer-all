@@ -175,9 +175,12 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
 | [Loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all) | 0.13 each | FP32, as published | — | — | Two overlays, checkpoints `r5a-000300` and `r5a-000250`: `--loop-adapter` attaches either to the IQ1_M or Coder IQ2_XXS artifact above |
+| [1214 loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all) | 0.13 each | FP32 | — | — | Two overlays, 0xMagnus's and Jason Titus's adapters for the 1214 release: `--loop-adapter` attaches either to the 1214 GSQ-RCO IQ2_XXS artifact above; needs release `2026-12-22.4` or newer |
 
-Either checkpoint runs two passes over blocks 24-35, `r5a-000250` with LoopCD 0.3; the base
-artifact keeps its drafter and vision tower, and without `--loop-adapter` it runs as before
+Every adapter loops over blocks 24-35. The two checkpoints run two passes, `r5a-000250` with LoopCD
+0.3. Of the 1214 adapters, 0xMagnus's runs three passes with its
+[halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head) and Jason Titus's two, both with LoopCD 0.3.
+The base artifact keeps its drafter and vision tower, and without `--loop-adapter` it runs as before
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
 
 ## Inkling 2 Mini
@@ -207,6 +210,7 @@ Tencent's [DSpine drafter for Qwen3.8-27B](https://huggingface.co/WaveCut/Qwen3.
 |---|---:|---|:-:|---|---|
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all) | 17.98 | NVFP4, MXFP8 and BF16 vision tower | ✓ | DFlash2 | Meta's [NVFP4 checkpoint](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html) as stored with its vision tower and Meta's DFlash2 drafter. Fits one 24 GB GPU and supports tensor parallelism |
 | [Muse Glimmer 1.5 30B Uncensored NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all) | 17.98 | as the NVFP4 artifact | ✓ | DFlash2 | The same weights with OpenUncensored's [runtime ablation](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#uncensored) |
+| [Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all) | 15.13 | mixed GGUF blocks, 3.00 bits a weight on average, BF16 token table, MXFP8, NVFP4 and BF16 vision tower | ✓ | DFlash2 | ISTA-DASLab's [IQ3_XXS GGUF](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs) with Meta's vision tower and DFlash2 drafter. 12.4 GiB of the GPU with the tower and drafter, and 2.5 GiB of host memory; 131,072 tokens with images fit a 16 GB card under Linux. |
 
 For a switchable edit, use the [OpenUncensored LoRA](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all) (7.79 MB)
 with the base model or a compatible fine-tune. The [adapter guide](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer)

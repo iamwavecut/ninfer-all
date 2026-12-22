@@ -147,6 +147,7 @@ void pinned_or_files(DeviceContext& device) {
         require(backing.pinned(reader.find("q5")) && !backing.pinned(divisors) &&
                     backing.stats().files_bytes == 8 && backing.stats().files_object_count == 1 &&
                     backing.stats().pinned_bytes == 528 &&
+                    backing.stats().pinned_or_files_bytes == 0 &&
                     backing.stats().pinned_block_end == PinnedBlockEnd::Cap,
                 "a zero budget pinned an object that may stay in the files");
         const auto view = bind_view(row, backing);
@@ -170,6 +171,7 @@ void pinned_or_files(DeviceContext& device) {
                                 {.files_after_bytes = 528});
         require(held.pinned(reader.find("q5")) && !held.pinned(divisors) &&
                     held.stats().files_bytes == 8 && held.stats().pinned_object_count == 1 &&
+                    held.stats().pinned_or_files_bytes == 528 &&
                     held.stats().pinned_block_end == PinnedBlockEnd::Cap,
                 "the budget did not end the block after the objects it holds");
         const auto view = bind_view(row, held);
@@ -187,6 +189,7 @@ void pinned_or_files(DeviceContext& device) {
         auto all = materialize(reader, MaterializationPlan(plan), device);
         require(all.pinned(reader.find("q5")) && all.pinned(divisors) &&
                     all.stats().files_bytes == 0 && all.stats().files_object_count == 0 &&
+                    all.stats().pinned_or_files_bytes == 536 &&
                     all.stats().pinned_block_end == PinnedBlockEnd::Complete,
                 "without a budget the host left objects it could pin in the files");
     }
@@ -224,6 +227,7 @@ void pinned_or_files(DeviceContext& device) {
                 "a pinned piece's device alias reads other bytes");
         require(!some.pinned(q5) && !some.pinned(divisors) && bind_view(row, some).parts.empty() &&
                     some.stats().files_bytes == 528 + 8 - 264 &&
+                    some.stats().pinned_or_files_bytes == 264 &&
                     some.stats().pinned_block_end == PinnedBlockEnd::Cap,
                 "an object held in pieces counts as pinned whole");
         auto more = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,

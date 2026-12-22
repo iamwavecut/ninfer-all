@@ -275,7 +275,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
          .experts  = options.expert_residency,
          .expert_host_bytes = options.hybrid_experts.host_bytes,
          .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-         .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
+         .expert_pinning = models::expert_pinning(options),
          .dspark   = dspark,
          .draft_experts = speculative.draft_experts,
          .vision   = vision,
@@ -314,6 +314,16 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
 
     auto steering        = std::make_shared<models::qwen3_5::Steering>();
     const auto& geometry = model->config();
+    if (!options.lora_adapters.empty()) {
+        // Both releases of the model share one geometry. The converter names the release.
+        const std::string& name = model->info().name;
+        if (name.find("1214") == std::string::npos) {
+            const std::string what = "--lora: the adapter's directions were measured on "
+                                     "DeepSeek-V4.1-Flash-1214, and the model is '" + name + "'";
+            if (name.find("1017") != std::string::npos) { throw std::invalid_argument(what); }
+            std::fprintf(stderr, "engine | %s; its output may be wrong\n", what.c_str());
+        }
+    }
     auto directions =
         models::load_directions(models::DirectionModel::DeepSeek1214, geometry.hidden_size,
                                 geometry.num_hidden_layers, options.lora_adapters, *steering);
@@ -353,6 +363,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
+    executor.loop_early_exit    = options.loop_depth.early_exit;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_dma_share   = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
@@ -499,6 +510,15 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                           double(loop->cd_omega),
                           loop->cd_reference_first && loop->passes >= 3 ? 1U : loop->passes - 1);
             contrast = line;
+        }
+        if (loop->halts()) {
+            char line[96];
+            std::snprintf(line, sizeof(line), ", halting head from pass %u with threshold %g",
+                          loop->halt_min_depth, double(loop->halt_threshold));
+            contrast += line;
+            if (options.loop_depth.early_exit) {
+                contrast += ", decode steps leave the core once every token has halted";
+            }
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: loop adapter, core blocks %u-%u in %u pass(es), %zu "
@@ -1024,12 +1044,17 @@ struct DeepSeekV41Core::Impl {
             auto* executor            = i.executor.get();
             const auto* spine_model   = i.model->dspine();
             // A loop adapter (in the artifact identity, an overlay's included) changes the states
-            // with its passes and LoopCD-Hidden's weight and reference.
+            // with its passes, LoopCD-Hidden's weight and reference and its halting threshold.
             std::string loop;
             if (const auto& run = i.model->config().loop; run && run->looping()) {
                 loop = "-loop" + std::to_string(run->passes) + "-cd" +
                        std::to_string(std::bit_cast<std::uint32_t>(run->cd_omega)) +
                        (run->cd_reference_first ? "f" : "p");
+                if (run->halts()) {
+                    loop += "-halt" +
+                            std::to_string(std::bit_cast<std::uint32_t>(run->halt_threshold)) +
+                            (options.loop_depth.early_exit ? "-exit" : "");
+                }
             }
             const std::string profile = context_image_profile(
                 "deepseek_v41", i.model->info().artifact_id, options.kv_cache,
@@ -1645,12 +1670,13 @@ struct DeepSeekV41Core::Impl {
         }
     }
 
-    // Loads the stored image of `tokens` into sequence `s`; false when the store no longer holds
-    // it.
+    // The store's identity of sequence `s`'s state: the LoRA scales it was computed with.
     [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s, std::nullptr_t) const {
         return instance.executor->lora_key(s);
     }
 
+    // Loads the stored image of `tokens` into sequence `s`; false when the store no longer holds
+    // it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;

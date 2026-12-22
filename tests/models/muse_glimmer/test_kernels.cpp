@@ -29,6 +29,7 @@
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/kv_format.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/device_route.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -158,6 +159,13 @@ void fractional_case() {
                 __float2bfloat16((float(code) + __half2float(params[1])) * __half2float(params[0]));
         }
     }
+    auto packed = bytes;
+    for (int i = 0; i < n * groups; ++i) {
+        for (int j = 0; j < 128; ++j) {
+            packed[132 * i + 16 * (j / 16) + 4 * (j % 4) + (j / 4) % 4] = bytes[132 * i + j];
+        }
+    }
+    auto tiles = upload(packed);
     auto data = upload(bytes);
     const std::vector<std::int32_t> ids{79, 0, 7};
     auto indices = upload(ids);
@@ -194,6 +202,8 @@ void fractional_case() {
                                                            {width, 65},
                                                            {4096, 65},
                                                            {19968, 16}}) {
+        weight.qtype = QType::FRACTIONAL_Q4_G256;
+        weight.qdata = data.p;
         weight.k          = k_in;
         weight.n          = std::min(n, int(decoded.size()) / k_in / 16 * 16);
         const int outputs = weight.n * t;
@@ -208,6 +218,24 @@ void fractional_case() {
         Tensor rounded(y.p, DType::BF16, {weight.n, t});
         ops::linear(input, weight, rounded, nullptr);
         const auto half = download<__nv_bfloat16>(y, outputs);
+        weight.qtype = QType::FRACTIONAL_Q4_G256_MMA;
+        weight.qdata = tiles.p;
+        ops::linear(input, weight, out, nullptr);
+        const auto reordered = download<float>(y, outputs);
+        report(reordered == actual, "fractional Q4 MMA matches row order T=" + std::to_string(t));
+        for (const auto& [key, route] : {std::pair<std::string, std::string>{"vector", "r2"},
+                                         {"vector", "r4"},
+                                         {"vector", "r8"},
+                                         {"matrix", "prefetch4"}}) {
+            const ops::DeviceRouteForce force("fractional_q4/" + key, route);
+            for (const bool mma : {false, true}) {
+                weight.qtype = mma ? QType::FRACTIONAL_Q4_G256_MMA : QType::FRACTIONAL_Q4_G256;
+                weight.qdata = mma ? tiles.p : data.p;
+                ops::linear(input, weight, out, nullptr);
+                report(download<float>(y, outputs) == actual,
+                       "fractional Q4 " + route + (mma ? " MMA" : "") + " T=" + std::to_string(t));
+            }
+        }
         bool rounded_ok = true;
         double error = 0, power = 0;
         for (int i = 0; i < outputs; ++i) {
@@ -274,6 +302,38 @@ void embed_case(bool exact, std::mt19937& rng) {
     report(worst_h < 2e-5 && wrong_raw == 0,
            std::string("embed ") + (exact ? "power-of-two divisor" : "divisor") + " h max err " +
                num(worst_h) + ", raw wrong " + std::to_string(wrong_raw));
+}
+
+// A GGUF's BF16 table: raw rows are its words, h their RMS-normed values.
+void bf16_embed_case(std::mt19937& rng) {
+    const int rows = 200, k = kHidden;
+    const auto drawn = gaussian(std::size_t(rows) * k, 0.02f, rng);
+    std::vector<__nv_bfloat16> words(drawn.size());
+    std::transform(drawn.begin(), drawn.end(), words.begin(),
+                   [](float v) { return __float2bfloat16(v); });
+    const std::vector<std::int32_t> ids = {0, 1, 127, 128, 199, 5, 128};
+    const int t                         = int(ids.size());
+    DeviceBuffer d_words = upload(words), d_ids = upload(ids), d_h(std::size_t(t) * k * 4),
+                 d_raw(std::size_t(t) * k * 2);
+    k::TokenRows table{.codes = ptr<std::uint8_t>(d_words), .rows = rows, .k = k, .bf16 = true};
+    k::embed(table, ptr<std::int32_t>(d_ids), t, 1e-5f, ptr<float>(d_h), ptr<__nv_bfloat16>(d_raw),
+             nullptr);
+    check(cudaDeviceSynchronize(), "embed");
+    const auto h   = download<float>(d_h, std::size_t(t) * k);
+    const auto raw = download<__nv_bfloat16>(d_raw, std::size_t(t) * k);
+    bool exact     = true;
+    double worst   = 0;
+    for (int i = 0; i < t; ++i) {
+        const auto* ref = words.data() + std::size_t(ids[i]) * k;
+        exact &= std::memcmp(raw.data() + std::size_t(i) * k, ref, std::size_t(k) * 2) == 0;
+        double sq = 0;
+        for (int j = 0; j < k; ++j) { sq += double(bf(ref[j])) * bf(ref[j]); }
+        const double inv = 1.0 / std::sqrt(sq / k + 1e-5);
+        for (int j = 0; j < k; ++j) {
+            worst = std::max(worst, std::fabs(h[std::size_t(i) * k + j] - bf(ref[j]) * inv));
+        }
+    }
+    report(exact && worst < 2e-5, "embed BF16 table h max err " + num(worst));
 }
 
 // ---- rows ----------------------------------------------------------------------------------------
@@ -1135,6 +1195,7 @@ int main() {
         fractional_case();
         embed_case(true, rng);
         embed_case(false, rng);
+        bf16_embed_case(rng);
         norm_case(true, rng);
         norm_case(false, rng);
         tail_case(true, rng);

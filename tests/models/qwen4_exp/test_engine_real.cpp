@@ -2026,21 +2026,25 @@ void video_recovery_test(const char* artifact, const char* path) {
     o.enable_vision = true;
     o.vision_residency = ninfer::VisionResidency::Overlay;
     o.vision_max_merged_tokens = 1024;
-    o.vision_embedding_cache = false;
-    // A temporal split needs multiple groups within one item. A wave needs several items.
-    const auto* split = std::getenv("NINFER_VISION_DP");
-    const bool wave = !split || std::string_view(split) != "verify" ||
-                      std::getenv("NINFER_VIDEO_WAVE") != nullptr;
-    o.vision_adaptive_video = wave;
+    o.vision_adaptive_video = true;
     // Leave enough text workspace on the second rank for its share of the tower.
     o.prefill_chunk = 2048;
-    ninfer::Engine engine(o);
     auto r = request(16);
     r.execution.logprobs = true;
+    // The first request that fills the embedding cache encodes its items one after another.
+    // Without the cache, matching GPUs encode several items at once.
+    o.vision_embedding_cache = true;
+    const auto serial = [&] {
+        ninfer::Engine engine(o);
+        return engine.generate(engine.prepare(input), r);
+    }();
+    o.vision_embedding_cache = false;
+    ninfer::Engine engine(o);
     const auto run = [&] { return engine.generate(engine.prepare(input), r); };
     const auto reference = run();
-    check(reference.timings.overlay_windows >= (wave ? 2U : 1U) && !reference.content_logprobs.empty(),
+    check(reference.timings.overlay_windows >= 2U && !reference.content_logprobs.empty(),
           "the video must stream the requested windows and produce text with log probabilities");
+    check(same_logprobs(serial, reference), "parallel video items keep the serial encoder's result");
 
     PromptSteps progress;
     auto handle = engine.submit(engine.prepare(input), r, ninfer::OutputConsumerMode::Streaming,

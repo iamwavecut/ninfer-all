@@ -248,15 +248,18 @@ A request that is cancelled during a span ends with it.
 
 ## Host experts that do not all fit
 
-The page-locked block of GGUF host experts holds them all while they fit the host's available memory
-and, on Windows and WSL2, what the GPU's shared memory segment can still lock, less 4 GiB for what
-startup pins after them: WDDM charges page-locked memory there, about half of Windows' memory
-however much WSL2 is given, so 48 GB of experts on a 64 GB Windows machine do not pin whole
-([#358](https://github.com/iamwavecut/ninfer-all/issues/358)). `--expert-host-mib N` pins at most
-`N` MiB and replaces the segment estimate; the available memory and the host's first refusal still
-end the block. The block registers in parts of about 1 GiB, and a part the host refuses ends it and
-gives up to 4 GiB of the parts before it back for what startup pins later. The startup line names
-the pinned and the unpinned amount and what ended the block.
+The engine pins host experts within available RAM. On Windows and WSL2 each physical GPU maps
+the same pages, and all the mappings share one WDDM budget, the smallest a GPU reports. The engine
+subtracts what every GPU has mapped already, divides the rest by the number of physical GPUs in the
+group, then reserves 4 GiB and the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for.
+Repeated ranks on one card count once. This allowance can move more experts to ordinary RAM or
+files, which can increase transfer time. The engine checks the allowance again after uploading
+device weights. Required blocks such as streamed Vision weights take priority.
+
+`--expert-host-mib N` replaces the automatic allowance with a ceiling of `N` MiB of expert data.
+Available RAM and registration failures still limit the block. If registration fails, the engine
+releases up to 4 GiB of earlier parts for later allocations. The startup log separates the pinned
+expert payload from the total pinned weights, which can also include Vision and mapped embeddings.
 
 The experts the pinned block leaves go, in the same order, to a second block of ordinary host
 memory while the available memory past the pinned block, less 4 GiB, holds them

@@ -10,7 +10,11 @@
 // prefill tail gives the full prompt's state with the visits' reach; a verification's rows are its
 // decode steps; a sequence with LoopCD off runs as the adapter without it, beside one with it on;
 // and through the public Engine a prompt with thinking off runs without LoopCD, alone and after a
-// state that ran with it in the context cache.
+// state that ran with it in the context cache. An adapter with a halting head also runs three
+// passes at several thresholds: every token halted as early as the head allows gives the base model
+// (a head from the first pass on) or, where the entries are the same at both depths, two passes
+// (from the second on) bit for bit, none halted the run without the head. With the early exit those
+// two ends hold bit for bit too, the first with every step leaving at the head's first pass.
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/device_launch.h"
@@ -156,10 +160,140 @@ std::vector<Logits> generate(ds::Executor& executor, std::uint32_t sequence,
     return out;
 }
 
+// The decode steps after a halting run's prompt.
+constexpr int kSteps = 6;
+
+// The first 360 bytes of WikiText's test split after <bos>, where a halting head halts some tokens.
+const std::vector<std::int32_t> kText{
+    0, 201, 438, 10498, 102771, 402, 438, 1004, 10498, 102771, 402, 344, 411, 3947, 5485,
+    1537, 15758, 305, 31085, 22491, 1204, 1166, 936, 260, 20521, 2390, 15, 34, 71132, 3615,
+    377, 270, 15758, 4923, 455, 10987, 295, 223, 792, 18, 1204, 1162, 515, 7128, 513, 260,
+    71132, 3615, 295, 270, 1946, 5334, 1054, 4866, 513, 20923, 89127, 1537, 778, 515, 7451,
+    295, 223, 792, 19, 509, 270, 15301, 6605, 30650, 1204, 1166, 936, 260, 20521, 3615, 295,
+    270, 15758, 4923, 25750, 223};
+
+// Three passes with LoopCD and the halting head at `threshold` over kText and its decode steps.
+struct Halted {
+    std::vector<Logits> logits;
+    double left = 0; // the share of the decode steps that left the core early
+    // With `verify`: the rows of the first four steps as a verification, and as steps of two
+    // sequences with the same prompt.
+    std::vector<Logits> verified, paired;
+    bool mirrored = true; // the skipped passes hold the last run pass's window rows
+};
+
+Halted halted_run(DeviceContext& device, const char* artifact, const char* adapter,
+                  std::int32_t domain, float threshold, bool graphs = true, bool exit = false,
+                  bool verify = false) {
+    const Loaded m = load(device, artifact, adapter,
+                          {.passes         = 3,
+                           .cd_omega       = 0.3F,
+                           .halt_threshold = threshold,
+                           .early_exit     = exit});
+    auto options            = executor_options(m, artifact);
+    options.cuda_graphs     = graphs;
+    options.loop_early_exit = exit;
+    ds::Executor executor(*m.model, device, options);
+    executor.warm_up();
+    Halted out;
+    out.logits               = generate(executor, 0, kText, kSteps, domain);
+    const auto [steps, left] = executor.loop_exits();
+    out.left                 = double(left) / double(std::max<std::uint64_t>(steps, 1));
+    const auto& loop         = *m.model->config().loop;
+    if (exit && left == steps) {
+        // Every step left at the head's first pass.
+        for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+            for (std::uint32_t at = 0; at < std::uint32_t(kSteps); ++at) {
+                const auto position = std::uint32_t(kText.size()) + at;
+                const auto run = executor.window_row(0, layer, loop.halt_min_depth - 1, position);
+                for (std::uint32_t pass = loop.halt_min_depth; pass < loop.passes; ++pass) {
+                    out.mirrored = out.mirrored && executor.window_row(0, layer, pass, position) == run;
+                }
+                // A prompt runs every pass, each with latents of its own.
+                out.mirrored = out.mirrored &&
+                               executor.window_row(0, layer, loop.passes - 1, position - kSteps) !=
+                                   executor.window_row(0, layer, loop.halt_min_depth - 1,
+                                                       position - kSteps);
+            }
+        }
+    }
+    if (verify) {
+        (void)generate(executor, 0, kText, 0, domain);
+        std::vector<std::int32_t> next;
+        for (int i = 0; i < 4; ++i) { next.push_back(argmax(out.logits[std::size_t(i)], domain)); }
+        const std::uint32_t s = 0;
+        executor.verify({&s, 1}, next);
+        out.verified = read(executor, std::uint32_t(next.size()));
+        const std::uint32_t pair[2] = {0, 1};
+        for (const std::uint32_t sequence : pair) { (void)generate(executor, sequence, kText, 0, domain); }
+        for (const std::int32_t token : next) {
+            const std::int32_t both[2] = {token, token};
+            executor.decode(pair, both);
+            for (auto& row : read(executor, 2)) { out.paired.push_back(std::move(row)); }
+        }
+    }
+    return out;
+}
+
+void halting_checks(DeviceContext& device, const char* artifact, const char* adapter,
+                    const ds::LoopConfig& loop, std::int32_t domain) {
+    const auto run = [&](float threshold, bool graphs = true, bool exit = false, bool verify = false) {
+        return halted_run(device, artifact, adapter, domain, threshold, graphs, exit, verify);
+    };
+    const auto rows = [](const Halted& h) {
+        bool same = h.verified.size() == 4 && h.paired.size() == 8 &&
+                    std::equal(h.verified.begin(), h.verified.end(), h.logits.begin() + 1);
+        for (std::size_t i = 0; same && i < h.paired.size(); ++i) {
+            same = h.paired[i] == h.logits[1 + i / 2];
+        }
+        return same;
+    };
+    const auto early = run(1e-30F);
+    if (loop.halt_min_depth == 1 || !loop.horizon) {
+        const Loaded m = load(device, artifact, adapter,
+                              {.passes = loop.halt_min_depth,
+                               .cd_omega = loop.halt_min_depth > 1 ? 0.3F : 0.0F});
+        ds::Executor executor(*m.model, device, executor_options(m, artifact));
+        executor.warm_up();
+        check(early.logits == generate(executor, 0, kText, kSteps, domain),
+              "every token halted at pass " + std::to_string(loop.halt_min_depth) +
+                  " is a run of as many passes");
+    }
+    const auto every = run(0.0F);
+    check(run(0.9999999F).logits == every.logits, "no token halted is three passes without the head");
+    float some = 0;
+    Halted half;
+    for (const float threshold : {0.5F, 0.4F, 0.6F, 0.3F, 0.7F, 0.9F, 0.1F}) {
+        half = run(threshold, true, false, true);
+        if (half.logits != every.logits && half.logits != early.logits) {
+            some = threshold;
+            break;
+        }
+    }
+    std::cout << "     some tokens halt at a threshold of " << some << '\n';
+    check(some > 0, "the head halts some tokens");
+    if (some <= 0) { return; }
+    check(rows(half), "a verification's rows and steps of two sequences halt as steps of one do");
+    check(run(some, false).logits == half.logits, "the head halts the same tokens without CUDA Graphs");
+    const auto left = run(1e-30F, true, true, true);
+    check(left.logits == early.logits && left.left == 1.0,
+          "with the early exit every step leaves at the head's first pass and keeps its logits");
+    check(left.mirrored, "the skipped passes take the last run pass's window rows");
+    check(rows(left), "a verification and steps of two sequences leave as steps of one do");
+    const auto stay = run(0.9999999F, true, true);
+    check(stay.logits == every.logits && stay.left == 0.0,
+          "with the early exit no step leaves while no token halts");
+    const auto part = run(some, true, true);
+    std::cout << "     at " << some << " a share of " << part.left << " of the steps leaves early\n";
+    check(part.logits[0] == half.logits[0], "the early exit leaves the prompt as it is");
+    check(run(some, false, true).logits == part.logits, "the early exit is the same without CUDA Graphs");
+}
+
 void executor_checks(DeviceContext& device, const char* artifact, const char* adapter) {
     const auto prompt = tokens(700, 11);
     std::vector<Logits> base;
     std::int32_t domain = 0;
+    ds::LoopConfig loop;
     {
         const Loaded m = load(device, artifact, nullptr);
         domain         = std::int32_t(m.model->resources().public_token_count);
@@ -169,10 +303,12 @@ void executor_checks(DeviceContext& device, const char* artifact, const char* ad
     }
     {
         const Loaded m = load(device, artifact, adapter, {.passes = 1});
+        loop           = *m.model->config().loop;
         ds::Executor executor(*m.model, device, executor_options(m, artifact));
         executor.warm_up();
         check(generate(executor, 0, prompt, 6, domain) == base, "one pass is the base model");
     }
+    if (loop.halting) { halting_checks(device, artifact, adapter, loop, domain); }
     if (const char* zero = env("NINFER_DEEPSEEK_LOOP_ZERO")) {
         for (const std::uint32_t passes : {2U, 3U}) {
             const Loaded m = load(device, artifact, zero, {.passes = passes, .cd_omega = 0.3F});
@@ -322,8 +458,30 @@ void engine_checks(const char* artifact, const char* adapter) {
     const auto uncontrasted = engine_options(artifact, adapter, 2, 0.0F);
     check(same_logprobs(run(contrasted, false), run(uncontrasted, false)),
           "a prompt with thinking off runs without LoopCD");
-    check(!same_logprobs(run(contrasted, true), run(uncontrasted, true)),
-          "a prompt with thinking on takes LoopCD");
+    // The content's logprobs leave the reasoning out, so the prompt's own tell the runs apart.
+    const auto scored = [&](EngineOptions o) {
+        o.prompt_logprobs                 = true;
+        auto scoring                      = r;
+        scoring.execution.prompt_logprobs = true;
+        Engine engine(o);
+        std::vector<GenerationResult> out;
+        for (const bool thinking : {false, true}) {
+            out.push_back(engine.generate(engine.prepare(chat(thinking)), scoring));
+        }
+        return out;
+    };
+    const auto same_prompt = [](const GenerationResult& a, const GenerationResult& b) {
+        const auto &x = a.prompt_logprobs, &y = b.prompt_logprobs;
+        // The first token's record has no logprob (NaN).
+        return x.size() > 1 && x.size() == y.size() &&
+               std::equal(x.begin() + 1, x.end(), y.begin() + 1,
+                          [](const TokenLogprob& p, const TokenLogprob& q) {
+                              return p.id == q.id && p.logprob == q.logprob;
+                          });
+    };
+    const auto with = scored(contrasted), without = scored(uncontrasted);
+    check(same_prompt(with[0], without[0]), "a scored prompt with thinking off runs without LoopCD");
+    check(!same_prompt(with[1], without[1]), "a prompt with thinking on takes LoopCD");
     auto cached                        = contrasted;
     cached.context_cache.enabled       = true;
     cached.max_concurrency             = 1;

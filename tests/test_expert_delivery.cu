@@ -1039,7 +1039,8 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
     expect(empty.hits == 0 && empty.misses == kLayers * 5, "an empty cache serves from the banks");
     const auto grown = delivery.grow_cache();
     expect(grown != 0 && delivery.memory().cache_slots == kLayers * kExperts, "growing takes it back");
-    replay(0, 5);
+    // A copy that has not landed when the next call starts serves only a later one.
+    for (int i = 0; i < 4; ++i) { replay(0, 5); }
     const auto again = replay(0, 5);
     expect(again.hits == kLayers * 5, "the grown slots fill and hit");
     const auto* addresses = delivery.tables(0);

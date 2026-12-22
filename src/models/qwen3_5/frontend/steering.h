@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // LoRA adapters that remove a residual direction and control vectors, both in llama.cpp's GGUF
@@ -80,6 +81,19 @@ struct LoraFile {
 // also accepts ninfer.direction GGUFs with F32 strength and basis pairs.
 [[nodiscard]] LoraFile read_lora_file(const std::filesystem::path& path,
                                       bool allow_directions = false);
+
+// read_lora_file of every source in order, each recorded in `steering` with its default scale and
+// digest. Throws for more adapters than the Engine loads or a scale that is not finite.
+[[nodiscard]] std::vector<LoraFile> read_lora_files(const std::vector<LoraAdapterSource>& sources,
+                                                    bool allow_directions, Steering& steering);
+
+// A site key `blk.N.KIND`: KIND views the key, and N has no leading zero, so one site has one
+// key. None for any other text.
+struct LoraSiteName {
+    std::uint32_t layer = 0;
+    std::string_view kind;
+};
+[[nodiscard]] std::optional<LoraSiteName> lora_site_name(std::string_view key);
 
 // Reads and validates every adapter and control vector against `text`. Throws
 // std::invalid_argument naming the file and the first inconsistency found.

@@ -1400,6 +1400,56 @@ __launch_bounds__(kLoopColumnThreads) __global__ void loop_stack_cd_hidden_kerne
     }
 }
 
+// ---- The halting head ---------------------------------------------------------------------------
+
+// One block per column: the streams collapsed by their weights, the logit of the collapsed values
+// over their RMS, and the column's depth.
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_stack_halt_kernel(
+    const float* __restrict__ state, const float* __restrict__ weight,
+    const float* __restrict__ stream_weight, const float* __restrict__ bias, float threshold,
+    std::int32_t pass, bool starts, std::int32_t streams, std::int32_t hidden,
+    std::int32_t* __restrict__ depth) {
+    __shared__ float partial[kLoopColumnThreads / kWarpSize][2];
+    const int t         = static_cast<int>(blockIdx.x);
+    const float* column = state + static_cast<std::size_t>(t) * streams * hidden;
+    float sums[2]       = {0.0F, 0.0F};
+    for (int i = static_cast<int>(threadIdx.x); i < hidden; i += kLoopColumnThreads) {
+        float c = 0.0F;
+        for (std::int32_t s = 0; s < streams; ++s) {
+            c += stream_weight[s] * column[static_cast<std::size_t>(s) * hidden + i];
+        }
+        sums[0] += c * c;
+        sums[1] += c * weight[i];
+    }
+    loop_block_sums<2>(sums, partial);
+    if (threadIdx.x != 0) { return; }
+    const float rms       = sqrtf(sums[0] / static_cast<float>(hidden) + kLoopStackEps);
+    const float logit     = sums[1] / rms + bias[0];
+    const std::int32_t at = starts ? 0 : depth[t];
+    depth[t]              = at == 0 && logit >= threshold ? pass : at;
+}
+
+// One block per column: source's column, or zeros without a source, into a selected column.
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_columns_kernel(
+    const float* __restrict__ source, const std::int32_t* __restrict__ depth, std::int32_t first,
+    std::int32_t last, std::int32_t rows, float* __restrict__ destination) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (depth[t] < first || depth[t] > last) { return; }
+    const std::size_t column = static_cast<std::size_t>(t) * rows;
+    for (int i = static_cast<int>(threadIdx.x); i < rows; i += kLoopColumnThreads) {
+        destination[column + i] = source != nullptr ? source[column + i] : 0.0F;
+    }
+}
+
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_column_lanes_kernel(
+    const std::int32_t* __restrict__ lanes, std::int32_t row_width,
+    const std::int32_t* __restrict__ depth, std::int32_t first, std::int32_t last,
+    std::int32_t columns, std::int32_t* __restrict__ rows) {
+    const int t = static_cast<int>(blockIdx.x) * kLoopColumnThreads + static_cast<int>(threadIdx.x);
+    if (t >= columns) { return; }
+    rows[t] = depth[t] >= first && depth[t] <= last ? lanes[t / row_width] : -1;
+}
+
 // ---- LoopCD-Logits --------------------------------------------------------------------------
 //
 // A column's V logits split into kLoopCdSplits pieces of a block each. The adaptive form first

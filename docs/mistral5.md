@@ -482,8 +482,9 @@ GPU holds the other weights, the context and the head. It routes each call and s
 768-wide latent rows with their routes to the other GPUs, which return a BF16 product row for each
 of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
 are those of one GPU, bit for bit. The start log names each GPU's experts. `--tensor-split` sets
-the shares; by default they follow each card's free memory and measured host copy speed, and a
-split that leaves the first GPU no experts is refused. `--expert-dma-share` and
+the shares. The [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
+uses cache room and the measured bandwidth of the copies the split needs. The first GPU must
+hold at least one expert. `--expert-dma-share` and
 `--expert-cpu-threads` are refused with `--tensor-parallel`.
 
 Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round with their chunk,
@@ -535,7 +536,9 @@ answers (128 new tokens, one run each):
 ## Prefix reuse
 
 Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
-splits. A client or template can also change the bytes of a tool call when it serializes JSON.
+splits. Where the returned text is unchanged, the server gives the prompt
+[the tokens the model sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies).
+A client or template can also change the bytes of a tool call when it serializes JSON.
 If the replay diverges inside a reply, the recurrent state at its end cannot serve that prefix.
 For a reusable reply with at least 1,024 generated tokens already fed to the model when
 the first tool call starts, the Engine tries to keep one more checkpoint. It saves the
@@ -683,7 +686,8 @@ multiplies them as FP32 ones in cuBLAS. With
 [`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill), lossy
 and off by default, a prompt's products of the text layers' matrices round the weights to Q8_0 and
 the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
-which keep their FP16 tensor cores, and the A100 class and RTX A6000, which keep BF16.
+which keep their FP16 tensor cores, and the A100 class and cards whose
+[profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) names BF16 (RTX A6000), which keep BF16.
 The first device runs the dense products, including with expert parallelism. The
 routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
 int8 products on Ampere (including both the RTX 3090 and the RTX A6000)

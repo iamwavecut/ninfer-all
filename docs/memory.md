@@ -256,14 +256,19 @@ sequence's whole context keeps the contexts apart. This needs two or more sequen
 
 `ninfer-serve MODEL [options] --memory-plan` answers whether a configuration fits before a start:
 it prints the devices' memory, the pinned host memory and the capacity lines of a normal start, and
-exits. The status is 0 when the server would start with these options; otherwise the command prints the error
-of that start and exits with 1. It does not listen on the port, write a cache or slot file, or
+exits. Status 0 means the plan fit at that time. A failed plan prints its error and exits with 1. It does not listen on the port, write a cache or slot file, or
 record an expert profile.
 
 The figures come from the start itself: the engine allocates every weight, cache, workspace and
 graph on the devices, with zeros in place of the weights. So the plan needs the card, its free
 memory and, with host experts, the pinned host memory. Stop another server on the same card first,
 or the plan shows what is left beside it. Only the weights and the n-gram rows are not read.
+
+A later process can see different free memory and transfer rates. With host or disk experts,
+Mistral 5 and DeepSeek-V4.1 measure the median of three host transfers on each GPU when the
+caches cannot hold all experts. When they can, only device copy speed matters. To compare
+the same placement in both processes, supply the same `--tensor-split` weights to both.
+For example, `--tensor-split 186,326` assigns 186 of 512 experts to the first of two GPUs.
 
 With Qwen4-35B-A3B on a Tesla V100 (32 GB), the plan printed the figures of the start in all six
 configurations:

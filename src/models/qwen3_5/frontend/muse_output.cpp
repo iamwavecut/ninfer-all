@@ -245,7 +245,9 @@ bool parse_muse_calls(std::string_view body, std::string_view forced,
         if (at == body.size()) { break; }
         std::string name;
         if (!take_name(body, at, kMuseInvokeOpen, name)) { return false; }
-        if (calls.empty() && !forced.empty() && name != forced) { return false; }
+        if (calls.empty() && !forced.empty() && declared_tool_name(name, contract) != forced) {
+            return false;
+        }
         std::vector<std::string> keys;
         std::vector<std::pair<std::string_view, std::string_view>> arguments;
         for (;;) {

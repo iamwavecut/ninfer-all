@@ -469,7 +469,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         options.cuda_graph_mode != CudaGraphMode::On;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
     load.expert_locked_bytes = options.hybrid_experts.locked_bytes;
-    load.expert_pinning    = {options.hybrid_experts.routing_profile, options.expert_cache_bytes};
+    load.expert_pinning    = models::expert_pinning(options);
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&
@@ -895,7 +895,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                                  ? "the artifact's files"
                                  : "device memory";
     if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
-        expert_place = "pinned host memory (" + std::to_string(stored.pinned_bytes >> 20) +
+        expert_place = "pinned host memory (" + std::to_string(stored.pinned_or_files_bytes >> 20) +
                        " MiB) and the artifact's files (" +
                        std::to_string(stored.files_bytes >> 20) + " MiB)" +
                        pinned_block_end_note(stored);
@@ -2203,12 +2203,13 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
-    // Loads the stored image of `tokens` and `media` into sequence `s`, reading it from the disk
-    // tier when it is only there; false when the store no longer holds it.
+    // The store's identity of sequence `s`'s state: the LoRA scales it was computed with.
     [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s, std::nullptr_t) const {
         return instance.executor->lora_key(s);
     }
 
+    // Loads the stored image of `tokens` and `media` into sequence `s`, reading it from the disk
+    // tier when it is only there; false when the store no longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;

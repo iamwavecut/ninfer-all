@@ -6,6 +6,7 @@
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "ops/input_projection_test_common.h"
+#include "ops/linear/sm70/sm70_project.h"
 
 #include <cuda_runtime.h>
 
@@ -520,7 +521,10 @@ int run_fp8() {
         QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::AllowA8, 1024, 1024);
     const std::size_t a16 = ops::gdn_input_proj_workspace_capacity_bytes(
         QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::A16Only, 1, 2048);
+    // A card whose FP16 routes take FP8 holds their workspace too (ops/linear/sm70).
     if (kA8Executable &&
+        ops::detail::sm70::band(QType::FP8_E4M3FN_ROW_BF16, ops::detail::sm70::Product::Gdn)
+                .first <= 0 &&
         (one != 0 || sixteen != 0 || seventeen == 0 || forty_eight <= seventeen ||
          through_tail < seventeen || hot_interval != forty_eight || exact_1024 <= forty_eight ||
          a16 != 0)) {

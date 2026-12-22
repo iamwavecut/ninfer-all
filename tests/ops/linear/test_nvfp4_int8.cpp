@@ -13,6 +13,7 @@
 #include "ops/linear/nvfp4/nvfp4_int8_narrow_host.h"
 #include "ops/linear/nvfp4/nvfp4_mmq_host.h"
 #include "ops/linear/nvfp4/nvfp4_shapes_unified.h"
+#include "ops/linear/sm70/sm70_project.h"
 #include "ops/op_tester.h" // test::ScopedNvfp4Int8Mainloop
 
 #include <cmath>
@@ -499,9 +500,8 @@ int verify_geometry_diagnostics() {
     // A geometry no table names answers an A16 request through the runtime-shape route
     // (nvfp4_general_a16), so its envelope is the zero that composition needs rather than the
     // refusal it used to be: the general route is the A16 composition a rowless geometry has.
-    // Pre-Turing GPUs take wide A16 calls through sm70's dequantise-and-cuBLAS path instead,
-    // which holds its own scratch.
-    if (!ops::current_device_pre_turing() &&
+    // A GPU without BF16 tensor cores takes the FP16 routes (ops/linear/sm70), which hold scratch.
+    if (!ops::detail::sm70::band(QType::NVFP4, ops::detail::sm70::Product::Linear).contains(128) &&
         ops::linear_workspace_capacity_bytes(QType::NVFP4, 4096, 2048, ops::LinearPolicy::A16Only,
                                              128, 128) != 0) {
         std::cerr << "NVFP4 int8 [4096,2048] A16Only: expected no scratch for the runtime-shape "

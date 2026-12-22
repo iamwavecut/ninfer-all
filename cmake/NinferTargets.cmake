@@ -201,5 +201,6 @@ function(ninfer_stage_test_runtime_dlls anchor_target)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${_ninfer_test_rt_dlls}
             "$<TARGET_FILE_DIR:${anchor_target}>"
+    DEPENDS ${anchor_target}
     COMMENT "Staging runtime DLLs (FFmpeg) next to test executables")
 endfunction()

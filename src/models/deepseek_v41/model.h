@@ -74,8 +74,10 @@ struct LayerWeights {
 
 // A loop adapter's parameters (TextConfig::loop), FP32 as stored (tools/convert/deepseek_v41.py
 // build_loop_overlay): per entry slot its gate rows over the streams ([hc * hidden] each) and the
-// projection every stream shares (down [rank, 2 hidden], up [hidden, rank]), and per block of the
-// core and coda the low-rank updates it adds (down [rank, inputs], up [outputs, rank]); the
+// projection every stream shares (down [rank, 2 hidden], up [hidden, rank]), with a horizon its gate
+// rows' additions per count of passes left ([rows, hc * hidden]); the halting head's weights over
+// the collapsed streams ([hidden]), of the streams in that collapse ([hc]) and its bias; and per
+// block of the core and coda the low-rank updates it adds (down [rank, inputs], up [outputs, rank]); the
 // grouped output projection's, one per group.
 struct LoopLoraWeights {
     WeightId down, up;
@@ -89,10 +91,16 @@ struct LoopLayerWeights {
 
 struct LoopEntryWeights {
     WeightId state_gate, mix_gate, down, up;
+    std::optional<WeightId> state_gate_remaining, mix_gate_remaining;
+};
+
+struct LoopHaltWeights {
+    WeightId weight, streams, bias;
 };
 
 struct LoopWeights {
     std::vector<LoopEntryWeights> entries;
+    std::optional<LoopHaltWeights> halt;
     // Stored blocks [core_begin, coda_end).
     std::vector<LoopLayerWeights> layers;
 };

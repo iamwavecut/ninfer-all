@@ -223,7 +223,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                     .experts           = options.expert_residency,
                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
                                     .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-                                    .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
+                                    .expert_pinning = models::expert_pinning(options),
                                     .vision            = vision,
                                     .dspark   = dspark,
                                     .dflash2  = dflash2};
@@ -1536,12 +1536,13 @@ struct Inkling2Core::Impl {
         }
     }
 
-    // Loads the stored image of `tokens` and `media` into sequence `s`; false when the store no
-    // longer holds it.
+    // The store's identity of sequence `s`'s state: the LoRA scales it was computed with.
     [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s, std::nullptr_t) const {
         return instance.executor->lora_key(s);
     }
 
+    // Loads the stored image of `tokens` and `media` into sequence `s`; false when the store no
+    // longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;

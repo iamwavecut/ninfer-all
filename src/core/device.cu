@@ -565,6 +565,19 @@ void DeviceContext::synchronize() const {
     CUDA_CHECK(cudaSetDevice(endpoints_[active_rank_].device));
 }
 
+cudaError_t DeviceContext::try_synchronize() const noexcept {
+    cudaError_t first = cudaSuccess;
+    const auto keep   = [&](cudaError_t error) {
+        if (first == cudaSuccess) { first = error; }
+    };
+    for (const RankContext& endpoint : endpoints_) {
+        keep(cudaSetDevice(endpoint.device));
+        keep(ninfer::wait_for_stream(endpoint.stream));
+    }
+    keep(cudaSetDevice(endpoints_[active_rank_].device));
+    return first;
+}
+
 void DeviceContext::flush() const {
     for (const RankContext& endpoint : endpoints_) {
         CUDA_CHECK(cudaSetDevice(endpoint.device));

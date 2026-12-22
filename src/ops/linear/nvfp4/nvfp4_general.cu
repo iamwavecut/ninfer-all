@@ -1,8 +1,9 @@
 #include "ninfer/ops/nvfp4_decode.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
-#include "ops/common/device_multiprocessors.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
+#include "ops/linear/nvfp4/nvfp4_general_routes.h"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_launch_unified.cuh"
 #include "ops/linear/sm60/sm60_small.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 
 namespace ninfer::ops::detail {
@@ -32,17 +34,6 @@ using MmaWide  = Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
 struct MmaPacked : Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 1, 3> {
     static constexpr bool kPackedPairs = true;
 };
-
-bool use_packed_mma(const Nvfp4A16Operands& p) {
-    if (p.tokens != 512 && p.tokens != 1024 && p.tokens != 2048 && p.tokens != 4096) return false;
-    if (!((p.k == 6656 && (p.rows == 8704 || p.rows == 39936)) ||
-          (p.rows == 6656 && (p.k == 4096 || p.k == 19968)))) {
-        return false;
-    }
-    const int cc = current_device_compute_capability(0);
-    const int sm = current_device_multiprocessors(0);
-    return (cc == 89 && sm == 128) || (cc == 86 && sm == 82);
-}
 
 static_assert(kNvfp4ShareUnits.rows % Sliced8::kBlockRows == 0 &&
               kNvfp4ShareUnits.rows % Mma128::kBlockRows == 0 &&
@@ -101,47 +92,43 @@ bool launch_static_k(const Nvfp4A16Operands& p, Output output, cudaStream_t stre
     return true;
 }
 
-// Two 16-row tiles share the activation loads. Keep four K warps through 32
-// columns and two thereafter, exactly as Sliced32 and Sliced64 reduce each row.
-// Reduce the padding at intermediate widths without changing the split over K.
-template <int K>
-void launch_wide_decode(const Nvfp4A16Operands& p, LinearFp32Output output, cudaStream_t stream) {
-    using Rows24 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<24, 4, 2, 2, 2>, K>;
-    using Rows32 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<32, 4, 2, 2, 2>, K>;
-    using Rows40 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<40, 2, 2, 2, 2>, K>;
-    using Rows48 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<48, 2, 2, 2, 2>, K>;
-    using Rows56 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<56, 2, 2, 2, 2>, K>;
-    using Rows64 = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<64, 2, 2, 2, 2>, K>;
-    const LinearIdentityEpilogue epilogue{};
-    const bool blackwell = current_device_compute_capability(0) == 120;
-    if (blackwell && p.tokens <= 24) {
-        return launch_nvfp4_a16_sliced_k_mma<Rows24>(p, output, epilogue, stream);
+// Two 16-row tiles share the activation loads. Four K warps through 32 columns and two past them,
+// exactly as Sliced32 and Sliced64 reduce each row; the capacities between them reduce the padding.
+template <int Columns, int K>
+struct MidTile : Nvfp4SlicedInstance<Columns, Columns <= 32 ? 4 : 2, 2, 2, 2> {
+    static constexpr int kStaticK = K;
+};
+
+template <int K, class Output>
+bool launch_mid(int columns, const Nvfp4A16Operands& p, Output output, cudaStream_t stream) {
+    const auto run = [&]<int Columns>() {
+        launch_nvfp4_a16_sliced_k_mma<MidTile<Columns, K>>(p, output, LinearIdentityEpilogue{},
+                                                           stream);
+        return true;
+    };
+    switch (columns) {
+    case 24: return run.template operator()<24>();
+    case 32: return run.template operator()<32>();
+    case 40: return run.template operator()<40>();
+    case 48: return run.template operator()<48>();
+    case 56: return run.template operator()<56>();
+    case 64: return run.template operator()<64>();
+    default: return false;
     }
-    if (p.tokens <= 32) {
-        return launch_nvfp4_a16_sliced_k_mma<Rows32>(p, output, epilogue, stream);
-    }
-    if (blackwell && p.tokens <= 40) {
-        return launch_nvfp4_a16_sliced_k_mma<Rows40>(p, output, epilogue, stream);
-    }
-    if (p.tokens <= 48) {
-        return launch_nvfp4_a16_sliced_k_mma<Rows48>(p, output, epilogue, stream);
-    }
-    if (blackwell && p.tokens <= 56) {
-        return launch_nvfp4_a16_sliced_k_mma<Rows56>(p, output, epilogue, stream);
-    }
-    launch_nvfp4_a16_sliced_k_mma<Rows64>(p, output, epilogue, stream);
 }
 
-bool use_wide_decode(const Nvfp4A16Operands& p) {
-    const bool attention = (p.k == 6656 && p.rows == 8704) || (p.k == 4096 && p.rows == 6656);
-    const bool head      = p.k == 6656 && p.rows == 202112;
-    const bool mlp       = (p.k == 6656 && p.rows == 39936) || (p.k == 19968 && p.rows == 6656);
-    if (!attention && !head && !mlp) return false;
+// The columns a tile of the profile's mid route takes; 0 for the compiled route.
+int mid_columns(const Nvfp4A16Operands& p) {
+    const std::string_view name =
+        device_route_schedule(nvfp4_general_shape(p.rows, p.k, false).mid, p.tokens);
+    if (name.size() != 3 || name.front() != 'c') { return 0; }
+    const int columns = (name[1] - '0') * 10 + (name[2] - '0');
+    return nvfp4_general_mid_fits(columns, p.tokens) ? columns : 0;
+}
 
-    const int cc = current_device_compute_capability(0);
-    const int sm = current_device_multiprocessors(0);
-    if (cc == 120 && sm == 170) return !mlp;
-    return (cc == 89 && sm == 128) || (cc == 86 && sm == 82);
+bool packed_prefill(const Nvfp4A16Operands& p) {
+    return device_route_schedule(nvfp4_general_shape(p.rows, p.k, true).prefill, p.tokens) ==
+           "packed";
 }
 
 template <class Output>
@@ -155,19 +142,21 @@ void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream
     }
     if (tokens <= 8) return launch_nvfp4_a16_sliced_k_mma<Sliced8>(p, output, epilogue, stream);
     if (tokens <= 16) return launch_nvfp4_a16_sliced_k_mma<Sliced16>(p, output, epilogue, stream);
-    if constexpr (std::is_same_v<Output, LinearFp32Output>) {
-        if (tokens <= 64 && use_wide_decode(p)) {
-            if (p.k == 6656) return launch_wide_decode<6656>(p, output, stream);
-            if (p.k == 19968) return launch_wide_decode<19968>(p, output, stream);
-            return launch_wide_decode<4096>(p, output, stream);
+    if (tokens <= 64) {
+        if (const int columns = mid_columns(p); columns != 0) {
+            // The static-K tiles write FP32, as the products of these models do.
+            if constexpr (std::is_same_v<Output, LinearFp32Output>) {
+                if (p.k == 6656 && launch_mid<6656>(columns, p, output, stream)) return;
+                if (p.k == 4096 && launch_mid<4096>(columns, p, output, stream)) return;
+                if (p.k == 19968 && launch_mid<19968>(columns, p, output, stream)) return;
+            }
+            if (launch_mid<0>(columns, p, output, stream)) return;
         }
     }
     if (tokens <= 32) return launch_nvfp4_a16_sliced_k_mma<Sliced32>(p, output, epilogue, stream);
     if (tokens <= 64) return launch_nvfp4_a16_sliced_k_mma<Sliced64>(p, output, epilogue, stream);
     if (tokens <= 128) return launch_nvfp4_a16_mma<Mma128>(p, output, epilogue, stream);
-    if constexpr (std::is_same_v<Output, LinearFp32Output>) {
-        if (use_packed_mma(p)) return launch_nvfp4_a16_mma<MmaPacked>(p, output, epilogue, stream);
-    }
+    if (packed_prefill(p)) return launch_nvfp4_a16_mma<MmaPacked>(p, output, epilogue, stream);
     launch_nvfp4_a16_mma<MmaWide>(p, output, epilogue, stream);
 }
 
@@ -188,6 +177,8 @@ void nvfp4_general_a16(const Tensor& x, const Weight& w, Tensor& out, cudaStream
 } // namespace ninfer::ops::detail
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 using namespace detail;
 using namespace detail::unified;
@@ -253,10 +244,10 @@ void nvfp4_decode_rows(const Tensor& x, const Weight& w, Tensor& out, cudaStream
     if (w.k != 4096 && w.k != 6656 && w.k != 19968) {
         throw std::invalid_argument("NVFP4 decode requires K of 4096, 6656 or 19968");
     }
-    // Pascal and Volta use the small-column products even for a single token.
+    // Pascal, Volta and Turing use the small-column products even for a single token.
     // Keep Volta's one-tile warp count and direct BF16 input path. On Pascal
     // this also avoids the large accumulator array of the 16-column kernel.
-    if (current_device_pre_turing()) {
+    if (detail::sm70::covers(w, x.ne[1], Product::Linear)) {
         detail::sm70::Destination dst{nullptr, w.n, 0, 0, w.n, false, static_cast<float*>(out.data)};
         const auto project = current_device_pascal() ? detail::sm60::small_project
                                                      : detail::sm70::small_project;

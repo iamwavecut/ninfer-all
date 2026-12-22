@@ -113,8 +113,8 @@ struct MaterializationPlan {
     }
 };
 
-// Kept free of the GPU's shared memory segment for what startup pins after the weights, where the
-// platform reports what that segment can still lock (pinnable_host_memory_bytes).
+// Kept free of what the process may still pin for what startup pins after the weights (beside
+// MaterializeOptions::later_pins_bytes), where the platform reports it (pinnable_host_memory_bytes).
 inline constexpr std::uint64_t kPinnedHeadroomBytes = 4ULL << 30;
 
 // Kept free of the host's available memory by the locked block of host experts the pinned block
@@ -127,9 +127,9 @@ enum class PinnedBlockEnd : std::uint8_t {
     Complete,  // it holds every such object, or there is none
     Cap,       // MaterializeOptions::files_after_bytes
     Available, // the host's available memory, MaterializationStats::pinned_block_limit_bytes
-    Pinnable,  // what the GPU's shared memory segment can still lock, pinned_block_limit_bytes,
-               // less kPinnedHeadroomBytes
-    Refused,   // the host refused to pin the next part, and up to kPinnedHeadroomBytes of the
+    Pinnable,  // what the process may still pin for every GPU, pinned_block_limit_bytes, less
+               // pinned_headroom_bytes
+    Refused,   // the host refused to pin the next part, and up to pinned_headroom_bytes of the
                // parts before it went back
 };
 
@@ -148,6 +148,8 @@ struct MaterializationStats {
     std::uint64_t retained_host_bytes   = 0;
     std::uint64_t owned_value_bytes     = 0;
     std::uint64_t pinned_bytes          = 0; // pinned and mapped blocks plus registered Host objects
+    // Payload admitted under files_after_bytes. Excludes required pins, mappings and padding.
+    std::uint64_t pinned_or_files_bytes = 0;
     std::uint64_t mapped_bytes          = 0; // the mapped block alone
     std::uint64_t peak_staging_bytes    = 0;
     std::size_t device_object_count     = 0;
@@ -161,6 +163,8 @@ struct MaterializationStats {
     bool locked_pageable                = false;
     PinnedBlockEnd pinned_block_end     = PinnedBlockEnd::Complete;
     std::uint64_t pinned_block_limit_bytes = 0; // the memory figure that ended it, if any
+    // Left free for later pins: kPinnedHeadroomBytes and MaterializeOptions::later_pins_bytes.
+    std::uint64_t pinned_headroom_bytes    = 0;
     std::size_t mapped_object_count     = 0;
     std::size_t host_object_count       = 0;
     double upload_seconds               = 0;
@@ -174,10 +178,14 @@ struct MaterializeOptions {
     bool suspendable = false;
     std::shared_ptr<const Reader> retained_reader;
     // At most this many bytes of Residency::PinnedOrFiles objects are pinned; the rest stay in the
-    // artifact's files (--expert-host-mib). It replaces the estimate of what the GPU's shared memory
-    // segment can still lock: the host's available memory and its first refusal still end the
-    // block. Unset: as many as the host can pin, within that estimate less kPinnedHeadroomBytes.
+    // artifact's files (--expert-host-mib). It replaces the estimate of what the process may still
+    // pin (pinnable_host_memory_bytes): the host's available memory and its first refusal still end
+    // the block. Unset: as many as the host can pin, within that estimate less kPinnedHeadroomBytes
+    // and later_pins_bytes.
     std::optional<std::uint64_t> files_after_bytes;
+    // What the run pins after the weights at a size somebody asked for, such as the context cache's
+    // host tier (--host-cache-mib N): the block leaves it free.
+    std::uint64_t later_pins_bytes = 0;
     // Of the Residency::PinnedOrFiles objects (or MaterializationPlan::pinned_pieces) the pinned
     // block leaves, the next ones in the same order are read into a block of ordinary pages, locked
     // in physical memory where the host allows (MaterializedArtifact::locked_bytes), while they fit

@@ -254,7 +254,11 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
                                             : std::string("auto")) +
                "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference)) + "," +
-               std::to_string(static_cast<int>(options.loop_depth.cd_mode));
+               std::to_string(static_cast<int>(options.loop_depth.cd_mode)) + "," +
+               (options.loop_depth.halt_threshold
+                    ? std::to_string(*options.loop_depth.halt_threshold)
+                    : std::string("auto")) +
+               (options.loop_depth.early_exit ? ",exit" : "");
     }
     return out;
 }
@@ -948,6 +952,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 .suspendable       = options.suspend.enabled,
                 .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
                 .files_after_bytes  = options.hybrid_experts.host_bytes,
+                .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
                 .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
         // An automatic Host budget is sized now that the weights are in place, from what the host
@@ -1209,11 +1214,15 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         if (options.kv_host_tier.automatic) {
             // Pinned host memory left once the hybrid cache's Host tier and the media caches
             // have theirs, less the headroom every pinned allocation keeps.
-            const std::optional<std::uint64_t> available = available_host_memory_bytes();
+            std::optional<std::uint64_t> available = available_host_memory_bytes();
             if (!available) {
                 throw std::runtime_error(
                     "--kv-host-mib auto needs the host's available memory, which this platform "
                     "does not report; give the tier in MiB");
+            }
+            // Windows and WSL2 charge the tier to every GPU's shared memory segment.
+            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+                available = std::min(*available, *pinnable);
             }
             std::uint64_t taken = artifact::kPinnedHeadroomBytes +
                                   options.context_cache.host_cache_budget_bytes.value_or(0) +
@@ -1369,8 +1378,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const auto& stats = instance->model->storage_stats();
     if (stats.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "host experts: %.0f MiB pinned, %.0f MiB read from the artifact's files%s",
-                           double(stats.pinned_bytes) / 1048576, double(stats.files_bytes) / 1048576,
+                           "host experts: %.0f MiB pinned, %.0f MiB outside the pinned block%s",
+                           double(stats.pinned_or_files_bytes) / 1048576, double(stats.files_bytes) / 1048576,
                            pinned_block_end_note(stats).c_str());
     }
     LoadSummary summary;

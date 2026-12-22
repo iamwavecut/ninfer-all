@@ -105,10 +105,14 @@ memory, since MSVC cannot pass them by value, and WDDM charges pinned host memor
 card's memory, on every card the process uses. The loader fills each GPU's weight arena before it
 registers the mapped and pinned blocks. This includes the zero fill for `--memory-plan`.
 
-For host experts the loader keeps 4 GiB free in the shared GPU memory segment with the least room
-(DXGI's budget, about half the RAM, less current usage). It plans excess experts in `VirtualLock`ed
-host memory while available RAM less 4 GiB holds them (`--expert-locked-mib`). WDDM does not charge
-those pages to shared GPU memory. The loader checks the shared budget again before registration.
+Every card in use maps the pinned memory, and the mappings of all cards share one budget, the
+smallest shared-memory budget DXGI reports for a card. With two cards each pinned block counts
+twice. For host experts the loader keeps 4 GiB of what a card's mapping may still take free, and
+the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for. It plans excess experts in
+`VirtualLock`ed host memory while available RAM less 4 GiB holds them (`--expert-locked-mib`). WDDM
+does not charge those pages to shared GPU memory. The loader checks the shared budget again before
+registration. When a start fails, the log names what the process then held of every card's dedicated
+and shared memory.
 If the budget fell, only whole parts that still fit are pinned beside the required weights. The
 additional overflow stays in the artifact's files and can increase disk reads. The automatic host
 tier of the context cache uses the remaining budget. `--expert-host-mib N` replaces the automatic

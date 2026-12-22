@@ -145,15 +145,18 @@ struct SpeculativeOptions {
     // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
     // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
     // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact at max_concurrency 1
-    // on one Volta or newer device, the dense model on Ampere and newer with its DFlash2 drafter
-    // where the artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round),
+    // on one Volta or newer device, the dense model with its DFlash2 drafter where the
+    // artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round on Ampere and
+    // newer, kAutomaticVoltaDenseDFlash2Tokens on Volta except for a GGUF's blocks; not on
+    // Turing),
     // else with its MTP block (kAutomaticDraftTokens a round), with copy proposals of
     // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 at max_concurrency 1 on Volta and
     // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
     // (draft_confidence), unless lookup_ngram is set; Muse Glimmer with its DFlash2 drafter at
-    // max_concurrency 1 or 2. One request on a single Ampere or newer GPU uses up to
-    // kAutomaticMuseDFlash2Tokens drafts, other cases up to kAutomaticDFlash2Tokens. At
+    // max_concurrency 1 or 2. One request on a single Volta or newer GPU uses up to
+    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on a card before Ada
+    // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. At
     // max_concurrency 1 a lookup of kAutomaticLookupNgram tokens runs beside the drafter
     // unless lookup_ngram is set, or alone without the drafter. Others run without drafts.
     // options() report the backend.
@@ -169,7 +172,9 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kAutomaticNanoHostDraftConcurrency = 2;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
+    static constexpr std::uint32_t kAutomaticGgufDFlash2Tokens        = 3;
     static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens       = 5;
+    static constexpr std::uint32_t kAutomaticVoltaDenseDFlash2Tokens  = 7;
     // The copy proposals' width beside a Qwen3.5-core drafter (ngram_draft_tokens).
     static constexpr std::uint32_t kDefaultNgramDraftTokens = 15;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
@@ -564,9 +569,11 @@ struct HybridExpertOptions {
     // Host experts: at most this many bytes pinned in host memory; the rest are read from the
     // artifact's files. The routing profile (`routing_profile`, or the family's own) chooses the
     // pinned ones, else the artifact's order. Unset (default): as many as fit the host's available
-    // memory and, on Windows and WSL2, what the GPU's shared memory segment can still lock (about
-    // half of Windows' memory) less 4 GiB. A value replaces that segment estimate; the available
-    // memory and the first part the host refuses still end the block.
+    // memory. On Windows and WSL2 every physical GPU of the group maps them and the mappings share
+    // the tightest shared budget: divide what is left of it by the number of GPUs and keep 4 GiB
+    // and the host tiers of a given size (host_cache_budget_bytes, kv_host_tier) free. A value
+    // overrides this estimate. Available RAM and the first registration refusal still limit the
+    // block.
     std::optional<std::uint64_t> host_bytes;
     // Host experts the pinned block does not hold: at most this many bytes of them, the next in
     // the same order, are read at startup into ordinary host memory, locked where the host allows,

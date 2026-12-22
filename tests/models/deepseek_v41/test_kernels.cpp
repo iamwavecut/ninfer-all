@@ -38,7 +38,7 @@
 //    (image) positions and of the positions after them, in one call and across calls.
 //  - place_rows: an image's BF16 rows into stream 0 of their positions, nothing else written.
 //  - guard_columns (in one call and in calls of six columns) and unscale_columns, ring_copy,
-//    f32_to_bf16.
+//    ring_mirror (more pairs than one launch takes), f32_to_bf16.
 //  - the DSpark drafter's: sparse_attention of a draft block (the window and the block's own
 //    rows), stream_mean, markov_step (a chain, ties, the domain), markov_scores (a sampled
 //    step's row, whose first maximum is markov_step's draft) and dspark_confidence.
@@ -2437,6 +2437,41 @@ void copies(std::mt19937& rng) {
     }
     report(wrong == 0,
            "ring_copy between rings of 256 and 768: " + std::to_string(wrong) + " wrong");
+
+    // ring_mirror: each row's window row alone, from every pair's rings to its other's. More pairs
+    // than one launch takes, three sequences, positions past the ring's end.
+    {
+        constexpr int pairs = 130, sequences = 3, rows = 5;
+        constexpr std::int64_t stride = std::int64_t(small) * row;
+        const std::vector<std::int32_t> seq{2, 0, 2, 1, 2}, pos{255, 256, 256, 1023, 257};
+        const std::size_t rings = std::size_t(sequences) * stride;
+        std::vector<std::uint8_t> from; // two sources, which the pairs take in turn
+        for (int i = 0; i < 2 * sequences; ++i) {
+            const auto part = random_window_rows(small, rng);
+            from.insert(from.end(), part.begin(), part.end());
+        }
+        DeviceBuffer df = upload(from), dq = upload(seq), dp = upload(pos),
+                     dt = upload(std::vector<std::uint8_t>(rings * pairs, kSentinelByte));
+        std::vector<k::RingPair> list;
+        for (int i = 0; i < pairs; ++i) {
+            list.push_back({as<std::uint8_t>(df) + std::size_t(i % 2) * rings,
+                            as<std::uint8_t>(dt) + std::size_t(i) * rings});
+        }
+        k::ring_mirror(list, small, stride, as<std::int32_t>(dq), as<std::int32_t>(dp), rows, nullptr);
+        sync("ring_mirror");
+        std::vector<std::uint8_t> want(2 * rings, kSentinelByte);
+        for (int r = 0; r < 2 * rows; ++r) {
+            const std::size_t at = std::size_t(r / rows) * rings +
+                                   std::size_t(seq[r % rows]) * stride +
+                                   std::size_t(pos[r % rows] % small) * row;
+            std::copy_n(from.begin() + std::ptrdiff_t(at), row, want.begin() + std::ptrdiff_t(at));
+        }
+        const auto to       = download<std::uint8_t>(dt, rings * pairs);
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < to.size(); ++i) { differ += to[i] != want[i % (2 * rings)] ? 1 : 0; }
+        report(differ == 0, "ring_mirror of " + std::to_string(pairs) + " ring pairs: " +
+                                std::to_string(differ) + " wrong");
+    }
 
     // f32_to_bf16 rounds to nearest, ties to even, as the host conversion does.
     constexpr std::size_t n = 100003;

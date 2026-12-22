@@ -232,6 +232,8 @@ struct ExpertStream::Impl {
         // the device tables last followed the mirror.
         cudaEvent_t uploaded = nullptr;
         bool stale           = false;
+        // ExpertStream::prefetched().
+        bool whole = false;
     };
 
     DeviceContext& device;
@@ -698,6 +700,7 @@ struct ExpertStream::Impl {
             std::fill(layer.slot_of.begin(), layer.slot_of.end(), -1);
             for (auto& mirror : layer.mirror) { std::fill(mirror.begin(), mirror.end(), std::byte{0}); }
             layer.stale = true;
+            layer.whole = false;
         }
         batch_reads.clear();
         direct_batch.clear();
@@ -787,6 +790,7 @@ struct ExpertStream::Impl {
     }
 
     static void forget_entries(Layer& layer, std::int32_t expert) {
+        layer.whole = false;
         layer.slot_of[std::size_t(expert)] = -1;
         for (auto& mirror : layer.mirror) {
             std::memset(mirror.data() + std::size_t(expert) * layer.entry_size, 0, layer.entry_size);
@@ -982,6 +986,7 @@ struct ExpertStream::Impl {
             if (keeps) { kept.coldest.known = false; }
         }
         CUDA_CHECK(cudaEventRecord(ready, copies));
+        layer.whole = true;
         return true;
     }
 
@@ -1240,6 +1245,11 @@ bool ExpertStream::prefetch(std::size_t layer, std::size_t keep, cudaStream_t co
                             cudaEvent_t after, cudaEvent_t ready) {
     std::lock_guard lock(impl_->mutex);
     return impl_->prefetch(layer, keep, copies, after, ready);
+}
+
+bool ExpertStream::prefetched(std::size_t layer) const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->layers.at(layer).whole;
 }
 
 void ExpertStream::learn(std::size_t layer, std::span<const std::int32_t> ids) {

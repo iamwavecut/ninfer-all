@@ -18,6 +18,8 @@
 // Vision: an image prompt gets a reply, the same greedy tokens again from the prepared-image cache;
 // a video prompt gets a reply.
 
+#include "artifact/reader.h"
+#include "models/muse_glimmer/model.h"
 #include "ninfer/engine.h"
 
 #include <cuda_runtime_api.h>
@@ -256,11 +258,16 @@ void check_drafting(const char* artifact) {
         automatic.speculative.automatic = true;
         Engine engine(automatic);
         const SpeculativeOptions& chosen = engine.options().speculative;
-        int major                        = 0;
+        int major = 0, minor = 0;
         expect(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                      automatic.device) == cudaSuccess,
+                                      automatic.device) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                                          automatic.device) == cudaSuccess,
                "read the device compute capability");
-        const std::uint32_t width = major >= 8 ? 7U : 4U;
+        const int capability = 10 * major + minor;
+        const bool gguf      = models::muse_glimmer::has_gguf_text(artifact::Reader(artifact));
+        const std::uint32_t width =
+            gguf ? (capability >= 89 ? 4U : 3U) : (capability >= 70 ? 7U : 4U);
         expect(chosen.backend == SpeculativeBackend::DFlash2 && chosen.draft_tokens == width &&
                    !chosen.draft_min_p &&
                    chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,

@@ -29,8 +29,27 @@ void write(const std::filesystem::path& path, const std::string& text) {
 
 int check_registration_budget() {
     using ninfer::pinnable_prefix_bytes;
+    using ninfer::shared_pin_room;
+    using ninfer::SharedVideoMemory;
     constexpr std::size_t ends[] = {64 * 1024, kGiB, 2 * kGiB};
     int failures = 0;
+    // Each GPU's mapping draws on one budget, the tightest.
+    constexpr SharedVideoMemory one[]  = {{10 * kGiB, 60 * kGiB}};
+    constexpr SharedVideoMemory pair[] = {{10 * kGiB, 60 * kGiB}, {10 * kGiB, 64 * kGiB}};
+    failures += check(shared_pin_room({}, 0) == 0, "no adapter gave room");
+    failures += check(shared_pin_room(one, 0) == 50 * kGiB, "one adapter lost room");
+    failures += check(shared_pin_room(one, 20 * kGiB) == 40 * kGiB,
+                      "pins the adapter does not report were not counted");
+    failures += check(shared_pin_room(pair, 0) == 20 * kGiB,
+                      "two mappings did not share one budget");
+    failures += check(shared_pin_room(pair, 30 * kGiB) == 0,
+                      "a spent budget left room for another mapping");
+    // #968: two cards, 98 GiB for all their mappings. The start with 40 GiB for each ran; those
+    // with 50 GiB ran out.
+    constexpr SharedVideoMemory report[] = {{0, 100350 * kMiB}, {0, 100350 * kMiB}};
+    failures += check(shared_pin_room(report, 41392 * kMiB) > 0, "the start that ran was refused");
+    failures += check(shared_pin_room(report, 51184 * kMiB) == 0,
+                      "the start that ran out of memory was admitted");
     failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB, 4 * kGiB) == 2 * kGiB,
                       "an exact registration fit lost a part");
     failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB - 1, 4 * kGiB) == kGiB,

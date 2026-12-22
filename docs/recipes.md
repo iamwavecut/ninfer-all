@@ -412,14 +412,14 @@ For [OpenUncensored's edit](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7
 ## Muse Glimmer 1.5
 
 Meta's NVFP4 weights with the vision tower and the DFlash2 drafter as one artifact
-([Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html)); its 20.3 GiB of weights with the tower and the drafter need a 24 GB card.
+([Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html)); its 17.8 GiB of weights with the tower and the drafter need a 24 GB card.
 
 ```bash
 hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer \
   --local-dir models
 
-# One request over a 128K-token context with images and DFlash2 drafts: 1.38 GiB of an
-# RTX 3090 stay free.
+# One request over a 128K-token context with images and DFlash2 drafts: 1.98 GiB of an
+# RTX 4090 stay free.
 ninfer-serve --config configs/muse-glimmer.ini
 ```
 
@@ -432,6 +432,16 @@ ninfer-serve --config models/muse-glimmer-openuncensored.ini
 ```
 
 For the model with [OpenUncensored's runtime ablation](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all), download `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` from it and use `configs/muse-glimmer-uncensored.ini`.
+
+ISTA-DASLab's 3-bit [GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all)
+build fits a 16 GB card with the same tower, drafter and context
+([memory and speed](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs)):
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer \
+  --local-dir models
+ninfer-serve --config configs/muse-glimmer-iq3_xxs.ini
+```
 
 ## Flint
 

@@ -52,6 +52,16 @@ std::size_t block_bytes(std::int32_t stats, std::int32_t rank, std::int32_t last
     return layout.peak_bytes(256);
 }
 
+// A contiguous I32 vector of at least `elements` values.
+bool integers(const Tensor& t, std::int64_t elements) {
+    return t.data != nullptr && t.dtype == DType::I32 && t.is_contiguous() && t.numel() >= elements;
+}
+
+void require_columns(const LoopDepthColumns& columns, std::int64_t count, const char* op) {
+    require(integers(columns.depth, count), op, "depth must be a contiguous I32 [T] tensor");
+    require(columns.first <= columns.last, op, "the depth range must not be empty");
+}
+
 bool lane_rank(std::int64_t rank) { return rank > 0 && rank <= kMaximumRank && rank % 4 == 0; }
 
 } // namespace
@@ -479,6 +489,58 @@ void loop_stack_cd_hidden(Tensor& m, const Tensor& reference, std::int32_t group
             op, "rows must be a contiguous I32 tensor with a lane for every row of columns");
     if (m.ne[1] == 0) { return; }
     detail::loop_stack_cd_hidden_launch(m, reference, groups, omega, rms_match, stream);
+}
+
+void loop_stack_halt(const Tensor& state, const LoopHaltHead& head, float threshold,
+                     std::int32_t pass, bool starts, Tensor& depth, cudaStream_t stream) {
+    const char* op = "loop_stack_halt";
+    require(matrix(state, DType::FP32) && state.ne[0] > 0 && state.ne[1] >= 0, op,
+            "state must be a contiguous FP32 [S H, T] tensor");
+    require(head.streams.ne[0] > 0 && vector(head.streams, head.streams.ne[0]) &&
+                head.weight.ne[0] > 0 && vector(head.weight, head.weight.ne[0]) &&
+                vector(head.bias, 1),
+            op, "the head is FP32: weight [H], streams [S] and bias [1]");
+    require(std::int64_t(head.streams.ne[0]) * head.weight.ne[0] == state.ne[0], op,
+            "state holds S streams of H values a column");
+    require(pass > 0, op, "passes count from 1");
+    require(integers(depth, state.ne[1]), op, "depth must be a contiguous I32 [T] tensor");
+    if (state.ne[1] == 0) { return; }
+    detail::loop_stack_halt_launch(state, head, threshold, pass, starts, depth, stream);
+}
+
+void loop_copy_columns(const Tensor& source, const LoopDepthColumns& columns, Tensor& destination,
+                       cudaStream_t stream) {
+    const char* op = "loop_copy_columns";
+    require(matrix(destination, DType::FP32) && destination.ne[0] > 0 && destination.ne[1] >= 0, op,
+            "destination must be a contiguous FP32 [N, T] tensor");
+    require(matrix(source, DType::FP32) && source.ne[0] == destination.ne[0] &&
+                source.ne[1] == destination.ne[1] && source.data != destination.data,
+            op, "source must be a contiguous FP32 [N, T] tensor apart from destination");
+    require_columns(columns, destination.ne[1], op);
+    if (destination.ne[1] == 0) { return; }
+    detail::loop_columns_launch(static_cast<const float*>(source.data), columns, destination, stream);
+}
+
+void loop_clear_columns(Tensor& u, const LoopDepthColumns& columns, cudaStream_t stream) {
+    const char* op = "loop_clear_columns";
+    require(matrix(u, DType::FP32) && u.ne[0] > 0 && u.ne[1] >= 0, op,
+            "u must be a contiguous FP32 [R, T] tensor");
+    require_columns(columns, u.ne[1], op);
+    if (u.ne[1] == 0) { return; }
+    detail::loop_columns_launch(nullptr, columns, u, stream);
+}
+
+void loop_column_lanes(const LoopLaneOmega& omega, const LoopDepthColumns& columns, Tensor& rows,
+                       cudaStream_t stream) {
+    const char* op = "loop_column_lanes";
+    require(omega.row_width > 0, op, "row_width must be positive");
+    require(integers(rows, 0), op, "rows must be a contiguous I32 [T] tensor");
+    const std::int64_t count = rows.numel();
+    require(integers(omega.rows, (count + omega.row_width - 1) / omega.row_width), op,
+            "omega.rows must hold a lane for every row of columns");
+    require_columns(columns, count, op);
+    if (count == 0) { return; }
+    detail::loop_column_lanes_launch(omega, columns, rows, stream);
 }
 
 std::size_t loop_cd_logits_workspace_bytes(std::int32_t columns) {
