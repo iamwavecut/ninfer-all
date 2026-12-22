@@ -1,6 +1,7 @@
 #include "serve/anthropic_messages.h"
 
 #include "serve/generation_service.h"
+#include "serve/json_dump.h"
 
 #include <nlohmann/json.hpp>
 
@@ -35,7 +36,7 @@ constexpr std::string_view kBase64Alphabet =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 std::string event(const char* type, Json payload) {
-    return std::string("event: ") + type + "\ndata: " + payload.dump() + "\n\n";
+    return std::string("event: ") + type + "\ndata: " + dump_response(payload) + "\n\n";
 }
 
 std::vector<ToolCall> materialize_tool_calls(const GenerationOutcome& outcome) {
@@ -176,10 +177,9 @@ ApiError normalize_anthropic_error(ApiError error) {
 
 std::string make_anthropic_error_body(const ApiError& api_error, const std::string& request_id) {
     const ApiError error = normalize_anthropic_error(api_error);
-    return Json{{"type", "error"},
+    return dump_response(Json{{"type", "error"},
                 {"error", Json{{"type", error.type}, {"message", error.message}}},
-                {"request_id", request_id}}
-        .dump();
+                {"request_id", request_id}});
 }
 
 std::string make_anthropic_sse_error(const ApiError& error, const std::string& request_id) {
@@ -263,15 +263,14 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
                                       {"input", parse_tool_input(call)}});
     }
     const StopPresentation stop = stop_presentation(outcome);
-    return OrderedJson{{"id", identity.message_id},
+    return dump_response(OrderedJson{{"id", identity.message_id},
                        {"type", "message"},
                        {"role", "assistant"},
                        {"model", identity.model},
                        {"content", std::move(content)},
                        {"stop_reason", stop.reason},
                        {"stop_sequence", stop.sequence},
-                       {"usage", final_usage(outcome)}}
-        .dump();
+                       {"usage", final_usage(outcome)}});
 }
 
 std::string make_anthropic_count_tokens_response(int input_tokens) {

@@ -1431,6 +1431,16 @@ int test_aggregate_response() {
     const Json slotted = Json::parse(make_chat_completion_response(identity(), retained));
     failures += check(slotted["id_slot"] == 3 && slotted["session_digest"] == "0123456789abcdef",
                       "aggregate response omits the retained slot identity");
+    GenerationOutcome malformed = outcome;
+    malformed.text              = "\xC0" "a";
+    const Json replaced = Json::parse(make_chat_completion_response(identity(), malformed));
+    failures += check(replaced["choices"][0]["message"]["content"] == "\xEF\xBF\xBD" "a",
+                      "a completion with bytes that are not UTF-8 failed to render");
+    ApiError unreadable;
+    unreadable.message = "bad \xC0";
+    failures += check(Json::parse(make_error_body(unreadable))["error"]["message"] ==
+                          "bad \xEF\xBF\xBD",
+                      "an error with bytes that are not UTF-8 failed to render");
 
     outcome.text.clear();
     outcome.tool_calls.push_back(ninfer::GeneratedToolCall{

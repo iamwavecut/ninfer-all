@@ -1,6 +1,7 @@
 #include "serve/systemone.h"
 
 #include "serve/generation_service.h"
+#include "serve/json_dump.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -1698,7 +1699,7 @@ std::string make_decision_response(const DecisionRequest& request,
                          {"total_tokens", input_tokens + output_tokens}};
     }
     body["diagnostics"] = std::move(diagnostics);
-    return body.dump(-1, ' ', false, OutJson::error_handler_t::replace);
+    return dump_response(body);
 }
 
 } // namespace ninfer::serve

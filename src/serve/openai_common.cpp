@@ -1,4 +1,6 @@
 #include "serve/openai_common.h"
+
+#include "serve/json_dump.h"
 #include "serve/request_validation.h"
 
 #include <nlohmann/json.hpp>
@@ -396,7 +398,7 @@ std::string make_error_body(const ApiError& error) {
     Json rendered     = {{"message", error.message}, {"type", error.type}};
     rendered["param"] = error.param.empty() ? Json(nullptr) : Json(error.param);
     rendered["code"]  = error.code.empty() ? Json(nullptr) : Json(error.code);
-    return Json{{"error", std::move(rendered)}}.dump();
+    return dump_response(Json{{"error", std::move(rendered)}});
 }
 
 std::int64_t unix_time_now() {
