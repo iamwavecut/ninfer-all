@@ -1737,7 +1737,8 @@ python3.11 -m tools.convert --model Muse-Glimmer-1.5-30B-INT4 --recipe muse_glim
 
 For the target alone, omit `--source` and use `--components text`. Do not mix the two releases.
 Both INT4 models keep the trained [fractional Q4](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#38-fractional-q4)
-weights. Each group of 256 weights takes 132 bytes. The engine reads the packed groups directly,
+weights. Each group of 256 weights takes 132 bytes, its code bytes ordered for the tensor cores
+except in the token table. The engine reads the packed groups directly,
 including the embedding and output head. It expands the codes to BF16 in registers and accumulates
 in FP32. It uses BF16 tensor cores for multiple rows on Ampere and newer GPUs, and a warp per dot
 product for one row or on earlier GPUs. NVFP4 activation options do not change these matrices.

@@ -4,6 +4,7 @@
 #include "ops/linear/gguf/grouped_q5.h"
 #include "ops/linear/gguf/projection_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_general_routes.h"
+#include "ops/linear/q4/fractional.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
 
@@ -84,6 +85,13 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
                 add(std::string("hyper_connection/") + format + "/" + hidden, {"narrow"});
             }
         }
+    }
+
+    // The packed INT4 products (ops/linear/q4/fractional.h): rows a warp on every card, code loads
+    // read ahead where the tensor cores take BF16.
+    add(std::string(ops::detail::kFractionalQ4VectorRoute), {"r2", "r4", "r8"});
+    if (!pre_turing && !turing_shapes) {
+        add(std::string(ops::detail::kFractionalQ4MatrixRoute), {"prefetch4"});
     }
 
     if (!pre_turing) {

@@ -3,10 +3,12 @@
 #include "core/device_launch.h"
 #include "core/fractional_q4.cuh"
 #include "ops/common/device_multiprocessors.h"
+#include "ops/common/device_route_lookup.h"
 #include "core/qtype.h"
 #include "ops/common/mma.cuh"
 
 #include <stdexcept>
+#include <string_view>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -18,29 +20,66 @@ __device__ __forceinline__ void store(Out* dst, float value) {
     *dst = value;
 }
 
-// One warp per output for a single token and on devices without BF16 MMA. Each lane
-// reads a word of eight codes and owns the same eight positions across all groups.
-template <class Out>
+// A BF16 word in the upper half of `bits` as FP32.
+__device__ __forceinline__ float widen(unsigned bits) { return __uint_as_float(bits); }
+
+// For a single token and on devices without BF16 MMA. A warp takes Rows consecutive outputs of one
+// token and reads each activation once for all of them. Each lane reads a word of eight codes and
+// owns the same eight positions across all groups, so the row count never changes a sum's order.
+template <int Rows, bool Packed, class Out>
 __global__ void vector_product(const FractionalQ4Block* weights, const B* x, Out* out, int n, int k,
                                int tokens) {
     const int lane   = threadIdx.x % 32;
+    const int tiles  = (n + Rows - 1) / Rows;
     const auto index = std::int64_t(blockIdx.x) * 4 + threadIdx.x / 32;
-    if (index >= std::int64_t(n) * tokens) { return; }
-    const auto* row = weights + (index % n) * (k / 256);
-    x += (index / n) * k;
-    float sum = 0;
-    for (int g = 0; g < k / 256; ++g) {
-        const auto& group = row[g];
-        unsigned codes    = reinterpret_cast<const unsigned*>(group.codes)[lane];
+    if (index >= std::int64_t(tiles) * tokens) { return; }
+    const int first  = int(index % tiles) * Rows;
+    const int groups = k / 256;
+    const auto token = index / tiles;
+    x += token * k;
+    float sum[Rows]{};
+    for (int g = 0; g < groups; ++g) {
+        const B* at = x + g * 256 + lane * 8;
+        float value[8];
+        const uint4 words = *reinterpret_cast<const uint4*>(at);
+        const unsigned pairs[4] = {words.x, words.y, words.z, words.w};
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            sum = fmaf(__bfloat162float(group.value(codes & 15)),
-                       __bfloat162float(x[g * 256 + lane * 8 + j]), sum);
-            codes >>= 4;
+        for (int j = 0; j < 4; ++j) {
+            value[2 * j]     = widen(pairs[j] << 16);
+            value[2 * j + 1] = widen(pairs[j] & 0xffff0000u);
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            if (first + r >= n) { break; }
+            const auto& group  = weights[std::int64_t(first + r) * groups + g];
+            unsigned codes     = reinterpret_cast<const unsigned*>(group.codes)[lane];
+            const float scale  = __half2float(group.scale);
+            const float offset = __half2float(group.offset);
+            if constexpr (Packed) {
+                // Invert the byte transpose within the quad. Preserve each lane's
+                // eight consecutive inputs and the original FP32 accumulation order.
+                const unsigned p = (lane % 4) * 0x11u + 0x40u;
+                const auto a = __shfl_sync(0xffffffff, codes, 0, 4);
+                const auto b = __shfl_sync(0xffffffff, codes, 1, 4);
+                const auto c = __shfl_sync(0xffffffff, codes, 2, 4);
+                const auto d = __shfl_sync(0xffffffff, codes, 3, 4);
+                codes = __byte_perm(__byte_perm(a, b, p), __byte_perm(c, d, p), 0x5410);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const B weight = __float2bfloat16_rn((float(codes & 15) + offset) * scale);
+                sum[r]         = fmaf(__bfloat162float(weight), value[j], sum[r]);
+                codes >>= 4;
+            }
         }
     }
-    for (int d = 16; d; d >>= 1) { sum += __shfl_down_sync(0xffffffff, sum, d); }
-    if (!lane) { store(out + index, sum); }
+    out += token * n + first;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        if (first + r >= n) { break; }
+        for (int d = 16; d; d >>= 1) { sum[r] += __shfl_down_sync(0xffffffff, sum[r], d); }
+        if (!lane) { store(out + r, sum[r]); }
+    }
 }
 
 __device__ __forceinline__ unsigned pair(const FractionalQ4Block& group, int at) {
@@ -49,9 +88,19 @@ __device__ __forceinline__ unsigned pair(const FractionalQ4Block& group, int at)
            (unsigned(__bfloat16_as_ushort(group.value(byte >> 4))) << 16);
 }
 
+// A byte represents two consecutive columns. Keep the two FP32 operations
+// before the paired BF16 cast. Rounding the fractional offset earlier changes logits.
+__device__ __forceinline__ unsigned packed_pair(const FractionalQ4Block& group, unsigned byte) {
+    const float scale = __half2float(group.scale), offset = __half2float(group.offset);
+    const float a = (float(byte & 15) + offset) * scale;
+    const float b = (float((byte >> 4) & 15) + offset) * scale;
+    const auto v = __floats2bfloat162_rn(a, b);
+    return __bfloat16_as_ushort(v.x) | (unsigned(__bfloat16_as_ushort(v.y)) << 16);
+}
+
 // Each warp reuses one represented 16 x 16 tile across M groups of eight tokens.
 // Keep the full K reduction on that warp and mask the last token tile on load and store.
-template <class Out>
+template <bool Packed, class Out>
 __global__ void prompt_product(const FractionalQ4Block* weights, const B* x, Out* out, int n, int k,
                                int tokens) {
 #if __CUDA_ARCH__ >= 800
@@ -68,9 +117,22 @@ __global__ void prompt_product(const FractionalQ4Block* weights, const B* x, Out
         const auto& hi = a[8 * groups + g];
 #    pragma unroll 4
         for (int j = 0; j < 16; ++j) {
-            const int pos     = 8 * j + c;
-            const unsigned a0 = pair(lo, pos), a1 = pair(hi, pos);
-            const unsigned a2 = pair(lo, pos + 4), a3 = pair(hi, pos + 4);
+            unsigned a0, a1, a2, a3;
+            if constexpr (Packed) {
+                const int word = 4 * (j / 2) + c;
+                const auto l = reinterpret_cast<const unsigned*>(lo.codes)[word] >> (16 * (j % 2));
+                const auto h = reinterpret_cast<const unsigned*>(hi.codes)[word] >> (16 * (j % 2));
+                a0 = packed_pair(lo, l);
+                a1 = packed_pair(hi, h);
+                a2 = packed_pair(lo, l >> 8);
+                a3 = packed_pair(hi, h >> 8);
+            } else {
+                const int pos = 8 * j + c;
+                a0 = pair(lo, pos);
+                a1 = pair(hi, pos);
+                a2 = pair(lo, pos + 4);
+                a3 = pair(hi, pos + 4);
+            }
 #    pragma unroll
             for (int m = 0; m < M; ++m) {
                 unsigned b0 = 0, b1 = 0;
@@ -102,7 +164,7 @@ __global__ void prompt_product(const FractionalQ4Block* weights, const B* x, Out
 // Verification uses 8*M tokens. W warps partition whole groups and
 // sum the FP32 partial dots in warp order. Keep the 64-token prompt
 // kernel separate so it can spend registers on activation reuse.
-template <int M, int W, class Out>
+template <int M, int W, bool Packed, int Steps, class Out>
 __global__ void matrix_product(const FractionalQ4Block* weights, const B* x, Out* out, int n, int k,
                                int tokens) {
 #if __CUDA_ARCH__ >= 800
@@ -116,33 +178,35 @@ __global__ void matrix_product(const FractionalQ4Block* weights, const B* x, Out
     for (int g = warp; g < groups; g += W) {
         const auto& lo = a[g];
         const auto& hi = a[8 * groups + g];
+        // A lane takes two K16 steps from one word. Prefetch multiple
+        // words before consuming them to overlap reads with the pair casts.
 #    pragma unroll 2
-        for (int part = 0; part < 4; ++part) {
-            unsigned l[4], h[4];
+        for (int part = 0; part < 16; part += Steps) {
+            unsigned l[Steps], h[Steps];
 #    pragma unroll
-            // Four lanes share two code words from each row. Each lane needs byte c
-            // of both words. For prompt tiles the extra registers cost more than the loads.
-            for (int i = 0; i < 4; i++) {
-                const int pos  = 32 * part + 8 * i;
-                const auto* lw = reinterpret_cast<const unsigned*>(lo.codes + pos);
-                const auto* hw = reinterpret_cast<const unsigned*>(hi.codes + pos);
-                const auto u   = (c < 2 ? lw[c] : hw[c - 2]);
-                l[i]           = __shfl_sync(0xffffffff, u, 0, 4);
-                h[i]           = __shfl_sync(0xffffffff, u, 2, 4);
-                const auto l2  = __shfl_sync(0xffffffff, u, 1, 4);
-                const auto h2  = __shfl_sync(0xffffffff, u, 3, 4);
-                l[i]           = __byte_perm(l[i], l2, 0x4440 + 0x11 * c);
-                h[i]           = __byte_perm(h[i], h2, 0x4440 + 0x11 * c);
+            for (int i = 0; i < Steps; i++) {
+                const int j = part + i;
+                if constexpr (Packed) {
+                    const int word = 4 * (j / 2) + c;
+                    l[i] = reinterpret_cast<const unsigned*>(lo.codes)[word] >> (16 * (j % 2));
+                    h[i] = reinterpret_cast<const unsigned*>(hi.codes)[word] >> (16 * (j % 2));
+                } else {
+                    const auto* lw = reinterpret_cast<const unsigned*>(lo.codes + 8 * j);
+                    const auto* hw = reinterpret_cast<const unsigned*>(hi.codes + 8 * j);
+                    const auto u = c < 2 ? lw[c] : hw[c - 2];
+                    const auto l0 = __shfl_sync(0xffffffff, u, 0, 4);
+                    const auto h0 = __shfl_sync(0xffffffff, u, 2, 4);
+                    const auto l1 = __shfl_sync(0xffffffff, u, 1, 4);
+                    const auto h1 = __shfl_sync(0xffffffff, u, 3, 4);
+                    l[i] = __byte_perm(l0, l1, 0x4440 + 0x11 * c);
+                    h[i] = __byte_perm(h0, h1, 0x4440 + 0x11 * c);
+                }
             }
 #    pragma unroll
-            for (int i = 0; i < 4; i++) {
-                const int j = part * 4 + i;
-                auto decode = [](const FractionalQ4Block& group, unsigned byte) {
-                    return unsigned(__bfloat16_as_ushort(group.value(byte & 15))) |
-                           (unsigned(__bfloat16_as_ushort(group.value((byte >> 4) & 15))) << 16);
-                };
-                const unsigned a0 = decode(lo, l[i]), a1 = decode(hi, h[i]);
-                const unsigned a2 = decode(lo, l[i] >> 8), a3 = decode(hi, h[i] >> 8);
+            for (int i = 0; i < Steps; ++i) {
+                const int j = part + i;
+                const unsigned a0 = packed_pair(lo, l[i]), a1 = packed_pair(hi, h[i]);
+                const unsigned a2 = packed_pair(lo, l[i] >> 8), a3 = packed_pair(hi, h[i] >> 8);
 #    pragma unroll
                 for (int m = 0; m < M; ++m) {
                     unsigned b0 = 0, b1 = 0;
@@ -189,35 +253,62 @@ __global__ void matrix_product(const FractionalQ4Block* weights, const B* x, Out
 #endif
 }
 
-template <class Out>
+template <int Rows, bool Packed, class Out>
+void launch_vector(const FractionalQ4Block* a, const B* b, Out* out, int n, int k, int t,
+                   cudaStream_t stream) {
+    const auto blocks = (std::int64_t((n + Rows - 1) / Rows) * t + 3) / 4;
+    if (blocks > 0x7fffffff) { throw std::invalid_argument("fractional Q4: grid too large"); }
+    vector_product<Rows, Packed><<<unsigned(blocks), 128, 0, stream>>>(a, b, out, n, k, t);
+}
+
+template <bool Packed, int Steps, class Out>
 void launch(const Tensor& x, const Weight& w, Out* out, cudaStream_t stream) {
     const auto* a = static_cast<const FractionalQ4Block*>(w.qdata);
     const auto* b = static_cast<const B*>(x.data);
     const int t   = x.ne[1];
     if (t == 1 || current_device_compute_capability(0) < 80) {
-        const auto blocks = (std::int64_t(w.n) * t + 3) / 4;
-        if (blocks > 0x7fffffff) { throw std::invalid_argument("fractional Q4: grid too large"); }
-        vector_product<<<unsigned(blocks), 128, 0, stream>>>(a, b, out, w.n, w.k, t);
+        const std::string_view rows = device_route_schedule(kFractionalQ4VectorRoute, t);
+        if (rows == "r2") {
+            launch_vector<2, Packed>(a, b, out, w.n, w.k, t, stream);
+        } else if (rows == "r4") {
+            launch_vector<4, Packed>(a, b, out, w.n, w.k, t, stream);
+        } else if (rows == "r8") {
+            launch_vector<8, Packed>(a, b, out, w.n, w.k, t, stream);
+        } else {
+            launch_vector<1, Packed>(a, b, out, w.n, w.k, t, stream);
+        }
     } else {
         const unsigned rows = unsigned(w.n) / 16;
         // RTX 4090, Muse target. Narrow verification benefits from more K
         // partitions for long dots and wide output matrices. For 4K prompts
         // the one-warp reduction is faster end to end.
         if (t <= 8) {
-            matrix_product<1, 8><<<rows, 256, 0, stream>>>(a, b, out, w.n, w.k, t);
+            matrix_product<1, 8, Packed, Steps><<<rows, 256, 0, stream>>>(a, b, out, w.n, w.k, t);
         } else if (t <= 16) {
             if (w.n >= 39936 || w.k >= 19968) {
-                matrix_product<2, 8><<<rows, 256, 0, stream>>>(a, b, out, w.n, w.k, t);
+                matrix_product<2, 8, Packed, Steps><<<rows, 256, 0, stream>>>(a, b, out, w.n, w.k, t);
             } else {
-                matrix_product<2, 4><<<rows, 128, 0, stream>>>(a, b, out, w.n, w.k, t);
+                matrix_product<2, 4, Packed, Steps><<<rows, 128, 0, stream>>>(a, b, out, w.n, w.k, t);
             }
         } else {
             const unsigned tiles = (unsigned(t) + 63) / 64;
             if (tiles > 65535) { throw std::invalid_argument("fractional Q4: too many tokens"); }
-            prompt_product<<<dim3((rows + 3) / 4, tiles), 128, 0, stream>>>(a, b, out, w.n, w.k, t);
+            prompt_product<Packed><<<dim3((rows + 3) / 4, tiles), 128, 0, stream>>>(a, b, out, w.n, w.k, t);
         }
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <class Out>
+void product(const Tensor& x, const Weight& w, Out* out, cudaStream_t stream) {
+    const bool shallow = device_route_schedule(kFractionalQ4MatrixRoute, x.ne[1]) == "prefetch4";
+    if (w.qtype == QType::FRACTIONAL_Q4_G256) {
+        launch<false, 4>(x, w, out, stream);
+    } else if (shallow) {
+        launch<true, 4>(x, w, out, stream);
+    } else {
+        launch<true, 8>(x, w, out, stream);
+    }
 }
 
 } // namespace
@@ -237,9 +328,9 @@ void fractional_q4(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy p
         throw std::invalid_argument("fractional Q4: invalid row blocks");
     }
     if (out.dtype == DType::FP32) {
-        launch(x, w, static_cast<float*>(out.data), stream);
+        product(x, w, static_cast<float*>(out.data), stream);
     } else {
-        launch(x, w, static_cast<B*>(out.data), stream);
+        product(x, w, static_cast<B*>(out.data), stream);
     }
 }
 

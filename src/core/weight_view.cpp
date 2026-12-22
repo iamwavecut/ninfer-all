@@ -157,7 +157,7 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes         = mul(n, out.code_bytes_per_row);
         out.scale_offset       = out.code_bytes;
     } else if (layout == QuantLayout::RowBlocks) {
-        const auto block = format == QType::FRACTIONAL_Q4_G256 ? RowBlockShape{256, 132}
+        const auto block = is_fractional_q4(format) ? RowBlockShape{256, 132}
                                                               : coded_bf16_block_shape(format);
         if (block.elements == 0 || k % std::uint64_t(block.elements)) {
             throw std::invalid_argument(

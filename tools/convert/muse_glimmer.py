@@ -245,7 +245,7 @@ def nvfp4_source(store: SafetensorsSource, prefix: str, shape: tuple[int, int],
 
 
 def fractional_q4_source(store: SafetensorsSource, prefix: str, shape: tuple[int, int],
-                         rows: int | None = None) -> LogicalSource:
+                         rows: int | None = None, *, mma: bool = False) -> LogicalSource:
     """Preserve each 256-code block and both FP16 words of the packed QAT checkpoint."""
     n, k = shape
     rows = n if rows is None else rows
@@ -272,12 +272,19 @@ def fractional_q4_source(store: SafetensorsSource, prefix: str, shape: tuple[int
                 if not bool(torch.isfinite(words).all()):
                     raise ValueError(f"{name}: expected finite FP16 values")
                 target[..., start:start + 2] = words.view(torch.uint8).reshape(-1, groups, 2)
-        return EncodedRows("fractional_q4_g256", data.flatten(1), torch.empty(0, dtype=torch.float16))
+        if mma:
+            # One lane reads four K8 pairs in a single 32-bit load.
+            codes = data[..., :128].unflatten(-1, (8, 4, 4))
+            codes.copy_(codes.transpose(-2, -1).contiguous())
+        fmt = "fractional_q4_g256_mma" if mma else "fractional_q4_g256"
+        return EncodedRows(fmt, data.flatten(1), torch.empty(0, dtype=torch.float16))
 
     def values(begin: int, end: int) -> torch.Tensor:
         first, last = begin // k, -(-end // k)
         data = encoded(first, last).codes.reshape(last - first, groups, 132)
         codes = data[..., :128]
+        if mma:
+            codes = codes.unflatten(-1, (8, 4, 4)).transpose(-2, -1).flatten(-3)
         q = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(2).float()
         params = data[..., 128:].view(torch.float16).float()
         decoded = ((q + params[..., 1:]) * params[..., :1]).bfloat16()
@@ -473,9 +480,14 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
                             residency=residency))
 
     def matrix(name, prefix, shape, inputs=(), store=base, residency="text", padded=None):
-        source = fractional_q4_source if fractional else nvfp4_source
-        add(name, (padded or shape[0], shape[1]), source(store, prefix, shape, padded),
-            inputs, residency, "fractional_q4_g256" if fractional else "nvfp4")
+        if fractional:
+            mma = name != "text/token_embedding"  # its rows are decoded whole, in column order
+            source = fractional_q4_source(store, prefix, shape, padded, mma=mma)
+            fmt = "fractional_q4_g256_mma" if mma else "fractional_q4_g256"
+        else:
+            source = nvfp4_source(store, prefix, shape, padded)
+            fmt = "nvfp4"
+        add(name, (padded or shape[0], shape[1]), source, inputs, residency, fmt)
 
     def gain(name, tensor, shape, centered, store=base, residency="text"):
         add(name, shape, _gain(store, tensor, shape, centered=centered), (), residency, "fp32")
@@ -619,7 +631,7 @@ def _assign(model, recipe, fmt: str):
         raise ValueError(f"expected a Muse Glimmer checkpoint with {fmt} text weights")
     for name, parameter in model.parameters.items():
         fmt = parameter.direct_format
-        if fmt in ("nvfp4", "mxfp8", "fractional_q4_g256"):
+        if fmt in ("nvfp4", "mxfp8", "fractional_q4_g256", "fractional_q4_g256_mma"):
             a4 = fmt == "nvfp4" and name.startswith("text/layers/") and "/mlp/" in name
             recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
                           **({"activation_policy": "AllowA4" if a4 else "A16Only"}
