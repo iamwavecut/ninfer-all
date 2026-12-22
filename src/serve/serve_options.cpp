@@ -586,7 +586,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                request at a time whose artifact has its\n"
            "                                drafter, dflash2 for Muse Glimmer with its\n"
            "                                drafter up to 2 slots (7 drafts for one slot\n"
-           "                                on a single Ampere or newer GPU, 4 otherwise),\n"
+           "                                on a single Turing or newer GPU, 4 otherwise),\n"
            "                                else none; dspark: the release's\n"
            "                                DSpark drafter\n"
            "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"

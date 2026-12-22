@@ -149,9 +149,10 @@ ran at 79.59 and 79.68 tok/s with the copy and 79.50 and 79.78 without it. The
 matched all 256 IDs. These runs show no consistent speed gain.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
-Ampere or newer GPU, and 4 on older GPUs, across devices and with [GGUF blocks](#gsq-rco-iq3_xxs). The target checks every proposal
-without a confidence cutoff. A context lookup of 8 tokens (`--lookup-ngram 8`) proposes where
-the reply repeats its context. It runs alone if the artifact has no drafter. At
+Turing or newer GPU, and 4 on older GPUs, across devices and with [GGUF blocks](#gsq-rco-iq3_xxs).
+The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
+(`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
+has no drafter. At
 `--max-concurrency 2` the Engine uses 4 drafts without the lookup. Above 2 it chooses no drafter.
 The drafter's block size minus one limits the number of drafts in all cases.
 

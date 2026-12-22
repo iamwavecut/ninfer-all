@@ -12,6 +12,7 @@
 #include "ops/linear/sm70/sm70_small.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace ninfer::ops::detail::sm70 {
@@ -162,8 +163,58 @@ bool covered_format(QType format, std::int32_t k) {
     return dequantizable_format(format) && k % chunk == 0;
 }
 
-bool covers(const Weight& w, std::int32_t tokens) {
-    return enabled() && tokens >= 1 && covered_format(w.qtype, w.k) && dequantizable(w);
+Band band(QType format, Product product) {
+    constexpr std::int32_t kEvery = std::numeric_limits<std::int32_t>::max();
+    if (enabled()) { return {1, kEvery}; }
+    if (!current_device_turing()) { return {}; }
+    // Quadro RTX 6000 at 260 W, median of seven calls a width of each Op's own route against these,
+    // at the dense 27B model's shapes, the 35B MoE's Q8 ones and, for Linear, narrower matrices
+    // (docs/maintainer/build-system.md, "Turing tier").
+    const auto from = [&](std::int32_t linear, std::int32_t add, std::int32_t swiglu,
+                          std::int32_t attention, std::int32_t gdn) -> Band {
+        switch (product) {
+        case Product::Linear:
+            return {linear, kEvery};
+        case Product::Add:
+            return {add, kEvery};
+        case Product::SwiGLU:
+            return {swiglu, kEvery};
+        case Product::Attention:
+            return {attention, kEvery};
+        case Product::Gdn:
+            return {gdn, kEvery};
+        }
+        return {};
+    };
+    switch (format) {
+    case QType::NVFP4: {
+        Band out = from(1, 6, 9, 3, 4);
+        if (product == Product::Gdn) {
+            out.gap_first = 33;
+            out.gap_last  = 64;
+        }
+        return out;
+    }
+    case QType::Q4_G64_FP16:
+        return from(9, 9, 65, 9, 9);
+    case QType::Q5_G64_FP16:
+        return from(9, 9, 9, 9, 9);
+    case QType::Q6_G64_FP16:
+        return from(2, 2, 2, 2, 2);
+    case QType::FP8_E4M3FN_ROW_BF16:
+        return from(5, 10, 9, 4, 5);
+    case QType::Q8_G32_FP16:
+        return from(17, 33, 48, 64, 33);
+    case QType::BF16:
+        return from(17, 8, 17, 23, 17);
+    default:
+        return {};
+    }
+}
+
+bool covers(const Weight& w, std::int32_t tokens, Product product) {
+    return band(w.qtype, product).contains(tokens) && covered_format(w.qtype, w.k) &&
+           dequantizable(w);
 }
 
 std::size_t covered_bytes(QType format, std::int32_t max_rows, std::int32_t k,

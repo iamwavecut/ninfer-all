@@ -94,6 +94,36 @@ are the same on every tier:
 
 A Turing card selects the legacy Linear route table only (`unified_linear_routes`). Most unified
 schedules need more than 64 KiB; a build for Turing alone refuses `NINFER_LINEAR_ROUTES=unified`.
+
+Dense products take the FP16 projections of `ops/linear/sm70`, which Volta runs at every width, where
+they are faster than the Op's own Turing kernels. The first column count depends on the format and
+the Op, because a fused kernel reads its codes faster than a plain product (`sm70::band`):
+
+| Format | Linear | LinearAdd | LinearSwiGLU | Attention inputs | GDN inputs |
+|---|---:|---:|---:|---:|---:|
+| NVFP4 | 1 | 6 | 9 | 3 | 4 to 32, then 65 |
+| Q4 G64 | 9 | 9 | 65 | 9 | 9 |
+| Q5 G64 | 9 | 9 | 9 | 9 | 9 |
+| Q6 G64 | 2 | 2 | 2 | 2 | 2 |
+| FP8 | 5 | 10 | 9 | 4 | 5 |
+| Q8 G32 | 17 | 33 | 48 | 64 | 33 |
+| BF16 | 17 | 8 | 17 | 23 | 17 |
+
+T2 keeps its own kernels. Up to 64 columns the products run on FP16 `mma` instructions; wider calls
+convert the weights to FP16 slabs for cuBLAS. Calls past eight columns hold workspace, and an
+activation of 2^16 or more adds what FP16 saturation took in FP32. The widths come from a Quadro RTX 6000 at 260 W, the median
+of seven calls a width at the dense 27B model's shapes, the MoE's Q8 ones and narrower matrices for
+Linear. The fused Q4 `gate_up` (34,816x5,120) takes 234 µs at four columns on its own kernel and 753
+here, and 8,928 against 2,200 at 128; NVFP4 `down` (5,120x17,408) takes 142 against 159 at four
+columns and 3,797 against 1,140 at 128. Some widths inside the bands lose: NVFP4 Linear of 5,120x17,408
+at two columns (148 µs against 117), NVFP4 LinearAdd at 17 (375 against 344), and Q4 Linear at 17 to
+24 (up to 38% on 4,096x5,120).
+
+These projections also take the prompt calls that `--prefill-a8` gives the integer kernels on newer
+cards. Three runs of Qwen3.8-27B in Q4 and Q5 read 4,115 tokens at 883, 866 and 864 tok/s with them
+and at 873, 855 and 841 with the integer kernels, with the same reply, and the activations stay in
+FP16. `--prefill-cublas` keeps its INT8 route on Turing: 1,210 tok/s on the same prompt.
+
 The Q8 G32 K-split contraction (`ops/linear/q8/q8_ksplit_mma.cuh`) forms its codes as FP16 pairs and
 runs FP16 MMA on tiles whose live activations are FP16 values, with the operands and order of the
 BF16 route, so the outputs are the same bits. It loads the next K group into registers during the
@@ -131,7 +161,8 @@ A Volta card runs its own projection routes (`ops/linear/sm70`, chosen by `sm70:
 decode attention (`small_t_sm70_*.cuh`, in units compiled for `70-real` alone), its single-row
 prompt attention (`sm70/prompt.cu`) and its
 GGUF MoE matrix product (`ggml_bridge_sm70.cuh`, chosen in `moe_matrix_product` by the device's
-tier); those kernels' `mma.m8n8k4` bodies exist in the Volta image only. Its projection weights take the
+tier); those kernels' `mma.m8n8k4` bodies exist in the Volta image only, except the small-T
+projection's, which the Turing image has too. Its projection weights take the
 panel layout on the ranks whose device runs Volta's code (`apply_device_layouts`). Its route
 catalog holds the GDN prefill switches alone.
 
@@ -201,9 +232,10 @@ unsupported device and the portable launchers' `architectures.txt`.
 
 In a build of several architectures, a route family whose kernels only one tier launches compiles
 for that tier alone, without PTX (`ninfer_ops_route_family` in `src/ops/CMakeLists.txt`): the FP8
-A8 and NVFP4 W4A4/A4 units and the fast NVFP4 prompt kernel for `120a`, and the Volta projections
-(`src/ops/linear/sm70/`) for `70`, or for the first listed architecture in a build without 70,
-where they link and never run. Their entry points refuse, or their route predicates decline, every
+A8 and NVFP4 W4A4/A4 units and the fast NVFP4 prompt kernel for `120a`, and the FP16 projections
+(`src/ops/linear/sm70/`) for the listed ones of `60`, `61`, `70` and `75` (the small-T kernels for
+`70` and `75`), or for the first listed architecture in a build without them, where they link and
+never run. Their entry points refuse, or their route predicates decline, every
 other card before a kernel launch, and the tier definitions stay those of the whole build, so every
 gate decides as in a single-architecture build. CUDA 13 gives every translation unit its own host
 stub of a template kernel (`-static-global-template-stub`). CUDA 12 merges the stubs of identical

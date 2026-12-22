@@ -418,7 +418,19 @@ width follows its timing, so its sampled text also changes from run to run: the 
 577.5, 511.7 and 505.8 in three runs of `--draft-tokens 7 --adaptive-mtp` (513.7 and 521.3 with
 the seeds 11 and 23).
 
-DFlash2's 2.5 GiB of weights leave the KV less memory: on this card the artifact kept 124,928
+On Turing DFlash2 wins on code and reasoning and loses on prose, 2% less in the geometric mean. One Quadro RTX 6000 at its stock
+260 W with the
+[HauhauCS DFlash2 artifact](https://huggingface.co/WaveCut/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-DFlash2-NInfer-all),
+CUDA 13.4, the CLI at an 8,192-token window with greedy decoding and thinking off, 256 tokens a reply
+(64 after a 4,115-token document), December 22, 2026; decode tok/s, both rows with the same text
+except for the code:
+
+| `--spec` | code | reasoning | story | document |
+|---|---:|---:|---:|---:|
+| `mtp --draft-tokens 3` | 59.3 | 65.8 | 39.4 | 41.5 |
+| `dflash2 --draft-tokens 5` | 67.4 | 76.6 | 30.8 | 37.0 |
+
+DFlash2's 2.5 GiB of weights leave the KV less memory: on the RTX 3090 the artifact kept 124,928
 tokens of BF16 KV beside DFlash2, 149,120 beside the MTP block and 178,368 without drafts. A
 `--max-context` window that does not fit beside DFlash2 loads with MTP 3, and one that does not
 fit beside the block loads without drafts.
@@ -437,6 +449,11 @@ Prompt and decode in tok/s:
 
 With MTP 3 the engine decodes 79.1 tok/s on the RTX 3090 and 41.6 on the TITAN RTX (both 0.29,
 1.87); with DFlash2 3 the TITAN RTX decodes 32.5 (0.18, 1.52).
+
+A Quadro RTX 6000 at 260 W reads a 4,115-token document through the CLI at 861 tok/s from Q4 and Q5
+weights (1,180 with `--prefill-cublas`) and at 812 from the
+[NVFP4 artifact](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer), and decodes 29.5 and 18.4
+tok/s without drafts (December 22, 2026).
 
 ### Quality
 
