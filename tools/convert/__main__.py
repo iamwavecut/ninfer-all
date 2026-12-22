@@ -587,14 +587,16 @@ def main(argv=None):
                     or set(paths) - {"gguf"} != set(wanted) - {"text", "vision"}
                     or ("gguf" in paths) != (args.recipe == "muse_glimmer_gguf")):
                 raise ValueError("Muse Glimmer converts its text component from --model, Meta's "
-                                 "NVFP4 or INT4 directory, or with muse_glimmer_gguf from --source "
+                                 "NVFP4 or INT4 directory or a BF16 one, or with muse_glimmer_gguf from --source "
                                  "gguf=FILE beside the NVFP4 directory. --components text,vision adds its vision tower "
                                  "from the same directory, text,dflash2 its DFlash2 drafter from "
-                                 "--source dflash2=DIR (the -assistant directory) and "
+                                 "--source dflash2=DIR (the -assistant directory) or "
+                                 "dflash2=FILE.gguf and "
                                  "text,ablation a directional ablation from --source "
                                  "ablation=EDIT.safetensors")
-            dflash2 = (stack.enter_context(SafetensorsSource(paths["dflash2"]))
-                       if "dflash2" in paths else None)
+            dflash2 = (stack.enter_context(
+                (GGUFFile if str(paths["dflash2"]).endswith(".gguf") else SafetensorsSource)(
+                    paths["dflash2"])) if "dflash2" in paths else None)
             ablation = (stack.enter_context(SafetensorsSource(paths["ablation"]))
                         if "ablation" in paths else None)
             gguf = stack.enter_context(GGUFFile(paths["gguf"])) if "gguf" in paths else None

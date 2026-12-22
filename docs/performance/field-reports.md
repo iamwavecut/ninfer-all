@@ -32,6 +32,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
 | RTX 5090, 32 GB | Linux | Mistral 5 Nano Preview MXFP4 | experts in host memory, four 262,144-token sequences: prompts to 128K with and without MTP 2, concurrent sessions, a coding eval | [RTX 5090: Mistral 5 Nano](#rtx-5090-mistral-5-nano-with-host-experts) |
 | RTX PRO 6000 Blackwell Workstation Edition, 96 GB | Windows 11, WSL2 | Mistral 5 Nano Uncensored MXFP4 | per-slot and paired CUDA graphs, two concurrent requests and a million-token prompt | [Mistral 5 Nano on RTX PRO 6000](#mistral-5-nano-on-rtx-pro-6000) |
+| RTX 3090, 24 GB | not given | DeepSeek-V4.1-Flash 1214 Q2_K-Fast | host experts and DSpark: no loop adapter, 0xMagnus's, early exit, Jason Titus's | [RTX 3090: DeepSeek-V4.1 loop adapters](#rtx-3090-deepseek-v41-loop-adapters) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -1024,6 +1025,30 @@ The 44.6 GiB of pinned experts and the default 8 GiB host KV tier left 1.2-2.9 G
 free; swap did not grow. A request with tools was refused on this release:
 [#958](https://github.com/iamwavecut/ninfer-all/pull/958) added Mistral 5 tool calls in
 `2026-12-18.1`, and the published files carry the template since 18 December 2026.
+
+## RTX 3090: DeepSeek-V4.1 loop adapters
+
+Reported by @Dave3991 in [#1186](https://github.com/iamwavecut/ninfer-all/issues/1186#issuecomment-7956643888),
+22 December 2026: one RTX 3090 24 GB (420 W, PCIe 4.0 x16), an EPYC 7R13 with 48 cores and DDR4-3200, release
+`2026-12-22.5` with the built-in RTX 3090 device profile. The model was the reporter's own Q2_K-Fast
+conversion of DeepSeek-V4.1-Flash 1214 with some edited dense weights, the loop adapters the published
+overlays ([DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html)). Every expert was pinned in host memory, with two
+contexts of 524,288 tokens, `--spec dspark --draft-experts 64 --prefill-chunk 4096 --vision` and the Engram
+table. Greedy, one run per column, without an expert profile, tok/s:
+
+| | No adapter | 0xMagnus | 0xMagnus, `--loop-early-exit on` | Jason Titus |
+|---|---:|---:|---:|---:|
+| Decode, short code prompts (median of 3) | 59.1 | 36.6 | 51.1 | 48.4 |
+| Decode, thinking | 46.3 | 30.3 | 38.1 | 39.5 |
+| Decode after a 9,642-token prompt | 39.6 | 23.5 | 29.6 | 33.7 |
+| Prompt of 9,642 tokens | 535 | 257 | 258 | 422 |
+| Two requests at once, each | 21.3 | 13.6 | 18.7 | 17.5 |
+| Expert cache at start | 4,644 MiB | 3,524 MiB | 3,524 MiB | 3,860 MiB |
+
+DSpark's acceptance was 68-71% on average over 16 maths prompts in every column, and all four solved the
+16 questions. Tool calls, a JSON schema and an image input worked. Since `2026-12-22.7` a profile recorded
+on the base model works with `--loop-adapter`, and `--loop-scope thinking` runs one pass outside the
+reasoning; this report predates both.
 
 ## Send a report
 
