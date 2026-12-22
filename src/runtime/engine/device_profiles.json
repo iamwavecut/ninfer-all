@@ -186,7 +186,6 @@
         "moe_dense_rows/bf16": [[16384, ""]],
         "moe_dense_rows/mxfp8": [[16384, ""]],
         "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]],
-        "muse_paired_rows/int8": [[7, ""], [8, "pair"], [15, ""], [16, "pair"]],
         "gguf_vector/ptq1_0": [[2, "staged"], [4, ""], [8, "staged"], [20, ""]],
         "gguf_vector_fused/q8_0": [[5, "aligned_w1"], [8, "w1"]],
         "nvfp4_general_mid/202112x6656": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
@@ -410,7 +409,6 @@
         "nvfp4_general_prefill/6656x4096": [[512, ""], [4096, "packed"]],
         "nvfp4_general_prefill/7168x5120": [[512, ""], [4096, "packed"]],
         "nvfp4_general_prefill/8704x6656": [[4096, "packed"]],
-        "muse_paired_rows/int8": [[7, ""], [8, "pair"], [15, ""], [16, "pair"]],
         "fractional_q4/matrix": [[12, ""], [16, "prefetch4"]],
         "fractional_q4/vector": [[1, ""]]
      }},
@@ -608,7 +606,6 @@
         "moe_dense_rows/bf16": [[16384, ""]],
         "moe_dense_rows/mxfp8": [[512, ""], [1024, "simt"], [16384, ""]],
         "gguf_grouped_columns/q5_k": [[8, "eight"]],
-        "muse_paired_rows/int8": [[7, ""], [8, "pair"], [15, ""], [16, "pair"]],
         "gguf_vector/ptq1_0": [[20, ""]],
         "nvfp4_general_mid/202112x6656": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
         "nvfp4_general_mid/39936x6656": [[24, "c24"], [32, "c32"], [40, "c40"], [56, "c56"], [64, "c64"]],

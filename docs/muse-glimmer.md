@@ -513,8 +513,8 @@ Both used 8-token lookup and matched the output bytes of the respective explicit
 
 With `--kv-dtype int8`, verification of a single sequence on one GPU
 shares full-attention keys and values between adjacent queries after at least 16,384
-prefix tokens. The device profile names the widths (`muse_paired_rows/int8`): 8 and 16 rows on the
-RTX 3090, RTX 4090 and RTX 5090.
+prefix tokens, at 8 and 16 rows. A device profile keeps single rows with `single` in
+`muse_paired_rows/int8`.
 Each pair reads and expands its common splits once. Each row keeps its own
 FP32 dot products and softmax in the original order. A second grid handles different
 split boundaries and the causal tails. The sliding window, shorter prompts and batches
