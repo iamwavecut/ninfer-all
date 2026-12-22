@@ -1,8 +1,9 @@
 #pragma once
 
-// --loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega and --loop-cd-ref, which ninfer,
-// ninfer-serve and ninfer-perplexity share: the loop adapter a Qwen3.5-core, Qwen3.8-Flash-Next or
-// DeepSeek-V4.1 model runs and how, and LoopCD on Inkling 2's looped core (LoopDepthOptions).
+// --loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref and
+// --loop-halt-threshold, which ninfer, ninfer-serve and ninfer-perplexity share: the loop adapter a
+// Qwen3.5-core, Qwen3.8-Flash-Next or DeepSeek-V4.1 model runs and how, and LoopCD on Inkling 2's
+// looped core (LoopDepthOptions).
 
 #include "ninfer/model_enums.h"
 
@@ -24,8 +25,8 @@ inline constexpr const char* kLoopDepthHelp =
     "  --loop-passes N               A model with a loop adapter (docs/looped-qwen.md):\n"
     "                                passes over its core layers (default: the\n"
     "                                adapter's, 3 for Looped Qwen3.8-27B, 2 for\n"
-    "                                Looped Flash-Next and DeepSeek-V4.1; 1 runs\n"
-    "                                the base model)\n"
+    "                                Looped Flash-Next and DeepSeek-V4.1's 1017\n"
+    "                                adapters; 1 runs the base model)\n"
     "  --loop-cd-mode hidden|logits|adaptive\n"
     "                                LoopCD's form: hidden extrapolates the last\n"
     "                                pass's state (default); logits runs the\n"
@@ -42,7 +43,12 @@ inline constexpr const char* kLoopDepthHelp =
     "                                request\n"
     "  --loop-cd-ref prev|first      LoopCD reference: the pass before the last\n"
     "                                (default; Inkling 2: the first pass) or the\n"
-    "                                first pass\n";
+    "                                first pass\n"
+    "  --loop-halt-threshold X|auto  A DeepSeek-V4.1 adapter with a halting head: a\n"
+    "                                token keeps the state of the pass where the\n"
+    "                                head's probability reaches X, 0 < X < 1 (auto:\n"
+    "                                the artifact's, 0.5 for the 1214 adapters; 0\n"
+    "                                lets every token take every pass)\n";
 
 [[nodiscard]] inline const char* loop_cd_reference_name(LoopCdReference reference) {
     switch (reference) {
@@ -97,6 +103,23 @@ bool parse_loop_depth_option(std::string_view option, LoopDepthOptions& out, Val
             throw std::invalid_argument("--loop-cd-omega must be a finite number or auto");
         }
         out.cd_omega = omega;
+        return true;
+    }
+    if (option == "--loop-halt-threshold") {
+        const std::string text(value());
+        if (text == "auto") {
+            out.halt_threshold.reset();
+            return true;
+        }
+        std::size_t used = 0;
+        float threshold  = -1;
+        try {
+            threshold = std::stof(text, &used);
+        } catch (const std::exception&) { used = 0; }
+        if (used != text.size() || !(threshold >= 0 && threshold < 1)) {
+            throw std::invalid_argument("--loop-halt-threshold must lie in [0, 1) or be auto");
+        }
+        out.halt_threshold = threshold;
         return true;
     }
     if (option == "--loop-cd-mode") {

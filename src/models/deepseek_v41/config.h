@@ -51,8 +51,12 @@ struct EngramHash {
 // with the anchor's pre mix, and the previous pass's exit through a workspace entry; every core
 // block of those passes adds low-rank updates (alpha / rank) to its attention's query, key/value,
 // grouped and output projections and its shared expert. With more than one pass the coda blocks
-// [core_end, coda_end) add theirs, and LoopCD-Hidden may extrapolate the last pass's exit. Every
-// visit of a block keeps window latents of its own; the core reads compressed caches that blocks
+// [core_end, coda_end) add theirs, and LoopCD-Hidden may extrapolate the last pass's exit. An
+// adapter may condition its entries' gates on the passes left (`horizon`) and carry a halting head
+// (`halting`), which settles a token after the first pass, from pass halt_min_depth on, whose
+// probability reaches halt_threshold: the coda reads that pass's exit, with LoopCD against that
+// pass's reference, and a token settled after the first pass runs the coda as the base model does.
+// Every visit of a block keeps window latents of its own; the core reads compressed caches that blocks
 // before it wrote, and starts at an index source.
 struct LoopVisit {
     // The stored block the visit runs and the pass it belongs to (0 outside the core).
@@ -70,10 +74,20 @@ struct LoopConfig {
     std::uint32_t passes    = 1;
     float cd_omega          = 0;
     bool cd_reference_first = false;
+    // Whether the entries' gates add a row for the passes left, and whether the adapter has a
+    // halting head: the passes run before it first settles a token, and the run's threshold (0:
+    // every token runs every pass).
+    bool horizon = false, halting = false;
+    std::uint32_t halt_min_depth = 1;
+    float halt_threshold         = 0;
     // Visit v runs stored block visits[v].layer in pass visits[v].pass.
     std::vector<LoopVisit> visits;
 
     [[nodiscard]] bool looping() const noexcept { return passes > 1; }
+    // Whether the head can settle a token before the last pass.
+    [[nodiscard]] bool halts() const noexcept {
+        return halting && halt_threshold > 0 && halt_min_depth < passes;
+    }
     [[nodiscard]] bool core(std::uint32_t layer) const noexcept {
         return layer >= core_begin && layer < core_end;
     }
@@ -83,6 +97,15 @@ struct LoopConfig {
     // The entry slot pass p (1..passes-1) reads: the last trained one past the trained passes.
     [[nodiscard]] std::uint32_t entry_slot(std::uint32_t pass) const noexcept {
         return std::min(pass, trained_passes - 1) - 1;
+    }
+    // The horizon row pass p's entry adds: the passes left after it, at most those its slot
+    // trained with.
+    [[nodiscard]] std::uint32_t horizon_row(std::uint32_t pass) const noexcept {
+        return std::min(passes - 1 - pass, horizon_rows(entry_slot(pass)) - 1);
+    }
+    // The horizon rows entry slot `slot` stores: 0 .. the passes the trainer ran after it.
+    [[nodiscard]] std::uint32_t horizon_rows(std::uint32_t slot) const noexcept {
+        return trained_passes - 1 - slot;
     }
     // The factor of every low-rank update.
     [[nodiscard]] float scale() const noexcept { return lora_alpha / float(lora_rank); }
@@ -182,7 +205,8 @@ struct VisionConfig {
 // implemented geometry.
 [[nodiscard]] TextConfig parse_text_config(const artifact::Json& value);
 // The text config with the loop adapter `value` (a `loop` component's config) run as `options`
-// ask (passes, LoopCD-Hidden's weight and reference), its visits in run order.
+// ask (passes, LoopCD-Hidden's weight and reference, the halting threshold), its visits in run
+// order.
 void apply_loop(TextConfig& text, const artifact::Json& value, const LoopDepthOptions& options);
 // The artifact's text config, with its `loop` component when it has one (or an overlay gave it
 // one); loop options without an adapter are refused.

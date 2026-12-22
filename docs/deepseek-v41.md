@@ -11,7 +11,7 @@ model family next to Qwen3.5, Flash-Next, Gemma 4 and Flint: its own executor
 (`src/models/deepseek_v41`) and Engine core
 (`src/runtime/engine/deepseek_v41_core`), sharing the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols in a DeepSeek dialect. `--loop-adapter`
-attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a token
+attaches a loop adapter, which runs blocks 24-35 two or three times a token
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
 
 | Reference | Use this page to |
@@ -357,8 +357,9 @@ release's encoder.
 
 The built-in expert routing profile (`--expert-placement hot`, the device cache's first contents)
 and the drafter's expert ranking (`--draft-experts`) were counted on 1017; 1214 routes differently,
-so they rank 1214's experts less well until they are counted for it. Jason Titus's loop adapter was
-trained on 1017's weights and is not meant for 1214.
+so they rank 1214's experts less well until they are counted for it. The
+[loop adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41) trained on 1214 are not those of 1017: each
+belongs with the release it was trained on.
 
 ### Uncensored
 

@@ -277,6 +277,12 @@ EngineOptions with_family_attention(EngineOptions options) {
                                     "DeepseekV41ForCausalLM artifacts with a loop adapter, the "
                                     "LoopCD flags also to Inkling2ForCausalLM");
     }
+    // Only DeepSeek-V4.1's adapters have a halting head.
+    if (options.loop_depth.halt_threshold &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-halt-threshold applies to DeepseekV41ForCausalLM "
+                                    "artifacts with a loop adapter that has a halting head");
+    }
     // LoopCD-Logits runs the coda and head a second time a token: Inkling 2 implements it; a
     // Qwen3.5-core loop adapter takes LoopCD-Hidden (docs/looped-qwen.md#loopcd-logits).
     if (options.loop_depth.cd_mode != LoopCdMode::Hidden) {

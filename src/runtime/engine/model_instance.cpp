@@ -254,7 +254,10 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
                                             : std::string("auto")) +
                "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference)) + "," +
-               std::to_string(static_cast<int>(options.loop_depth.cd_mode));
+               std::to_string(static_cast<int>(options.loop_depth.cd_mode)) + "," +
+               (options.loop_depth.halt_threshold
+                    ? std::to_string(*options.loop_depth.halt_threshold)
+                    : std::string("auto"));
     }
     return out;
 }

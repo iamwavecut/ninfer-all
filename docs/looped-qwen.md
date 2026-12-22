@@ -134,6 +134,7 @@ LoopCD unless options say otherwise:
 | `--loop-passes N` | passes over the core, 1 to the adapter's 8; 1 runs the base model | the adapter's, 3 |
 | `--loop-cd-omega X\|auto` | LoopCD-Hidden weight on the last pass; 0 turns it off | `auto`: the adapter's 0.15 with three or more passes, 0 below |
 | `--loop-cd-ref prev\|first` | LoopCD's reference: the pass before the last or the first | the adapter's, `prev` |
+| `--loop-halt-threshold X\|auto` | the probability at which an adapter's halting head stops a token, 0 off ([DeepSeek-V4.1's 1214 adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head); the Qwen adapters have no such head) | the adapter's, 0.5 |
 | `--loop-cd-mode hidden` | LoopCD's form; an adapter refuses `logits` and `adaptive` ([LoopCD-Logits](#loopcd-logits)) | `hidden` |
 
 ```bash

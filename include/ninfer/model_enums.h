@@ -239,7 +239,8 @@ enum class LoopCdMode : std::uint8_t {
 
 // How a Qwen3.5-core, Qwen3.8-Flash-Next or DeepSeek-V4.1 model with a loop adapter runs it: the
 // adapter, passes over its core layers and LoopCD's form, weight and reference. Unset values take
-// the artifact's (--loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref).
+// the artifact's (--loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref,
+// --loop-halt-threshold).
 // Inkling 2 takes the LoopCD values only: unset, it runs without LoopCD, and Artifact names its
 // first pass.
 struct LoopDepthOptions {
@@ -253,11 +254,16 @@ struct LoopDepthOptions {
     std::optional<float> cd_omega;
     LoopCdReference cd_reference = LoopCdReference::Artifact;
     LoopCdMode cd_mode           = LoopCdMode::Hidden;
+    // A DeepSeek-V4.1 adapter with a halting head: the probability from which a token keeps the
+    // state of the pass it reached, in (0, 1); 0 runs every pass for every token. Unset: the
+    // artifact's.
+    std::optional<float> halt_threshold;
 
     bool operator==(const LoopDepthOptions&) const = default;
     [[nodiscard]] bool defaulted() const noexcept {
         return adapter.empty() && passes == 0 && !cd_omega &&
-               cd_reference == LoopCdReference::Artifact && cd_mode == LoopCdMode::Hidden;
+               cd_reference == LoopCdReference::Artifact && cd_mode == LoopCdMode::Hidden &&
+               !halt_threshold;
     }
 };
 
