@@ -1372,7 +1372,8 @@ int main() {
         int failures      = 0;
         std::uint32_t seed = 9001;
         for (const auto& c : cases()) {
-            const bool cooperative = c.qtype == QType::GGUF_Q4_K || c.qtype == QType::GGUF_Q6_K;
+            const bool cooperative = c.qtype == QType::GGUF_Q4_K || c.qtype == QType::GGUF_Q5_K ||
+                                     c.qtype == QType::GGUF_Q6_K;
             for (const std::string_view schedule :
                  cooperative ? std::vector<std::string_view>{"scalar", "cooperative"}
                              : std::vector<std::string_view>{""}) {

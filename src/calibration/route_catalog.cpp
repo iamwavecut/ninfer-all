@@ -45,6 +45,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     }
     if (!pre_turing && !turing_shapes) { add("gguf_vector/ptq1_0", {"staged"}); }
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
+    add("gguf_vector/q5_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
