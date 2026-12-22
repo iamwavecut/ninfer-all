@@ -13,6 +13,7 @@
 #include "core/tensor_split.h"
 #include "core/vmm.h"
 #include "core/weight_view.h"
+#include "core/cpu_spin_pool.h"
 #include "models/deepseek_v41/cpu_experts.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/deepseek_v41/vision.h"
@@ -383,6 +384,8 @@ struct Executor::Impl {
     struct ExpertPeer {
         cudaStream_t stream = nullptr;
         std::unique_ptr<WorkspaceArena> workspace;
+        // Its CPU share of a call's missing experts (outlives `delivery`, whose service calls it).
+        std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
         ExpertDeliveryStats startup;
     };
@@ -1570,7 +1573,42 @@ struct Executor::Impl {
         if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
             throw std::invalid_argument("DeepSeek-V4.1: the DMA share must be 0..1 and CPU threads 0..256");
         }
-        if (last > first) {
+        // The CPU's share of a call's missing experts, on every rank that copies them: under
+        // expert parallelism each rank's delivery has a pool of its own on cores of its own, the
+        // pools dividing the physical cores unless --expert-cpu-threads sizes each. Disk experts
+        // need the same read for CPU compute as for copying. Only split them at an explicit share.
+        std::vector<CpuExpertLayer> cpu_layers;
+        bool computes = false;
+        for (const auto& b : model.expert_banks()) {
+            cpu_layers.push_back({b.gate_up_type, b.down_type,
+                                  std::int64_t(b.gate_up_row_bytes),
+                                  std::int64_t(b.down_row_bytes)});
+            computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
+        }
+        const bool cpu_share =
+            computes && (options.expert_dma_share
+                             ? dma_share < 1
+                             : model.expert_residency() == ExpertResidency::Host);
+        const bool root = last > first;
+        const std::uint32_t pools =
+            (root ? 1U : 0U) + std::uint32_t(expert_peers.empty() ? 0 : expert_peers.size() - 1);
+        const std::uint32_t cpu_threads =
+            options.expert_cpu_threads ? options.expert_cpu_threads
+            : pools > 1                ? std::max(2U, pool_cpu_count() / pools)
+                                       : 0U;
+        const auto give_cpu = [&](ExpertDeliveryOptions& to, std::unique_ptr<CpuExperts>& cpu,
+                                  std::uint32_t pool) {
+            cpu = std::make_unique<CpuExperts>(cpu_layers, hidden, width,
+                                               int(config.top_k_experts), config.swiglu_limit);
+            to.cpu.products      = cpu.get();
+            to.cpu.input_bytes   = cpu->input_bytes();
+            to.cpu.product_bytes = cpu->product_bytes();
+            to.cpu.share         = 1.0 - double(dma_share);
+            to.cpu.balance       = !options.expert_dma_share;
+            to.cpu.threads       = cpu_threads;
+            to.cpu.first_core    = cpu_threads * pool;
+        };
+        if (root) {
             std::vector<ExpertDeliveryLayer> sources = delivery_sources(first, last);
             const auto bank                          = bank_bytes(last - first);
             std::size_t free = 0, total = 0;
@@ -1596,31 +1634,7 @@ struct Executor::Impl {
                         "allocation; lower --max-concurrency or --max-context");
                 }
             }
-            std::vector<CpuExpertLayer> cpu_layers;
-            bool computes = false;
-            for (const auto& b : model.expert_banks()) {
-                cpu_layers.push_back({b.gate_up_type, b.down_type,
-                                      std::int64_t(b.gate_up_row_bytes),
-                                      std::int64_t(b.down_row_bytes)});
-                computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
-            }
-            // Disk experts need the same read for CPU compute as for copying. Only split them
-            // at an explicit share. Under expert parallelism each rank copies every miss.
-            const bool cpu_share =
-                expert_ranges.empty() &&
-                (options.expert_dma_share ? dma_share < 1
-                                          : model.expert_residency() == ExpertResidency::Host);
-            if (computes && cpu_share) {
-                cpu_experts =
-                    std::make_unique<CpuExperts>(std::move(cpu_layers), hidden, width,
-                                                 int(config.top_k_experts), config.swiglu_limit);
-                transport.cpu.products      = cpu_experts.get();
-                transport.cpu.input_bytes   = cpu_experts->input_bytes();
-                transport.cpu.product_bytes = cpu_experts->product_bytes();
-                transport.cpu.share         = 1.0 - double(dma_share);
-                transport.cpu.balance       = !options.expert_dma_share;
-                transport.cpu.threads       = options.expert_cpu_threads;
-            }
+            if (cpu_share) { give_cpu(transport, cpu_experts, 0); }
             transport.residents = expert_residents(model.storage_stats().device_bytes(0));
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(sources), transport);
@@ -1649,6 +1663,9 @@ struct Executor::Impl {
             RankContext rank         = device.rank(r);
             rank.stream              = expert_peers[r].stream;
             peer.residents           = expert_residents(model.storage_stats().device_bytes(r));
+            if (cpu_share) {
+                give_cpu(peer, expert_peers[r].cpu, (root ? 1U : 0U) + std::uint32_t(r - 1));
+            }
             expert_peers[r].delivery = std::make_unique<ExpertDelivery>(
                 rank, model.expert_files(), delivery_sources(begin, end), peer);
         }
@@ -2309,6 +2326,7 @@ struct Executor::Impl {
             RankBinding bind(device, r);
             ninfer::wait_for_stream(expert_peers[r].stream);
             expert_peers[r].delivery.reset();
+            expert_peers[r].cpu.reset();
             expert_peers[r].workspace.reset();
             cudaStreamDestroy(expert_peers[r].stream);
             expert_peers[r].stream = nullptr;
@@ -3430,7 +3448,7 @@ struct Executor::Impl {
     // experts alone), weighted into the 2^-32 fixed-point sum `fixed` ([T][H]). Up to 8 tokens read
     // the call's q8_1 activation `xq`, wider calls its BF16 rows `xb`; `scale` holds the guard's
     // factors. Each contribution is the one a single device computes and rounds.
-    void expert_part(const LayerPlan& p, ExpertDelivery& from,
+    void expert_part(const LayerPlan& p, ExpertDelivery& from, const CpuExperts* cpu,
                      std::pair<std::uint32_t, std::uint32_t> range, const void* xq,
                      const __nv_bfloat16* xb, const float* scale, const std::int32_t* ids,
                      const float* weights, int t, unsigned long long* fixed, WorkspaceArena& space,
@@ -3450,9 +3468,25 @@ struct Executor::Impl {
             gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
             routing = gguf::moe_sort_routes(mine, pairs, n, routing_space, on);
         }
+        // A wide vector call's input arrives as BF16 rows: its vector activation is quantized
+        // here, as rank 0 quantizes it.
+        if (vector && t > gguf::kMaxVectorColumns) {
+            void* own = take(gguf::vector_activation_bytes(hidden, t));
+            gguf::quantize_vector_activation(xb, hidden, t, nullptr, own, on);
+            xq = own;
+        }
+        // A decode or verification call may leave misses to this rank's CPU share, which reads
+        // the quantized activation, the route weights and the guard's factors.
+        const bool to_cpu = cpu != nullptr && vector && t <= CpuExperts::kMaxTokens;
         std::optional<ExpertDelivery::Call> call;
         if (!from.fully_resident()) {
-            call = from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on);
+            const std::array<ExpertDelivery::Input, 3> inputs{
+                ExpertDelivery::Input{xq, to_cpu ? cpu->activation_bytes(t) : 0},
+                ExpertDelivery::Input{weights, to_cpu ? cpu->weight_bytes(t) : 0},
+                ExpertDelivery::Input{scale, to_cpu ? CpuExperts::scale_bytes(t) : 0}};
+            call = from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on,
+                              to_cpu ? std::span<const ExpertDelivery::Input>(inputs)
+                                     : std::span<const ExpertDelivery::Input>());
         }
         const auto* tables = from.tables(std::size_t(p.delivery_layer));
         const auto [gate_up_aligned, down_aligned] = delivered_aligned16(p, from);
@@ -3463,13 +3497,6 @@ struct Executor::Impl {
         const int max_active = std::max(1, std::min(pairs, n));
         auto* gu             = static_cast<float*>(take(std::size_t(pairs) * 2 * w * 4));
         if (vector) {
-            // A wide call's input arrives as BF16 rows: its vector activation is quantized here,
-            // as rank 0 quantizes it.
-            if (t > gguf::kMaxVectorColumns) {
-                void* own = take(gguf::vector_activation_bytes(hidden, t));
-                gguf::quantize_vector_activation(xb, hidden, t, nullptr, own, on);
-                xq = own;
-            }
             const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
             void* act2      = take(gguf::vector_activation_bytes(w, pairs));
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, on));
@@ -3497,6 +3524,10 @@ struct Executor::Impl {
             if (call) {
                 from.await(on);
                 compute(call->missing_experts);
+                if (call->cpu != nullptr) {
+                    kernels::add_fixed(fixed, call->products, call->cpu,
+                                       std::int64_t(t) * hidden, on);
+                }
             }
             return;
         }
@@ -3569,7 +3600,7 @@ struct Executor::Impl {
                 ? fast_exchange->recv_down(r, layout.bytes, peer.stream)
                 : expert_exchange->receive(r, layout.bytes, slot, peer.stream));
             auto* fixed_part = static_cast<unsigned long long*>(expert_exchange->part(r));
-            expert_part(p, *peer.delivery, expert_ranges[r], input,
+            expert_part(p, *peer.delivery, peer.cpu.get(), expert_ranges[r], input,
                         reinterpret_cast<const __nv_bfloat16*>(input),
                         reinterpret_cast<const float*>(input + layout.scale),
                         reinterpret_cast<const std::int32_t*>(input + layout.ids),
@@ -3584,7 +3615,8 @@ struct Executor::Impl {
         unsigned long long* fixed = nullptr;
         if (delivery) {
             fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
-            expert_part(p, *delivery, expert_ranges[0], xq, xb, scale, ids, weights, t, fixed,
+            expert_part(p, *delivery, cpu_experts.get(), expert_ranges[0], xq, xb, scale, ids,
+                        weights, t, fixed,
                         *workspace, stream);
         }
         shared(t <= gguf::kMaxVectorColumns ? xq : nullptr);

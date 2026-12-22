@@ -196,12 +196,10 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         throw std::invalid_argument("DeepSeek-V4.1 runs on one device, or divides its routed "
                                     "experts over several with --tensor-parallel");
     }
-    if (options.tensor_parallel && (options.expert_residency == ExpertResidency::Device ||
-                                    hybrid.dma_share || hybrid.cpu_threads != 0)) {
+    if (options.tensor_parallel && options.expert_residency == ExpertResidency::Device) {
         throw std::invalid_argument("--tensor-parallel divides DeepSeek-V4.1's experts over the "
                                     "devices from host memory or the files "
-                                    "(--expert-residency host|disk), every device copying its "
-                                    "misses (no --expert-dma-share or --expert-cpu-threads)");
+                                    "(--expert-residency host|disk)");
     }
     if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {
         throw std::invalid_argument("DeepSeek-V4.1 takes no rotation scaling: its compressed "
