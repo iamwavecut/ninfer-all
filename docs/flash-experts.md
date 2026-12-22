@@ -249,9 +249,10 @@ A request that is cancelled during a span ends with it.
 ## Host experts that do not all fit
 
 The engine pins host experts within available RAM. On Windows and WSL2 each physical GPU maps
-the same pages. To keep room for startup, the engine divides the smallest remaining WDDM shared
-memory budget by the number of physical GPUs in the group, then reserves 4 GiB. Repeated ranks
-on one card count once. This conservative allowance can move more experts to ordinary RAM or
+the same pages, and all the mappings share one WDDM budget, the smallest a GPU reports. The engine
+subtracts what every GPU has mapped already, divides the rest by the number of physical GPUs in the
+group, then reserves 4 GiB and the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for.
+Repeated ranks on one card count once. This allowance can move more experts to ordinary RAM or
 files, which can increase transfer time. The engine checks the allowance again after uploading
 device weights. Required blocks such as streamed Vision weights take priority.
 

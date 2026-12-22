@@ -24,8 +24,8 @@ namespace {
 
 template <class G>
 std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesystem::path& path,
-                               ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                               std::optional<std::uint64_t> locked_bytes, bool mtp,
+                               ExpertResidency placement,
+                               const artifact::MaterializeOptions& materialize, bool mtp,
                                bool draft_head, bool vision, bool stream_vision,
                                bool host_embedding, DeviceContext& device,
                                const StartupObserver* observer,
@@ -331,9 +331,7 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     StoredExpertBanks stored(reader, banks,
                              {.experts = experts, .width = width, .input = latent, .gated = false});
     out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
-                                        nullptr,
-                                        {.files_after_bytes  = host_bytes,
-                                         .locked_after_bytes = locked_bytes});
+                                        nullptr, materialize);
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
     for (const auto& [matrix, id] : mxfp8) {
         const auto& parent = out.backing.device_parent(id);
@@ -373,16 +371,16 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
 } // namespace
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
-                            ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            std::optional<std::uint64_t> locked_bytes, bool mtp, bool draft_head,
-                            bool vision, bool stream_vision, bool host_embedding,
+                            ExpertResidency placement,
+                            const artifact::MaterializeOptions& materialize, bool mtp,
+                            bool draft_head, bool vision, bool stream_vision, bool host_embedding,
                             DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
                             const ExpertRouteCounts& expert_counts) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
-    return as(reader, path, placement, host_bytes, locked_bytes, mtp, draft_head, vision,
-              stream_vision, host_embedding, device, observer, expert_split, expert_counts);
+    return as(reader, path, placement, materialize, mtp, draft_head, vision, stream_vision,
+              host_embedding, device, observer, expert_split, expert_counts);
 }
 
 } // namespace ninfer::models::mistral5

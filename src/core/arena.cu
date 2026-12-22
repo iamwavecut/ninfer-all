@@ -399,6 +399,8 @@ ScopedArenaRank::~ScopedArenaRank() noexcept {
 
 namespace {
 
+std::atomic<std::uint64_t> g_pinned_host_bytes{0};
+
 // Large buffers can amortize the threads that fault in HostPages before registration.
 constexpr std::size_t kPagedPinBytes = 64ULL << 20U;
 
@@ -438,6 +440,10 @@ std::unique_ptr<HostPages> try_paged_pin(std::size_t bytes) {
 }
 
 } // namespace
+
+std::uint64_t pinned_host_bytes() noexcept {
+    return g_pinned_host_bytes.load(std::memory_order_relaxed);
+}
 
 PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
     if (size_bytes == 0) { throw std::invalid_argument("PinnedHostBuffer size must be nonzero"); }
@@ -508,10 +514,16 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
 
     data_ = ptr;
     size_ = size_bytes;
+    // HostPages registers its block, which counts it.
+    if (!pages_) { g_pinned_host_bytes.fetch_add(size_, std::memory_order_relaxed); }
 }
 
-PinnedHostBuffer::~PinnedHostBuffer() {
-    if (!pages_) { free_pinned(data_); }
+PinnedHostBuffer::~PinnedHostBuffer() { release(); }
+
+void PinnedHostBuffer::release() noexcept {
+    if (pages_ || data_ == nullptr) { return; }
+    free_pinned(data_);
+    g_pinned_host_bytes.fetch_sub(size_, std::memory_order_relaxed);
 }
 
 HostMemoryRegistration::HostMemoryRegistration(void* data, std::size_t bytes, bool mapped) {
@@ -525,10 +537,14 @@ HostMemoryRegistration::HostMemoryRegistration(void* data, std::size_t bytes, bo
         (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message("cudaHostRegister failed", error));
     }
-    data_ = data;
+    data_  = data;
+    bytes_ = bytes;
+    g_pinned_host_bytes.fetch_add(bytes_, std::memory_order_relaxed);
 }
 HostMemoryRegistration::~HostMemoryRegistration() {
-    if (data_) { log_cuda_error("cudaHostUnregister", ninfer::unregister_host_memory(data_)); }
+    if (data_ == nullptr) { return; }
+    log_cuda_error("cudaHostUnregister", ninfer::unregister_host_memory(data_));
+    g_pinned_host_bytes.fetch_sub(bytes_, std::memory_order_relaxed);
 }
 
 PinnedHostBuffer::PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
@@ -540,7 +556,7 @@ PinnedHostBuffer::PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
 PinnedHostBuffer& PinnedHostBuffer::operator=(PinnedHostBuffer&& other) noexcept {
     if (this == &other) { return *this; }
 
-    if (!pages_) { free_pinned(data_); }
+    release();
     data_  = other.data_;
     size_  = other.size_;
     pages_ = std::move(other.pages_);
