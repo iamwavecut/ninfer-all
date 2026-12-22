@@ -453,7 +453,9 @@ With MTP 3 the engine decodes 79.1 tok/s on the RTX 3090 and 41.6 on the TITAN R
 A Quadro RTX 6000 at 260 W reads a 4,115-token document through the CLI at 861 tok/s from Q4 and Q5
 weights (1,180 with `--prefill-cublas`) and at 812 from the
 [NVFP4 artifact](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer), and decodes 29.5 and 18.4
-tok/s without drafts (December 22, 2026).
+tok/s without drafts. A Tesla V100 at 300 W reads it at 917 to 925 tok/s from the NVFP4 artifact and
+decodes 13.4 tok/s without drafts and 40.4 (code), 24.3 (a story) and 27.3 (the document) with MTP 3
+(December 22, 2026).
 
 ### Quality
 
