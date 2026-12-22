@@ -205,7 +205,8 @@ Everything else the base model does runs with the loop: prompt chunks and spans,
 2,414), decode and verification of 1 to 64 requests, shared prompt passes, CUDA Graphs, the context
 cache with its host and disk tiers, perplexity and causal scoring, images, the DSpark drafter (it
 taps blocks 37-39 in the coda, after the passes), DSpine and context lookup, host and disk experts
-with the CPU share, and expert parallelism over several devices (the adapter on the first, with the
+with the CPU share and an `--expert-profile` recorded with or without the adapter, and expert
+parallelism over several devices (the adapter on the first, with the
 attention). DeepSeek-V4.1 has no pipeline stages.
 
 ### DeepSeek-V4.1 measurements

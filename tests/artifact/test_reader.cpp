@@ -450,6 +450,9 @@ void overlays() {
     require(merged.artifact_id() != plain.artifact_id() &&
                 merged.artifact_id() == Reader(base.entry, layers).artifact_id(),
             "overlay identity is not distinct and deterministic");
+    require(merged.base_artifact_id() == plain.artifact_id() &&
+                plain.base_artifact_id() == plain.artifact_id(),
+            "an overlay changed the identity of its base artifact");
     require(merged.file_bytes() > plain.file_bytes(), "overlay file bytes not counted");
     require(!Reader(base.entry).directory().components.contains("loop") &&
                 !plain.directory().components.contains("loop"),

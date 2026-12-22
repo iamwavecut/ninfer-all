@@ -451,6 +451,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
     // The stored NVFP4 A4 permissions hold only where the device runs the 120a code; elsewhere the
     // projections run their A16 routes, which decode the stored codes before the product. Muse has
     // no --ada-fp8 knob: it stores no A8 permission.

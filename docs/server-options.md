@@ -364,7 +364,7 @@ Qwen3.8-Flash-Next only: replace cold cached experts between calls; changes the 
 
 `--expert-profile PATH` · **Default** embedded v4 counts, then the family profile if available
 
-Host or disk experts: fill the expert cache from counts recorded for the same artifact and bank geometry; with `--expert-placement hot`, the counts that rank each layer's experts.
+Host or disk experts: fill the expert cache from counts recorded for the same artifact and bank geometry, with or without a `--loop-adapter` overlay; with `--expert-placement hot`, the counts that rank each layer's experts.
 
 #### `--expert-profile-out`
 

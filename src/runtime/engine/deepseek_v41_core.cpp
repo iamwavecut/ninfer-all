@@ -410,7 +410,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id,
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id,
                                    "deepseek-v4.1", widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests. A banned word's hold (structured output)
@@ -2234,7 +2234,7 @@ struct DeepSeekV41Core::Impl {
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
     void save_expert_profile() {
         if (instance.record_profile.empty()) { return; }
-        models::write_expert_profile(instance.record_profile, instance.model->info().artifact_id,
+        models::write_expert_profile(instance.record_profile, instance.model->info().base_artifact_id,
                                      instance.executor->expert_totals());
     }
 

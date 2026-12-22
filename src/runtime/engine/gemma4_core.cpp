@@ -234,7 +234,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                 reader.directory().component("text").config);
             const std::vector<std::size_t> widths(config.num_hidden_layers, std::size_t(config.num_experts));
             load.expert_counts =
-                models::placement_profile(hybrid.routing_profile, reader.artifact_id(), "gemma4",
+                models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(), "gemma4",
                                           widths, reader.directory().expert_counts);
         }
     }
@@ -296,7 +296,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id, "gemma4",
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id, "gemma4",
                                    widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests.
@@ -2059,7 +2059,7 @@ struct Gemma4Core::Impl {
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
     void save_expert_profile() {
         if (instance.record_profile.empty()) { return; }
-        models::write_expert_profile(instance.record_profile, instance.model->info().artifact_id,
+        models::write_expert_profile(instance.record_profile, instance.model->info().base_artifact_id,
                                      instance.executor->expert_totals());
     }
 

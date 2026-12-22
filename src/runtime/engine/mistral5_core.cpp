@@ -162,7 +162,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                 reader.directory().component("text").config.at("hybrid_layer_pattern");
             const auto layers = std::size_t(std::count(layout.begin(), layout.end(), 'E'));
             const std::vector<std::size_t> widths(layers, experts);
-            counts = models::placement_profile(hybrid.routing_profile, reader.artifact_id(),
+            counts = models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(),
                                                "mistral5", widths,
                                                reader.directory().expert_counts);
         }
@@ -249,7 +249,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
-        run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
+        run.profile = models::expert_profile(hybrid.routing_profile, reader.base_artifact_id(),
                                              "mistral5", widths, reader.directory().expert_counts);
     }
     // A prompt takes chunks of up to 8192 tokens, so each expert multiplies four times the rows of a

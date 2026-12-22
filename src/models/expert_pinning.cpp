@@ -23,7 +23,7 @@ void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& de
         }
     }
     if (bytes == 0) { return; }
-    const auto profile = expert_profile(options.profile, reader.artifact_id(), family, widths,
+    const auto profile = expert_profile(options.profile, reader.base_artifact_id(), family, widths,
                                         reader.directory().expert_counts);
     if (!profile) { return; }
     // The cache is sized once the context has its memory. Half of what each device has free beside

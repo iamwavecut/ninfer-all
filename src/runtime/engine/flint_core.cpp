@@ -165,7 +165,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
             const std::vector<std::size_t> widths(config.moe_layers(),
                                                   std::size_t(config.num_experts));
             load.expert_counts =
-                models::placement_profile(hybrid.routing_profile, reader.artifact_id(), "flint",
+                models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(), "flint",
                                           widths, reader.directory().expert_counts);
         }
     }
@@ -225,7 +225,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id, "flint",
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id, "flint",
                                    widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests.
