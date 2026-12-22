@@ -144,7 +144,8 @@ output. A round drafts a block of up to 15 tokens in one pass, and the target ve
 call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB beside its weights.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
-Volta or newer GPU, and 4 on older GPUs, across devices and with [GGUF blocks](#gsq-rco-iq3_xxs).
+Volta or newer GPU, and 4 on older GPUs and across devices. With [GGUF blocks](#gsq-rco-iq3_xxs) a single
+Ada or Blackwell GPU uses 4 and an older one 3.
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
 has no drafter. At
