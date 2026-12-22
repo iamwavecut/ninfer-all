@@ -35,10 +35,10 @@ ninfer "$model" --max-context 8192 --reasoning-effort low --max-new 200 \
 ninfer-serve "$model" --port 8080
 ```
 
-On a 24 GB RTX 3090 the weights take 20.3 GiB of the device with the vision tower and the
-drafter (2.4 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
-memory). With one sequence, an F16 cache of 65,536 tokens leaves 2.64 GiB free, one of 131,072
-tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.29 GiB
+On a 24 GB RTX 4090 the NVFP4 artifact's weights take 17.8 GiB of the device with the vision tower and the
+drafter (1.7 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
+memory). With one sequence, an F16 cache of 65,536 tokens leaves 3.05 GiB free, one of 131,072
+tokens (`configs/muse-glimmer.ini`) 1.98 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.70 GiB
 (`--memory-plan`).
 
 ## What runs
@@ -65,8 +65,8 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   ([measurements](#measurements)); `--fast-prefill` does so in prompt passes on Ada cards
   ([fast prefill](#fast-prefill)).
 - **GGUF blocks.** In the GSQ-RCO artifact every text matrix keeps the ggml block format its GGUF
-  gives it, a format of its own for each of a block's eight matrices. The products quantize their
-  activation to ggml's int8 `q8_1` numbers ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)):
+  gives it, a format of its own for each of a block's eight matrices. Most products quantize their
+  activation to ggml's int8 `q8_1` numbers; the IQ1_M matrices, 13 of the 417, dequantize for more than 64 columns ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)):
   a block's query, key, value and gate share one quantized input, as do its MLP's gate and up. The
   token table keeps its BF16 words. `--nvfp4-w4a16`, `--nvfp4-w4a8-int`, `--fast-prefill` and
   `--draft-gemv-order` do not apply to these matrices.
@@ -1719,17 +1719,20 @@ those blocks and the BF16 token table, and adds Meta's vision tower and DFlash2 
 
 **Memory.** The text model takes 9.24 GiB of the GPU and the drafter 1.7 GiB. The 2.5 GiB token
 table stays in mapped host memory, from which a step reads one 13 KiB row a token: `--embedding-residency auto`
-selects this for a BF16 table on Linux where the host has the memory. On an RTX 4090 the table
+selects this for a BF16 table on Linux where the host has the memory. Under Windows and WSL2 the automatic
+choice keeps the table on the GPU, and `--embedding-residency host` moves it. The configuration below sets
+`host` itself. No Windows run was made with this artifact. On an RTX 4090 the table
 on the GPU gave the same tokens and the same speed at 4,096 tokens (193.4 and 193.2 tok/s with
 drafts). `configs/muse-glimmer-iq3_xxs.ini` serves 131,072 tokens with images and drafts.
 On an RTX 4080 SUPER with 16 GB it took 15.0 GiB, with the
-vision tower's blocks streamed from 2.2 GiB of pinned host memory, answered a question about an image, and read a
+vision tower's blocks streamed from 1.5 GiB of pinned host memory, answered a question about an image, and read a
 109,997-token document in 59.7 s (1,840 tok/s).
 
 **Speed.** Each row is one greedy `ninfer` request with a document of the given length and 128 new
 tokens. The context is 65,536 tokens with an F16 cache, and 1,048,576 for the million-token document
 with the cache format the row names. Everything but the token table is on the GPU. Every card ran
 at its default power limit. The first token and the prompt rate are from the request without drafts.
+The builds are CUDA 13.4 ones of 22 December 2026.
 
 | Card | Cache | Input tokens | First token | Prompt tok/s | Decode tok/s | Four drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
@@ -1741,17 +1744,23 @@ at its default power limit. The first token and the prompt rate are from the req
 |  | F16 | 1,000,065 | 11 min 59 s | 1,390 | 54.1 | 42.9 |
 | RTX 4090, 450 W | F16 | 4,097 | 1.3 s | 3,230 | 91.2 | 193.1 |
 |  | F16 | 64,000 | 20.8 s | 3,070 | 85.7 | 172.3 |
-|  | `int8` | 1,000,065 | 14 min 30 s | 1,150 | 42.0 | — |
+|  | `int8` | 1,000,065 | 14 min 30 s | 1,150 | 42.0 | 31.1 |
 | A100 PCIe 80 GB, 300 W | F16 | 4,097 | 3.4 s | 1,200 | 78.5 | 121.5 |
+|  | F16 | 64,000 | 55.0 s | 1,160 | 69.9 | 102.9 |
+|  | F16 | 1,000,065 | 29 min 6 s | 572.9 | 27.6 | — |
 | RTX 4080 SUPER 16 GB, 320 W | F16 | 4,097 | 1.9 s | 2,200 | 68.8 | 139.8 |
 |  | F16 | 64,000 | 32.0 s | 2,000 | 63.8 | 123.3 |
-| RTX 3090, 350 W | F16 | 4,097 | 2.7 s | 1,530 | 71.4 | — |
-|  | F16 | 64,000 | 46.1 s | 1,390 | 63.8 | — |
+| RTX 3090, 350 W | F16 | 4,097 | 2.7 s | 1,530 | 71.4 | 112.1 |
+|  | F16 | 64,000 | 46.1 s | 1,390 | 63.8 | 95.1 |
+|  | `int8` | 1,000,065 | 32 min 23 s | 514.8 | 22.6 | 14.7 |
 
 A million-token prompt reads slower than a short one because the 13 full-attention blocks score
 every earlier position. At that length a verification of several rows costs far more than a single
-step: drafts gained 2% on the PRO 6000 and lost 21% on the RTX 5090. The million tokens take 13.1 GiB of
-cache in F16 and 6.8 GiB in `int8`, 27.0 and 21.7 GiB of the GPU with the weights and workspace.
+step: drafts gained 2% on the PRO 6000, and lost 21% on the RTX 5090, 26% on the
+RTX 4090 and 35% on the RTX 3090. `--spec none` turns them off. The million
+tokens take 13.1 GiB of cache in F16 and 6.8 GiB in `int8`. With the weights and workspace that was 27.0
+and 21.7 GiB of the GPU without drafts, 28.8 and 21.1 GiB with them: on 24 GB the Engine halves the prompt
+chunk to 1,024 tokens to make room for the drafter.
 
 **Beside NVFP4.** The same build, documents and cards with the
 [NVFP4 artifact](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all), at its default of 7 drafts:
@@ -1764,12 +1773,14 @@ cache in F16 and 6.8 GiB in `int8`, 27.0 and 21.7 GiB of the GPU with the weight
 | RTX 5090, 600 W | 64,000 | 16.0 s | 8.1 s | 123.2 | 108.8 | 241.9 | 265.7 |
 | RTX 4090, 450 W | 4,097 | 1.3 s | 1.7 s | 91.2 | 68.1 | 193.1 | 173.4 |
 | RTX 4090, 450 W | 64,000 | 20.8 s | 28.6 s | 85.7 | 64.9 | 172.3 | 185.3 |
-| RTX 3090, 350 W | 4,097 | 2.7 s | 3.6 s | 71.4 | 57.3 | — | 127.5 |
-| RTX 3090, 350 W | 64,000 | 46.1 s | 1 min 2 s | 63.8 | 51.8 | — | 118.8 |
+| A100 PCIe 80 GB, 300 W | 4,097 | 3.4 s | 2.4 s | 78.5 | 59.1 | 121.5 | 130.1 |
+| A100 PCIe 80 GB, 300 W | 64,000 | 55.0 s | 39.7 s | 69.9 | 54.3 | 102.9 | 126.7 |
+| RTX 3090, 350 W | 4,097 | 2.7 s | 3.6 s | 71.4 | 57.3 | 112.1 | 127.5 |
+| RTX 3090, 350 W | 64,000 | 46.1 s | 1 min 2 s | 63.8 | 51.8 | 95.1 | 118.8 |
 
-The IQ3_XXS blocks decode 13–34% faster without drafts. With them they are 11% faster to 15% slower. They
-read a prompt faster on the RTX 4090 and RTX 3090 and at half the rate or less on the Blackwell cards, whose tensor cores
-multiply NVFP4 directly. On the WikiText passage below the NVFP4 artifact's mean NLL is 1.7407, against 1.9545.
+The IQ3_XXS blocks decode 13–34% faster without drafts. With them they are 11% faster to 20% slower. They
+read a prompt 34–37% faster on the RTX 4090 and RTX 3090, at about 70% of the NVFP4 rate on the A100 and at about half or
+less on the Blackwell cards, whose tensor cores multiply NVFP4 directly. On the WikiText passage below the NVFP4 artifact's mean NLL is 1.7407, against 1.9545.
 
 **Draft width.** 256 greedy tokens with the lookup of 8 beside the drafter, tok/s:
 
@@ -1789,7 +1800,9 @@ multiply NVFP4 directly. On the WikiText passage below the NVFP4 artifact's mean
 | RTX 3090, 350 W | C++ queue | 107.0 | 109.7 | 109.2 | 99.6 | 93.4 |
 
 A GGUF verification costs more for each added row than an NVFP4 one, so the default is 4 drafts here
-and 7 for the NVFP4 artifact. Three were fastest on the RTX 3090 (`--spec dflash2 --draft-tokens 3 --lookup-ngram 8`).
+and 7 for the NVFP4 artifact. Three were fastest in every request on the RTX 3090 and in two of three on the
+RTX 5090, and slower than four in every request on the RTX 4090; over the nine cells the two widths differ by 1%.
+`--spec dflash2 --draft-tokens 3 --lookup-ngram 8` selects three.
 
 **Numerical checks.** All 627 text tensors of the artifact were compared with the GGUF, rows in the
 release's order: every byte is equal. An FP64 run of the stored weights

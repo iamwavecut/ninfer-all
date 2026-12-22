@@ -146,14 +146,16 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                          .host_embedding = options.embedding_residency == EmbeddingResidency::Host};
     // Tensor parallelism: each device's KV heads and run of the MLP rows. Without --tensor-split
     // each takes a share of its speed that fits beside what it holds (rank 0: the head, the token
-    // table, the drafter and the vision tower).
+    // table unless host memory holds it, the drafter and the vision tower).
     if (options.tensor_parallel) {
         load.tensor_split = options.tensor_split;
         if (load.tensor_split.empty()) {
             load.tensor_split = models::default_expert_split(
                 reader,
                 [&](std::string_view name) {
-                    return name.starts_with("text/") || name.starts_with("ablation/") ||
+                    return (name.starts_with("text/") &&
+                            !(load.host_embedding && name == "text/token_embedding")) ||
+                           name.starts_with("ablation/") ||
                            (dflash2 && name.starts_with("dflash2/")) ||
                            (options.enable_vision && name.starts_with("vision/"));
                 },
@@ -254,8 +256,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the
     // card's default W4A16 route (docs/muse-glimmer.md#fast-prefill); --nvfp4-w4a16 and
     // --nvfp4-w4a8-int name every pass's route themselves.
+    // A GGUF's text blocks have no NVFP4 projection for either route.
+    const bool gguf_text    = mg::has_gguf_text(reader);
     const bool int8_prompts = fast_prefill_int8(device.compute_capability());
-    executor.fast_prefill   = options.fast_prefill && int8_prompts && !options.nvfp4_w4a16 &&
+    executor.fast_prefill   = options.fast_prefill && int8_prompts && !gguf_text &&
+                            !options.nvfp4_w4a16 &&
                             !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
     executor.tensor_transport = options.tensor_parallel_transport;
@@ -337,6 +342,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     if (executor.fast_prefill) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: prompt passes on the int8 tensor cores (--fast-prefill)");
+    } else if (options.fast_prefill && gguf_text) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: --fast-prefill does not apply to a GGUF's text blocks");
     } else if (options.fast_prefill && !int8_prompts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: --fast-prefill keeps this card's prompt routes, which "
