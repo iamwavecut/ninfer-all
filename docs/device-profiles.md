@@ -251,15 +251,14 @@ stage reads the profile of the device executing the Op.
 | `bf16_projection/<output>/<N>x<K>/<stride>` | Token count. `lt` selects a zero-workspace cuBLASLt algorithm for an aligned BF16 product with FP32 accumulation. The output is `bf16` or `fp32`. The candidate applies to native BF16 projections, GGUF's dequantized projections and wide hyper-connection products on Ampere and newer. Graph capture reuses a plan prepared on the same device by an eager call, or takes the existing GEMM. |
 | `gguf_matrix_tile/<type>/<N>x<K>` | Token count. `16`, `32`, `64` or `128` select the number of columns per MMQ tile. `type` is the GGUF block type ID, for example 8 for Q8_0 and 23 for IQ4_XS. The same geometry drives the fixup query and the launch. |
 | `gguf_moe_tile/<type>/<N>x<K>/<active>` | Upper-bound average pairs per expert, rounded up. `active` is the call's upper bound on active experts. The same tile values apply to the routed Q8 activation path. `gguf_moe_tile_fp4` uses the same key suffix for routed FP4 activations on Blackwell. Eligibility depends on the type, row geometry and device. The tile's existing async loader checks also apply. |
-| `gguf_moe_reduce/<hidden>/<top>/<scaled-or-unscaled>` | Token count. `vec2`, `vec4` or `vec4_128` load two or four adjacent down rows per thread before weighting and rounding each pair. The last schedule uses 128 threads per block. The shared expert has `top=1`. |
 | `gguf_latent_reduce/<width>/<groups>/<scaled-or-unscaled>` | Token count. `vec4` loads four adjacent rows before the per-pair fixed-point addition to the selected latent group. |
 | `sparse_attention/<format>/<page>/<heads>x<group>/<split-or-simt>` | Token count. `packed` selects FP16-pair decoding in the SIMT path for `int8` or `rk8v4`. `scalar` selects the corresponding FP32-product decode in the same path. Without either, calls of more than eight tokens run on tensor cores where the card's generation is faster there. `page` is 64 for resident pages or 4 for the stream pool. `heads` counts local KV heads and `group` counts query heads per local KV head. `split` applies to up to eight queries. |
 
 The sparse-attention and hyper-connection keys cover the Qwen4 and Flash-Next contracts where the
 corresponding Ops exist. Dense attention's existing packed INT8 value route shares the codec.
 The GGUF tile keys also apply to other model families where their projections reach MMQ. The
-fixed-point reduction keys apply to Flash-Next, Qwen4 and Edge0 GGUF expert banks where those Ops
-materialize the down products; decode and CPU expert products keep their own routes.
+latent reduction key applies to Edge0's GGUF expert banks where the Op materializes the down
+products; decode and CPU expert products keep their own routes.
 
 ## Qwen4 serving on the RTX PRO 5000
 
