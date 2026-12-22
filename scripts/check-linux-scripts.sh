@@ -70,7 +70,9 @@ while IFS='|' read -r key _ _ _ _ _ _ _ config _; do
   [[ "$config" == '-' || -f "$repo_root/configs/$config" ]] ||
     catalog_problems+=$'\n'"$key: configs/$config is missing"
 done < <(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog")
+# A LoRA repository holds a GGUF for --lora, which the launchers do not download.
 while IFS= read -r repository; do
+  [[ "$repository" == *-LoRA-NInfer-all ]] && continue
   grep -qF -- "|$repository|" "$catalog" ||
     catalog_problems+=$'\n'"The download guide links $repository, which model-catalog.txt lacks"
 done < <(grep -vF '| Manual download |' "$repo_root/docs/models.md" |
