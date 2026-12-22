@@ -1,9 +1,9 @@
 #pragma once
 
-// --loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref and
-// --loop-halt-threshold, which ninfer, ninfer-serve and ninfer-perplexity share: the loop adapter a
-// Qwen3.5-core, Qwen3.8-Flash-Next or DeepSeek-V4.1 model runs and how, and LoopCD on Inkling 2's
-// looped core (LoopDepthOptions).
+// --loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref,
+// --loop-halt-threshold, --loop-early-exit and --loop-scope, which ninfer, ninfer-serve and
+// ninfer-perplexity share: the loop adapter a Qwen3.5-core, Qwen3.8-Flash-Next or DeepSeek-V4.1
+// model runs and how, and LoopCD on Inkling 2's looped core (LoopDepthOptions).
 
 #include "ninfer/model_enums.h"
 
@@ -54,7 +54,12 @@ inline constexpr const char* kLoopDepthHelp =
     "                                exact: later tokens read other attention rows\n"
     "                                in those passes, so an answer also depends on\n"
     "                                the drafts and on the requests beside it\n"
-    "                                (default off)\n";
+    "                                (default off)\n"
+    "  --loop-scope all|thinking     A DeepSeek-V4.1 adapter: the generated tokens its\n"
+    "                                passes apply to. thinking: the reasoning alone;\n"
+    "                                from </think> on, the answer and its tool\n"
+    "                                calls take one pass, at about the base model's\n"
+    "                                speed. Prompts take every pass (default all)\n";
 
 [[nodiscard]] inline const char* loop_cd_reference_name(LoopCdReference reference) {
     switch (reference) {
@@ -134,6 +139,14 @@ bool parse_loop_depth_option(std::string_view option, LoopDepthOptions& out, Val
             throw std::invalid_argument("--loop-early-exit must be on or off");
         }
         out.early_exit = text == "on";
+        return true;
+    }
+    if (option == "--loop-scope") {
+        const std::string_view text(value());
+        if (text != "all" && text != "thinking") {
+            throw std::invalid_argument("--loop-scope must be all or thinking");
+        }
+        out.scope = text == "all" ? LoopScope::All : LoopScope::Thinking;
         return true;
     }
     if (option == "--loop-cd-mode") {

@@ -153,6 +153,11 @@ void check_second_version() {
     refuses(r5a_1017(), leaving, "an early exit without a halting head");
     leaving.halt_threshold = 0.0F;
     refuses(magnus_1214(), leaving, "an early exit with the head off");
+    LoopDepthOptions scoped;
+    scoped.scope = ninfer::LoopScope::Thinking;
+    require(looped(magnus_1214(), scoped).passes > 1, "passes inside the reasoning alone");
+    scoped.passes = 1;
+    refuses(magnus_1214(), scoped, "a scope for the passes of an adapter that runs one");
     refuses(adapter(24, true, 2, 0.0), {}, "eight grouped updates of rank 24 past 128 rows");
     refuses(adapter(68, false, 2, 0.0), {}, "a query and key/value update past 128 rows");
     refuses(adapter(18, false, 2, 0.0), {}, "a rank off four-row steps");

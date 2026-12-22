@@ -403,10 +403,11 @@ struct RingPair {
 };
 
 // `rows` decode rows' window rows (row r in slot positions[r] % ring of sequences[r]'s ring, the
-// rings `stride` bytes apart), copied from each pair's rings to its other's.
+// rings `stride` bytes apart), copied from each pair's rings to its other's. With `flags` (one a
+// row) only the rows whose flag is not 0.
 void ring_mirror(std::span<const RingPair> pairs, int ring, std::int64_t stride,
-                 const std::int32_t* sequences, const std::int32_t* positions, int rows,
-                 cudaStream_t stream);
+                 const std::int32_t* sequences, const std::int32_t* positions,
+                 const std::int32_t* flags, int rows, cudaStream_t stream);
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
 

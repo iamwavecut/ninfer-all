@@ -607,6 +607,12 @@ A DeepSeek-V4.1 adapter with a [halting head](https://iamwavecut.github.io/ninfe
 
 DeepSeek-V4.1 with a loop adapter whose [halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head) can halt a token before the last pass: a decode step skips the passes left once every token in it has halted. Not exact: an answer then also depends on the drafts and on the requests that decode beside it.
 
+#### `--loop-scope`
+
+`--loop-scope all|thinking` · **Default** `all`
+
+DeepSeek-V4.1 with a loop adapter: the generated tokens its passes apply to. `thinking` runs them [inside the reasoning only](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#loops-inside-the-reasoning-only), and the answer and its tool calls after `</think>` take one pass, at about the base model's speed unless they share decode steps with a request that reasons. The tokens a prompt computes take every pass.
+
 ### Speculative decoding
 
 #### `--spec`

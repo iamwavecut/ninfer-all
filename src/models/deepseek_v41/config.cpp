@@ -298,6 +298,9 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
         throw ArtifactError("--loop-early-exit needs an adapter with a halting head, a threshold "
                             "above 0 and more passes than the head's first");
     }
+    if (options.scope != LoopScope::All && loop.passes < 2) {
+        throw ArtifactError("--loop-scope thinking needs --loop-passes 2 or more");
+    }
     // Pass 0 runs every block in order; the later passes repeat the core after it, before the
     // blocks that follow it.
     for (std::uint32_t layer = 0; layer < text.num_hidden_layers; ++layer) {
@@ -327,8 +330,9 @@ TextConfig parse_text_config(const artifact::Directory& directory, const LoopDep
         if (component.target != "text") { throw ArtifactError("loop: target must be text"); }
         apply_loop(text, component.config, options);
     } else if (!options.defaulted()) {
-        throw ArtifactError("--loop-passes, --loop-cd-omega, --loop-cd-ref, --loop-halt-threshold "
-                            "and --loop-early-exit need a loop adapter, and this artifact has none");
+        throw ArtifactError("--loop-passes, --loop-cd-omega, --loop-cd-ref, --loop-halt-threshold, "
+                            "--loop-early-exit and --loop-scope need a loop adapter, and this "
+                            "artifact has none");
     }
     return text;
 }

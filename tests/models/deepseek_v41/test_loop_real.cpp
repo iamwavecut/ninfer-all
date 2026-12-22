@@ -15,6 +15,11 @@
 // (a head from the first pass on) or, where the entries are the same at both depths, two passes
 // (from the second on) bit for bit, none halted the run without the head. With the early exit those
 // two ends hold bit for bit too, the first with every step leaving at the head's first pass.
+// With rows of one pass (--loop-scope thinking), with and without the halting head: steps whose
+// every row takes one pass, steps of both kinds and verifications across the change give the same
+// rows, a later token of every pass included; where the head halts every token after the first pass
+// a row of one pass is a halted one; and through the Engine a request's tokens do not depend on
+// whether the one beside it reasons.
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/device_launch.h"
@@ -36,6 +41,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -289,6 +295,158 @@ void halting_checks(DeviceContext& device, const char* artifact, const char* ada
     check(run(some, false, true).logits == part.logits, "the early exit is the same without CUDA Graphs");
 }
 
+// Rows of one pass, at a halting threshold (0: without the head): the tokens `next` after kText.
+// Whether one pass changes the rows it is asked for: not where the head halts each of them after
+// the first pass anyway.
+bool single_row_checks(DeviceContext& device, const char* artifact, const char* adapter,
+                       std::int32_t domain, float threshold, const std::vector<std::int32_t>& next) {
+    const Loaded m   = load(device, artifact, adapter,
+                            {.passes         = 3,
+                             .cd_omega       = 0.3F,
+                             .halt_threshold = threshold,
+                             .scope          = LoopScope::Thinking});
+    const auto label = " at a threshold of " + std::to_string(threshold);
+    const auto& loop = *m.model->config().loop;
+    using Flags      = std::vector<std::uint8_t>;
+    // A reasoning that closes, and opens again; one that goes on; an answer.
+    const Flags closes{0, 0, 1, 1, 1, 0}, open(next.size(), 0), answer(next.size(), 1);
+    // The steps of a sequence alone: each takes every pass or one.
+    std::vector<std::vector<Logits>> alone;
+    bool changes = false;
+    for (const bool graphs : {true, false}) {
+        auto options             = executor_options(m, artifact);
+        options.loop_single_rows = true;
+        options.cuda_graphs      = graphs;
+        ds::Executor executor(*m.model, device, options);
+        executor.warm_up();
+        const auto steps = [&](const Flags& flags) {
+            (void)generate(executor, 0, kText, 0, domain);
+            std::vector<Logits> out;
+            for (std::size_t i = 0; i < next.size(); ++i) {
+                const std::uint32_t s = 0;
+                executor.decode({&s, 1}, {&next[i], 1}, {&flags[i], 1});
+                out.push_back(read(executor, 1)[0]);
+            }
+            return out;
+        };
+        const std::vector<std::vector<Logits>> rows{steps(closes), steps(open), steps(answer)};
+        check(executor.loop_single_steps() == 3 + next.size(), "steps of one pass alone" + label);
+        bool mirrored = true;
+        for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+            for (std::uint32_t at = 0; at < std::uint32_t(next.size()); ++at) {
+                const auto position = std::uint32_t(kText.size()) + at;
+                for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                    mirrored = mirrored && executor.window_row(0, layer, pass, position) ==
+                                               executor.window_row(0, layer, 0, position);
+                }
+            }
+        }
+        check(mirrored, "the later passes keep the first one's window rows" + label);
+        if (!graphs) {
+            check(rows == alone, "rows of one pass are the same without CUDA Graphs" + label);
+            continue;
+        }
+        alone = rows;
+        check(rows[0][0] == rows[1][0] && rows[0][1] == rows[1][1],
+              "the rows before </think> stay as they are" + label);
+        changes = rows[0][2] != rows[1][2] && rows[2] != rows[1];
+        // Two sequences a step: beside one that keeps reasoning, and beside an answer.
+        for (const std::size_t beside : {std::size_t{1}, std::size_t{2}}) {
+            const std::uint32_t pair[2] = {0, 1};
+            for (const std::uint32_t s : pair) { (void)generate(executor, s, kText, 0, domain); }
+            bool same = true;
+            for (std::size_t i = 0; i < next.size(); ++i) {
+                const std::int32_t both[2] = {next[i], next[i]};
+                const Flags flags{closes[i], beside == 1 ? open[i] : answer[i]};
+                executor.decode(pair, both, flags);
+                const auto got = read(executor, 2);
+                same = same && got[0] == alone[0][i] && got[1] == alone[beside][i];
+            }
+            check(same, std::string("a step of both kinds beside ") +
+                            (beside == 1 ? "a reasoning" : "an answer") +
+                            " gives each row its own" + label);
+        }
+        // A verification across the close, then a token of every pass; the answer's in two.
+        const std::uint32_t s = 0;
+        const auto verified   = [&](std::size_t from, std::uint32_t n, const Flags& flags,
+                                  const std::vector<Logits>& want) {
+            executor.verify({&s, 1}, std::span(next).subspan(from, n), {},
+                            std::span(flags).subspan(from, n));
+            const auto got = read(executor, n);
+            executor.commit({&s, 1}, {&n, 1});
+            return std::equal(got.begin(), got.end(), want.begin() + std::ptrdiff_t(from));
+        };
+        (void)generate(executor, 0, kText, 0, domain);
+        const bool crossed = verified(0, 4, closes, alone[0]) && verified(4, 1, closes, alone[0]) &&
+                             verified(5, 1, closes, alone[0]);
+        check(crossed, "a verification across </think> gives its steps' rows" + label);
+        (void)generate(executor, 0, kText, 0, domain);
+        check(verified(0, 3, answer, alone[2]) && verified(3, 3, answer, alone[2]),
+              "a verification of an answer gives its steps' rows" + label);
+    }
+    return changes;
+}
+
+void scope_checks(DeviceContext& device, const char* artifact, const char* adapter,
+                  const ds::LoopConfig& loop, std::int32_t domain) {
+    std::vector<std::int32_t> next;
+    {
+        const Loaded m = load(device, artifact, adapter, {.passes = 3, .cd_omega = 0.3F});
+        ds::Executor executor(*m.model, device, executor_options(m, artifact));
+        executor.warm_up();
+        const auto rows = generate(executor, 0, kText, kSteps, domain);
+        for (int i = 0; i < kSteps; ++i) { next.push_back(argmax(rows[std::size_t(i)], domain)); }
+    }
+    check(single_row_checks(device, artifact, adapter, domain, 0.0F, next),
+          "one pass changes the rows it is asked for");
+    if (!loop.halting) { return; }
+    // A threshold at which the head lets tokens go on.
+    const std::vector<float> thresholds{0.5F, 0.9F, 0.99F};
+    check(std::any_of(thresholds.begin(), thresholds.end(),
+                      [&](float threshold) {
+                          return single_row_checks(device, artifact, adapter, domain, threshold, next);
+                      }),
+          "one pass changes rows beside the halting head");
+    if (loop.halt_min_depth != 1) { return; }
+    // Every token halted after the first pass: a row of one pass is a halted one, alone and in a
+    // step of both kinds that leaves the core early.
+    const Loaded m = load(device, artifact, adapter,
+                          {.passes         = 3,
+                           .cd_omega       = 0.3F,
+                           .halt_threshold = 1e-30F,
+                           .early_exit     = true,
+                           .scope          = LoopScope::Thinking});
+    auto options             = executor_options(m, artifact);
+    options.loop_early_exit  = true;
+    options.loop_single_rows = true;
+    ds::Executor executor(*m.model, device, options);
+    executor.warm_up();
+    std::vector<std::vector<Logits>> runs;
+    for (const std::uint8_t flag : {std::uint8_t{0}, std::uint8_t{1}}) {
+        (void)generate(executor, 0, kText, 0, domain);
+        auto& out = runs.emplace_back();
+        for (const std::int32_t token : next) {
+            const std::uint32_t s = 0;
+            executor.decode({&s, 1}, {&token, 1}, {&flag, 1});
+            out.push_back(read(executor, 1)[0]);
+        }
+    }
+    check(runs[0] == runs[1], "a row of one pass is a row the head halts after the first");
+    const std::uint32_t pair[2] = {0, 1};
+    const std::uint8_t flags[2] = {1, 0};
+    for (const std::uint32_t s : pair) { (void)generate(executor, s, kText, 0, domain); }
+    bool same       = true;
+    const auto left = executor.loop_exits().second;
+    for (std::size_t i = 0; i < next.size(); ++i) {
+        const std::int32_t both[2] = {next[i], next[i]};
+        executor.decode(pair, both, flags);
+        const auto got = read(executor, 2);
+        same           = same && got[0] == runs[0][i] && got[1] == runs[0][i];
+    }
+    check(same && executor.loop_exits().second - left == next.size(),
+          "a step of both kinds leaves early with the rows of its steps alone");
+}
+
 void executor_checks(DeviceContext& device, const char* artifact, const char* adapter) {
     const auto prompt = tokens(700, 11);
     std::vector<Logits> base;
@@ -309,6 +467,7 @@ void executor_checks(DeviceContext& device, const char* artifact, const char* ad
         check(generate(executor, 0, prompt, 6, domain) == base, "one pass is the base model");
     }
     if (loop.halting) { halting_checks(device, artifact, adapter, loop, domain); }
+    scope_checks(device, artifact, adapter, loop, domain);
     if (const char* zero = env("NINFER_DEEPSEEK_LOOP_ZERO")) {
         for (const std::uint32_t passes : {2U, 3U}) {
             const Loaded m = load(device, artifact, zero, {.passes = passes, .cd_omega = 0.3F});
@@ -482,6 +641,36 @@ void engine_checks(const char* artifact, const char* adapter) {
     const auto with = scored(contrasted), without = scored(uncontrasted);
     check(same_prompt(with[0], without[0]), "a scored prompt with thinking off runs without LoopCD");
     check(!same_prompt(with[1], without[1]), "a prompt with thinking on takes LoopCD");
+    // Thinking off answers in one pass a token, beside a request that reasons as alone.
+    std::vector<std::vector<GenerationResult>> scopes;
+    for (const LoopScope scope : {LoopScope::All, LoopScope::Thinking}) {
+        auto scoped             = contrasted;
+        scoped.loop_depth.scope = scope;
+        scoped.max_concurrency  = 2;
+        Engine engine(scoped);
+        auto& alone = scopes.emplace_back();
+        std::vector<GenerationResult> together(2);
+        for (const bool thinking : {false, true}) {
+            alone.push_back(engine.generate(engine.prepare(chat(thinking)), r));
+        }
+        // The answer joins once the reasoning decodes: prompts of one pass round otherwise.
+        const auto rounds = engine.runtime_stats().decode_rounds;
+        std::thread reasoning(
+            [&] { together[1] = engine.generate(engine.prepare(chat(true)), r); });
+        while (engine.runtime_stats().decode_rounds == rounds) { std::this_thread::yield(); }
+        together[0] = engine.generate(engine.prepare(chat(false)), r);
+        reasoning.join();
+        const std::string name = scope == LoopScope::All ? "all" : "thinking";
+        for (const std::size_t i : {0, 1}) {
+            check(same_logprobs(together[i], alone[i]),
+                  std::string(i == 0 ? "an answer beside a reasoning" : "a reasoning beside an answer") +
+                      " runs as alone with --loop-scope " + name);
+        }
+    }
+    check(same_logprobs(scopes[0][1], scopes[1][1]),
+          "a reasoning takes every pass with --loop-scope thinking");
+    check(!same_logprobs(scopes[0][0], scopes[1][0]),
+          "an answer takes one pass with --loop-scope thinking");
     auto cached                        = contrasted;
     cached.context_cache.enabled       = true;
     cached.max_concurrency             = 1;
