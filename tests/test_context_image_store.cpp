@@ -512,6 +512,9 @@ void check_disk_tier(const std::filesystem::path& root) {
         });
         check(length == 0, "without restore a prompt does not resume from the disk tier");
         check(loads(store, a, 100, 1), "a spilled image reads back from its file");
+        // The eviction's file is written on the store's own thread: its pages are only back in
+        // the free pool once the write settles.
+        store.settle_writes();
         check(store.host_used() <= 8 * kPage, "reading it back stays within the budget");
         // A clean stop writes what only host pages hold: the third image.
         const auto [written, bytes] = store.spill_to_disk();
