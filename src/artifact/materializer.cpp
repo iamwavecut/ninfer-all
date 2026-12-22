@@ -763,8 +763,8 @@ UploadTotals clear_device_objects(const MaterializationPlan& plan,
 // Where the pinned block holds each placement it keeps: every placement that must be pinned at its
 // plan offset, then the Residency::PinnedOrFiles ones in order while they fit the memory the host
 // has available and MaterializeOptions::files_after_bytes, or without that cap, on Windows and
-// WSL2, what the host can still pin for the device less kPinnedHeadroomBytes for what later
-// startup pins: an explicit cap replaces that estimate. The latter lie in parts of at least
+// WSL2, what the process may still pin for its GPUs less pinned_headroom() for what startup pins
+// later: an explicit cap replaces that estimate. The latter lie in parts of at least
 // kPinPartBytes, each starting on a page of its own, so each registers apart and the first part
 // the host refuses ends the block without splitting an object. When they do not all fit and the plan
 // names pieces of them (MaterializationPlan::pinned_pieces), the block takes the leading pieces that
@@ -790,6 +790,10 @@ struct PinnedLayout {
 constexpr std::uint64_t kPinPartBytes = 1ULL << 30;
 constexpr std::uint64_t kPinPage      = 64ULL << 10; // a multiple of every host page size
 constexpr std::uint64_t kPieceAlign   = 64;          // a cache line
+
+std::uint64_t pinned_headroom(const MaterializeOptions& options) {
+    return checked_add(kPinnedHeadroomBytes, options.later_pins_bytes, "pinned headroom");
+}
 
 PinnedLayout lay_out_pinned_block(const Reader& reader, const MaterializationPlan& plan,
                                   const MaterializeOptions& options, const DeviceContext& device) {
@@ -825,14 +829,14 @@ PinnedLayout lay_out_pinned_block(const Reader& reader, const MaterializationPla
     out.fallback = true;
     constexpr std::uint64_t kNone = std::numeric_limits<std::uint64_t>::max();
     const auto available          = available_host_memory_bytes();
-    const auto pinnable = options.files_after_bytes
-                              ? std::nullopt
-                              : weight_registration_room(pinnable_host_memory_bytes(device),
-                                                         device.device_ids());
+    const auto pinnable           = options.files_after_bytes
+                                        ? std::nullopt
+                                        : pinnable_host_memory_bytes(device);
+    const std::uint64_t headroom  = pinned_headroom(options);
     const std::uint64_t pinnable_limit =
-        !pinnable                          ? kNone
-        : *pinnable > kPinnedHeadroomBytes ? *pinnable - kPinnedHeadroomBytes
-                                           : 0;
+        !pinnable              ? kNone
+        : *pinnable > headroom ? *pinnable - headroom
+                               : 0;
     const bool pinnable_ends  = pinnable_limit < available.value_or(kNone);
     const std::uint64_t limit = std::min(available.value_or(kNone), pinnable_limit);
     const std::uint64_t budget =
@@ -1355,16 +1359,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         // need only the adapter IDs recorded at startup, while every arena is still alive.
         std::string message = error.what();
         for (std::size_t r = 0; r < rank_count; ++r) {
-            const auto& rank = device.rank(r);
-            message += ". CUDA device " + std::to_string(rank.device) + " weight arena " +
+            message += ". CUDA device " + std::to_string(device.rank(r).device) + " weight arena " +
                        std::to_string(plan.device_capacity(r) >> 20) + " MiB";
-            if (const auto local = local_video_memory_bytes(rank.props.luid)) {
-                message += ", WDDM local usage " + std::to_string(local->usage_bytes >> 20) +
-                           " MiB, budget " + std::to_string(local->budget_bytes >> 20) + " MiB";
-            }
-            if (const auto room = pinnable_host_memory_bytes(rank.props.luid)) {
-                message += ", estimated pin room " + std::to_string(*room >> 20) + " MiB";
-            }
+        }
+        if (const std::string memory = video_memory_report(device); !memory.empty()) {
+            message += ". WDDM memory: " + memory;
         }
         throw ArtifactError(message);
     }
@@ -1400,15 +1399,15 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         out.pinned_->pin(/*device_mapped=*/true);
         pinned = pinned_layout.end;
     } else if (out.pinned_) {
-        // Planning preceded the device arenas and mandatory registrations. Use the tightest
-        // current adapter budget too, without overriding an explicit host cap. A part dropped
-        // here stays in the files, like one the driver refuses, but needs no second reserve.
+        // Planning preceded the device arenas and mandatory registrations. Use what the process
+        // may pin now too, without overriding an explicit host cap. A part dropped here stays in
+        // the files, like one the driver refuses, but needs no second reserve.
+        const std::uint64_t headroom = pinned_headroom(options);
         if (!options.files_after_bytes) {
-            if (const auto room = weight_registration_room(pinnable_host_memory_bytes(device),
-                                                           device.device_ids())) {
+            if (const auto room = pinnable_host_memory_bytes(device)) {
                 const auto end = pinnable_prefix_bytes(pinned_layout.part_ends,
                                                        pinned_layout.required_end != 0, *room,
-                                                       kPinnedHeadroomBytes);
+                                                       headroom);
                 if (end < pinned_layout.end) {
                     pinned_layout.end         = end;
                     pinned_layout.ended_by    = PinnedBlockEnd::Pinnable;
@@ -1418,10 +1417,10 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         }
         // The required prefix, then each part of objects that may stay in the files while the
         // host pins it; the pages past the last pinned part go back. A part the host refuses
-        // gives kPinnedHeadroomBytes of the parts before it back, as the estimate of what the
-        // GPU's shared memory segment can lock keeps it, for what startup pins later.
+        // gives the headroom of the parts before it back, as the estimate of what the process may
+        // pin keeps it, for what startup pins later.
         pinned = out.pinned_->pin_prefix(pinned_layout.part_ends, pinned_layout.end,
-                                         /*device_mapped=*/true, kPinnedHeadroomBytes,
+                                         /*device_mapped=*/true, headroom,
                                          pinned_layout.required_end);
         if (pinned < pinned_layout.required_end) {
             throw ArtifactError("failed to pin " + std::to_string(pinned_layout.required_end >> 20) +
@@ -1431,6 +1430,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     out.stats_.pinned_block_end         = pinned < pinned_layout.end ? PinnedBlockEnd::Refused
                                                                      : pinned_layout.ended_by;
     out.stats_.pinned_block_limit_bytes = pinned < pinned_layout.end ? 0 : pinned_layout.limit_bytes;
+    out.stats_.pinned_headroom_bytes    = pinned_headroom(options);
     for (std::size_t i = 0; i < plan.pinned_objects.size(); ++i) {
         const auto& placement = plan.pinned_objects[i];
         if (i >= pinned_layout.offsets.size() ||

@@ -1629,7 +1629,7 @@ struct SequenceCore<Instance>::Impl {
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
     void save_expert_profile() {
         if (instance.record_profile.empty()) { return; }
-        models::write_expert_profile(instance.record_profile, instance.model->info().artifact_id,
+        models::write_expert_profile(instance.record_profile, instance.model->info().base_artifact_id,
                                      instance.executor->expert_totals());
     }
 

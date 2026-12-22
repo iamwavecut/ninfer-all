@@ -57,6 +57,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -273,7 +274,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
          .experts  = options.expert_residency,
          .expert_host_bytes = options.hybrid_experts.host_bytes,
          .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-         .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
+         .expert_pinning = models::expert_pinning(options),
          .dspark   = dspark,
          .draft_experts = speculative.draft_experts,
          .vision   = vision,
@@ -361,6 +362,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
+    executor.loop_early_exit    = options.loop_depth.early_exit;
+    executor.loop_single_rows   = options.loop_depth.scope == LoopScope::Thinking;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_dma_share   = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
@@ -407,7 +410,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id,
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id,
                                    "deepseek-v4.1", widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests. A banned word's hold (structured output)
@@ -507,6 +510,18 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                           double(loop->cd_omega),
                           loop->cd_reference_first && loop->passes >= 3 ? 1U : loop->passes - 1);
             contrast = line;
+        }
+        if (loop->halts()) {
+            char line[96];
+            std::snprintf(line, sizeof(line), ", halting head from pass %u with threshold %g",
+                          loop->halt_min_depth, double(loop->halt_threshold));
+            contrast += line;
+            if (options.loop_depth.early_exit) {
+                contrast += ", decode steps leave the core once every token has halted";
+            }
+        }
+        if (options.loop_depth.scope == LoopScope::Thinking) {
+            contrast += "; one pass for the tokens generated outside the reasoning";
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: loop adapter, core blocks %u-%u in %u pass(es), %zu "
@@ -928,6 +943,13 @@ struct DeepSeekV41Core::Impl {
     const float draft_floor;
     const DiagnosticObserver diagnostics;
     static constexpr TokenId kBos = 0; // <｜begin▁of▁sentence｜>
+    // --loop-scope thinking: the tokens that open a reasoning and that end it, </think>, a user's
+    // turn and the end of a turn, as the adapters' releases follow them (append_single_rows).
+    struct LoopScopeMarkers {
+        TokenId open = 0;
+        std::vector<TokenId> close;
+    };
+    std::optional<LoopScopeMarkers> loop_scope;
 
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
@@ -1022,6 +1044,19 @@ struct DeepSeekV41Core::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+        if (options.loop_depth.scope == LoopScope::Thinking) {
+            const auto marker = [&](std::string_view text) {
+                const std::vector<TokenId> ids = i.frontend.tokenize_text(text);
+                if (ids.size() != 1) {
+                    throw std::invalid_argument("--loop-scope thinking: the tokenizer lacks " +
+                                                std::string(text));
+                }
+                return ids.front();
+            };
+            loop_scope = LoopScopeMarkers{
+                .open  = marker("<think>"),
+                .close = {marker("</think>"), marker("<｜User｜>"), marker("<｜end▁of▁sentence｜>")}};
+        }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
@@ -1032,12 +1067,19 @@ struct DeepSeekV41Core::Impl {
             auto* executor            = i.executor.get();
             const auto* spine_model   = i.model->dspine();
             // A loop adapter (in the artifact identity, an overlay's included) changes the states
-            // with its passes and LoopCD-Hidden's weight and reference.
+            // with its passes, LoopCD-Hidden's weight and reference, its halting threshold and the
+            // tokens it applies to.
             std::string loop;
             if (const auto& run = i.model->config().loop; run && run->looping()) {
                 loop = "-loop" + std::to_string(run->passes) + "-cd" +
                        std::to_string(std::bit_cast<std::uint32_t>(run->cd_omega)) +
                        (run->cd_reference_first ? "f" : "p");
+                if (run->halts()) {
+                    loop += "-halt" +
+                            std::to_string(std::bit_cast<std::uint32_t>(run->halt_threshold)) +
+                            (options.loop_depth.early_exit ? "-exit" : "");
+                }
+                if (options.loop_depth.scope == LoopScope::Thinking) { loop += "-think"; }
             }
             const std::string profile = context_image_profile(
                 "deepseek_v41", i.model->info().artifact_id, options.kv_cache,
@@ -2217,7 +2259,7 @@ struct DeepSeekV41Core::Impl {
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
     void save_expert_profile() {
         if (instance.record_profile.empty()) { return; }
-        models::write_expert_profile(instance.record_profile, instance.model->info().artifact_id,
+        models::write_expert_profile(instance.record_profile, instance.model->info().base_artifact_id,
                                      instance.executor->expert_totals());
     }
 
@@ -3345,6 +3387,26 @@ struct DeepSeekV41Core::Impl {
         }
     }
 
+    // --loop-scope thinking: a flag for each of `tokens`, the next ones of slot `s`'s sequence, that
+    // takes one pass of the loop: it lies outside a reasoning, </think> itself included. The last
+    // marker of the tokens read so far decides.
+    void append_single_rows(std::uint32_t s, std::span<const TokenId> tokens,
+                            std::vector<std::uint8_t>& out) const {
+        const LoopScopeMarkers& m = *loop_scope;
+        const auto closes         = [&](TokenId token) {
+            return std::find(m.close.begin(), m.close.end(), token) != m.close.end();
+        };
+        const auto& fed = slots[s].fed;
+        const auto last = std::find_if(fed.rbegin(), fed.rend(), [&](TokenId token) {
+            return token == m.open || closes(token);
+        });
+        bool thinking   = last != fed.rend() && *last == m.open;
+        for (const TokenId token : tokens) {
+            thinking = token == m.open || (thinking && !closes(token));
+            out.push_back(thinking ? 0 : 1);
+        }
+    }
+
     void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
         auto& executor = *instance.executor;
         std::vector<std::uint32_t> sequences;
@@ -3355,7 +3417,11 @@ struct DeepSeekV41Core::Impl {
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
-        executor.decode(sequences, tokens);
+        std::vector<std::uint8_t> single;
+        for (std::size_t j = 0; loop_scope && j < batch.size(); ++j) {
+            append_single_rows(sequences[j], std::span(tokens).subspan(j, 1), single);
+        }
+        executor.decode(sequences, tokens, single);
         NINFER_CUDA_STAGE("decode");
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
@@ -3433,6 +3499,19 @@ struct DeepSeekV41Core::Impl {
                 batch[j]->budget->remaining());
             draft_extents[j] =
                 static_cast<std::uint32_t>(std::min<std::size_t>(draft_extents[j], remaining - 1));
+            if (loop_scope) {
+                // A draft that opens a reasoning after tokens of one pass waits for the next round
+                // (Executor::verify).
+                std::vector<TokenId> row{anchors[j]};
+                row.insert(row.end(), proposals[j].begin(),
+                           proposals[j].begin() + std::ptrdiff_t(draft_extents[j]));
+                std::vector<std::uint8_t> flags;
+                append_single_rows(sequences[j], row, flags);
+                const auto opens = std::adjacent_find(flags.begin(), flags.end(), std::greater<>{});
+                if (opens != flags.end()) {
+                    draft_extents[j] = static_cast<std::uint32_t>(opens - flags.begin());
+                }
+            }
         }
         const std::size_t k = std::max<std::size_t>(
             1, *std::max_element(draft_extents.begin(), draft_extents.end()));
@@ -3473,7 +3552,17 @@ struct DeepSeekV41Core::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
-        executor.verify(sequences, tokens, widths);
+        std::vector<std::uint8_t> single;
+        for (std::size_t j = 0; loop_scope && j < b; ++j) {
+            const std::size_t live = draft_extents[j] + 1;
+            append_single_rows(
+                sequences[j],
+                std::span(tokens).subspan(static_cast<std::size_t>(starts[j]), live), single);
+            // The columns past its drafts, which it never takes, run as its last one does.
+            const std::uint8_t last = single.back();
+            single.resize(single.size() + widths[j] - live, last);
+        }
+        executor.verify(sequences, tokens, widths, single);
         NINFER_CUDA_STAGE("verify.target");
 
         const cudaStream_t stream = executor.head_stream();

@@ -186,7 +186,7 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
                               {"architectures", "core_layers", "coda_lora_layers", "lora_rank",
                                "lora_alpha", "lora_targets", "entry_rank", "trained_passes",
                                "max_passes", "passes", "loop_cd"},
-                              {"source"}, "DeepSeek-V4.1 loop config");
+                              {"source", "horizon", "halting"}, "DeepSeek-V4.1 loop config");
     const auto& architectures = value.at("architectures");
     if (!architectures.is_array() || architectures.size() != 1 ||
         architectures[0] != "DeepseekV41LoopAdapter") {
@@ -219,21 +219,19 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     }
     loop.lora_rank  = integer(value, "lora_rank");
     loop.entry_rank = integer(value, "entry_rank");
-    // One product reads the query and key/value updates (two ranks), another the grouped output
-    // projection's (a rank per group): ops::lowrank_project(_groups) take 128 rows.
     for (const auto rank : {loop.lora_rank, loop.entry_rank}) {
         if (rank > 128 || rank % 4 != 0) {
             throw ArtifactError("loop adapter ranks are multiples of four up to 128");
         }
-    }
-    if (loop.lora_rank * std::max(text.o_groups, 2U) > 128) {
-        throw ArtifactError("loop adapter ranks exceed one low-rank product's 128");
     }
     loop.lora_alpha = real(value, "lora_alpha");
     const auto& targets = value.at("lora_targets");
     if (!targets.is_array() || targets.empty()) {
         throw ArtifactError("loop lora_targets must list the updated projections");
     }
+    // One product reads the query and key/value updates (two ranks), another the grouped output
+    // projection's (a rank per group): ops::lowrank_project(_groups) take 128 rows.
+    std::uint32_t ranks = 2;
     for (const auto& target : targets) {
         static constexpr std::array kTargets{"attention/query_a", "attention/kv",
                                              "attention/query_b", "attention/output_a",
@@ -243,6 +241,10 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
         if (std::find(kTargets.begin(), kTargets.end(), name) == kTargets.end()) {
             throw ArtifactError("loop lora target " + name + " is not a DeepSeek-V4.1 projection");
         }
+        if (name == "attention/output_a") { ranks = std::max(ranks, text.o_groups); }
+    }
+    if (loop.lora_rank * ranks > 128) {
+        throw ArtifactError("loop adapter ranks exceed one low-rank product's 128");
     }
     loop.trained_passes = integer(value, "trained_passes");
     loop.max_passes     = integer(value, "max_passes");
@@ -274,6 +276,31 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
         loop.cd_omega = loop.passes >= 2 ? cd.at("omega").get<float>() : 0.0F;
     }
     if (!std::isfinite(loop.cd_omega)) { throw ArtifactError("LoopCD omega must be finite"); }
+    if (value.contains("horizon")) {
+        if (!value.at("horizon").is_boolean()) { throw ArtifactError("loop horizon is a boolean"); }
+        loop.horizon = value.at("horizon").get<bool>();
+    }
+    if (value.contains("halting")) {
+        const auto& halting = value.at("halting");
+        artifact::require_members(halting, {"threshold", "min_depth"}, {}, "loop halting config");
+        const auto& threshold = halting.at("threshold");
+        if (!threshold.is_number()) { throw ArtifactError("loop halting threshold is a number"); }
+        loop.halting        = true;
+        loop.halt_min_depth = integer(halting, "min_depth");
+        loop.halt_threshold = options.halt_threshold.value_or(threshold.get<float>());
+        if (!(loop.halt_threshold >= 0 && loop.halt_threshold < 1)) {
+            throw ArtifactError("a loop halting threshold lies in [0, 1)");
+        }
+    } else if (options.halt_threshold.value_or(0.0F) != 0) {
+        throw ArtifactError("--loop-halt-threshold needs an adapter with a halting head");
+    }
+    if (options.early_exit && !loop.halts()) {
+        throw ArtifactError("--loop-early-exit needs an adapter with a halting head, a threshold "
+                            "above 0 and more passes than the head's first");
+    }
+    if (options.scope != LoopScope::All && loop.passes < 2) {
+        throw ArtifactError("--loop-scope thinking needs --loop-passes 2 or more");
+    }
     // Pass 0 runs every block in order; the later passes repeat the core after it, before the
     // blocks that follow it.
     for (std::uint32_t layer = 0; layer < text.num_hidden_layers; ++layer) {
@@ -303,8 +330,9 @@ TextConfig parse_text_config(const artifact::Directory& directory, const LoopDep
         if (component.target != "text") { throw ArtifactError("loop: target must be text"); }
         apply_loop(text, component.config, options);
     } else if (!options.defaulted()) {
-        throw ArtifactError("--loop-passes, --loop-cd-omega and --loop-cd-ref need a loop "
-                            "adapter, and this artifact has none");
+        throw ArtifactError("--loop-passes, --loop-cd-omega, --loop-cd-ref, --loop-halt-threshold, "
+                            "--loop-early-exit and --loop-scope need a loop adapter, and this "
+                            "artifact has none");
     }
     return text;
 }

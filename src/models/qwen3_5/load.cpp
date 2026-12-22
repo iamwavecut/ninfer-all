@@ -232,6 +232,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
     out->info.artifact_id     = reader.artifact_id();
+    out->info.base_artifact_id = reader.base_artifact_id();
     out->info.expert_counts   = reader.directory().expert_counts;
     return LoadPlan(std::move(out));
 }

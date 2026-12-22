@@ -130,6 +130,12 @@ struct ExecutorOptions {
     // --gumbel-sampling: the DSpark draft() may take a sampler, whose Markov chain then draws its
     // drafts (runtime/contract/draft_sampling.h).
     bool sampled_drafts = false;
+    // A loop adapter's halting head: a decode or verification step whose every row has halted skips
+    // the passes left (LoopDepthOptions::early_exit). Not beside a drafter whose taps read a core
+    // block's last pass.
+    bool loop_early_exit = false;
+    // Rows of decode() and verify() may take one pass of a looped core (LoopScope::Thinking).
+    bool loop_single_rows = false;
     // The Engram table's rows and how they are read; none runs the model without its Engram (a
     // non-standard mode that degrades the output).
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
@@ -269,6 +275,15 @@ public:
     // (loop_cd_off) and restoring them sets it. No effect without LoopCD-Hidden.
     void set_loop_cd(std::uint32_t sequence, bool on);
     [[nodiscard]] bool loop_cd_off(std::uint32_t sequence) const;
+    // With loop_early_exit: the decode and verification steps since warm_up(), and those of them
+    // that skipped passes.
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> loop_exits() const noexcept;
+    // With loop_single_rows: the steps since warm_up() whose every row took one pass.
+    [[nodiscard]] std::uint64_t loop_single_steps() const noexcept;
+    // The packed window latents of `position` that block `layer` keeps for pass `pass`.
+    [[nodiscard]] std::vector<std::uint8_t> window_row(std::uint32_t sequence, std::uint32_t layer,
+                                                       std::uint32_t pass,
+                                                       std::uint32_t position) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();
@@ -345,7 +360,13 @@ public:
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
-    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    // With loop_single_rows, `single` flags the rows (one flag each; empty: none) that take one
+    // pass of a looped core as the base model runs it: no LoopCD-Hidden, no low-rank update and no
+    // halting head. The later passes' windows keep the first pass's rows of those tokens. A step
+    // whose every row is flagged runs each block once; in any other the result of a row does not
+    // depend on the rows beside it.
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                std::span<const std::uint8_t> single = {});
     // BF16 [vocab, rows], ready on head_stream().
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
@@ -369,9 +390,12 @@ public:
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
     // widths[j] tokens of sequence j (its anchor, then its drafts; without widths, tokens.size() /
     // sequences.size() each) at its next positions, as decode rows: logits one column each,
-    // sequence by sequence. The positions advance only with commit().
+    // sequence by sequence. The positions advance only with commit(). `single` flags tokens as
+    // decode() has them; a sequence's row of every pass may not follow one of its flagged rows in
+    // the same call, whose later passes' window rows it would read before they are kept.
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {});
+                std::span<const std::uint32_t> widths = {},
+                std::span<const std::uint8_t> single  = {});
     // Keeps the first kept[j] (1..its width) of sequence j's verified tokens.
     // `hold_after[j]` (0: none; at most kept[j]): `holds[j]` also receives the state after that
     // many of sequence j's tokens, as hold() keeps it and restore_hold() returns to. Returns the

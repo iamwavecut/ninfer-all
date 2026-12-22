@@ -97,7 +97,8 @@ published adapter: [Looped Qwen3.8-27B](https://iamwavecut.github.io/ninfer-all/
 A DeepSeek-V4.1 adapter, kforge's sushi export (`sushi-dsv41-loop-v1`), converts the same way from
 the export's directory (`--source loop=DIR`), with `--model` naming a directory with
 DeepSeek-V4.1's `config.json`. The export records no run settings: `--loop-passes`,
-`--loop-cd-omega` and `--loop-cd-ref` set the overlay's defaults. Commands and the published
+`--loop-cd-omega` and `--loop-cd-ref` set the overlay's defaults, and a halting head's threshold
+comes with the head. Commands and the published
 overlays: [Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#converting-the-deepseek-v41-adapter).
 
 ## A mixed-precision Qwen3.8-27B GGUF

@@ -922,14 +922,16 @@ The builds are of 22 December 2026, CUDA 12.9 on the V100 and P40 and CUDA 13.4 
 |  | F16 | 1,000,065 | 1 h 22 min | 202.1 | 20.5 | — |
 | Tesla P40, 250 W | F16 | 4,097 | 16.6 s | 246.6 | 8.8 | 12.6 |
 |  | F16 | 64,000 | 5 min 56 s | 180.0 | 8.4 | 13.3 |
+|  | `int8` | 1,000,065 | 8 h 18 min | 33.5 | 4.5 | — |
 
-A dash marks a run that was not completed. A million-token prompt reads slower than a short one because the 13 full-attention blocks score
+A dash marks a run that was not made or not completed. A million-token prompt reads slower than a short one because the 13 full-attention blocks score
 every earlier position. At that length a verification of several rows costs far more than a single
 step: drafts gained 2% on the PRO 6000, and lost 21% on the RTX 5090, 26% on the
 RTX 4090 and 35% on the RTX 3090. `--spec none` turns them off. The million
 tokens take 13.1 GiB of cache in F16 and 6.8 GiB in `int8`. With the weights and workspace that was 27.0
 and 21.7 GiB of the GPU without drafts, 28.8 and 21.1 GiB with them: on 24 GB the Engine halves the prompt
-chunk to 1,024 tokens to make room for the drafter.
+chunk to 1,024 tokens to make room for the drafter. The P40 ran in 1,024-token chunks without drafts too,
+in 19.4 GiB.
 
 **Beside NVFP4.** On each card the same build and documents with the
 [NVFP4 artifact](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all), at 7 drafts (4 on the V100):

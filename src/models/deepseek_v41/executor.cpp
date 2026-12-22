@@ -297,6 +297,20 @@ struct Pass {
     int spine_row = 0;
 };
 
+// The rows of a decode or verification step that take one pass of a looped core
+// (ExecutorOptions::loop_single_rows): none, every row, or those the staged flags name.
+enum class SingleRows : std::uint8_t { None, All, Some };
+
+// The visits a pass runs: every one, or one part of a decode or verification step that may leave
+// the core early (Impl::run_step()): up to a halting head's exit, from there on, or, with every row
+// halted after `exited` passes, the blocks after the core. `single` names the rows of one pass; with
+// All the visits are the base model's.
+struct VisitSpan {
+    std::size_t begin = 0, end = std::numeric_limits<std::size_t>::max();
+    int exited        = 0;
+    SingleRows single = SingleRows::None;
+};
+
 // A loop adapter's low-rank update of one projection: down FP32 [K, R], up FP32 [R, N].
 struct LowRank {
     Tensor down, up;
@@ -319,16 +333,27 @@ struct Visit {
     bool anchor = false;
     int entry   = -1;
     // After it: the pass's exit kept for the next pass's entry, pass 0's kept as LoopCD's first
-    // reference, LoopCD-Hidden on the last pass's.
-    bool exit = false, keep_first = false, contrast = false;
+    // reference, LoopCD-Hidden on the last pass's. A halting head settles the tokens it halts at a
+    // pass's exit (`settle`: the passes run so far, 0 where it does not run), and the last pass's
+    // exit gives the coda each settled token's state; the coda's updates leave out the tokens
+    // settled after the first pass (`halting_coda`, where the head runs after it).
+    // In a step with rows of one pass, those settle at pass 0's exit (`single`) before the head
+    // reads the others (`head`), whose first pass otherwise starts every row unsettled (`starts`).
+    bool exit = false, keep_first = false, contrast = false, halting_coda = false;
+    bool single = false, head = false, starts = false;
+    int settle = 0;
     // The block's last visit: the drafters tap its input, a DSpine drafter its output.
     bool last = true;
 };
 
 // A pass's loop state, from its first row on: the anchor's streams and pre mix, the previous pass's
-// exit and pass 0's ([rows][streams][hidden] and [rows][streams] FP32).
+// exit and pass 0's ([rows][streams][hidden] and [rows][streams] FP32). With a halting head also each
+// settled row's coda input and pre mix, the pass it settled at (ops::loop_stack_halt's depth) and
+// the lanes of LoopCD over the rows a pass settles (I32 [rows] each).
 struct LoopPlanes {
     float *anchor = nullptr, *previous = nullptr, *first = nullptr, *anchor_pre = nullptr;
+    float *settled = nullptr, *settled_pre = nullptr;
+    std::int32_t *depth = nullptr, *settled_lanes = nullptr;
 };
 
 // LoopCD's rows of a visit's columns: rows [row, row + count) of the call, whose lanes `lanes`
@@ -383,11 +408,19 @@ struct Executor::Impl {
 
     struct ExpertPeer {
         cudaStream_t stream = nullptr;
+        // Beside an elastic expert cache (elastic, peer_elastic()) the workspace takes
+        // kept_moe_tokens()' parts, enough for decoding and verification; a prompt call wider
+        // than that borrows the workspace of its chunk from this rank's own cache (lend_peers(),
+        // give_back_peers()), `lent_space` over `lent` while it runs.
         std::unique_ptr<WorkspaceArena> workspace;
         // Its CPU share of a call's missing experts (outlives `delivery`, whose service calls it).
         std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
         ExpertDeliveryStats startup;
+        bool elastic = false;
+        DeviceBuffer lent;
+        std::unique_ptr<WorkspaceArena> lent_space;
+        [[nodiscard]] WorkspaceArena& space() const { return lent_space ? *lent_space : *workspace; }
     };
 
     std::vector<ExpertPeer> expert_peers; // by rank; rank 0's is unused
@@ -421,6 +454,8 @@ struct Executor::Impl {
     std::vector<std::uint32_t> decoder_from;
     std::vector<std::uint8_t> decoder_behind;
     DeviceBuffer d_tokens, d_positions, d_sequences, d_select_done;
+    // A step's rows of one pass (ExecutorOptions::loop_single_rows): I32 1, the others' 0.
+    DeviceBuffer d_singles;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
     DeviceBuffer logits_bf16;
@@ -533,10 +568,36 @@ struct Executor::Impl {
         Tensor down, up;
     };
     std::vector<Visit> visits;
+    // With ExecutorOptions::loop_single_rows: the visits of a step whose every row takes one pass
+    // (each block once, as the base model runs), and those of a step of both kinds of rows, which
+    // are `visits` with the rows of one pass settled after the first. Either gives the later passes'
+    // rings the first pass's window rows of those rows after visit `mirror_after` of its list.
+    std::vector<Visit> single_visits, mixed_visits;
+    std::size_t single_mirror = 0, mixed_mirror = 0;
     std::vector<LoopLora> loop_lora;
     std::vector<LoopEntry> loop_entries;
     DeviceBuffer loop_omega, loop_lanes;
+    // The halting head, and while a coda visit runs the depths of its rows (loop_enter()).
+    ops::LoopHaltHead halt_head;
+    float halt_logit                = 0;
+    const std::int32_t* coda_depths = nullptr;
     std::vector<std::uint8_t> loop_cd_off;
+    // Where a step may leave the core (ExecutorOptions::loop_early_exit): the visits up to each exit
+    // the head reads and the passes run by then, none without the option; the first visit after the
+    // core; the depths of a step of t rows on the device (by t) and on the host; and how many steps
+    // ran and left early.
+    struct CoreExit {
+        std::size_t end = 0;
+        int passes      = 0;
+    };
+    std::vector<CoreExit> core_exits;
+    std::size_t after_core = 0;
+    std::array<const std::int32_t*, std::size_t(ops::kMaximumDecodeRows) + 1> step_depths{};
+    std::unique_ptr<PinnedHostBuffer> h_depths;
+    std::unique_ptr<CudaCompletionEvent> depths_copied;
+    bool warming = false; // warm_up(): a step also runs what it would after each exit
+    bool warmed  = false; // warm_up() captured the graphs of every shape
+    std::uint64_t loop_steps = 0, loop_exits = 0, loop_singles = 0;
 
     Impl(const Model& m, DeviceContext& d, ExecutorOptions o)
         : model(m), device(d), options(std::move(o)), config(m.config()),
@@ -829,7 +890,8 @@ struct Executor::Impl {
         // A split selection's counters (index_block), zero between its kernels.
         d_select_done = DeviceBuffer(std::size_t(std::max(sms, 1)) * 4);
         CUDA_CHECK(cudaMemset(d_select_done.p, 0, std::size_t(std::max(sms, 1)) * 4));
-        h_staging   = std::make_unique<PinnedHostBuffer>(3 * rows * 4);
+        if (options.loop_single_rows) { d_singles = DeviceBuffer(rows * 4); }
+        h_staging   = std::make_unique<PinnedHostBuffer>(4 * rows * 4);
         staged      = std::make_unique<CudaCompletionEvent>(device);
         logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
         if (options.engram_table) {
@@ -864,6 +926,7 @@ struct Executor::Impl {
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine) { make_spine(); }
+        plan_core_exits();
         try {
             allocate_expert_peers();
             if (split_by_room) { size_expert_ranges(); }
@@ -997,6 +1060,7 @@ struct Executor::Impl {
 
     [[nodiscard]] bool loops() const noexcept { return config.loop && config.loop->looping(); }
     [[nodiscard]] bool contrasts() const noexcept { return loops() && config.loop->cd_omega != 0; }
+    [[nodiscard]] bool halts() const noexcept { return config.loop && config.loop->halts(); }
     // LoopCD's reference is pass 0's exit, kept apart from the previous pass's (three passes or
     // more against the first).
     [[nodiscard]] bool keeps_first() const noexcept {
@@ -1043,11 +1107,30 @@ struct Executor::Impl {
             }
             const int stack = streams * hidden;
             const auto e    = std::int32_t(loop.entry_rank);
-            for (const LoopEntryWeights& entry : w.entries) {
-                loop_entries.push_back({ops::LoopGateRow{.base = loop_tensor(entry.state_gate, stack)},
-                                        ops::LoopGateRow{.base = loop_tensor(entry.mix_gate, stack)},
+            // Pass p's entry: its slot's gates, with a horizon the row of the passes left after it.
+            for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                const std::uint32_t slot      = loop.entry_slot(pass);
+                const LoopEntryWeights& entry = w.entries.at(slot);
+                const auto gate = [&](WeightId base, const std::optional<WeightId>& remaining) {
+                    ops::LoopGateRow row{.base = loop_tensor(base, stack)};
+                    if (remaining) {
+                        const Tensor all =
+                            loop_tensor(*remaining, stack, std::int32_t(loop.horizon_rows(slot)));
+                        row.remaining = Tensor(static_cast<float*>(all.data) +
+                                                   std::size_t(loop.horizon_row(pass)) * stack,
+                                               DType::FP32, {stack});
+                    }
+                    return row;
+                };
+                loop_entries.push_back({gate(entry.state_gate, entry.state_gate_remaining),
+                                        gate(entry.mix_gate, entry.mix_gate_remaining),
                                         loop_tensor(entry.down, 2 * hidden, e),
                                         loop_tensor(entry.up, e, hidden)});
+            }
+            if (loop.halts()) {
+                halt_head  = {loop_tensor(w.halt->weight, hidden), loop_tensor(w.halt->streams, streams),
+                              loop_tensor(w.halt->bias, 1)};
+                halt_logit = std::log(loop.halt_threshold / (1.0F - loop.halt_threshold));
             }
             if (contrasts()) {
                 const std::vector<float> omega(options.sequences, loop.cd_omega);
@@ -1059,6 +1142,7 @@ struct Executor::Impl {
                 loop_lanes.copy_from_host(lanes.data(), lanes.size() * sizeof(std::int32_t));
             }
         }
+        const std::uint32_t head_from = loops() ? config.loop->halt_min_depth : 0;
         for (const LoopVisit& v : list) {
             Visit visit;
             visit.layer = int(v.layer);
@@ -1069,18 +1153,79 @@ struct Executor::Impl {
                     const bool first = v.layer == loop.core_begin;
                     const bool last  = v.layer + 1 == loop.core_end;
                     visit.anchor     = v.pass == 0 && first;
-                    visit.entry      = v.pass > 0 && first ? int(loop.entry_slot(v.pass)) : -1;
+                    visit.entry      = v.pass > 0 && first ? int(v.pass) - 1 : -1;
+                    visit.settle     = last && loop.halts() && v.pass + 1 >= loop.halt_min_depth
+                                           ? int(v.pass) + 1
+                                           : 0;
                     visit.exit       = last && v.pass + 1 < loop.passes;
+                    visit.head       = visit.settle > 0 && visit.exit;
+                    visit.starts     = visit.head && v.pass + 1 == head_from;
                     visit.keep_first = last && v.pass == 0 && keeps_first();
                     visit.contrast   = last && v.pass + 1 == loop.passes && contrasts();
                     visit.last       = v.pass + 1 == loop.passes;
                     if (v.pass > 0) { visit.lora = &loop_lora.at(v.layer - loop.core_begin); }
                 } else if (loop.coda(v.layer)) {
-                    visit.lora = &loop_lora.at(v.layer - loop.core_begin);
+                    visit.lora         = &loop_lora.at(v.layer - loop.core_begin);
+                    visit.halting_coda = loop.halts() && loop.halt_min_depth == 1;
                 }
             }
             visits.push_back(visit);
         }
+        if (options.loop_single_rows) { plan_single_rows(); }
+    }
+
+    // single_visits and mixed_visits of ExecutorOptions::loop_single_rows.
+    void plan_single_rows() {
+        if (!loops()) {
+            throw std::invalid_argument(
+                "--loop-scope thinking needs a loop adapter that runs two passes or more");
+        }
+        const LoopConfig& loop = *config.loop;
+        for (const Visit& v : visits) {
+            const bool core = loop.core(std::uint32_t(v.layer));
+            if (v.pass == 0) {
+                Visit once;
+                once.layer = v.layer;
+                single_visits.push_back(once);
+                if (core) { single_mirror = single_visits.size() - 1; }
+            }
+            Visit mixed = v;
+            if (core && std::uint32_t(v.layer) + 1 == loop.core_end) {
+                mixed.settle = v.pass == 0 || v.last || v.head ? v.pass + 1 : 0;
+                mixed.single = v.pass == 0;
+                mixed.starts = false;
+            }
+            mixed.halting_coda = loop.coda(std::uint32_t(v.layer));
+            mixed_visits.push_back(mixed);
+            if (core) { mixed_mirror = mixed_visits.size() - 1; }
+        }
+    }
+
+    // The exits of ExecutorOptions::loop_early_exit (core_exits).
+    void plan_core_exits() {
+        if (!options.loop_early_exit) { return; }
+        if (!halts()) {
+            throw std::invalid_argument("--loop-early-exit needs a loop adapter with a halting head, "
+                                        "a threshold above 0 and passes after the head's first");
+        }
+        const LoopConfig& loop = *config.loop;
+        for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+            // The last core block's output is the coda's input, which every step has.
+            const bool tapped = (drafter && drafter->target_of[layer] >= 0) ||
+                                (spine && layer + 1 < loop.core_end && spine->tap_of(layer) >= 0);
+            if (tapped) {
+                throw std::invalid_argument("--loop-early-exit: the drafter reads block " +
+                                            std::to_string(layer) + "'s last pass");
+            }
+        }
+        for (std::size_t v = 0; v < visits.size(); ++v) {
+            if (visits[v].settle > 0 && visits[v].exit) {
+                core_exits.push_back({v + 1, visits[v].settle});
+            }
+            if (loop.core(std::uint32_t(visits[v].layer))) { after_core = v + 1; }
+        }
+        h_depths = std::make_unique<PinnedHostBuffer>(step_depths.size() * sizeof(std::int32_t));
+        depths_copied = std::make_unique<CudaCompletionEvent>(device);
     }
 
     // The window ring of block p's pass `pass`, or its checkpoint.
@@ -1092,21 +1237,30 @@ struct Executor::Impl {
     }
 
     // FP32 values of a row of LoopPlanes: the anchor's and the previous exit's streams (and pass
-    // 0's when kept apart), and the anchor's pre mix.
-    [[nodiscard]] std::size_t loop_row_floats() const {
+    // 0's when kept apart), and the anchor's pre mix; with a halting head the settled rows' streams,
+    // pre mix, depth and lane, which a step with rows of one pass has too (`settles`).
+    [[nodiscard]] std::size_t loop_row_floats(bool settles = false) const {
         if (!loops()) { return 0; }
-        return std::size_t(keeps_first() ? 3 : 2) * streams * hidden + streams;
+        return std::size_t(keeps_first() ? 3 : 2) * streams * hidden + streams +
+               (halts() || settles ? std::size_t(streams) * hidden + streams + 2 : 0);
     }
 
-    // LoopPlanes of `rows` rows over `at` (loop_row_floats() a row).
-    [[nodiscard]] LoopPlanes loop_planes(float* at, std::size_t rows) const {
+    // LoopPlanes of `rows` rows over `at` (loop_row_floats(settles) a row).
+    [[nodiscard]] LoopPlanes loop_planes(float* at, std::size_t rows, bool settles = false) const {
         LoopPlanes out;
-        if (!loops()) { return out; }
+        if (at == nullptr) { return out; }
         const std::size_t plane = rows * std::size_t(streams) * hidden;
         out.anchor     = at;
         out.previous   = at + plane;
         out.first      = keeps_first() ? at + 2 * plane : nullptr;
         out.anchor_pre = at + (keeps_first() ? 3 : 2) * plane;
+        if (halts() || settles) {
+            out.settled       = out.anchor_pre + rows * std::size_t(streams);
+            out.settled_pre   = out.settled + plane;
+            out.depth         = reinterpret_cast<std::int32_t*>(out.settled_pre +
+                                                                rows * std::size_t(streams));
+            out.settled_lanes = out.depth + rows;
+        }
         return out;
     }
 
@@ -1114,9 +1268,16 @@ struct Executor::Impl {
     [[nodiscard]] LoopPlanes loop_rows(const LoopPlanes& planes, int row) const {
         if (planes.anchor == nullptr) { return planes; }
         const std::size_t stack = std::size_t(row) * streams * hidden;
-        return {planes.anchor + stack, planes.previous + stack,
-                planes.first != nullptr ? planes.first + stack : nullptr,
-                planes.anchor_pre + std::size_t(row) * streams};
+        LoopPlanes out{planes.anchor + stack, planes.previous + stack,
+                       planes.first != nullptr ? planes.first + stack : nullptr,
+                       planes.anchor_pre + std::size_t(row) * streams};
+        if (planes.settled != nullptr) {
+            out.settled       = planes.settled + stack;
+            out.settled_pre   = planes.settled_pre + std::size_t(row) * streams;
+            out.depth         = planes.depth + row;
+            out.settled_lanes = planes.settled_lanes + row;
+        }
+        return out;
     }
 
     // Before visit `v` over `n` rows of the streams h (their pre mix `pre`), `planes` at the same
@@ -1125,6 +1286,7 @@ struct Executor::Impl {
     const float* loop_enter(const Visit& v, float* h, int n, const LoopPlanes& planes,
                             const float* pre) {
         if (!loops() || n <= 0) { return pre; }
+        coda_depths             = v.halting_coda ? planes.depth : nullptr;
         const std::size_t stack = std::size_t(n) * streams * hidden;
         if (v.anchor) {
             if (pre == nullptr) { throw std::logic_error("deepseek_v41: a loop core at block 0"); }
@@ -1144,29 +1306,107 @@ struct Executor::Impl {
         return planes.anchor_pre;
     }
 
-    // After visit `v` over `n` rows of the streams h: the pass's exit kept, pass 0's kept, and
-    // LoopCD-Hidden on the last pass's exit over each segment's rows.
-    void loop_exit(const Visit& v, float* h, int n, const LoopPlanes& planes,
-                   std::span<const LoopSegment> segments) {
+    // LoopCD-Hidden on the rows of m against the pass's reference, over each segment's rows.
+    void loop_contrast(float* m, const LoopPlanes& planes, std::span<const LoopSegment> segments) {
+        const int w            = streams * hidden;
+        const float* reference = planes.first != nullptr ? planes.first : planes.previous;
+        for (const LoopSegment& part : segments) {
+            if (part.count <= 0) { continue; }
+            const std::size_t at = std::size_t(part.row) * w;
+            Tensor rows(m + at, DType::FP32, {w, part.count});
+            ops::loop_stack_cd_hidden(rows, Tensor(const_cast<float*>(reference) + at, DType::FP32,
+                                                   {w, part.count}),
+                                      streams, part.lanes, true, stream);
+        }
+    }
+
+    // After visit `v`, the end of a pass that is not the last: the step's rows of one pass settle
+    // after the first (`singles`: their staged flags), the head halts rows of the exit h, and each
+    // settled row's coda input is kept, its exit with LoopCD against the pass before it (none after
+    // the first pass), beside its pre mix.
+    void settle_rows(const Visit& v, float* h, const float* pre, int n, const LoopPlanes& planes,
+                     std::span<const LoopSegment> segments, const std::int32_t* singles) {
+        const int w = streams * hidden, depth = v.settle;
+        const Tensor state(h, DType::FP32, {w, n});
+        Tensor depths(planes.depth, DType::I32, {n});
+        if (v.single) {
+            // A flag of 1 is the depth its row settles at, 0 that of a row that goes on.
+            CUDA_CHECK(cudaMemcpyAsync(planes.depth, singles, std::size_t(n) * 4,
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        if (v.head) {
+            ops::loop_stack_halt(state, halt_head, halt_logit, depth, v.starts, depths, stream);
+        }
+        const ops::LoopDepthColumns halted{depths, depth, depth};
+        Tensor kept(planes.settled, DType::FP32, {w, n});
+        Tensor kept_pre(planes.settled_pre, DType::FP32, {streams, n});
+        ops::loop_copy_columns(state, halted, kept, stream);
+        ops::loop_copy_columns(Tensor(const_cast<float*>(pre), DType::FP32, {streams, n}), halted,
+                               kept_pre, stream);
+        if (depth < 2 || !contrasts()) { return; }
+        std::vector<LoopSegment> own(segments.begin(), segments.end());
+        for (LoopSegment& part : own) {
+            if (part.count <= 0) { continue; }
+            Tensor lanes(planes.settled_lanes + part.row, DType::I32, {part.count});
+            ops::loop_column_lanes(part.lanes,
+                                   {Tensor(planes.depth + part.row, DType::I32, {part.count}), depth,
+                                    depth},
+                                   lanes, stream);
+            part.lanes.rows      = lanes;
+            part.lanes.row_width = 1;
+        }
+        loop_contrast(planes.settled, planes, own);
+    }
+
+    // After visit `v` over `n` rows of the streams h (their pre mix `pre`): the rows that settle
+    // there (settle_rows), the pass's exit kept, pass 0's kept, and LoopCD-Hidden on the last pass's
+    // exit over each segment's rows, the rows settled before it back in their own state.
+    void loop_exit(const Visit& v, float* h, float* pre, int n, const LoopPlanes& planes,
+                   std::span<const LoopSegment> segments, const std::int32_t* singles = nullptr) {
         if (!loops() || n <= 0) { return; }
         const std::size_t stack = std::size_t(n) * streams * hidden;
+        if (v.settle > 0 && v.exit) { settle_rows(v, h, pre, n, planes, segments, singles); }
         if (v.exit) {
             CUDA_CHECK(cudaMemcpyAsync(planes.previous, h, stack * 4, cudaMemcpyDeviceToDevice, stream));
         }
         if (v.keep_first) {
             CUDA_CHECK(cudaMemcpyAsync(planes.first, h, stack * 4, cudaMemcpyDeviceToDevice, stream));
         }
-        if (!v.contrast) { return; }
-        const int w            = streams * hidden;
-        const float* reference = planes.first != nullptr ? planes.first : planes.previous;
-        for (const LoopSegment& part : segments) {
-            if (part.count <= 0) { continue; }
-            const std::size_t at = std::size_t(part.row) * w;
-            Tensor m(h + at, DType::FP32, {w, part.count});
-            ops::loop_stack_cd_hidden(m, Tensor(const_cast<float*>(reference) + at, DType::FP32,
-                                                {w, part.count}),
-                                      streams, part.lanes, true, stream);
+        if (v.contrast) { loop_contrast(h, planes, segments); }
+        if (v.settle > 0 && !v.exit) { restore_settled(h, pre, n, planes, v.settle - 1); }
+    }
+
+    // The coda input and pre mix of the rows settled within `passes` passes, into h and pre.
+    void restore_settled(float* h, float* pre, int n, const LoopPlanes& planes, int passes) {
+        const ops::LoopDepthColumns settled{Tensor(planes.depth, DType::I32, {n}), 1, passes};
+        const int w = streams * hidden;
+        Tensor rows(h, DType::FP32, {w, n}), mix(pre, DType::FP32, {streams, n});
+        ops::loop_copy_columns(Tensor(planes.settled, DType::FP32, {w, n}), settled, rows, stream);
+        ops::loop_copy_columns(Tensor(planes.settled_pre, DType::FP32, {streams, n}), settled, mix,
+                               stream);
+    }
+
+    // A step of n rows from staged row `row` whose every row settled within `passes` passes: the
+    // rings of the passes it skips take the last pass's rows (the release's eager mode), so that a
+    // later token's passes find this one's latents, and h and pre the rows' coda input.
+    void leave_core(float* h, float* pre, int row, int n, const LoopPlanes& planes, int passes) {
+        mirror_rings(passes, row, n);
+        restore_settled(h, pre, n, planes, passes);
+    }
+
+    // The window rows of a step's n rows from staged row `row`, from the rings of pass `passes` - 1
+    // to those of every later pass; with `rows` those of the rows it flags alone.
+    void mirror_rings(int passes, int row, int n, const std::int32_t* rows = nullptr) {
+        const LoopConfig& loop = *config.loop;
+        std::vector<kernels::RingPair> pairs;
+        for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+            for (int pass = passes; pass < int(loop.passes); ++pass) {
+                pairs.push_back({ring_of(layers[layer], passes - 1), ring_of(layers[layer], pass)});
+            }
         }
+        kernels::ring_mirror(pairs, kRing, std::int64_t(kRingBytes),
+                             static_cast<const std::int32_t*>(d_sequences.p) + row,
+                             static_cast<const std::int32_t*>(d_positions.p) + row, rows, n, stream);
     }
 
     // LoopCD's lanes of a prompt call's `count` columns, all of `sequence`, or of a decode or
@@ -1207,6 +1447,14 @@ struct Executor::Impl {
         return out;
     }
 
+    // A coda visit's u of the rows a halting head settled after the first pass: zeros, so that its
+    // updates add nothing to them.
+    void clear_settled(Tensor& u) {
+        if (coda_depths == nullptr) { return; }
+        ops::loop_clear_columns(
+            u, {Tensor(const_cast<std::int32_t*>(coda_depths), DType::I32, {u.ne[1]}), 1, 1}, stream);
+    }
+
     // The u of `updates` (each present one's down, of one input x BF16 [K, T]) in the workspace,
     // their rank rows in order; `offsets` receives each one's first row. Empty without updates.
     Tensor project_updates(std::initializer_list<const std::optional<LowRank>*> updates,
@@ -1223,6 +1471,7 @@ struct Executor::Impl {
         if (downs.empty()) { return {}; }
         Tensor u = workspace->alloc(DType::FP32, {total, x.ne[1]});
         ops::lowrank_project(x, downs, u, stream);
+        clear_settled(u);
         return u;
     }
 
@@ -1660,6 +1909,9 @@ struct Executor::Impl {
             peer.top_k           = transport.top_k;
             peer.cache_bytes     = options.expert_cache_bytes;
             peer.keep_free_bytes = launch_reserve();
+            // The compressed caches live on rank 0: no headroom for their growth here, and the
+            // cache gives memory back only to a prompt chunk's workspace (lend_peers()).
+            peer.elastic         = expert_peers[r].elastic;
             peer.disk            = options.expert_disk;
             peer.device_waits    = options.cuda_graphs;
             // The delivery serves the calls on the rank's expert-parallel stream.
@@ -1760,6 +2012,81 @@ struct Executor::Impl {
     [[nodiscard]] int max_moe_tokens() const {
         return std::max({int(options.prefill_chunk), int(options.sequences),
                          gguf::kMaxVectorColumns});
+    }
+
+    // The most tokens of one MoE call outside a prompt chunk: a decode step's or a verification's
+    // rows, a vector call's, and at least kKeptMoeTokens (as for rank 0's kept rows elsewhere).
+    // Another rank's workspace beside an elastic expert cache holds this many tokens' part.
+    static constexpr int kKeptMoeTokens = 2048;
+    [[nodiscard]] int kept_moe_tokens() const {
+        const int verify = int(options.sequences) * int(verify_drafts + 1);
+        return std::min(max_moe_tokens(),
+                        std::max({kKeptMoeTokens, verify, int(options.sequences),
+                                  gguf::kMaxVectorColumns}));
+    }
+
+    // Whether device rank r's expert cache is elastic: beside rank 0's, where the rank's device
+    // maps VMM granules.
+    [[nodiscard]] bool peer_elastic(std::size_t r) const {
+        return growing && vmm::granularity(device.rank(r).device) != 0;
+    }
+
+    // Under expert parallelism beside elastic expert caches, before a prompt call whose chunks
+    // reach `t` tokens, more than kept_moe_tokens(): every other elastic rank's workspace for the
+    // part of such a call, its own cache giving memory back as borrow_span() does on rank 0, so
+    // that those caches keep the memory while the sequences decode. False, every cache whole
+    // again, when one has no more to give. A call already lent keeps its loan. Outside capture.
+    bool lend_peers(int t) {
+        if (t <= kept_moe_tokens()) { return true; }
+        const std::size_t bytes = expert_part_bytes(t), need = bytes + launch_reserve();
+        for (std::size_t r = 1; r < expert_peers.size(); ++r) {
+            ExpertPeer& peer = expert_peers[r];
+            if (!peer.elastic || !peer.delivery || peer.lent.p) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            while (free < need && peer.delivery->shrink_cache(
+                                      std::max(need - free, std::size_t(64) << 20)) != 0) {
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            if (free >= need) {
+                try {
+                    peer.lent = DeviceBuffer(bytes);
+                } catch (const std::runtime_error&) {
+                    (void)cudaGetLastError(); // the failed allocation's error
+                }
+            }
+            if (!peer.lent.p) {
+                peer.delivery->grow_cache();
+                give_back_peers();
+                return false;
+            }
+            peer.lent_space = std::make_unique<WorkspaceArena>(DeviceSpan{peer.lent.p, bytes});
+        }
+        return true;
+    }
+
+    // After the call: every other rank's borrowed workspace back to its expert cache.
+    void give_back_peers() {
+        for (std::size_t r = 1; r < expert_peers.size(); ++r) {
+            ExpertPeer& peer = expert_peers[r];
+            if (!peer.lent.p) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            peer.lent_space.reset();
+            peer.lent = DeviceBuffer();
+            peer.delivery->grow_cache();
+        }
+    }
+
+    // lend_peers(t), else the error that a prompt chunk of `t` tokens has no memory on another
+    // rank.
+    void lend_peers_or_throw(int t) {
+        if (lend_peers(t)) { return; }
+        throw InsufficientMemory("DeepSeek-V4.1: no device memory left on another device for the "
+                                 "experts' workspace of a " + std::to_string(t) +
+                                 "-token prompt chunk; lower --prefill-chunk");
     }
 
     // Workspace of one rank's part of a call of up to `t` tokens (expert_part()).
@@ -1947,8 +2274,12 @@ struct Executor::Impl {
         expert_peers.resize(device.size());
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);
-            CUDA_CHECK(cudaStreamCreateWithFlags(&expert_peers[r].stream, cudaStreamNonBlocking));
-            expert_peers[r].workspace = std::make_unique<WorkspaceArena>(expert_part_bytes(t));
+            ExpertPeer& peer = expert_peers[r];
+            CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+            // Beside an elastic cache, kept_moe_tokens()' parts; a wider chunk borrows its own.
+            peer.elastic   = peer_elastic(r);
+            peer.workspace = std::make_unique<WorkspaceArena>(
+                expert_part_bytes(peer.elastic ? kept_moe_tokens() : t));
         }
         if (can_use_fast_exchange()) { select_fast_exchange(); }
         // Before the deliveries take what memory is left for their caches.
@@ -1967,10 +2298,36 @@ struct Executor::Impl {
     // Inkling 2's first 2048-token prompt loaded 72 MiB of them on an RTX 5070 (sm_120a).
     static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
 
+    // A block visit's share of a captured step (17-18 MiB for the base model's 40 blocks, 26-28 MiB
+    // for the 64 visits of three passes, on an L40S and an RTX 4090), and what a step cut at a
+    // halting head's exits (ExecutorOptions::loop_early_exit) takes beside its visits.
+    static constexpr std::size_t kVisitGraphBytes = std::size_t(460) << 10;
+    static constexpr std::size_t kExitGraphBytes  = std::size_t(8) << 20;
+
+    // What a loop's graphs take beside the base model's, which kGraphReserve covers: the later
+    // passes of every step, and with rows of one pass a step of the base model's visits for each
+    // shape and a decode step of both kinds for each batch from two rows on.
+    [[nodiscard]] std::size_t loop_graph_bytes() const {
+        if (!loops()) { return 0; }
+        const auto blocks = std::size_t(std::ranges::count(visits, 0, &Visit::pass));
+        // warm_up()'s shapes: up to eight sequences a decode step, up to eight verified rows.
+        const std::size_t steps    = std::min<std::size_t>(options.sequences, 8);
+        const std::size_t verified = std::min<std::size_t>(steps * (verify_drafts + 1), 8);
+        const std::size_t shapes   = steps + (verify_drafts > 0 ? verified : 0);
+        std::size_t count          = shapes * (visits.size() - blocks), cut = shapes;
+        if (options.loop_single_rows) {
+            count += shapes * blocks + (steps - 1) * visits.size();
+            cut += steps - 1;
+        }
+        return count * kVisitGraphBytes + (options.loop_early_exit ? cut * kExitGraphBytes : 0);
+    }
+
     // What the device keeps free beside the planned memory: the CUDA graphs' reserve where this run
-    // captures them (graphs are off for --no-cuda-graph), else the kernels' reserve.
+    // captures them (graphs are off for --no-cuda-graph), with a loop's own graphs until warm_up()
+    // has captured them, else the kernels' reserve.
     [[nodiscard]] std::size_t launch_reserve() const {
-        return options.cuda_graphs ? kGraphReserve : kKernelReserve;
+        if (!options.cuda_graphs) { return kKernelReserve; }
+        return kGraphReserve + (warmed ? 0 : loop_graph_bytes());
     }
     static constexpr std::size_t kKvHeadroom   = std::size_t(256) << 20;
 
@@ -2328,6 +2685,8 @@ struct Executor::Impl {
             if (expert_peers[r].stream == nullptr) { continue; }
             RankBinding bind(device, r);
             ninfer::wait_for_stream(expert_peers[r].stream);
+            expert_peers[r].lent_space.reset();
+            expert_peers[r].lent = DeviceBuffer();
             expert_peers[r].delivery.reset();
             expert_peers[r].cpu.reset();
             expert_peers[r].workspace.reset();
@@ -2448,7 +2807,10 @@ struct Executor::Impl {
         std::size_t pass = sum({t * s * h * 4, t * sites, mix_scratch_bytes,
                                 t * std::size_t(index_topk) * 4,
                                 t * std::size_t(candidate_words) * 4, t * listed * 4, t * 4,
-                                t * loop_row_floats() * 4});
+                                std::max(t * loop_row_floats(),
+                                         std::size_t(decode_rows()) *
+                                             loop_row_floats(options.loop_single_rows)) *
+                                    4});
         if (n > t) { pass = std::max(pass, span_buffers(n) + sum({mix_scratch_bytes})); }
         const std::size_t columns = std::size_t(config.engram.columns()) * config.engram.head_dim;
         const std::size_t engram_bytes = sum({t * columns * 2, t * 4, t * (s + 1) * h * 4});
@@ -2660,12 +3022,13 @@ struct Executor::Impl {
     }
 
     // Tokens, positions, and when given sequences, to the device.
+    // `singles`: a step's flags of its rows of one pass (d_singles), staged when some have them.
     void stage(std::span<const std::int32_t> a, std::span<const std::int32_t> b,
-               std::span<const std::int32_t> c) {
+               std::span<const std::int32_t> c, std::span<const std::int32_t> singles = {}) {
         staged->synchronize();
         auto* host = static_cast<std::int32_t*>(h_staging->data());
         const std::size_t rows = staging_rows();
-        if (a.size() > rows || b.size() > rows || c.size() > rows) {
+        if (a.size() > rows || b.size() > rows || c.size() > rows || singles.size() > rows) {
             throw std::invalid_argument("deepseek_v41 executor: staging overflow");
         }
         std::copy(a.begin(), a.end(), host);
@@ -2676,6 +3039,11 @@ struct Executor::Impl {
                                    cudaMemcpyHostToDevice, stream));
         if (!c.empty()) {
             CUDA_CHECK(cudaMemcpyAsync(d_sequences.p, host + 2 * rows, c.size() * 4,
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        if (!singles.empty()) {
+            std::copy(singles.begin(), singles.end(), host + 3 * rows);
+            CUDA_CHECK(cudaMemcpyAsync(d_singles.p, host + 3 * rows, singles.size() * 4,
                                        cudaMemcpyHostToDevice, stream));
         }
         staged->record(stream);
@@ -3035,6 +3403,7 @@ struct Executor::Impl {
                 Tensor(grouped, DType::BF16, {group_k, groups * t}),
                 vector ? ops::LowRankGroupLayout::Columns : ops::LowRankGroupLayout::Groups, downs,
                 u_groups, stream);
+            clear_settled(u_groups);
         }
         if (p.stq) {
             // The groups as the items of one STQ product, group g's rows [g][t][group_k].
@@ -3608,7 +3977,7 @@ struct Executor::Impl {
                         reinterpret_cast<const float*>(input + layout.scale),
                         reinterpret_cast<const std::int32_t*>(input + layout.ids),
                         reinterpret_cast<const float*>(input + layout.weights), t,
-                        fixed_part, *peer.workspace, peer.stream);
+                        fixed_part, peer.space(), peer.stream);
             if (mapped) {
                 fast_exchange->reply_fixed(r, fixed_part, std::size_t(t) * hidden, peer.stream);
             } else {
@@ -3864,7 +4233,7 @@ struct Executor::Impl {
                 static_cast<__nv_bfloat16*>(logits_bf16.p) + std::int64_t(first) * vocab, streams,
                 [&](std::size_t r, const void* input, const Weight& piece, int columns,
                     float* plane, __nv_bfloat16* out, cudaStream_t on) {
-                    WorkspaceArena& space = r == 0 ? *workspace : *expert_peers[r].workspace;
+                    WorkspaceArena& space = r == 0 ? *workspace : expert_peers[r].space();
                     auto inner            = space.scope();
                     Tensor rows_in(const_cast<void*>(input), DType::BF16, {hidden, columns});
                     project_on(rows_in, piece, plane, space, on);
@@ -4062,15 +4431,27 @@ struct Executor::Impl {
     }
 
     // A pass over staged rows (tokens, positions and, for decode rows, sequences on the device; the
-    // Engram rows copied).
-    void run(const Pass& s) {
-        const int t = s.t;
+    // Engram rows copied), or the part `span` of it: every part places the same buffers at the same
+    // workspace addresses, so a part reads what the parts before it left there.
+    void run(const Pass& s, const VisitSpan& span = {}) {
+        const int t       = s.t;
+        const auto& steps = span.single == SingleRows::All    ? single_visits
+                            : span.single == SingleRows::Some ? mixed_visits
+                                                              : visits;
+        // The flags of a step's rows of one pass, in a step of both kinds.
+        const std::int32_t* singles = span.single == SingleRows::Some
+                                          ? static_cast<const std::int32_t*>(d_singles.p) + s.row
+                                          : nullptr;
+        // The visit after which the later passes' rings take pass 0's rows of those rows.
+        const std::size_t mirror_after = span.single == SingleRows::All    ? single_mirror
+                                         : span.single == SingleRows::Some ? mixed_mirror
+                                                                           : steps.size();
         prompt_pass = s.chunk;
         image_mask  = step_images.empty() ? nullptr : static_cast<const std::uint8_t*>(d_image.p) + s.row;
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = alloc<float>(std::size_t(t) * streams * hidden);
-        embed(t, h);
+        if (span.begin == 0) { embed(t, h); }
         const int site = 2 * streams + streams * streams;
         Coefficients attention_site, ffn_site;
         for (Coefficients* c : {&attention_site, &ffn_site}) {
@@ -4092,7 +4473,8 @@ struct Executor::Impl {
             listed.candidate_list   = alloc<std::int32_t>(std::size_t(t) * capacity);
             listed.candidate_counts = alloc<std::int32_t>(std::size_t(t));
         }
-        const float* pre = nullptr; // the first block reads stream 0
+        // The first block reads stream 0.
+        const float* pre = span.begin == 0 ? nullptr : ffn_site.pre;
         // With the drafter, the pass's last rows (a window at most, or a prompt call's within the
         // window before the state its caller keeps) tap its target blocks.
         const int tap_row = !drafter ? t : s.tap_row >= 0 ? s.tap_row : t - std::min(t, window);
@@ -4141,15 +4523,23 @@ struct Executor::Impl {
             fast_peer_mask     = active_mask;
             fast_exchange->begin_pass(stream, fast_guard.streams, active_mask);
         }
+        // A step whose every row takes one pass keeps no state of the loop.
+        const bool looped  = loops() && span.single != SingleRows::All;
+        const bool settles = span.single == SingleRows::Some;
         const LoopPlanes planes =
-            loop_planes(loops() ? alloc<float>(std::size_t(t) * loop_row_floats()) : nullptr,
-                        std::size_t(t));
-        for (std::size_t v = 0; v < visits.size(); ++v) {
-            const Visit& visit = visits[v];
+            loop_planes(looped ? alloc<float>(std::size_t(t) * loop_row_floats(settles)) : nullptr,
+                        std::size_t(t), settles);
+        if (span.end < steps.size()) { step_depths.at(std::size_t(t)) = planes.depth; }
+        if (span.exited > 0) {
+            leave_core(h, ffn_site.pre, s.row, t, planes, span.exited);
+            if (singles != nullptr) { mirror_rings(1, s.row, t, singles); }
+        }
+        for (std::size_t v = span.begin; v < std::min(span.end, steps.size()); ++v) {
+            const Visit& visit = steps[v];
             const auto l       = std::size_t(visit.layer);
             const LayerPlan& p = layers[l];
-            if (v > 0 && visits[v - 1].last) {
-                spine_tap(std::size_t(visits[v - 1].layer), h, spine_row, t, spine_row);
+            if (v > 0 && steps[v - 1].last) {
+                spine_tap(std::size_t(steps[v - 1].layer), h, spine_row, t, spine_row);
             }
             // A prompt call under a prefill tail runs its decoder blocks over its rows from
             // decoder_row on; every other block, and every other pass, over all of them.
@@ -4174,7 +4564,7 @@ struct Executor::Impl {
                            pre == nullptr ? nullptr : pre + std::size_t(r) * streams);
             if (p.engram >= 0) { engram_block(p, hr, part.t, part); }
             mixes(p.hc_attention, hr, part.t, mix_scratch, a);
-            const bool kv_only = s.kv_only && v + 1 == visits.size();
+            const bool kv_only = s.kv_only && v + 1 == steps.size();
             attention(p, hr, entered, part.t, part, topk + std::size_t(r) * index_topk,
                       candidates == nullptr ? nullptr
                                             : candidates + std::size_t(r) * candidate_words,
@@ -4186,7 +4576,8 @@ struct Executor::Impl {
             const LoopSegment segment{0, part.t,
                                       s.chunk ? chunk_lanes(s.sequence, part.t)
                                               : row_lanes(s.row + r, part.t)};
-            loop_exit(visit, hr, part.t, rows, std::span(&segment, 1));
+            loop_exit(visit, hr, f.pre, part.t, rows, std::span(&segment, 1), singles);
+            if (v == mirror_after) { mirror_rings(1, s.row, t, singles); }
         }
         if (fast_guard.active) {
             fast_exchange->end_pass(stream, fast_guard.streams, fast_guard.mask);
@@ -4195,8 +4586,9 @@ struct Executor::Impl {
             fast_guard.active  = false;
         }
         image_mask = images;
+        if (span.end < steps.size()) { return; }
         if (!s.kv_only) {
-            spine_tap(std::size_t(visits.back().layer), h, spine_row, t, spine_row);
+            spine_tap(std::size_t(steps.back().layer), h, spine_row, t, spine_row);
         }
         if (spine && !s.chunk && s.seed) {
             // A decode step's rows continue their sequences' lanes (a verification's wait for
@@ -4288,7 +4680,7 @@ struct Executor::Impl {
             mixes(p.hc_ffn, h, t, mix_scratch, ffn_site);
             ffn(p, h, attention_site.pre, t, ffn_site, &visit, parts);
             pre = ffn_site.pre;
-            loop_exit(visit, h, t, planes, segments);
+            loop_exit(visit, h, ffn_site.pre, t, planes, segments);
         }
         spine_taps(std::size_t(visits.back().layer));
         for (std::size_t i = 0; drafter && i < parts.size(); ++i) {
@@ -4326,6 +4718,20 @@ struct Executor::Impl {
             impl.step_images.clear();
             impl.step_dead.clear();
             impl.image_mask = nullptr;
+        }
+    };
+
+    // A prompt call's borrowed memory, rank 0's span buffers and every other rank's workspace,
+    // given back when the call ends, also by an error: the next call finds every expert cache
+    // whole. The call gives it back itself when it completes, so that an error there reaches it.
+    struct Loans {
+        Impl& impl;
+        DeviceBuffer* borrowed = nullptr;
+        ~Loans() {
+            try {
+                impl.give_back_peers();
+                if (borrowed != nullptr) { impl.give_back(*borrowed); }
+            } catch (...) {} // a failed wait, under the error that ends the call
         }
     };
 
@@ -4410,6 +4816,8 @@ struct Executor::Impl {
         read_engram_rows(tokens, std::vector<std::uint32_t>(std::size_t(t), sequence), true, step_dead,
                          true);
         read_ahead(sequence, first + std::uint32_t(t), next);
+        Loans loans{*this};
+        lend_peers_or_throw(t);
         Pass s;
         s.t            = t;
         s.chunk        = true;
@@ -4426,6 +4834,7 @@ struct Executor::Impl {
             spine->commit(spine->lane(sequence), first + std::uint32_t(s.spine_row), 0,
                           std::uint32_t(t - s.spine_row), stream);
         }
+        give_back_peers();
         decoder_ran(sequence, first + std::uint32_t(t), decoder_row, t);
         positions[sequence] = first + std::uint32_t(t);
     }
@@ -4453,6 +4862,7 @@ struct Executor::Impl {
         }
         back(sequence, first + std::uint32_t(n));
         DeviceBuffer borrowed;
+        Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
             borrowed = borrow_span(std::uint32_t(n));
             if (!borrowed.p) {
@@ -4479,6 +4889,12 @@ struct Executor::Impl {
                         state_at, next);
                 return;
             }
+        }
+        if (!lend_peers(std::min(n, int(options.prefill_chunk)))) {
+            give_back(borrowed);
+            throw InsufficientMemory("DeepSeek-V4.1: no device memory left on another device for "
+                                     "the experts' workspace of a prompt span; lower "
+                                     "--prefill-chunk");
         }
         // The span's rows the decoder blocks run (all of them but under a prefill tail) and the
         // rows the drafter taps: those within the window before the state the caller keeps.
@@ -4577,7 +4993,7 @@ struct Executor::Impl {
                 mixes(p.hc_ffn, hc, s.t, mix_scratch, f);
                 ffn(p, hc, a.pre, s.t, f, &visit, std::span(&s, 1));
                 const LoopSegment segment{0, s.t, chunk_lanes(sequence, s.t)};
-                loop_exit(visit, hc, s.t, rows, std::span(&segment, 1));
+                loop_exit(visit, hc, f.pre, s.t, rows, std::span(&segment, 1));
             }
         }
         if (tapped > 0) {
@@ -4605,6 +5021,7 @@ struct Executor::Impl {
             read_head(row, t);
             score.hand(std::size_t(row), row_logits(std::size_t(t)));
         }
+        give_back_peers();
         give_back(borrowed);
         decoder_ran(sequence, first + std::uint32_t(n), decoder_row, n);
         positions[sequence] = first + std::uint32_t(n);
@@ -4737,7 +5154,11 @@ struct Executor::Impl {
         // Each piece's rows continue its sequence's Engram history; the read-ahead holds one
         // sequence's next call, which a shared pass does not use.
         read_engram_rows(tokens, owners, true);
+        // A pass of several pieces reaches up to a chunk's tokens, as forward() does.
+        Loans loans{*this};
+        lend_peers_or_throw(t);
         run_pieces(parts, tap_at, spine_at, t, logit_rows);
+        give_back_peers();
         for (std::size_t i = 0; i < parts.size(); ++i) {
             const Pass& s = parts[i];
             if (s.spine_row < s.t) {
@@ -4781,12 +5202,38 @@ struct Executor::Impl {
         }
     }
 
-    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens) {
+    // The rows of a step of `rows` that take one pass, from the caller's flags.
+    [[nodiscard]] SingleRows single_rows(std::span<const std::uint8_t> single, int rows) const {
+        if (single.empty()) { return SingleRows::None; }
+        if (single.size() != std::size_t(rows)) {
+            throw std::invalid_argument("deepseek_v41 step: a flag of one pass for each row");
+        }
+        const auto count = std::count_if(single.begin(), single.end(), [](auto f) { return f != 0; });
+        if (count == 0) { return SingleRows::None; }
+        if (!options.loop_single_rows) {
+            throw std::invalid_argument("deepseek_v41 step: rows of one pass need loop_single_rows");
+        }
+        return count == rows ? SingleRows::All : SingleRows::Some;
+    }
+
+    // The staged flags of a step's rows of one pass; only a step of both kinds reads them.
+    [[nodiscard]] static std::vector<std::int32_t> single_flags(std::span<const std::uint8_t> single,
+                                                                SingleRows kind) {
+        std::vector<std::int32_t> flags;
+        if (kind == SingleRows::Some) {
+            for (const std::uint8_t f : single) { flags.push_back(f != 0 ? 1 : 0); }
+        }
+        return flags;
+    }
+
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                std::span<const std::uint8_t> single = {}) {
         const int b = int(sequences.size());
         if (b <= 0 || std::uint32_t(b) > options.sequences || tokens.size() != sequences.size() ||
             b > ops::kMaximumDecodeRows) {
             throw std::invalid_argument("deepseek_v41 decode: invalid batch");
         }
+        const SingleRows kind = single_rows(single, b);
         std::vector<std::int32_t> pos(b), seq(b);
         for (int i = 0; i < b; ++i) {
             if (sequences[i] >= options.sequences ||
@@ -4801,18 +5248,62 @@ struct Executor::Impl {
             seq[i] = std::int32_t(sequences[i]);
         }
         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
-        stage(tokens, pos, seq);
+        stage(tokens, pos, seq, single_flags(single, kind));
         read_engram_rows(tokens, sequences, true);
         Pass s;
         s.t          = b;
         s.logit_rows = b;
         // Steps of more rows than the vector kernels take launch without a graph.
-        if (b <= gguf::kMaxVectorColumns) {
-            run_graph(std::uint32_t(b), [&] { run(s); });
-        } else {
-            run(s);
-        }
+        run_step(b <= gguf::kMaxVectorColumns ? std::uint32_t(b) : 0, s, kind);
         for (int i = 0; i < b; ++i) { positions[sequences[i]] += 1; }
+    }
+
+    // A decode or verification step, from the graphs of `key` (0: without graphs). With an early
+    // exit it runs up to each exit the halting head reads and waits for the rows' depths there: when
+    // every row has halted, the blocks after the core follow at once. A step whose every row takes
+    // one pass runs each block once; it and a step of both kinds have graphs of their own.
+    void run_step(std::uint32_t key, const Pass& s, SingleRows kind) {
+        const auto part = [&](std::uint32_t which, VisitSpan span) {
+            span.single = kind;
+            which |= kind == SingleRows::All ? 0x20000U : kind == SingleRows::Some ? 0x40000U : 0U;
+            if (key == 0) {
+                run(s, span);
+            } else {
+                run_graph(key | which, [&] { run(s, span); });
+            }
+        };
+        std::size_t begin = 0;
+        ++loop_steps;
+        if (kind == SingleRows::All) {
+            ++loop_singles;
+            part(0, {});
+            return;
+        }
+        for (std::size_t i = 0; i < core_exits.size(); ++i) {
+            const CoreExit& exit = core_exits[i];
+            const auto at        = std::uint32_t(i + 1);
+            part(at << 8, {begin, exit.end, 0});
+            const bool leave = all_settled(s.t);
+            if (leave || warming) { part(at << 12, {.begin = after_core, .exited = exit.passes}); }
+            // A capture waits for the graph before it (warm_up()).
+            if (warming) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+            if (leave && !warming) {
+                ++loop_exits;
+                return;
+            }
+            begin = exit.end;
+        }
+        part(0, {.begin = begin});
+    }
+
+    // Whether the halting head has halted every row of the step of t rows that runs.
+    [[nodiscard]] bool all_settled(int t) {
+        auto* host = static_cast<std::int32_t*>(h_depths->data());
+        CUDA_CHECK(cudaMemcpyAsync(host, step_depths.at(std::size_t(t)), std::size_t(t) * 4,
+                                   cudaMemcpyDeviceToHost, stream));
+        depths_copied->record(stream);
+        depths_copied->synchronize();
+        return std::all_of(host, host + t, [](std::int32_t depth) { return depth > 0; });
     }
 
     template <typename Body>
@@ -4836,7 +5327,8 @@ struct Executor::Impl {
     }
 
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {}) {
+                std::span<const std::uint32_t> widths = {},
+                std::span<const std::uint8_t> single  = {}) {
         const int n = int(sequences.size());
         if (verify_drafts == 0 || n <= 0 ||
             (widths.empty() && tokens.size() % sequences.size() != 0) ||
@@ -4855,6 +5347,7 @@ struct Executor::Impl {
         if (std::size_t(rows) != tokens.size() || rows > gguf::kMaxVectorColumns) {
             throw std::invalid_argument("deepseek_v41 verify: invalid width");
         }
+        const SingleRows kind = single_rows(single, rows);
         std::vector<std::int32_t> pos(rows), seq(rows);
         std::vector<std::uint32_t> owners(rows);
         verify_starts.assign(n, 0);
@@ -4874,16 +5367,23 @@ struct Executor::Impl {
                 pos[at]    = std::int32_t(positions[s] + i);
                 seq[at]    = std::int32_t(s);
                 owners[at] = s;
+                if (i > 0 && kind == SingleRows::Some && single[std::size_t(at)] == 0 &&
+                    single[std::size_t(at) - 1] != 0) {
+                    throw std::invalid_argument(
+                        "deepseek_v41 verify: a row of every pass after one of one pass");
+                }
             }
         }
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
-        stage(tokens, pos, seq);
+        stage(tokens, pos, seq, single_flags(single, kind));
         read_engram_rows(tokens, owners, false);
         Pass s;
         s.t          = rows;
         s.logit_rows = rows;
         s.seed       = false; // commit() seeds the rows it keeps
-        run_graph(16 + std::uint32_t(rows), [&] { run(s); });
+        // One of both kinds, a request's drafts across the end of its reasoning, is rare and
+        // launches without a graph.
+        run_step(kind == SingleRows::Some ? 0 : 16 + std::uint32_t(rows), s, kind);
         verify_widths = std::move(row_widths);
     }
 
@@ -5083,22 +5583,40 @@ struct Executor::Impl {
                 }
             }
         }
+        // With rows of one pass, each shape again with every row and with the last alone taking one,
+        // which a verification runs for its kernels only.
+        const auto kinds = [&](std::uint32_t rows, bool mixed) {
+            std::vector<std::vector<std::uint8_t>> out{{}};
+            if (options.loop_single_rows) {
+                out.emplace_back(rows, std::uint8_t{1});
+                if (rows > 1 && mixed) {
+                    out.emplace_back(rows, std::uint8_t{0});
+                    out.back().back() = 1;
+                }
+            }
+            return out;
+        };
+        warming = !core_exits.empty();
         for (int pass = 0; pass < 2; ++pass) { // eagerly, then captured
             std::vector<std::uint32_t> sequences;
             std::vector<std::int32_t> tokens;
             for (std::uint32_t b = 1; b <= batches; ++b) {
                 sequences.push_back(b - 1);
                 tokens.push_back(2);
-                decode(sequences, tokens);
-                CUDA_CHECK(ninfer::wait_for_stream(stream));
-                for (const std::uint32_t s : sequences) { reset_state(s); }
+                for (const auto& single : kinds(b, true)) {
+                    decode(sequences, tokens, single);
+                    CUDA_CHECK(ninfer::wait_for_stream(stream));
+                    for (const std::uint32_t s : sequences) { reset_state(s); }
+                }
             }
             for (const auto& [n, w] : rounds) {
                 const std::vector<std::uint32_t> owners(sequences.begin(), sequences.begin() + n);
-                verify(owners, std::vector<std::int32_t>(std::size_t(n) * w, 2));
-                commit(owners, std::vector<std::uint32_t>(n, 1));
-                CUDA_CHECK(ninfer::wait_for_stream(stream));
-                for (const std::uint32_t s : owners) { reset_state(s); }
+                for (const auto& single : kinds(n * w, pass == 0)) {
+                    verify(owners, std::vector<std::int32_t>(std::size_t(n) * w, 2), {}, single);
+                    commit(owners, std::vector<std::uint32_t>(n, 1));
+                    CUDA_CHECK(ninfer::wait_for_stream(stream));
+                    for (const std::uint32_t s : owners) { reset_state(s); }
+                }
             }
             if (drafter) {
                 std::vector<std::int32_t> drafts(std::size_t(drafter->block));
@@ -5112,6 +5630,9 @@ struct Executor::Impl {
                 reset_state(0);
             }
         }
+        warming    = false;
+        warmed     = batches == std::min<std::uint32_t>(options.sequences, 8);
+        loop_steps = loop_exits = loop_singles = 0;
         if (pages) {
             CUDA_CHECK(ninfer::wait_for_stream(stream));
             for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
@@ -5396,6 +5917,21 @@ std::uint32_t Executor::position(std::uint32_t sequence) const { return impl_->p
 
 void Executor::set_loop_cd(std::uint32_t sequence, bool on) { impl_->set_loop_cd(sequence, on); }
 
+std::vector<std::uint8_t> Executor::window_row(std::uint32_t sequence, std::uint32_t layer,
+                                               std::uint32_t pass, std::uint32_t position) const {
+    std::vector<std::uint8_t> out(kernels::kWindowRowBytes);
+    CUDA_CHECK(ninfer::wait_for_stream(impl_->stream));
+    CUDA_CHECK(cudaMemcpy(out.data(),
+                          Impl::ring_of(impl_->layers.at(layer), int(pass)) +
+                              std::size_t(sequence) * kRingBytes +
+                              std::size_t(position % kRing) * out.size(),
+                          out.size(), cudaMemcpyDeviceToHost));
+    return out;
+}
+std::pair<std::uint64_t, std::uint64_t> Executor::loop_exits() const noexcept {
+    return {impl_->loop_steps, impl_->loop_exits};
+}
+std::uint64_t Executor::loop_single_steps() const noexcept { return impl_->loop_singles; }
 bool Executor::loop_cd_off(std::uint32_t sequence) const {
     return impl_->loop_cd_off.at(sequence) != 0;
 }
@@ -5500,8 +6036,9 @@ void Executor::forward_prompt_branches(std::uint32_t sequence, std::span<const s
     impl_->branches(sequence, tokens, lengths);
 }
 
-void Executor::decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens) {
-    impl_->decode(sequences, tokens);
+void Executor::decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                      std::span<const std::uint8_t> single) {
+    impl_->decode(sequences, tokens, single);
 }
 
 Tensor Executor::logits(std::uint32_t rows) const {
@@ -5533,8 +6070,8 @@ void Executor::draft(std::span<const std::uint32_t> sequences, std::span<const s
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                      std::span<const std::uint32_t> widths) {
-    impl_->verify(sequences, tokens, widths);
+                      std::span<const std::uint32_t> widths, std::span<const std::uint8_t> single) {
+    impl_->verify(sequences, tokens, widths, single);
 }
 
 std::uint32_t Executor::commit(std::span<const std::uint32_t> sequences,

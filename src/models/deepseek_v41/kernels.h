@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 
 #include "core/expert_route_bias.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -394,6 +395,19 @@ void unscale_columns(__nv_bfloat16* out, std::int64_t out_stride, int out_rows, 
 // one of dst_ring (position p in slot p % ring of each).
 void ring_copy(const std::uint8_t* src, int src_ring, std::uint8_t* dst, int dst_ring, int begin,
                int end, cudaStream_t stream);
+
+// Every sequence's rings of one visit, and those of another that take rows of them.
+struct RingPair {
+    const std::uint8_t* from = nullptr;
+    std::uint8_t* to         = nullptr;
+};
+
+// `rows` decode rows' window rows (row r in slot positions[r] % ring of sequences[r]'s ring, the
+// rings `stride` bytes apart), copied from each pair's rings to its other's. With `flags` (one a
+// row) only the rows whose flag is not 0.
+void ring_mirror(std::span<const RingPair> pairs, int ring, std::int64_t stride,
+                 const std::int32_t* sequences, const std::int32_t* positions,
+                 const std::int32_t* flags, int rows, cudaStream_t stream);
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
 

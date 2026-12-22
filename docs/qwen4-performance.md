@@ -420,6 +420,21 @@ The DFlash2 drafter sees the last 2,048 positions: on these prose prompts it kep
 round at 1,009 tokens and 2.18 at 65,130, and drafted slower than MTP from 3,965 tokens on. Every run
 wrote the tokens of the same prompt without drafts.
 
+Prompts by card, 2026-12-22: UD-IQ4_XS with its table in the files, INT8 KV, a context of 98,304,
+no drafts, the default prompt chunk of 4,096 tokens, one uncached request at a time over
+`ninfer-serve`. A range covers WikiText prompts of about the same length and repeats; the time to
+the first token includes the request's HTTP round trip:
+
+| | RTX 5090 (575 W) | RTX 4090 (450 W, 48 GB) | RTX 3090 (350 W) |
+|---|---:|---:|---:|
+| 3,865 and 3,963 tokens, tok/s | 18.1-19.7k | 13.8-14.2k | 7.5-7.7k |
+| 15,967 and 17,226 tokens, tok/s | 20.5-21.4k | 15.2-15.5k | 7.7-7.9k |
+| 22,792 and 24,448 tokens, tok/s | 20.4-21.6k | 15.2k | 7.8-7.9k |
+| 55 tokens, first token | 34 ms | 38 ms | 49 ms |
+| 104 tokens, first token | 28 ms | 36 ms | 55 ms |
+| 498 tokens, first token | 52 ms | 67 ms | 115 ms |
+| 1,929 tokens, first token | 169 ms | 215 ms | 288 ms |
+
 Up to the native context of 1,048,576 positions, on an RTX PRO 6000 Blackwell Workstation Edition
 (96 GB, 600 W, its default limit; driver 595.91.07, the same build) with INT8 KV throughout: a
 context of 66,560 up to 65,130 tokens, then 262,144, 524,288 and 1,048,576 for prompts that fill

@@ -134,6 +134,9 @@ LoopCD unless options say otherwise:
 | `--loop-passes N` | passes over the core, 1 to the adapter's 8; 1 runs the base model | the adapter's, 3 |
 | `--loop-cd-omega X\|auto` | LoopCD-Hidden weight on the last pass; 0 turns it off | `auto`: the adapter's 0.15 with three or more passes, 0 below |
 | `--loop-cd-ref prev\|first` | LoopCD's reference: the pass before the last or the first | the adapter's, `prev` |
+| `--loop-halt-threshold X\|auto` | the probability at which an adapter's halting head stops a token, 0 off ([DeepSeek-V4.1's 1214 adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head); the Qwen adapters have no such head) | the adapter's, 0.5 |
+| `--loop-early-exit on\|off` | a decode step skips the passes left once that head has halted all its tokens; not exact | `off` |
+| `--loop-scope all\|thinking` | `thinking`: only the reasoning takes the passes, the answer takes one ([DeepSeek-V4.1 only](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#loops-inside-the-reasoning-only)) | `all` |
 | `--loop-cd-mode hidden` | LoopCD's form; an adapter refuses `logits` and `adaptive` ([LoopCD-Logits](#loopcd-logits)) | `hidden` |
 
 ```bash
@@ -143,7 +146,8 @@ ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adap
 
 `ninfer`, `ninfer-serve` and `ninfer-perplexity` take them. The overlay joins the artifact's
 identity, and the other values enter the context cache's, so a cache made without the overlay or
-with other values does not load. A request with thinking off runs without
+with other values does not load. An `--expert-profile` names the artifact without its overlay: one
+recorded with or without the adapter serves both. A request with thinking off runs without
 LoopCD, as the author's evaluations do: every decode lane carries its own weight. The pass count is
 fixed at startup because the keys, values and states are laid out per visit.
 

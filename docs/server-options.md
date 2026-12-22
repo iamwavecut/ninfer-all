@@ -298,9 +298,10 @@ Pin at most `N` MiB of host experts. The remaining experts stay in [locked host 
 or in the artifact files. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit)
 determines the order when available. Otherwise the engine uses artifact order.
 
-On Windows and WSL2 the automatic allowance is the smallest remaining shared memory budget
-divided by the number of physical GPUs in use, less 4 GiB for later allocations. An explicit
-`N` overrides this allowance. Available RAM and the first failed registration still limit the block.
+On Windows and WSL2 every GPU in use maps the pinned memory, and all these mappings share one
+budget. The automatic allowance is what remains of it divided by the number of physical GPUs, less
+4 GiB and the sizes that `--host-cache-mib N` and `--kv-host-mib N` ask for. An explicit `N`
+overrides this allowance. Available RAM and the first failed registration still limit the block.
 Requires `--expert-residency host`.
 
 #### `--expert-locked-mib`
@@ -363,7 +364,7 @@ Qwen3.8-Flash-Next only: replace cold cached experts between calls; changes the 
 
 `--expert-profile PATH` · **Default** embedded v4 counts, then the family profile if available
 
-Host or disk experts: fill the expert cache from counts recorded for the same artifact and bank geometry; with `--expert-placement hot`, the counts that rank each layer's experts.
+Host or disk experts: fill the expert cache from counts recorded for the same artifact and bank geometry, with or without a `--loop-adapter` overlay; with `--expert-placement hot`, the counts that rank each layer's experts.
 
 #### `--expert-profile-out`
 
@@ -572,7 +573,7 @@ A [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#r
 
 #### `--loop-passes`
 
-`--loop-passes N` · **Default** the adapter's: 3 for Looped Qwen3.8-27B and [Looped Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#looped-qwen4-35b-a3b), 2 for [Looped Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#looped-qwen38-flash-next) and [Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)
+`--loop-passes N` · **Default** the adapter's: 3 for Looped Qwen3.8-27B and [Looped Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#looped-qwen4-35b-a3b), 2 for [Looped Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#looped-qwen38-flash-next) and [Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41) (3 for 0xMagnus's 1214 adapter)
 
 A model with a [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running): passes over its core layers, 1 to the adapter's 8; 1 runs the base model.
 
@@ -584,7 +585,7 @@ LoopCD's form: `hidden` extrapolates the last pass's state before the coda; `log
 
 #### `--loop-cd-omega`
 
-`--loop-cd-omega X|auto` · **Default** `auto`: the adapter's with three or more passes (0.15 for Looped Qwen3.8-27B, 0 for Looped Qwen3.8-Flash-Next and Looped Qwen4-35B-A3B), a DeepSeek-V4.1 adapter's from two (0 for `r5a-000300`, 0.3 for `r5a-000250`), else 0; Inkling 2 off
+`--loop-cd-omega X|auto` · **Default** `auto`: the adapter's with three or more passes (0.15 for Looped Qwen3.8-27B, 0 for Looped Qwen3.8-Flash-Next and Looped Qwen4-35B-A3B), a DeepSeek-V4.1 adapter's from two (0 for `r5a-000300`, 0.3 for `r5a-000250` and both 1214 adapters), else 0; Inkling 2 off
 
 LoopCD weight (`adaptive`: its largest), 0 off; a [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running) runs a request with thinking off without it; Inkling 2 ([LoopCD-Hidden](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-hidden), [LoopCD-Logits](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-logits)) applies it to every request, and `logits` and `adaptive` need it.
 
@@ -593,6 +594,24 @@ LoopCD weight (`adaptive`: its largest), 0 off; a [loop adapter](https://iamwave
 `--loop-cd-ref prev|first` · **Default** the adapter's (`prev`; `first` for Looped Qwen4-35B-A3B); Inkling 2 `first`
 
 LoopCD's reference: the pass before the last or the first.
+
+#### `--loop-halt-threshold`
+
+`--loop-halt-threshold X|auto` · **Default** `auto`: the adapter's (0.5 for the DeepSeek-V4.1-Flash-1214 adapters)
+
+A DeepSeek-V4.1 adapter with a [halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head): a token keeps the state of the pass where the head's probability reaches X (0 < X < 1); 0 lets every token run every pass. Every pass still runs unless [`--loop-early-exit`](#--loop-early-exit) is on, so the value changes the answers and not the speed.
+
+#### `--loop-early-exit`
+
+`--loop-early-exit on|off` · **Default** `off`
+
+DeepSeek-V4.1 with a loop adapter whose [halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head) can halt a token before the last pass: a decode step skips the passes left once every token in it has halted. Not exact: an answer then also depends on the drafts and on the requests that decode beside it.
+
+#### `--loop-scope`
+
+`--loop-scope all|thinking` · **Default** `all`
+
+DeepSeek-V4.1 with a loop adapter: the generated tokens its passes apply to. `thinking` runs them [inside the reasoning only](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#loops-inside-the-reasoning-only), and the answer and its tool calls after `</think>` take one pass, at about the base model's speed unless they share decode steps with a request that reasons. The tokens a prompt computes take every pass.
 
 ### Speculative decoding
 

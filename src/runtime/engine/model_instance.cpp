@@ -254,7 +254,12 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
                                             : std::string("auto")) +
                "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference)) + "," +
-               std::to_string(static_cast<int>(options.loop_depth.cd_mode));
+               std::to_string(static_cast<int>(options.loop_depth.cd_mode)) + "," +
+               (options.loop_depth.halt_threshold
+                    ? std::to_string(*options.loop_depth.halt_threshold)
+                    : std::string("auto")) +
+               (options.loop_depth.early_exit ? ",exit" : "") +
+               (options.loop_depth.scope == LoopScope::Thinking ? ",think" : "");
     }
     return out;
 }
@@ -948,6 +953,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 .suspendable       = options.suspend.enabled,
                 .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
                 .files_after_bytes  = options.hybrid_experts.host_bytes,
+                .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
                 .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
         // An automatic Host budget is sized now that the weights are in place, from what the host
@@ -1209,11 +1215,15 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         if (options.kv_host_tier.automatic) {
             // Pinned host memory left once the hybrid cache's Host tier and the media caches
             // have theirs, less the headroom every pinned allocation keeps.
-            const std::optional<std::uint64_t> available = available_host_memory_bytes();
+            std::optional<std::uint64_t> available = available_host_memory_bytes();
             if (!available) {
                 throw std::runtime_error(
                     "--kv-host-mib auto needs the host's available memory, which this platform "
                     "does not report; give the tier in MiB");
+            }
+            // Windows and WSL2 charge the tier to every GPU's shared memory segment.
+            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+                available = std::min(*available, *pinnable);
             }
             std::uint64_t taken = artifact::kPinnedHeadroomBytes +
                                   options.context_cache.host_cache_budget_bytes.value_or(0) +
@@ -1282,10 +1292,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         models::qwen3_5::execution::NativeExpertProfile profile;
         const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
         profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
-                                                instance->model->info().artifact_id, "qwen3.5-moe",
+                                                instance->model->info().base_artifact_id, "qwen3.5-moe",
                                                 widths, instance->model->info().expert_counts);
         profile.record   = options.hybrid_experts.record_profile;
-        profile.artifact = instance->model->info().artifact_id;
+        profile.artifact = instance->model->info().base_artifact_id;
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
             *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,

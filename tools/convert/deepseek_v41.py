@@ -1333,6 +1333,13 @@ def loop_config(adapter, config: dict, *, passes: int = 2, cd_omega: float = 0.0
         raise ValueError(f"--loop-passes must lie in 1..{LOOP_MAX_PASSES}")
     if not isfinite(cd_omega) or cd_reference not in ("previous", "first"):
         raise ValueError("LoopCD takes a finite weight and the reference previous or first")
+    # An adapter without the parts keeps the config it had before they existed.
+    parts = {}
+    if adapter.horizon:
+        parts["horizon"] = True
+    if adapter.halt is not None:
+        parts["halting"] = {"threshold": adapter.halt.threshold,
+                            "min_depth": adapter.halt.min_depth}
     return {
         "architectures": [LOOP_ARCHITECTURE],
         "core_layers": [begin, end],
@@ -1346,7 +1353,18 @@ def loop_config(adapter, config: dict, *, passes: int = 2, cd_omega: float = 0.0
         "passes": passes,
         "loop_cd": {"omega": float(cd_omega), "reference": cd_reference},
         "source": adapter.source,
+        **parts,
     }
+
+
+def _horizon_source(store, keys, hc: int, hidden: int) -> LogicalSource:
+    """Rows of a gate's additions: per key each stream's value over its channels, zeros for None."""
+    def read(begin, end):
+        rows = [store.read_flat(key, 0, hc).to(torch.float32) if key else torch.zeros(hc)
+                for key in keys]
+        return torch.cat(rows).repeat_interleave(hidden)[begin:end]
+
+    return LogicalSource((len(keys), hc * hidden), f"{store.path}:{keys}", read)
 
 
 def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
@@ -1356,7 +1374,11 @@ def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
     hidden] and shared projection down [rank, 2 hidden], up [hidden, rank], and each core and coda
     layer's updates loop/layers/L/<role>_lora/down [rank, inputs] and up [outputs, rank] (the
     grouped output projection's per group, output_a_lora/<g>/). The export keeps its matrices as
-    [inputs, rank] and [rank, outputs]; the overlay stores their transposes, rank-major."""
+    [inputs, rank] and [rank, outputs]; the overlay stores their transposes, rank-major. Gates that
+    depend on the passes left add loop/entry/{q-1}/state_gate_remaining and mix_gate_remaining
+    [counts, hc hidden], each stream's value repeated over its channels, and a halting head
+    loop/halt/weight [hidden], streams [hc] (the weights the streams collapse by, a softmax head's
+    after it) and bias [1]."""
     from .loop_adapter import stream_lora_keys
     from .model import Model, Parameter
 
@@ -1365,7 +1387,10 @@ def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
                                                   cd_omega=cd_omega, cd_reference=cd_reference),
                             "target": "text"}},
                   overlay_target=config)
-    used = {id(store): set() for store in (adapter.entry, *adapter.lora.values())}
+    stores = [adapter.entry, *adapter.lora.values()]
+    if adapter.halt is not None:
+        stores.append(adapter.halt.store)
+    used = {id(store): set() for store in stores}
 
     def add(name, store, key, shape, *, source_shape=None, transpose=False):
         used[id(store)].add(key)
@@ -1385,6 +1410,25 @@ def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
                 source_shape=(hc, h))
         add(prefix + "down", adapter.entry, f"entry.p{q}.a", (rank, 2 * h), transpose=True)
         add(prefix + "up", adapter.entry, f"entry.p{q}.b", (h, rank), transpose=True)
+        if adapter.horizon:
+            stems = adapter.horizon_keys(q)
+            for field, role in (("gs", "state_gate"), ("gm", "mix_gate")):
+                keys = [stem and f"{stem}.{field}" for stem in stems]
+                used[id(adapter.entry)].update(key for key in keys if key)
+                model.add(Parameter(f"loop/{prefix}{role}_remaining", (len(keys), hc * h),
+                                    _horizon_source(adapter.entry, keys, hc, h),
+                                    direct_format="fp32", residency="loop"))
+    if adapter.halt is not None:
+        store = adapter.halt.store
+        add("halt/weight", store, "w_halt", (h,))
+        add("halt/bias", store, "b_halt", (1,))
+        used[id(store)].add("stream_w")
+        weights = store.read_flat("stream_w", 0, hc).to(torch.float64)
+        if adapter.halt.softmax:
+            weights = torch.softmax(weights, dim=0)
+        model.add(Parameter("loop/halt/streams", (hc,),
+                            array_source(weights.to(torch.float32), f"{store.path}:stream_w"),
+                            direct_format="fp32", residency="loop"))
     modules = loop_modules(config)
     r = adapter.lora_rank
     for layer in [*range(*adapter.core), *adapter.coda]:
@@ -1396,7 +1440,7 @@ def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
                 prefix = f"layers/{layer}/{role}_lora/" + (f"{g}/" if target == "wo_a" else "")
                 add(prefix + "down", store, key + ".lora_a", (r, inputs), transpose=True)
                 add(prefix + "up", store, key + ".lora_b", (outputs, r), transpose=True)
-    for store in (adapter.entry, *adapter.lora.values()):
+    for store in stores:
         unused = sorted(set(store.weight_map) - used[id(store)])
         if unused:
             raise ValueError(f"loop adapter tensors without a parameter: {unused[:4]}")

@@ -148,7 +148,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     .experts           = options.expert_residency,
                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
                                     .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-                                    .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes}};
+                                    .expert_pinning = models::expert_pinning(options)};
     if (dspine) { load.dspine = speculative.draft_model; }
     // Expert parallelism: the routed experts divided over the devices, everything else on the
     // first. Without --tensor-split each device takes a share of its speed that fits beside what
@@ -165,7 +165,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
             const std::vector<std::size_t> widths(config.moe_layers(),
                                                   std::size_t(config.num_experts));
             load.expert_counts =
-                models::placement_profile(hybrid.routing_profile, reader.artifact_id(), "flint",
+                models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(), "flint",
                                           widths, reader.directory().expert_counts);
         }
     }
@@ -225,7 +225,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
         executor.expert_profile =
-            models::expert_profile(hybrid.routing_profile, model->info().artifact_id, "flint",
+            models::expert_profile(hybrid.routing_profile, model->info().base_artifact_id, "flint",
                                    widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests.

@@ -412,7 +412,7 @@
         "fractional_q4/matrix": [[12, ""], [16, "prefetch4"]],
         "fractional_q4/vector": [[1, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; calibrated route catalog at 575 W, 2026-11-23; MoE vector columns at 575 W, 2026-11-24; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15; full catalog re-measured at 600 W, 2026-12-19; paired Muse INT8 rows, 2026-12-20; two full catalog runs at 575 W, 2026-12-22",
+    {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; calibrated route catalog at 575 W, 2026-11-23; MoE vector columns at 575 W, 2026-11-24; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15; full catalog re-measured at 600 W, 2026-12-19; paired Muse INT8 rows, 2026-12-20; two full catalog runs at 575 W, 2026-12-22; fractional_q4 keys at 575 W, 2026-12-22",
      "routes": {
         "gguf_projection/q5_k/12288x2048": [[3, ""], [4, "static_k"], [5, ""], [6, "static_k"], [7, ""], [8, "static_k"]],
         "gguf_projection/q8_0/1024x2048": [[4, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
@@ -619,7 +619,9 @@
         "nvfp4_general_prefill/6656x19968": [[4096, ""]],
         "nvfp4_general_prefill/6656x4096": [[4096, ""]],
         "nvfp4_general_prefill/7168x5120": [[4096, ""]],
-        "nvfp4_general_prefill/8704x6656": [[4096, ""]]
+        "nvfp4_general_prefill/8704x6656": [[4096, ""]],
+        "fractional_q4/matrix": [[8, "prefetch4"], [16, ""]],
+        "fractional_q4/vector": [[1, "r2"]]
      }},
     {"hardware_class": "nvidia-rtx-pro-6000-blackwell-max-q-workstation-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Max-Q Workstation Edition at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; ternary small-T 33-64 columns at 300 W, 2026-11-28",
      "routes": {
@@ -4035,7 +4037,7 @@
         "q6_head/248320x2048": [[3, ""], [6, "small_t"], [8, ""]],
         "t2_i8_small/248320x5120": [[16, ""]]
      }},
-    {"hardware_class": "nvidia-l40s-sm89", "multiprocessors": 142, "origin": "built in: L40S at 350 W, 2026-11-23; MoE vector columns at 350 W, 2026-11-24; ternary small-T 33-64 columns at 350 W, 2026-11-28",
+    {"hardware_class": "nvidia-l40s-sm89", "multiprocessors": 142, "origin": "built in: L40S at 350 W, 2026-11-23; MoE vector columns at 350 W, 2026-11-24; ternary small-T 33-64 columns at 350 W, 2026-11-28; fractional_q4, gguf_grouped_columns, gguf_matrix, gguf_projection, gguf_vector, gguf_vector_fused, moe_dense_rows, moe_route, nvfp4_general_mid, nvfp4_general_prefill, q6_head, t2_i8_small keys at 350 W, 2026-12-22",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, "4x2x32"], [1048576, "4x2x32e"]],
@@ -4195,7 +4197,42 @@
         "gguf_moe_columns/q6_k/spread": [[8, ""]],
         "gguf_moe_columns/q6_k/whole": [[8, ""]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[8, ""]]
+        "gguf_moe_columns/q8_0/whole": [[8, ""]],
+        "fractional_q4/matrix": [[16, ""]],
+        "fractional_q4/vector": [[1, ""]],
+        "gguf_grouped_columns/q5_k": [[2, "eight"], [4, ""], [8, "eight"]],
+        "gguf_matrix/ptq1_0": [[17, ""], [32, "async"], [129, ""], [256, "async"], [512, ""], [4096, "async"]],
+        "gguf_projection/q5_k/12288x2048": [[3, "static_k"], [4, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x10240": [[3, "aligned_r4"], [4, "aligned_r2"], [5, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x2048": [[5, "aligned_r2"], [6, "static_k"], [7, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x4096": [[3, "static_k"], [4, "aligned_r2"], [5, "aligned_r4"], [6, "static_k"], [7, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x6144": [[3, "static_k"], [4, "aligned_r2"], [5, "aligned_r4"], [6, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/256x2048": [[3, "aligned_r2"], [4, "static_k"], [5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/512x2048": [[5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/6144x2048": [[3, ""], [4, "aligned_r2"], [5, "static_k"], [7, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_vector/ptq1_0": [[20, ""]],
+        "gguf_vector/q8_0": [[7, ""], [8, "aligned_w1"]],
+        "gguf_vector_fused/q8_0": [[6, ""], [8, "aligned_w1"]],
+        "moe_dense_rows/bf16": [[512, ""], [1024, "simt"], [16384, ""]],
+        "moe_dense_rows/mxfp8": [[512, ""], [2048, "simt"], [16384, ""]],
+        "moe_route/bf16/2048": [[8, ""]],
+        "moe_route/bf16/2560": [[4, ""], [8, "two_columns"]],
+        "nvfp4_general_mid/202112x6656": [[32, "c32"], [40, "c56"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/39936x6656": [[32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/5120x8704": [[24, "c24"], [32, "c32"], [40, "c40"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/6656x19968": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/6656x4096": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/7168x5120": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/8704x6656": [[32, "c32"], [40, "c40"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_prefill/39936x6656": [[4096, ""]],
+        "nvfp4_general_prefill/5120x8704": [[256, ""], [1024, "packed"], [4096, ""]],
+        "nvfp4_general_prefill/6656x19968": [[256, ""], [512, "packed"], [2048, ""], [4096, "packed"]],
+        "nvfp4_general_prefill/6656x4096": [[256, ""], [512, "packed"], [4096, ""]],
+        "nvfp4_general_prefill/7168x5120": [[4096, ""]],
+        "nvfp4_general_prefill/8704x6656": [[4096, ""]],
+        "q6_head/248320x2048": [[3, ""], [6, "small_t"], [8, ""]],
+        "t2_i8_small/248320x5120": [[16, ""]]
      }},
     {"hardware_class": "nvidia-rtx-4000-ada-generation-sm89", "multiprocessors": 48, "origin": "built in: RTX 4000 Ada Generation at 130 W, 2026-11-23; MoE vector columns at 130 W, 2026-11-24; ternary small-T 33-64 columns at 130 W, 2026-11-28",
      "routes": {

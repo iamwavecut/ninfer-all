@@ -1754,6 +1754,26 @@ __global__ void ring_copy_kernel(const std::uint8_t* __restrict__ src, int src_r
         reinterpret_cast<const uint4*>(src + std::int64_t(p % src_ring) * kWindowRowBytes)[threadIdx.x];
 }
 
+constexpr int kRingPairs = 96;
+
+struct RingPairs {
+    RingPair at[kRingPairs];
+};
+
+// Block per pair and row, one 16-byte word of the packed row per thread.
+__global__ void ring_mirror_kernel(RingPairs pairs, int ring, std::int64_t stride,
+                                   const std::int32_t* __restrict__ sequences,
+                                   const std::int32_t* __restrict__ positions,
+                                   const std::int32_t* __restrict__ flags) {
+    const int r = blockIdx.y;
+    if (flags != nullptr && flags[r] == 0) { return; }
+    const std::int64_t at = std::int64_t(sequences[r]) * stride +
+                            std::int64_t(positions[r] % ring) * kWindowRowBytes;
+    const RingPair pair   = pairs.at[blockIdx.x];
+    reinterpret_cast<uint4*>(pair.to + at)[threadIdx.x] =
+        reinterpret_cast<const uint4*>(pair.from + at)[threadIdx.x];
+}
+
 __global__ void f32_to_bf16_kernel(const float* in, __nv_bfloat16* out, std::int64_t n) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) { out[i] = __float2bfloat16(in[i]); }
@@ -2307,6 +2327,21 @@ void ring_copy(const std::uint8_t* src, int src_ring, std::uint8_t* dst, int dst
     static_assert(kWindowRowBytes % 16 == 0, "whole 16-byte words per window row");
     ring_copy_kernel<<<end - begin, kWindowRowBytes / 16, 0, stream>>>(src, src_ring, dst, dst_ring, begin);
     check_launch("ring_copy");
+}
+
+void ring_mirror(std::span<const RingPair> pairs, int ring, std::int64_t stride,
+                 const std::int32_t* sequences, const std::int32_t* positions,
+                 const std::int32_t* flags, int rows, cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    while (!pairs.empty()) {
+        const auto count = std::min<std::size_t>(pairs.size(), kRingPairs);
+        RingPairs part{};
+        std::copy_n(pairs.begin(), count, part.at);
+        ring_mirror_kernel<<<dim3(static_cast<unsigned>(count), rows), kWindowRowBytes / 16, 0,
+                             stream>>>(part, ring, stride, sequences, positions, flags);
+        check_launch("ring_mirror");
+        pairs = pairs.subspan(count);
+    }
 }
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream) {

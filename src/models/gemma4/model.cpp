@@ -439,6 +439,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
     info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
@@ -452,6 +453,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto backing =
         artifact::materialize(reader, std::move(materialization), device, observer, nullptr,
                               {.files_after_bytes    = options.expert_host_bytes,
+                               .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
                                .locked_after_bytes   = options.expert_locked_bytes,
                                .device_shortage_hint = qwen3_5::loading::device_experts_hint(
                                    options.experts, config.moe)});

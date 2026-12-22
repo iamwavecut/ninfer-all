@@ -194,6 +194,21 @@ struct Core {
         std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
+        // Beside an elastic expert cache the three hold kept_tokens' pairs, enough for decoding and
+        // verification; a wider prompt call borrows them for its chunk from this device's own
+        // cache (lend_peers(), give_back_peers()), `lent` while it runs.
+        bool elastic = false; // its expert cache gives memory back (peer_elastic())
+        DeviceBuffer lent;
+        int* lent_local       = nullptr;
+        B* lent_intermediate  = nullptr;
+        void* lent_workspace  = nullptr;
+        [[nodiscard]] int* ids() const {
+            return lent.p ? lent_local : static_cast<int*>(local.p);
+        }
+        [[nodiscard]] B* products() const {
+            return lent.p ? lent_intermediate : static_cast<B*>(intermediate.p);
+        }
+        [[nodiscard]] void* grouping() const { return lent.p ? lent_workspace : workspace.p; }
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::vector<Peer> peers; // by rank; rank 0's is unused
@@ -667,9 +682,12 @@ struct Core {
                 RankBinding bind(device, r);
                 Peer& peer = peers[r];
                 CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
-                peer.local        = DeviceBuffer(n * routes * sizeof(int));
-                peer.intermediate = DeviceBuffer(n * routes * width * sizeof(B));
-                peer.workspace    = DeviceBuffer(kernels::expert_workspace_bytes<G>(int(n), routes));
+                // Beside an elastic cache, kept_tokens' pairs; a wider chunk borrows its own.
+                peer.elastic           = peer_elastic(r);
+                const std::size_t kept = peer.elastic ? std::size_t(kept_tokens) : n;
+                peer.local        = DeviceBuffer(kept * routes * sizeof(int));
+                peer.intermediate = DeviceBuffer(kept * routes * width * sizeof(B));
+                peer.workspace = DeviceBuffer(kernels::expert_workspace_bytes<G>(int(kept), routes));
             }
             plan_place();
         }
@@ -771,7 +789,10 @@ struct Core {
                     peer.cpu.first_core =
                         std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(r), 0U);
                 }
-                peer.elastic               = false; // the caches live on the first device
+                // The attention caches live on the first device: no headroom for their growth
+                // here, and the cache gives memory back only to a prompt chunk's pair buffers.
+                peer.elastic         = peers[r].elastic;
+                peer.keep_free_bytes = launch_reserve();
                 peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
                 // The delivery serves the calls on the rank's own stream.
                 RankContext rank   = device.rank(r);
@@ -966,14 +987,20 @@ struct Core {
         }
         std::vector<double> weights = options.expert_split;
         if (weights.empty()) {
+            // A peer's own buffers: the exchange's for a whole chunk, its pair buffers for
+            // kept_tokens (a wider chunk borrows them from its elastic cache, lend_peers()).
             const std::size_t n = options.prefill_chunk;
-            const std::uint64_t peer =
-                n * routes * (width + latent) * sizeof(B) + input_bytes(int(n)) +
-                kernels::expert_workspace_bytes<G>(int(n), routes) +
-                ExpertDeliveryOptions{}.keep_free_bytes;
+            const auto own = [&](std::size_t r) -> std::uint64_t {
+                const std::size_t kept = peer_elastic(r) ? std::size_t(kept_tokens) : n;
+                return n * routes * latent * sizeof(B) + input_bytes(int(n)) +
+                       kept * routes * width * sizeof(B) +
+                       kernels::expert_workspace_bytes<G>(int(kept), routes) +
+                       ExpertDeliveryOptions{}.keep_free_bytes;
+            };
             const auto free = rank_free_bytes(device);
             std::vector<double> room(device.size());
             for (std::size_t r = 0; r < device.size(); ++r) {
+                const std::uint64_t peer = own(r);
                 // Rank 0 keeps an eighth of its memory for the prompt's spans and workspace.
                 const std::uint64_t keep = r ? peer : peer + free[0] / 8;
                 room[r] = options.expert_cache_bytes ? double(*options.expert_cache_bytes)
@@ -1101,12 +1128,101 @@ struct Core {
         return {};
     }
 
+    // A prompt call's borrowed memory, the first device's and every other device's, given back
+    // when the call ends, also by an error: the next call finds every expert cache whole and no
+    // pointer into memory given back. The call gives it back itself when it completes, so that
+    // an error there reaches it.
+    struct Loan {
+        Core& core;
+        DeviceBuffer& borrowed;
+        ~Loan() {
+            core.span_rows      = nullptr;
+            core.prompt_scratch = nullptr;
+            try {
+                core.give_back(borrowed);
+            } catch (...) {} // a failed wait, under the error that ends the call
+        }
+    };
+
     // After the call: its memory back to the expert cache, once the call's work is done.
     void give_back(DeviceBuffer& borrowed) {
+        give_back_peers();
         if (!borrowed.p) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         borrowed = DeviceBuffer();
         delivery->grow_cache();
+    }
+
+    // Whether device rank r's expert cache is elastic: beside rank 0's, where the rank's device
+    // maps VMM granules.
+    [[nodiscard]] bool peer_elastic(std::size_t r) const {
+        return growing && vmm::granularity(device.rank(r).device) != 0;
+    }
+
+    // A peer's pair buffers for a call of `n` tokens: the pairs' IDs, up products and grouping.
+    static std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+    std::size_t peer_bytes(int n) const {
+        const std::size_t pairs = std::size_t(n) * routes;
+        return aligned(pairs * sizeof(int)) + aligned(pairs * width * sizeof(B)) +
+               kernels::expert_workspace_bytes<G>(n, routes);
+    }
+
+    // Under expert parallelism beside an elastic expert cache, before a prompt call of `n` tokens
+    // whose chunk is wider than kept_tokens: every other device's pair buffers for the chunk, its
+    // own cache giving memory back as borrow() does on the first device, so that those caches keep
+    // the memory while the sequences decode. False, every cache whole again, when one has no more
+    // to give. Outside capture.
+    bool lend_peers(std::uint32_t n) {
+        const int chunk = int(std::min(n, options.prefill_chunk));
+        if (!growing || chunk <= int(kept_tokens)) { return true; }
+        const std::size_t bytes = peer_bytes(chunk), need = bytes + launch_reserve();
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            Peer& peer = peers[r];
+            if (!peer.elastic || !peer.delivery || peer.lent.p) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            while (free < need && peer.delivery->shrink_cache(
+                                      std::max(need - free, std::size_t(64) << 20)) != 0) {
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            }
+            if (free >= need) {
+                try {
+                    peer.lent = DeviceBuffer(bytes);
+                } catch (const DeviceMemoryExhausted&) {
+                    (void)cudaGetLastError(); // the failed allocation's error
+                }
+            }
+            if (!peer.lent.p) {
+                peer.delivery->grow_cache();
+                give_back_peers();
+                return false;
+            }
+            const std::size_t pairs = std::size_t(chunk) * routes;
+            auto* at                = static_cast<std::byte*>(peer.lent.p);
+            peer.lent_local         = reinterpret_cast<int*>(at);
+            at += aligned(pairs * sizeof(int));
+            peer.lent_intermediate = reinterpret_cast<B*>(at);
+            at += aligned(pairs * width * sizeof(B));
+            peer.lent_workspace = at;
+        }
+        return true;
+    }
+
+    // After the call: every peer's borrowed pair buffers back to its expert cache.
+    void give_back_peers() {
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            Peer& peer = peers[r];
+            if (!peer.lent.p) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            peer.lent              = DeviceBuffer();
+            peer.lent_local        = nullptr;
+            peer.lent_intermediate = nullptr;
+            peer.lent_workspace    = nullptr;
+            peer.delivery->grow_cache();
+        }
     }
 
     // The most values of one layer's coded matrices.
@@ -1624,7 +1740,7 @@ struct Core {
             RankBinding bind(device, r);
             Peer& peer  = peers[r];
             auto* input = static_cast<std::byte*>(exchange->receive(r, bytes, slot, peer.stream));
-            auto* mine  = static_cast<int*>(peer.local.p);
+            auto* mine  = peer.ids();
             const auto [first, last] = ranges[r];
             ops::gguf::moe_local_experts(reinterpret_cast<const int*>(input + rows), int(pairs),
                                          int(first), int(last), mine, peer.stream);
@@ -1635,8 +1751,8 @@ struct Core {
                 piece.w2    = model.pieces[r][std::size_t(l.bank)].w2;
                 kernels::expert_products<G>(piece, nullptr, int(last - first), mine,
                                          reinterpret_cast<const B*>(input),
-                                         static_cast<B*>(peer.intermediate.p),
-                                         static_cast<B*>(exchange->part(r)), peer.workspace.p, n,
+                                         peer.products(),
+                                         static_cast<B*>(exchange->part(r)), peer.grouping(), n,
                                          routes, peer.stream, fast_experts);
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
                 continue;
@@ -1648,8 +1764,8 @@ struct Core {
                 l.bank, mine, std::uint32_t(pairs), peer.stream,
                 peer.cpu && narrow(n) ? std::span(&in, 1) : std::span<const ExpertDelivery::Input>());
             held_products(l, *peer.delivery, c, int(last - first), mine,
-                          reinterpret_cast<const B*>(input), static_cast<B*>(peer.intermediate.p),
-                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream);
+                          reinterpret_cast<const B*>(input), peer.products(),
+                          static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
             if (c.cpu) {
                 kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
                                       c.missing_ids, c.cpu, n, routes, peer.stream);
@@ -2067,8 +2183,15 @@ struct Core {
         }
         back(seq, seq.position + std::uint32_t(input.size()));
         DeviceBuffer borrowed;
+        Loan loan{*this, borrowed};
         if (borrows && input.size() > kept_tokens) {
             borrowed = borrow(std::uint32_t(input.size()));
+            if (borrowed.p && !lend_peers(std::uint32_t(input.size()))) {
+                give_back(borrowed);
+                throw DeviceMemoryExhausted("Mistral 5: no device memory left on another device "
+                                            "for the experts of a prompt chunk; lower "
+                                            "--prefill-chunk");
+            }
             if (!borrowed.p && kept_tokens < options.prefill_chunk) {
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left for the workspace "
                                             "of a prompt chunk; lower --prefill-chunk");
