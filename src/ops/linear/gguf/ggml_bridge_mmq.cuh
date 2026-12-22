@@ -165,9 +165,10 @@ MatrixLaunch select_matrix_launch(int rows, int columns,
 }
 
 // The columns a dense product computes in whole 128-column tiles before a second launch computes the
-// rest, 0 for one launch. A tile costs its full width however few columns it holds, so at most 64
-// columns past the last whole tile are cheaper on their own tile. Measured on an RTX 3090, where
-// products of 128 columns are slow beside their launch; an RTX 4090 gains in few formats.
+// rest in a narrower tile, 0 for one launch. A tile costs its full width however few columns it
+// holds. On an RTX 3090 products of 129 to 192 columns took 0.68 to 0.92 of one launch's time at 81M
+// weights and more, up to 160 columns 0.88 to 1.02 at 27M; on an RTX 4090 a second launch gains in
+// few formats and loses up to 34 % in Q8_0.
 inline int matrix_split_columns(int rows, int k, int columns) {
     constexpr int kTile = 128;
     const int rest      = columns % kTile;
@@ -212,8 +213,8 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
         mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>
             <<<dim3(launch.row_tiles, launch.column_tiles, 1), block_dims, launch.shared, stream>>>(
                 weight, activation, nullptr, nullptr, out, nullptr, nullptr, blocks_fd, rows,
-                columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd, 0, 0, 0, one_fd,
-                one_fd, 0, 0, 0, ntx_fd, partial, rows);
+                columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd, 0, 0, 0,
+                one_fd, one_fd, 0, 0, 0, ntx_fd, partial, rows);
         check(cudaGetLastError(), "matrix product launch");
         return;
     }
@@ -230,14 +231,14 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
         mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async>
             <<<dim3(launch.blocks, 1, 1), block_dims, launch.shared, stream>>>(
             weight, activation, nullptr, nullptr, partial, fixup, nullptr,
-            blocks_fd, rows, columns, stride_row_blocks, activation_columns, rows, one_fd, one_fd, 0, 0, 0,
-            one_fd, one_fd, 0, 0, 0, ntx_fd);
+            blocks_fd, rows, columns, stride_row_blocks, activation_columns, rows, one_fd, one_fd,
+            0, 0, 0, one_fd, one_fd, 0, 0, 0, ntx_fd);
     } else {
         mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>
             <<<dim3(launch.blocks, 1, 1), block_dims, launch.shared, stream>>>(
             weight, activation, nullptr, nullptr, out, launch.fixup ? fixup : nullptr, nullptr,
-            blocks_fd, rows, columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd, 0, 0, 0,
-            one_fd, one_fd, 0, 0, 0, ntx_fd, partial, rows);
+            blocks_fd, rows, columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd,
+            0, 0, 0, one_fd, one_fd, 0, 0, 0, ntx_fd, partial, rows);
     }
     check(cudaGetLastError(), "matrix product launch");
     if (!launch.fixup) { return; }
@@ -256,7 +257,7 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
                          std::int64_t out_column_stride, void* fixup, cudaStream_t stream,
                          bool tail, float* partial) {
     constexpr int kBlockWords = sizeof(block_q8_1_mmq) / sizeof(int);
-    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int qk          = ggml_cuda_type_traits<type>::qk;
     constexpr int block_bytes = ggml_cuda_type_traits<type>::bs;
     // A row that is not a whole number of 256-value steps is read past its end (into the next row,
     // and past the last one into the caller's zeros); its activation is zero there.
