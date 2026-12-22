@@ -175,9 +175,12 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
 | [Loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all) | 0.13 each | FP32, as published | — | — | Two overlays, checkpoints `r5a-000300` and `r5a-000250`: `--loop-adapter` attaches either to the IQ1_M or Coder IQ2_XXS artifact above |
+| [1214 loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all) | 0.13 each | FP32 | — | — | Two overlays, 0xMagnus's and Jason Titus's adapters for the 1214 release: `--loop-adapter` attaches either to the 1214 GSQ-RCO IQ2_XXS artifact above; needs release `2026-12-22.4` or newer |
 
-Either checkpoint runs two passes over blocks 24-35, `r5a-000250` with LoopCD 0.3; the base
-artifact keeps its drafter and vision tower, and without `--loop-adapter` it runs as before
+Every adapter loops over blocks 24-35. The two checkpoints run two passes, `r5a-000250` with LoopCD
+0.3. Of the 1214 adapters, 0xMagnus's runs three passes with its
+[halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head) and Jason Titus's two, both with LoopCD 0.3.
+The base artifact keeps its drafter and vision tower, and without `--loop-adapter` it runs as before
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
 
 ## Inkling 2 Mini
