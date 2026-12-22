@@ -831,14 +831,18 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                            const CalibrationOptions& options) {
     using ops::gguf::GgmlType;
     for (const auto& format : {std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
+                               std::pair{QType::GGUF_Q5_K, std::string("q5_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")},
                                std::pair{QType::GGUF_PTQ1_0, std::string("ptq1_0")}}) {
         const std::string key = "gguf_vector/" + format.second;
         if (!key.starts_with(options.only)) { continue; }
         const bool ptq = format.first == QType::GGUF_PTQ1_0;
+        const bool q5  = format.first == QType::GGUF_Q5_K;
         if (ptq && (ops::current_device_pre_turing() || ops::turing_shapes_here())) { continue; }
-        const auto type = ptq ? GgmlType::PTQ1_0
-                              : format.first == QType::GGUF_Q4_K ? GgmlType::Q4_K : GgmlType::Q6_K;
+        const auto type = ptq                                ? GgmlType::PTQ1_0
+                          : format.first == QType::GGUF_Q4_K ? GgmlType::Q4_K
+                          : q5                               ? GgmlType::Q5_K
+                                                             : GgmlType::Q6_K;
         const int max_tokens = ptq ? 20 : 8;
         std::vector<std::int32_t> widths;
         for (int t = 1; t <= max_tokens; ++t) { widths.push_back(t); }
@@ -900,9 +904,10 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                     fused_output.p, static_cast<std::size_t>(17408) * tokens};
             },
             {}, false, ptq};
-        auto bands = common_bands(widths, sweep(family, timer, options),
-                                  sweep(fused_family, timer, options),
-                                  ptq ? "staged" : "cooperative");
+        auto bands = q5 ? sweep(family, timer, options)
+                        : common_bands(widths, sweep(family, timer, options),
+                                       sweep(fused_family, timer, options),
+                                       ptq ? "staged" : "cooperative");
         if (!bands.empty()) {
             profile.routes[family.key] = std::move(bands);
             ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
