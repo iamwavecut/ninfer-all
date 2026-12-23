@@ -1511,6 +1511,15 @@ int main() {
                 failures += f;
             }
         }
+        // A matrix large enough that an sm_86 device computes the 8 columns past the first 128 in a
+        // launch of their own.
+        for (const auto& c : cases()) {
+            if (c.qtype != QType::GGUF_IQ3_XXS) { continue; }
+            const std::int32_t widths[] = {136};
+            const int f = run_type(c, seed++, 6144, 4096, widths);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " 4096x6144 T=136\n";
+            failures += f;
+        }
         // The local Qwen3.8-27B artifact's IQ2_S table at its full vocabulary; the other formats
         // a 27B GGUF conversion may store its table in, over a smaller one.
         for (const auto& c : cases()) {

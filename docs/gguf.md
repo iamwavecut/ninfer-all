@@ -162,6 +162,22 @@ sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sum
 
   Rounds of up to eight rows take the vector kernels and kept their speed.
 
+  On the RTX 30 series and the other `sm_86` cards a dense product whose columns leave 1 to 64 past
+  whole 128-column tiles computes the rest in a second launch with a narrower tile, where the matrix
+  is large enough (24 million weights for up to 32 columns, 80 million above). Products of 39,936
+  by 6,656 on an RTX 3090, December 23, 2026, µs without and with it:
+
+  | Format | 129 columns | 160 columns | 192 columns |
+  |---|---:|---:|---:|
+  | `IQ3_XXS` | 1,148, 791 | 1,074, 905 | 1,084, 973 |
+  | `IQ2_S` | 1,363, 946 | 1,365, 998 | 1,378, 1,114 |
+  | `Q4_K` | 1,201, 869 | — | 1,206, 1,007 |
+
+  Muse Glimmer IQ3_XXS there reached the first token of a 169-token prompt in 0.182 s instead of
+  0.203; prompts of 225, 4,066 and 63,994 tokens kept their time within 2%. An RTX 4090 gained in few
+  formats and lost up to 34% in `Q8_0`, so other architectures keep one launch. The sums may differ
+  in their last bits from one launch's.
+
   `IQ1_M` has no such kernel for
   dense matrices, whose products of up to 64 columns take the vector kernel in groups of eight and
   wider ones dequantize to BF16 and run cuBLAS. A dense matrix of any format whose rows are no whole
