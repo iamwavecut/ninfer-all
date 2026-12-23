@@ -66,7 +66,10 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 |---|---:|---:|---:|---:|
 | `gguf_q8_0` | 8 | 32 | 34 | 8.50 |
 | `gguf_q4_0` | 2 | 32 | 18 | 4.50 |
+| `gguf_q4_1` | 3 | 32 | 20 | 5.00 |
 | `gguf_q5_0` | 6 | 32 | 22 | 5.50 |
+| `gguf_q5_1` | 7 | 32 | 24 | 6.00 |
+| `gguf_q1_0` | 41 | 128 | 18 | 1.125 |
 | `gguf_q2_0` | 42 | 64 | 18 | 2.25 |
 | `gguf_q2_k` | 10 | 256 | 84 | 2.625 |
 | `gguf_q3_k` | 11 | 256 | 110 | 3.4375 |
@@ -85,6 +88,9 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 | `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
 | `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
 | `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
+
+`gguf_q1_0` values are the scale or its negative; `gguf_q4_1` and `gguf_q5_1` values are an unsigned
+code times the first binary16 word plus the second.
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and

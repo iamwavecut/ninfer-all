@@ -14,7 +14,9 @@ TYPE_Q8_0 = 8
 # ggml-common.h: block values and bytes of every type the importer keeps.
 GGML_BLOCKS = {
     2: (32, 18),
+    3: (32, 20),
     6: (32, 22),
+    7: (32, 24),
     8: (32, 34),
     10: (256, 84),
     11: (256, 110),
@@ -32,6 +34,7 @@ GGML_BLOCKS = {
     29: (256, 56),
     39: (32, 17),
     40: (64, 36),
+    41: (128, 18),
     42: (64, 18),
     143: (128, 28),
 }
@@ -309,7 +312,7 @@ def _header(head_type: int, vocabulary: int = gguf_blocks.VOCABULARY):
         tensors[name] = TensorInfo(name, shape, type_id, offset)
         offset += tensors[name].nbytes
     kv = gguf_blocks.EXPECTED_HEADER | {"qwen35.block_count": gguf_blocks.LAYERS}
-    return SimpleNamespace(path="header.gguf", kv=kv, tensors=tensors, data_bytes_available=offset)
+    return SimpleNamespace(path="header.gguf", kv=kv, tensors=tensors, truncated=lambda: False)
 
 
 def test_the_output_head_may_be_stored_blocks_or_bf16_words():
@@ -619,9 +622,9 @@ def test_q4_0_blocks_are_ggml_reference_quantization():
     assert decoded[2, 70] == np.float32(-0.75) and decoded[2, 80] == np.float32(0.65625)
 
 
-def test_padded_shapes_and_untaken_block_types_are_read(tmp_path):
+def test_padded_shapes_are_read(tmp_path):
     # DealignAI's Qwen4 GGUFs pad MTP matrices and norms to four dimensions and embed a Q5_1 table:
-    # the reader drops outer dimensions of 1 past two, sizes Q4_1/Q5_1 tensors, and keeps a
+    # the reader drops outer dimensions of 1 past two, reads Q4_1/Q5_1 tensors, and keeps a
     # two-dimensional one-row matrix as stored.
     rng = np.random.default_rng(5)
     matrix = rng.integers(0, 2**16, size=(3, 64), dtype=np.uint16)
@@ -649,3 +652,14 @@ def test_padded_shapes_and_untaken_block_types_are_read(tmp_path):
         assert np.array_equal(source.read_direct("vector"), vector)
         assert np.array_equal(source.read_direct("row"), row)
         assert bytes(source.tensor_bytes("q5_1")) == q5_1.tobytes()
+
+
+def test_q1_0_values_are_ggml_dequantization():
+    # dequantize_row_q1_0: d where bit j % 8 of byte j / 8 is set, -d where it is clear.
+    rng = np.random.default_rng(41)
+    blocks = rng.integers(0, 256, size=(3, 2, 18), dtype=np.uint8)
+    blocks[..., :2] = rng.uniform(-0.1, 0.1, size=(3, 2, 1)).astype("<f2").view(np.uint8)
+    want = [[(1 if block[2 + j // 8] >> (j % 8) & 1 else -1) * np.float32(block[:2].copy().view("<f2")[0])
+             for block in row for j in range(128)] for row in blocks]
+    got = gguf_blocks.dequantize_blocks(41, blocks.reshape(3, -1)).numpy()
+    assert np.array_equal(got, np.array(want, dtype=np.float32))

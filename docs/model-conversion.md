@@ -114,9 +114,8 @@ blocks, as Underdog-Saluki's releases do, has their values rounded to BF16.
 `--source mtp=HEAD.safetensors` replaces the file's MTP head with another one, such as the looped
 release's calibrated head, whose projections take the official recipe's Q8 rows. An untied BF16
 output head, which some community builds keep beside their blocks, is stored as `bf16` with the same
-words; no other unquantized type is accepted. All eighteen `gguf_*` block types are supported:
-Q8_0, Q2_0, Q4_0, Q5_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL
-and IQ4_XS ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html)). The recipe undoes llama.cpp's Qwen3.5 exporter
+words; no other unquantized type is accepted. Every block type that llama.cpp multiplies is supported
+([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)). The recipe undoes llama.cpp's Qwen3.5 exporter
 conventions the same way `bonsai2_27b_ternary` does, by row gathers and exact small-tensor
 transforms. The one convention a row copy cannot undo is the tiled value-head order of the GDN
 output projection's (`ssm_out`) input columns. Its stored blocks keep that order, and importing

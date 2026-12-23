@@ -1866,7 +1866,10 @@ std::vector<std::uint8_t> expert_blocks(QType q, int rows, int depth, std::mt199
             continue;
         }
         std::memcpy(&bytes[at], &h, 2);
-        if (q == QType::GGUF_Q4_K || q == QType::GGUF_Q5_K) { std::memcpy(&bytes[at + 2], &h, 2); }
+        if (q == QType::GGUF_Q4_K || q == QType::GGUF_Q5_K || q == QType::GGUF_Q4_1 ||
+            q == QType::GGUF_Q5_1) {
+            std::memcpy(&bytes[at + 2], &h, 2);
+        }
     }
     return bytes;
 }
@@ -2163,6 +2166,8 @@ int main() {
         cpu_experts_case("IQ2_S/IQ4_NL", QType::GGUF_IQ2_S, QType::GGUF_IQ4_NL, false, 4, rng);
         cpu_experts_case("IQ3_XXS/IQ4_NL", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, false, 5, rng);
         cpu_experts_case("IQ3_S/Q2_0", QType::GGUF_IQ3_S, QType::GGUF_Q2_0, false, 8, rng);
+        cpu_experts_case("Q1_0/Q1_0", QType::GGUF_Q1_0, QType::GGUF_Q1_0, false, 4, rng);
+        cpu_experts_case("Q4_1/Q5_1", QType::GGUF_Q4_1, QType::GGUF_Q5_1, false, 5, rng);
         // A wide decode call (an ordinary round of 9..64 requests) on the vector kernels.
         cpu_experts_case("NVFP4/NVFP4", QType::GGUF_NVFP4, QType::GGUF_NVFP4, true, 64, rng);
         cpu_experts_case("IQ4_XS/IQ4_NL", QType::GGUF_IQ4_XS, QType::GGUF_IQ4_NL, false, 17, rng);

@@ -54,6 +54,9 @@ const TypeCase kCases[] = {
     {QType::GGUF_Q4_0, gguf::GgmlType::Q4_0, "q4_0", {0}},
     {QType::GGUF_Q5_0, gguf::GgmlType::Q5_0, "q5_0", {0}},
     {QType::GGUF_Q2_0, gguf::GgmlType::Q2_0, "q2_0", {0}},
+    {QType::GGUF_Q1_0, gguf::GgmlType::Q1_0, "q1_0", {0}},
+    {QType::GGUF_Q4_1, gguf::GgmlType::Q4_1, "q4_1", {0, 2}},
+    {QType::GGUF_Q5_1, gguf::GgmlType::Q5_1, "q5_1", {0, 2}},
     {QType::GGUF_PTQ1_0, gguf::GgmlType::PTQ1_0, "ptq1_0", {26}},
 };
 
@@ -369,6 +372,10 @@ const AsyncCase kAsyncCases[] = {
      dense_async_offered<GGML_TYPE_Q4_0>, moe_launch<GGML_TYPE_Q4_0>},
     {gguf::GgmlType::Q5_0, "gguf_matrix/q5_0", "gguf_moe_matrix/q5_0",
      dense_async_offered<GGML_TYPE_Q5_0>, moe_launch<GGML_TYPE_Q5_0>},
+    {gguf::GgmlType::Q4_1, "gguf_matrix/q4_1", "gguf_moe_matrix/q4_1",
+     dense_async_offered<GGML_TYPE_Q4_1>, moe_launch<GGML_TYPE_Q4_1>},
+    {gguf::GgmlType::Q5_1, "gguf_matrix/q5_1", "gguf_moe_matrix/q5_1",
+     dense_async_offered<GGML_TYPE_Q5_1>, moe_launch<GGML_TYPE_Q5_1>},
     {gguf::GgmlType::Q8_0, "gguf_matrix/q8_0", "gguf_moe_matrix/q8_0",
      dense_async_offered<GGML_TYPE_Q8_0>, moe_launch<GGML_TYPE_Q8_0>},
     {gguf::GgmlType::IQ4_NL, "gguf_matrix/iq4_nl", "gguf_moe_matrix/iq4_nl",

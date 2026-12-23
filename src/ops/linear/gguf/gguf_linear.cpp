@@ -290,6 +290,9 @@ gguf::GgmlType gguf_type(QType format) {
     case QType::GGUF_MXFP4: return gguf::GgmlType::MXFP4;
     case QType::GGUF_NVFP4: return gguf::GgmlType::NVFP4;
     case QType::GGUF_PTQ1_0: return gguf::GgmlType::PTQ1_0;
+    case QType::GGUF_Q1_0: return gguf::GgmlType::Q1_0;
+    case QType::GGUF_Q4_1: return gguf::GgmlType::Q4_1;
+    case QType::GGUF_Q5_1: return gguf::GgmlType::Q5_1;
     default: break;
     }
     throw std::invalid_argument("gguf: not a GGUF block format");

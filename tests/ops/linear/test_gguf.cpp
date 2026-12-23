@@ -65,7 +65,8 @@ std::vector<TypeCase> cases() {
         {QType::GGUF_IQ4_XS, "iq4_xs", {0}},   {QType::GGUF_Q4_0, "q4_0", {0}},
         {QType::GGUF_Q5_0, "q5_0", {0}},       {QType::GGUF_Q2_0, "q2_0", {0}},
         {QType::GGUF_MXFP4, "mxfp4", {}},      {QType::GGUF_NVFP4, "nvfp4", {}},
-        {QType::GGUF_PTQ1_0, "ptq1_0", {26}},
+        {QType::GGUF_PTQ1_0, "ptq1_0", {26}},  {QType::GGUF_Q1_0, "q1_0", {0}},
+        {QType::GGUF_Q4_1, "q4_1", {0, 2}},    {QType::GGUF_Q5_1, "q5_1", {0, 2}},
     };
 }
 
@@ -77,7 +78,9 @@ float half_value(const std::uint8_t* p) {
 
 // An independent host decode of the formats simple enough to state here, each value d * (code -
 // offset): Q8_0 (signed bytes), Q4_0 (low nibbles first, then high), Q5_0 (Q4_0 plus bit j of qh as
-// bit 4 of value j) and Q2_0 (two bits per value, low bits first); and MXFP4, the E2M1 value of
+// bit 4 of value j) and Q2_0 (two bits per value, low bits first); Q4_1 and Q5_1, whose second
+// binary16 word m follows d, as d code + m with Q4_0's and Q5_0's code bits; Q1_0, d where bit j is
+// set and -d where it is clear; and MXFP4, the E2M1 value of
 // each nibble (sign, two exponent bits, one mantissa bit; low nibbles first) times 2^(e - 127); and
 // NVFP4, the E2M1 value of each nibble (value j of sub-block s the low nibble of code byte 8 s + j,
 // j < 8, else the high nibble of code byte 8 s + j - 8) times its sub-block's UE4M3 scale; and
@@ -90,7 +93,8 @@ std::vector<float> host_decode(QType qtype, const std::vector<std::uint8_t>& byt
     const auto block = gguf_block_shape(qtype);
     if (qtype != QType::GGUF_Q8_0 && qtype != QType::GGUF_Q4_0 && qtype != QType::GGUF_Q5_0 &&
         qtype != QType::GGUF_Q2_0 && qtype != QType::GGUF_MXFP4 && qtype != QType::GGUF_NVFP4 &&
-        qtype != QType::GGUF_PTQ1_0) {
+        qtype != QType::GGUF_PTQ1_0 && qtype != QType::GGUF_Q1_0 && qtype != QType::GGUF_Q4_1 &&
+        qtype != QType::GGUF_Q5_1) {
         return out;
     }
     const auto e2m1 = [](int code) {
@@ -134,6 +138,23 @@ std::vector<float> host_decode(QType qtype, const std::vector<std::uint8_t>& byt
             continue;
         }
         const float d         = half_value(b);
+        if (qtype == QType::GGUF_Q1_0) {
+            for (int j = 0; j < block.elements; ++j) {
+                out.push_back((b[2 + j / 8] >> (j % 8)) & 1 ? d : -d);
+            }
+            continue;
+        }
+        if (qtype == QType::GGUF_Q4_1 || qtype == QType::GGUF_Q5_1) {
+            const bool five        = qtype == QType::GGUF_Q5_1;
+            const float m          = half_value(b + 2);
+            const std::uint8_t* qs = b + (five ? 8 : 4);
+            for (int j = 0; j < block.elements; ++j) {
+                int code = j < 16 ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
+                if (five) { code |= ((b[4 + j / 8] >> (j % 8)) & 1) << 4; }
+                out.push_back(d * float(code) + m);
+            }
+            continue;
+        }
         for (int j = 0; j < block.elements; ++j) {
             int code = 0;
             if (qtype == QType::GGUF_Q8_0) {

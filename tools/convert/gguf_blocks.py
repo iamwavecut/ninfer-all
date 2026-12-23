@@ -288,8 +288,7 @@ def validate(gguf: GGUFFile) -> None:
                 f"{gguf.path}: {name} is {info.type_name} (ggml type {info.type_id}), "
                 f"expected {' or '.join(allowed)}"
             )
-    end = max(info.offset + info.nbytes for info in gguf.tensors.values())
-    if gguf.data_bytes_available < end:
+    if gguf.truncated():
         raise ValueError(f"{gguf.path}: the data section is truncated")
 
 
@@ -462,6 +461,17 @@ def mxfp4_as_q8_0(blocks: np.ndarray) -> np.ndarray:
     return out
 
 
+def dequantize_q1_0(blocks: np.ndarray) -> np.ndarray:
+    """ggml Q1_0 rows: 128 values per 18-byte block, a binary16 d then a bit a value, low bits first;
+    d where the bit is set and -d where it is clear."""
+
+    rows = blocks.shape[0]
+    b = np.ascontiguousarray(blocks).reshape(rows, -1, 18)
+    d = b[..., :2].copy().view("<f2").astype(np.float32)
+    signs = np.unpackbits(b[..., 2:], axis=-1, bitorder="little").astype(np.float32) * 2 - 1
+    return (signs * d).reshape(rows, -1)
+
+
 def dequantize_ptq1_0(blocks: np.ndarray) -> np.ndarray:
     """PrismML PTQ1_0 rows (``uint8 [rows, row bytes]``, 28-byte blocks of 128 ternary values):
     each value times its block's binary16 d."""
@@ -475,15 +485,17 @@ def dequantize_ptq1_0(blocks: np.ndarray) -> np.ndarray:
 GGML_Q4_0 = 2
 GGML_MXFP4 = 39
 GGML_NVFP4 = 40
+GGML_Q1_0 = 41
 _LOCAL_DECODERS = {GGML_Q2_0: dequantize_q2_0, GGML_Q4_0: dequantize_q4_0,
                    GGML_Q8_0: dequantize_q8_0, GGML_MXFP4: dequantize_mxfp4,
-                   GGML_NVFP4: dequantize_nvfp4, TYPE_PTQ1_0: dequantize_ptq1_0}
+                   GGML_NVFP4: dequantize_nvfp4, GGML_Q1_0: dequantize_q1_0,
+                   TYPE_PTQ1_0: dequantize_ptq1_0}
 
 
 def dequantize_blocks(type_id: int, blocks: np.ndarray) -> torch.Tensor:
     """FP32 values ``[rows, columns]`` of encoded ggml rows ``blocks`` (``uint8 [rows, row
-    bytes]``) of block type `type_id`: local decoders for Q2_0, Q4_0, Q8_0, MXFP4, NVFP4 and
-    PTQ1_0, gguf-py's for the others."""
+    bytes]``) of block type `type_id`: local decoders for Q1_0, Q2_0, Q4_0, Q8_0, MXFP4, NVFP4
+    and PTQ1_0, gguf-py's for the others."""
 
     rows = blocks.shape[0]
     local = _LOCAL_DECODERS.get(type_id)

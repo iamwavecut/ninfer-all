@@ -20,7 +20,9 @@ namespace ninfer::ops::gguf {
 // (ggml_bridge_args.h): a new type recompiles the bridge's dispatch, not every type's kernels.
 enum class GgmlType : int {
     Q4_0    = 2,
+    Q4_1    = 3,
     Q5_0    = 6,
+    Q5_1    = 7,
     Q8_0    = 8,
     Q2_K    = 10,
     Q3_K    = 11,
@@ -38,6 +40,7 @@ enum class GgmlType : int {
     IQ1_M   = 29,
     MXFP4   = 39,
     NVFP4   = 40,
+    Q1_0    = 41,
     Q2_0    = 42,
     PTQ1_0  = 143, // PrismML's ternary blocks (dense products only)
 };
