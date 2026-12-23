@@ -82,6 +82,9 @@ bool cooperative_loads(int width) {
             if (width > 4) { return false; }
         }
     }
+    if constexpr (type == GGML_TYPE_Q5_K && Family == VectorFamily::Dense) {
+        return device_route_schedule("gguf_vector/q5_k", width) == "cooperative";
+    }
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
         constexpr bool q4 = type == GGML_TYPE_Q4_K;
         constexpr std::string_view key = Family == VectorFamily::Dense
@@ -416,6 +419,7 @@ template <class D, bool Cooperative = false>
 __device__ __forceinline__ void decode_words(const std::uint8_t* b, int sub,
                                              const std::uint32_t* table, Slice& s) {
     if constexpr (Cooperative && (std::is_same_v<D, Decoder<GGML_TYPE_Q4_K>> ||
+                                  std::is_same_v<D, Decoder<GGML_TYPE_Q5_K>> ||
                                   std::is_same_v<D, Decoder<GGML_TYPE_Q6_K>>)) {
         D::template decode<true>(b, sub, table, s);
     } else {
@@ -617,6 +621,7 @@ template <>
 struct Decoder<GGML_TYPE_Q5_K> {
     static constexpr int kBlockElems = 256, kBlockBytes = 176, kTableWords = 0;
     __device__ static const std::uint32_t* table() { return nullptr; }
+    template <bool Cooperative = false>
     __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
                                                   const std::uint32_t*, Slice& s) {
         const float2 dm = __half22float2(*reinterpret_cast<const half2*>(b));
@@ -624,15 +629,32 @@ struct Decoder<GGML_TYPE_Q5_K> {
         scale_min_k4(b + 4, u, sc, m);
         s.f[0]          = dm.x * float(sc);
         s.f[1]          = dm.y * float(m);
-        const uint4* qh = reinterpret_cast<const uint4*>(b + 16);
         const uint4* ql = reinterpret_cast<const uint4*>(b + 48 + 32 * (u / 2));
-        const uint4 h0 = qh[0], h1 = qh[1], l0 = ql[0], l1 = ql[1];
-        const std::uint32_t hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
-        const std::uint32_t lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
         const int shift = 4 * (u & 1);
+        if constexpr (Cooperative) {
+            const unsigned mask      = 0xFFu << (threadIdx.x & 24);
+            const std::uint32_t my_h = reinterpret_cast<const std::uint32_t*>(b + 16)[u];
+            const uint4 own          = ql[u & 1];
+            const std::uint32_t own_v[4] = {own.x, own.y, own.z, own.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            s.w[i] = int(((lv[i] >> shift) & 0x0F0F0F0Fu) | (((hv[i] >> u) << 4) & 0x10101010u));
+            for (int i = 0; i < 4; ++i) {
+                const std::uint32_t p  = __shfl_xor_sync(mask, own_v[i], 1, 8);
+                const std::uint32_t w0 = (u & 1) ? p : own_v[i];
+                const std::uint32_t w1 = (u & 1) ? own_v[i] : p;
+                const std::uint32_t h0 = __shfl_sync(mask, my_h, i, 8);
+                const std::uint32_t h1 = __shfl_sync(mask, my_h, i + 4, 8);
+                s.w[i]     = int(((w0 >> shift) & 0x0F0F0F0Fu) | (((h0 >> u) << 4) & 0x10101010u));
+                s.w[i + 4] = int(((w1 >> shift) & 0x0F0F0F0Fu) | (((h1 >> u) << 4) & 0x10101010u));
+            }
+        } else {
+            const uint4* qh           = reinterpret_cast<const uint4*>(b + 16);
+            const uint4 h0 = qh[0], h1 = qh[1], l0 = ql[0], l1 = ql[1];
+            const std::uint32_t hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+            const std::uint32_t lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s.w[i] = int(((lv[i] >> shift) & 0x0F0F0F0Fu) | (((hv[i] >> u) << 4) & 0x10101010u));
+            }
         }
     }
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
@@ -3310,6 +3332,11 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
         if (vec::cooperative_loads<type>(std::min(columns, 8))) {
+            return launch.template operator()<true>();
+        }
+    }
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        if (!fused && vec::cooperative_loads<type>(std::min(columns, 8))) {
             return launch.template operator()<true>();
         }
     }
