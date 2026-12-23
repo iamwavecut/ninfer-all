@@ -511,7 +511,8 @@ SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
                        qtype == QType::GGUF_IQ2_XS || qtype == QType::GGUF_IQ2_S ||
                        qtype == QType::GGUF_IQ3_XXS || qtype == QType::GGUF_IQ3_S ||
                        qtype == QType::GGUF_IQ1_S || qtype == QType::GGUF_MXFP4 ||
-                       qtype == QType::GGUF_PTQ1_0;
+                       qtype == QType::GGUF_PTQ1_0 || qtype == QType::GGUF_Q1_0 ||
+                       qtype == QType::GGUF_Q4_1 || qtype == QType::GGUF_Q5_1;
     if (!known || block.elements == 0 || k % block.elements != 0) {
         throw std::invalid_argument("calibration: unsupported GGUF vector weight format");
     }
@@ -556,7 +557,8 @@ SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
             const std::uint16_t dmin = 0x3800;
             std::memcpy(host.data() + base + 82, &dmin, sizeof(dmin));
         }
-        if (qtype == QType::GGUF_Q4_K || qtype == QType::GGUF_Q5_K) {
+        if (qtype == QType::GGUF_Q4_K || qtype == QType::GGUF_Q5_K || qtype == QType::GGUF_Q4_1 ||
+            qtype == QType::GGUF_Q5_1) {
             const std::uint16_t dmin = 0x3800;
             std::memcpy(host.data() + base + 2, &dmin, sizeof(dmin));
         }
@@ -928,7 +930,9 @@ constexpr AsyncMatrixFormat kAsyncMatrixFormats[] = {
     {QType::GGUF_Q4_K, "q4_k", ops::gguf::GgmlType::Q4_K},
     {QType::GGUF_Q5_K, "q5_k", ops::gguf::GgmlType::Q5_K},
     {QType::GGUF_Q4_0, "q4_0", ops::gguf::GgmlType::Q4_0},
+    {QType::GGUF_Q4_1, "q4_1", ops::gguf::GgmlType::Q4_1},
     {QType::GGUF_Q5_0, "q5_0", ops::gguf::GgmlType::Q5_0},
+    {QType::GGUF_Q5_1, "q5_1", ops::gguf::GgmlType::Q5_1},
     {QType::GGUF_Q8_0, "q8_0", ops::gguf::GgmlType::Q8_0},
     {QType::GGUF_IQ4_NL, "iq4_nl", ops::gguf::GgmlType::IQ4_NL},
     {QType::GGUF_Q2_0, "q2_0", ops::gguf::GgmlType::Q2_0},
@@ -1531,6 +1535,9 @@ constexpr MoeColumnsFormat kMoeColumnsFormats[] = {
     {QType::GGUF_Q8_0, "q8_0", ops::gguf::GgmlType::Q8_0},
     {QType::GGUF_Q4_0, "q4_0", ops::gguf::GgmlType::Q4_0},
     {QType::GGUF_Q5_0, "q5_0", ops::gguf::GgmlType::Q5_0},
+    {QType::GGUF_Q1_0, "q1_0", ops::gguf::GgmlType::Q1_0},
+    {QType::GGUF_Q4_1, "q4_1", ops::gguf::GgmlType::Q4_1},
+    {QType::GGUF_Q5_1, "q5_1", ops::gguf::GgmlType::Q5_1},
     {QType::GGUF_Q2_0, "q2_0", ops::gguf::GgmlType::Q2_0},
     {QType::GGUF_Q2_K, "q2_k", ops::gguf::GgmlType::Q2_K},
     {QType::GGUF_Q3_K, "q3_k", ops::gguf::GgmlType::Q3_K},

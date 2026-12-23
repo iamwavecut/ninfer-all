@@ -39,6 +39,8 @@ constexpr const char* async_matrix_key() {
     case GGML_TYPE_Q2_0: return "gguf_matrix/q2_0";
     case GGML_TYPE_Q4_0: return "gguf_matrix/q4_0";
     case GGML_TYPE_Q5_0: return "gguf_matrix/q5_0";
+    case GGML_TYPE_Q4_1: return "gguf_matrix/q4_1";
+    case GGML_TYPE_Q5_1: return "gguf_matrix/q5_1";
     case GGML_TYPE_Q8_0: return "gguf_matrix/q8_0";
     case GGML_TYPE_IQ1_M: return "gguf_matrix/iq1_m";
     case GGML_TYPE_IQ4_XS: return "gguf_matrix/iq4_xs";
@@ -57,6 +59,8 @@ constexpr const char* async_moe_matrix_key() {
     case GGML_TYPE_Q2_0: return "gguf_moe_matrix/q2_0";
     case GGML_TYPE_Q4_0: return "gguf_moe_matrix/q4_0";
     case GGML_TYPE_Q5_0: return "gguf_moe_matrix/q5_0";
+    case GGML_TYPE_Q4_1: return "gguf_moe_matrix/q4_1";
+    case GGML_TYPE_Q5_1: return "gguf_moe_matrix/q5_1";
     case GGML_TYPE_Q8_0: return "gguf_moe_matrix/q8_0";
     case GGML_TYPE_IQ1_M: return "gguf_moe_matrix/iq1_m";
     case GGML_TYPE_IQ4_XS: return "gguf_moe_matrix/iq4_xs";

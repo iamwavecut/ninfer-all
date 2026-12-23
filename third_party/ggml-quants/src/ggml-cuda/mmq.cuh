@@ -959,9 +959,12 @@ static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() 
 static constexpr __host__ __device__ bool ggml_cuda_mmq_shares_scales(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
@@ -992,6 +995,8 @@ static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_shared_vec
     switch (type) {
         case GGML_TYPE_Q4_0:
             return ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_DS4, true>;
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ1_S:
@@ -1035,6 +1040,8 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_async_row_bytes(const ggm
         case GGML_TYPE_PTQ1_0: return 2 * 28;
         case GGML_TYPE_Q4_0:   return 8 * 18;
         case GGML_TYPE_Q5_0:   return 8 * 22;
+        case GGML_TYPE_Q4_1:   return 8 * 20;
+        case GGML_TYPE_Q5_1:   return 8 * 24;
         case GGML_TYPE_Q8_0:   return 8 * 34;
         case GGML_TYPE_IQ1_M:  return 56;
         case GGML_TYPE_IQ4_XS: return 136;

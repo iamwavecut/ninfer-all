@@ -139,6 +139,7 @@ struct ExecutorOptions {
     // The Engram table's rows and how they are read; none runs the model without its Engram (a
     // non-standard mode that degrades the output).
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
+    QType engram_format = QType::GGUF_IQ4_NL; // of its rows (EngramTableSource::row_format)
     qwen4_exp::NgramReadOptions engram_read;
     // A prompt call given its sequence's next prompt call (forward's `next`) reads that call's
     // Engram rows into a second pinned buffer while it computes.

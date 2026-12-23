@@ -12,9 +12,11 @@ multiplies them in place. The Qwen3.8-Flash-Next releases convert the same way w
 
 ## Formats
 
-Twenty-one block types: the fifteen llama.cpp writes for dense models, `Q8_0`, `Q2_K`, `Q3_K`,
-`Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`,
-`IQ4_NL` and `IQ4_XS`; `Q2_0`, `Q4_0` and `Q5_0`, which the Flash-Next releases use; `MXFP4`, the
+Every block type llama.cpp multiplies has a kernel or an exact conversion. Twenty-four are stored as
+they are: `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`,
+`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL` and `IQ4_XS`; `Q2_0`, `Q4_0` and `Q5_0`; `Q4_1` and `Q5_1`,
+which hold an offset beside the scale (llama.cpp's Q4_1 files, and tensors of many Q4_0, Q4_K_M and
+smaller files whose importance ratings are high); `Q1_0`, one sign bit a value; `MXFP4`, the
 routed experts of DeepSeek-V4.1's DSpark GGUF drafter; and `NVFP4` (64 values in four groups of
 16 E2M1 codes with a UE4M3 scale each), the routed experts of the [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) NVFP4 releases;
 and PrismML's `PTQ1_0` (128 ternary values in 28 bytes, five base-3 digits a byte and one binary16
@@ -23,15 +25,34 @@ dense products only; stored as the `gguf_*` formats of the `gguf_blocks_v1` layo
 ([tensor formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#36-gguf-block-formats),
 [storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#6-gguf_blocks_v1)). A projection may mix types:
 the parts of a fused projection that share a type are multiplied together, the others one by one
-against the same activation. A dense release's untied BF16 output head is stored and multiplied as
-BF16.
+against the same activation. A layer's gate and up matrices, dense, shared or routed, may have
+different types too: routed experts whose types differ are stored as two banks (`gate` and `up`) in
+place of the joined `gate_up` one, and run as two products whose result has the joined product's
+bits.
+
+`BF16`, `F16` and `F32` matrices, routed-expert banks included, are stored as BF16 words and
+multiplied by the BF16 activation with FP32 sums. An `F16` or `F32` matrix with a value that BF16
+does not hold stops the conversion. A block with BF16 experts keeps its calls' activations in BF16.
+A token table may have any stored type: its rows are decoded as they are read.
+
+The converter reads three more types as another one that holds the same values, bit for bit:
+
+| GGUF type | Stored as | Why the values are the same |
+|---|---|---|
+| `TQ1_0`, `TQ2_0` (256 ternary values, one binary16 scale) | `Q2_0` | the codes -1, 0 and 1 exist in Q2_0, and each of its four 64-value blocks repeats the scale |
+| `PTQ1_0` in routed-expert banks | `Q2_0` | the same, two blocks for 128 values; dense PTQ1_0 matrices keep their blocks |
+| `F8_E4M3` | BF16 | BF16 holds every finite E4M3 value |
+
+`Q8_1`, `Q8_K`, `I16` and `F64` tensors stop the conversion with their name: llama.cpp has no product
+for weights of these types. A format being supported does not add a model architecture: the GGUF must
+be of a [supported model](https://iamwavecut.github.io/ninfer-all/docs/models.html).
 
 ## Products
 
 Every product quantizes its BF16 activation to ggml's `q8_1` numbers, one scale and one sum per 32
 values, as llama.cpp does, and accumulates in FP32; the weights' represented values are exactly
 those of `ggml-quants.c`. The vector kernel stores both in binary16, as does the matrix kernel for
-the types whose products read the sum (Q4_K, Q5_K and IQ1_S among them): a 32-value block whose
+the types whose products read the sum (Q4_K, Q5_K, Q4_1, Q5_1 and IQ1_S among them): a 32-value block whose
 largest magnitude passes 127 × 65,504 (about 8.3 million) overflows such a scale, and one whose sum
 passes 65,504 overflows the sum. Flint's routed SwiGLU
 products reach the second limit, so its executor scales them ([F16 activation

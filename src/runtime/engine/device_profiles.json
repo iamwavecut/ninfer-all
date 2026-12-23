@@ -1,5 +1,5 @@
 {"schema": "ninfer.device-route-profiles", "schema_version": 2, "devices": [
-    {"hardware_class": "nvidia-geforce-rtx-3090-sm86", "multiprocessors": 82, "origin": "built in: RTX 3090 at 390 W, 2026-09-25; unified routes and two-stage GDN at 420 W, 2026-09-27; cuBLAS prefill gate at 350 W, 2026-10-18; GGUF Q4_K/Q6_K vector loads at 350 W, 2026-10-24; GGUF MoE Q6_K loads at 350 W, 2026-10-25; Q6 head and Q4 residual projections at 350 W, 2026-10-30; Q4_K matrix and MoE async tiles at 350 W, 2026-11-04 and 2026-11-05; GGUF and NVFP4 W4A8-int routes at 350 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 370 W, 2026-11-23; calibrated route catalog at 420 W, 2026-11-23; MoE vector columns at 350 W, 2026-11-24; NVFP4, IQ4_XS, Q4_K, Q5_K and IQ4_NL spread MoE vector columns at the requested chunk by Inkling 2 decode at 350 W, 2026-11-24; PTQ1_0 matrix async tiles at 420 W, 2026-11-24; ternary small-T 33-64 columns at 390 W, 2026-11-28; moe_dense_rows keys at 350 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; selected INT8 KV pages at 350 and 370 W, 2026-12-13; gguf_grouped_columns keys at 350 W, 2026-12-15; gguf_vector/q8_0 at 350 W, 2026-12-16; full catalog re-measured at 390 W, 2026-12-19; PTQ1_0 MMQ at 280 W, 2026-12-20; paired Muse INT8 rows, 2026-12-20; two full catalog runs at 350 W, 2026-12-22; packed INT4 products at 350 W, 2026-12-22; gguf_vector/q5_k at 420 W, 2026-12-23",
+    {"hardware_class": "nvidia-geforce-rtx-3090-sm86", "multiprocessors": 82, "origin": "built in: RTX 3090 at 390 W, 2026-09-25; unified routes and two-stage GDN at 420 W, 2026-09-27; cuBLAS prefill gate at 350 W, 2026-10-18; GGUF Q4_K/Q6_K vector loads at 350 W, 2026-10-24; GGUF MoE Q6_K loads at 350 W, 2026-10-25; Q6 head and Q4 residual projections at 350 W, 2026-10-30; Q4_K matrix and MoE async tiles at 350 W, 2026-11-04 and 2026-11-05; GGUF and NVFP4 W4A8-int routes at 350 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 370 W, 2026-11-23; calibrated route catalog at 420 W, 2026-11-23; MoE vector columns at 350 W, 2026-11-24; NVFP4, IQ4_XS, Q4_K, Q5_K and IQ4_NL spread MoE vector columns at the requested chunk by Inkling 2 decode at 350 W, 2026-11-24; PTQ1_0 matrix async tiles at 420 W, 2026-11-24; ternary small-T 33-64 columns at 390 W, 2026-11-28; moe_dense_rows keys at 350 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; selected INT8 KV pages at 350 and 370 W, 2026-12-13; gguf_grouped_columns keys at 350 W, 2026-12-15; gguf_vector/q8_0 at 350 W, 2026-12-16; full catalog re-measured at 390 W, 2026-12-19; PTQ1_0 MMQ at 280 W, 2026-12-20; paired Muse INT8 rows, 2026-12-20; two full catalog runs at 350 W, 2026-12-22; packed INT4 products at 350 W, 2026-12-22; gguf_vector/q5_k at 420 W, 2026-12-23; gguf_matrix, gguf_moe_columns, gguf_moe_matrix keys at 420 W, 2026-12-23",
      "routes": {
         "kv_stream/selected/int8/h2": [[196607, ""], [262144, "on128"]],
         "gguf_shared_middle/q8_0/2048": [[1, ""], [8, "prepared"]],
@@ -203,9 +203,19 @@
         "nvfp4_general_prefill/7168x5120": [[4096, "packed"]],
         "nvfp4_general_prefill/8704x6656": [[256, ""], [4096, "packed"]],
         "fractional_q4/matrix": [[16, ""]],
-        "fractional_q4/vector": [[1, "r2"]]
+        "fractional_q4/vector": [[1, "r2"]],
+        "gguf_matrix/q4_1": [[4096, "async"]],
+        "gguf_matrix/q5_1": [[4096, "async"]],
+        "gguf_moe_columns/q1_0/spread": [[4, "one"], [8, ""]],
+        "gguf_moe_columns/q1_0/whole": [[8, ""]],
+        "gguf_moe_columns/q4_1/spread": [[8, ""]],
+        "gguf_moe_columns/q4_1/whole": [[8, ""]],
+        "gguf_moe_columns/q5_1/spread": [[8, ""]],
+        "gguf_moe_columns/q5_1/whole": [[8, ""]],
+        "gguf_moe_matrix/q4_1": [[1024, "async"]],
+        "gguf_moe_matrix/q5_1": [[1024, "async"]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-4090-sm89", "multiprocessors": 128, "origin": "built in: RTX 4090 at 450 W, 2026-09-25; unified routes and two-stage GDN at 300 to 450 W, 2026-09-27; Q4_K matrix and MoE async tiles at 450 W, 2026-11-06; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 450 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 450 W, 2026-11-23; calibrated route catalog at 450 W, 2026-11-23; MoE vector columns at 450 W, 2026-11-24; PTQ1_0 matrix async tiles at 450 W, 2026-11-24; ternary small-T 33-64 columns at 450 W, 2026-11-28; moe_dense_rows, t2_i8_small keys at 450 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; Q8_0 HC injection and plain decode graphs at 450 W, 2026-12-13; grouped INT8 attention at 450 W, 2026-12-14; gguf_grouped_columns keys at 450 W, 2026-12-15; gguf_vector keys at 450 W, 2026-12-17; full catalog re-measured at 450 W, 2026-12-19; PTQ1_0 MMQ at 500 W, 2026-12-20; two full catalog runs at 450 W, 2026-12-22; paired Muse INT8 rows at 450 W, 2026-12-22; packed INT4 products at 450 W, 2026-12-22; gguf_vector/q5_k at 450 W, 2026-12-23",
+    {"hardware_class": "nvidia-geforce-rtx-4090-sm89", "multiprocessors": 128, "origin": "built in: RTX 4090 at 450 W, 2026-09-25; unified routes and two-stage GDN at 300 to 450 W, 2026-09-27; Q4_K matrix and MoE async tiles at 450 W, 2026-11-06; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 450 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 450 W, 2026-11-23; calibrated route catalog at 450 W, 2026-11-23; MoE vector columns at 450 W, 2026-11-24; PTQ1_0 matrix async tiles at 450 W, 2026-11-24; ternary small-T 33-64 columns at 450 W, 2026-11-28; moe_dense_rows, t2_i8_small keys at 450 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; Q8_0 HC injection and plain decode graphs at 450 W, 2026-12-13; grouped INT8 attention at 450 W, 2026-12-14; gguf_grouped_columns keys at 450 W, 2026-12-15; gguf_vector keys at 450 W, 2026-12-17; full catalog re-measured at 450 W, 2026-12-19; PTQ1_0 MMQ at 500 W, 2026-12-20; two full catalog runs at 450 W, 2026-12-22; paired Muse INT8 rows at 450 W, 2026-12-22; packed INT4 products at 450 W, 2026-12-22; gguf_vector/q5_k at 450 W, 2026-12-23; gguf_matrix, gguf_moe_columns, gguf_moe_matrix keys at 450 W, 2026-12-23",
      "routes": {
         "qwen4_sparse_rows/int8/h2048": [[3, ""], [4, "on"], [7, ""], [8, "on"], [15, ""], [16, "on"]],
         "qwen4_plain_graphs/int8/h2048": [[1, ""], [2, "on"], [3, ""], [4, "on"], [7, ""], [8, "on"], [15, ""], [16, "on"]],
@@ -412,7 +422,17 @@
         "nvfp4_general_prefill/7168x5120": [[512, ""], [4096, "packed"]],
         "nvfp4_general_prefill/8704x6656": [[4096, "packed"]],
         "fractional_q4/matrix": [[12, ""], [16, "prefetch4"]],
-        "fractional_q4/vector": [[1, ""]]
+        "fractional_q4/vector": [[1, ""]],
+        "gguf_matrix/q4_1": [[129, ""], [4096, "async"]],
+        "gguf_matrix/q5_1": [[256, ""], [4096, "async"]],
+        "gguf_moe_columns/q1_0/spread": [[8, ""]],
+        "gguf_moe_columns/q1_0/whole": [[8, ""]],
+        "gguf_moe_columns/q4_1/spread": [[8, ""]],
+        "gguf_moe_columns/q4_1/whole": [[8, ""]],
+        "gguf_moe_columns/q5_1/spread": [[8, ""]],
+        "gguf_moe_columns/q5_1/whole": [[8, ""]],
+        "gguf_moe_matrix/q4_1": [[1024, "async"]],
+        "gguf_moe_matrix/q5_1": [[1024, "async"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; calibrated route catalog at 575 W, 2026-11-23; MoE vector columns at 575 W, 2026-11-24; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15; full catalog re-measured at 600 W, 2026-12-19; paired Muse INT8 rows, 2026-12-20; two full catalog runs at 575 W, 2026-12-22; fractional_q4 keys at 575 W, 2026-12-22",
      "routes": {
@@ -5063,7 +5083,7 @@
         "gguf_projection/q8_0/512x2048": [[5, "aligned_r2"], [8, "static_k"]],
         "gguf_projection/q8_0/6144x2048": [[5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-3060-sm86", "multiprocessors": 28, "origin": "built in: RTX 3060 at 170 W, 2026-11-23; MoE vector columns at 170 W, 2026-11-24; ternary small-T 33-64 columns at 170 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head keys at 170 W, 2026-12-12; gguf_grouped_columns keys at 170 W, 2026-12-15; Dexter INT8 products at 170 W, 2026-12-17; gguf_vector/q8_0 at 170 W, 2026-12-18; PTQ1_0 vector at 170 W, 2026-12-20; gguf_vector_fused/q8_0 at 170 W, 2026-12-21; gguf_vector/q5_k at 170 W, 2026-12-22",
+    {"hardware_class": "nvidia-geforce-rtx-3060-sm86", "multiprocessors": 28, "origin": "built in: RTX 3060 at 170 W, 2026-11-23; MoE vector columns at 170 W, 2026-11-24; ternary small-T 33-64 columns at 170 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head keys at 170 W, 2026-12-12; gguf_grouped_columns keys at 170 W, 2026-12-15; Dexter INT8 products at 170 W, 2026-12-17; gguf_vector/q8_0 at 170 W, 2026-12-18; PTQ1_0 vector at 170 W, 2026-12-20; gguf_vector_fused/q8_0 at 170 W, 2026-12-21; gguf_vector/q5_k at 170 W, 2026-12-22; fractional_q4, nvfp4_general_mid, nvfp4_general_prefill keys at 170 W, 2026-12-23; gguf_matrix, gguf_moe_columns, gguf_moe_matrix keys at 170 W, 2026-12-23",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, ""], [65536, "4x2x32"], [1048576, "4x2x32e"]],
@@ -5245,7 +5265,32 @@
         "moe_route/bf16/2048": [[4, ""], [6, "two_columns"], [8, ""]],
         "moe_route/bf16/2560": [[8, ""]],
         "q6_head/248320x2048": [[8, "small_t"]],
-        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]]
+        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]],
+        "fractional_q4/matrix": [[16, ""]],
+        "fractional_q4/vector": [[1, "r2"]],
+        "nvfp4_general_mid/202112x6656": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/39936x6656": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/5120x8704": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/6656x19968": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/6656x4096": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/7168x5120": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_mid/8704x6656": [[24, "c24"], [32, "c32"], [40, "c40"], [48, "c48"], [56, "c56"], [64, "c64"]],
+        "nvfp4_general_prefill/39936x6656": [[4096, "packed"]],
+        "nvfp4_general_prefill/5120x8704": [[4096, "packed"]],
+        "nvfp4_general_prefill/6656x19968": [[4096, "packed"]],
+        "nvfp4_general_prefill/6656x4096": [[4096, "packed"]],
+        "nvfp4_general_prefill/7168x5120": [[4096, "packed"]],
+        "nvfp4_general_prefill/8704x6656": [[4096, "packed"]],
+        "gguf_matrix/q4_1": [[16, "async"], [32, ""], [4096, "async"]],
+        "gguf_matrix/q5_1": [[16, "async"], [17, ""], [4096, "async"]],
+        "gguf_moe_columns/q1_0/spread": [[4, "one"], [8, ""]],
+        "gguf_moe_columns/q1_0/whole": [[8, ""]],
+        "gguf_moe_columns/q4_1/spread": [[8, ""]],
+        "gguf_moe_columns/q4_1/whole": [[8, ""]],
+        "gguf_moe_columns/q5_1/spread": [[8, ""]],
+        "gguf_moe_columns/q5_1/whole": [[8, ""]],
+        "gguf_moe_matrix/q4_1": [[1024, "async"]],
+        "gguf_moe_matrix/q5_1": [[1024, "async"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-3060-ti-sm86", "multiprocessors": 38, "origin": "built in: RTX 3060 Ti at 220 W, 2026-11-23; MoE vector columns at 200 W, 2026-11-24; ternary small-T 33-64 columns at 200 W, 2026-11-28",
      "routes": {

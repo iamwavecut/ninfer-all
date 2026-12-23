@@ -11,6 +11,7 @@
 // store such a profile (`engram.resources.hot_profile`, ninfer-ngram-profile's file).
 
 #include "artifact/reader.h"
+#include "core/qtype.h"
 #include "models/deepseek_v41/config.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
@@ -24,10 +25,9 @@
 
 namespace ninfer::models::deepseek_v41 {
 
-inline constexpr std::uint32_t kEngramRowBytes = 144; // 256 IQ4_NL values
-
 struct EngramTableSource {
     qwen4_exp::NgramTableLayout layout;
+    QType row_format = QType::GGUF_IQ4_NL; // ops::ngram_embed_rows decodes it
     std::optional<qwen4_exp::NgramProfile> hot_profile;
 };
 

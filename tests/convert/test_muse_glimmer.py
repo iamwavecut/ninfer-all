@@ -767,6 +767,67 @@ def test_a_gguf_keeps_its_blocks_with_the_release_order_of_rotated_rows(tmp_path
         assert artifact.object(parent).format == "nvfp4"
 
 
+def test_a_gguf_of_scaled_nvfp4_matrices_takes_the_release_words(tmp_path, monkeypatch):
+    """llama.cpp multiplies an NVFP4 matrix's products by its `.scale` and calibrates its
+    activations by `.input_scale`: the artifact's divisors are their reciprocals. The token table
+    beside them may be in blocks."""
+
+    from tools.artifact.reader import Artifact
+    from tools.convert.gguf_blocks import dequantize_nvfp4, matrix_source
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.gguf import GGUFFile
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    gguf = pytest.importorskip("gguf")
+    if "NVFP4" not in gguf.GGMLQuantizationType.__members__:
+        pytest.skip("this gguf package has no NVFP4 type")
+    blocks, norms = _gguf_release(monkeypatch, tmp_path)
+    rng = np.random.default_rng(9)
+    shapes = {"attn_q": (HEADS * D, H), "attn_k": (KV_HEADS * D, H), "attn_v": (KV_HEADS * D, H),
+              "attn_gate": (HEADS * D, H), "attn_output": (H, HEADS * D), "ffn_gate": (WIDTH, H),
+              "ffn_up": (WIDTH, H), "ffn_down": (H, WIDTH)}
+    matrices = {f"blk.{i}.{name}": shape for i in range(LAYERS) for name, shape in shapes.items()}
+    factors = {}
+    for name, (n, k) in (matrices | {"output": (VOCAB, H)}).items():
+        blocks[name + ".weight"] = ("NVFP4", rng.integers(0, 127, (n, k // 64 * 36), np.uint8))
+        # The release shares one factor between the matrices it stores as one parent.
+        shared = name.replace("ffn_gate", "ffn_up")
+        if name.endswith(("attn_q", "attn_k", "attn_v", "attn_gate")):
+            shared = name.split(".attn_")[0]
+        factor = factors.setdefault(shared, np.float32(2e-5 * (1 + len(factors))))
+        norms[name + ".scale"] = np.array([factor], np.float32)
+        if ".ffn_" in name:
+            norms[name + ".input_scale"] = np.array([factor * 50], np.float32)
+    blocks["token_embd.weight"] = ("Q8_0", rng.integers(0, 120, (VOCAB, H // 32 * 34), np.uint8))
+    _write_gguf(tmp_path / "text.gguf", blocks, norms)
+    out = tmp_path / "gguf.ninfer"
+    with (SafetensorsSource(tmp_path / "base") as base,
+          GGUFFile(tmp_path / "text.gguf") as stored):
+        with pytest.raises(ValueError, match="does not store"):
+            matrix_source(stored, "blk.0.ffn_up.weight", (WIDTH, H))
+        model = muse_glimmer.build_model(base, gguf=stored)
+        recipe = Recipe(model)
+        muse_glimmer.muse_glimmer_gguf(model, recipe, {})
+        convert(model, recipe, out, device="cpu", rows_per_chunk=37)
+    with Artifact(out) as artifact:
+        table, _, _ = _parts(artifact, "text/token_embedding")
+        assert artifact.object(table).format == "gguf_q8_0"
+        for name, tensor, (n, k) in (("text/output_head", "output", (VOCAB, H)),
+                                     ("text/layers/1/mlp/up", "blk.1.ffn_up", (WIDTH, H)),
+                                     ("text/layers/1/mlp/down", "blk.1.ffn_down", (H, WIDTH)),
+                                     ("text/layers/1/attention/value", "blk.1.attn_v",
+                                      (KV_HEADS * D, H))):
+            rows, divisor = _nvfp4_rows(artifact, name, k)
+            factor = float(norms[tensor + ".scale"][0])
+            assert divisor == pytest.approx(1.0 / factor, rel=1e-6)
+            expected = dequantize_nvfp4(blocks[tensor + ".weight"][1])
+            assert np.array_equal(rows[:n].numpy(), expected)
+        for role in ("gate", "up"):
+            assert (_parts(artifact, f"text/layers/0/mlp/{role}")[0]
+                    == _parts(artifact, "text/layers/0/mlp/gate")[0])
+
+
 @pytest.mark.parametrize("change, message", [
     ({"attention.sliding_window": 128}, "sliding_window"),
     ({"logit_scale": 0.5}, "output_multiplier"),

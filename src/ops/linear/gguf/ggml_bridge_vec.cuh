@@ -109,6 +109,9 @@ constexpr std::string_view moe_columns_key(bool spread) {
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q8_0, "q8_0");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q4_0, "q4_0");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q5_0, "q5_0");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q1_0, "q1_0");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q4_1, "q4_1");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q5_1, "q5_1");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q2_0, "q2_0");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q2_K, "q2_k");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q3_K, "q3_k");
@@ -337,6 +340,87 @@ struct Decoder<GGML_TYPE_Q5_0> {
             s.w[j]                 = int(__vsubss4(lo, 0x10101010u));
             s.w[j + 4]             = int(__vsubss4(hi, 0x10101010u));
         }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
+        return cpu_product(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)));
+    }
+};
+
+// Q4_1 and Q5_1: unsigned codes c (Q4_0's and Q5_0's places), value c * d + m. The dot takes m as
+// the K-quants' minimum, with the opposite sign.
+template <>
+struct Decoder<GGML_TYPE_Q4_1> {
+    static constexpr int kBlockElems = 32, kBlockBytes = 20, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int, const std::uint32_t*,
+                                                  Slice& s) {
+        const auto* w   = reinterpret_cast<const std::uint32_t*>(b); // blocks of whole words
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(w));
+        s.f[0]          = dm.x;
+        s.f[1]          = -dm.y;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const std::uint32_t q = w[1 + j];
+            s.w[j]                = int(q & 0x0F0F0F0Fu);
+            s.w[j + 4]            = int((q >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
+        return cpu_product_min(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)), s.f[1], sum);
+    }
+};
+
+template <>
+struct Decoder<GGML_TYPE_Q5_1> {
+    static constexpr int kBlockElems = 32, kBlockBytes = 24, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int, const std::uint32_t*,
+                                                  Slice& s) {
+        const auto* w          = reinterpret_cast<const std::uint32_t*>(b);
+        const float2 dm        = __half22float2(*reinterpret_cast<const half2*>(w));
+        const std::uint32_t qh = w[1];
+        s.f[0]                 = dm.x;
+        s.f[1]                 = -dm.y;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const std::uint32_t q = w[2 + j];
+            s.w[j]     = int((q & 0x0F0F0F0Fu) | Decoder<GGML_TYPE_Q5_0>::high_bits(qh >> (4 * j)));
+            s.w[j + 4] = int(((q >> 4) & 0x0F0F0F0Fu) |
+                             Decoder<GGML_TYPE_Q5_0>::high_bits(qh >> (16 + 4 * j)));
+        }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
+        return cpu_product_min(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)), s.f[1], sum);
+    }
+};
+
+// Q1_0: 128 bits, value +d where bit j % 8 of byte j / 8 is set and -d where it is not. A block is
+// four 32-value slices.
+template <>
+struct Decoder<GGML_TYPE_Q1_0> {
+    static constexpr int kBlockElems = 128, kBlockBytes = 18, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    // Four bits as four bytes of 1 (set) or -1.
+    __device__ __forceinline__ static int signs(std::uint32_t bits) {
+        const std::uint32_t ones = ((bits & 0xFu) * 0x00204081u) & 0x01010101u;
+        return int(~(ones * 0xFFu) | 0x01010101u);
+    }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int u, const std::uint32_t*,
+                                                  Slice& s) {
+        s.f[0]                = half_at(b);
+        const std::uint32_t q = u32_a2(b + 2 + 4 * u);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { s.w[j] = signs(q >> (4 * j)); }
     }
 
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
@@ -3350,7 +3434,8 @@ namespace vec {
 template <ggml_type type>
 __device__ __forceinline__ float slice_value(const Slice& s, int e, int j) {
     const float c = float(static_cast<std::int8_t>(std::uint32_t(s.w[e]) >> (8 * j)));
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_1 ||
+                  type == GGML_TYPE_Q5_1) {
         return s.f[0] * c - s.f[1];
     } else if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ2_XS ||
                          type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4) {

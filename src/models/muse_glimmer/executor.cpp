@@ -260,6 +260,8 @@ struct Executor::Impl {
     std::unique_ptr<KvPagePool> pages;
     std::vector<LayerPlan> layers;
     kernels::TokenRows embedding;
+    std::optional<Weight>
+        gguf_table; // the token table in a GGUF's blocks, read in place of `embedding`
     ops::SingleProjectionWeight head;
     const float* final_norm = nullptr;
     DeviceBuffer inv_freq;
@@ -413,9 +415,11 @@ struct Executor::Impl {
             const bool bf16       = table.qtype == QType::BF16;
             const bool nvfp4 = table.qtype == QType::NVFP4 && table.scales != nullptr &&
                                table.weight_scale_divisor > 0;
-            if (table.n != padded_vocab || table.k != hidden || !(fractional || bf16 || nvfp4)) {
-                throw std::invalid_argument("muse_glimmer: expected NVFP4, fractional Q4 or BF16 "
-                                            "table [" +
+            const bool blocks = table.layout == QuantLayout::GgufBlocks;
+            if (table.n != padded_vocab || table.k != hidden ||
+                !(fractional || bf16 || nvfp4 || blocks)) {
+                throw std::invalid_argument("muse_glimmer: expected NVFP4, fractional Q4, BF16 or "
+                                            "GGUF table [" +
                                             std::to_string(padded_vocab) + ", " +
                                             std::to_string(hidden) + "]");
             }
@@ -426,6 +430,7 @@ struct Executor::Impl {
             embedding.fractional = fractional;
             embedding.bf16            = bf16;
             if (nvfp4) { embedding.inverse_divisor = 1.0f / table.weight_scale_divisor; }
+            if (blocks) { gguf_table = table; }
         }
         final_norm = fp32(model, rw.final_norm, hidden);
         if (root()) {
@@ -946,8 +951,13 @@ struct Executor::Impl {
         target.domain = static_cast<std::int32_t>(model.resources().public_token_count);
         target.logits = DType::FP32;
         target.embed  = [this](const Tensor& ids, Tensor& rows, cudaStream_t on) {
-            kernels::embed(embedding, static_cast<const std::int32_t*>(ids.data), ids.ne[0], eps,
-                           nullptr, static_cast<__nv_bfloat16*>(rows.data), on);
+            const auto* tokens = static_cast<const std::int32_t*>(ids.data);
+            auto* raw          = static_cast<__nv_bfloat16*>(rows.data);
+            if (gguf_table) {
+                ops::detail::table_rows(*gguf_table, tokens, ids.ne[0], raw, hidden, on);
+            } else {
+                kernels::embed(embedding, tokens, ids.ne[0], eps, nullptr, raw, on);
+            }
         };
         target.head = [this](const Tensor& x, Tensor& logits, WorkspaceArena& work,
                              cudaStream_t on) {
@@ -1241,8 +1251,13 @@ struct Executor::Impl {
 
     // The staged tokens' rows, normalized (the embedding's weightless norm), into FP32 h [T][H].
     void embed(int tokens, float* h) {
-        kernels::embed(embedding, static_cast<const std::int32_t*>(d_tokens.p), tokens, eps, h,
-                       nullptr, stream);
+        const auto* ids = static_cast<const std::int32_t*>(d_tokens.p);
+        if (gguf_table) {
+            ops::detail::table_rows(*gguf_table, ids, tokens, h, hidden, stream);
+            kernels::rms_norm(h, nullptr, hidden, tokens, eps, nullptr, h, stream);
+        } else {
+            kernels::embed(embedding, ids, tokens, eps, h, nullptr, stream);
+        }
     }
 
     // out FP32 [T][N] = w x for BF16 rows x [T][K].

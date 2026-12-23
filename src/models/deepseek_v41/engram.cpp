@@ -1,5 +1,8 @@
 #include "models/deepseek_v41/engram.h"
 
+#include "artifact/formats.h"
+#include "ninfer/ops/ngram_rows.h"
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -16,8 +19,10 @@ constexpr const char* kTableBinding = "engram/table";
 // What an `engram` component says about its table, checked against the model's text config.
 struct Descriptor {
     std::string format;
+    QType type = QType::GGUF_IQ4_NL;
     std::string digest; // SHA-256 of the table's bytes, lowercase hex
-    std::uint64_t rows = 0;
+    std::uint64_t rows  = 0;
+    std::uint32_t width = 0;
 };
 
 Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::path& artifact,
@@ -54,10 +59,13 @@ Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::pat
     }
     Descriptor out;
     out.rows   = rows;
+    out.width  = hash.head_dim;
     out.format = artifact::require_id(c.at("format"), "Engram table format");
-    if (out.format != "gguf_iq4_nl") {
+    out.type   = artifact::parse_format(out.format);
+    if (!ops::ngram_row_supported(out.type, out.width)) {
         throw ArtifactError(artifact.string() + ": the Engram table is stored as " + out.format +
-                            "; the runtime decodes gguf_iq4_nl rows");
+                            "; the runtime decodes rows of " + std::to_string(out.width) +
+                            " values in bf16 or GGUF blocks that fill them");
     }
     if (!c.at("table_sha256").is_string()) {
         throw ArtifactError(artifact.string() + ": table_sha256 must be a string");
@@ -86,10 +94,10 @@ qwen4_exp::NgramTableLayout stored_rows(const artifact::Reader& reader,
                             tensor.format + " but described as " + d.format);
     }
     qwen4_exp::NgramTableLayout out;
-    out.row_bytes                   = kEngramRowBytes;
+    out.row_bytes                   = ops::ngram_row_bytes(d.type, d.width);
     out.rows                        = d.rows;
-    const std::uint64_t table_bytes = d.rows * kEngramRowBytes;
-    if (tensor.shape != artifact::Shape{d.rows, 256} || part.begin != 0 ||
+    const std::uint64_t table_bytes = d.rows * out.row_bytes;
+    if (tensor.shape != artifact::Shape{d.rows, d.width} || part.begin != 0 ||
         tensor.bytes != table_bytes) {
         throw ArtifactError(artifact.string() + ": the Engram table has an unexpected geometry");
     }
@@ -121,7 +129,9 @@ EngramTableSource engram_table_source(const artifact::Reader& reader,
     const auto with_profile = [&](const artifact::Reader& selected,
                                   const std::filesystem::path& path,
                                   qwen4_exp::NgramTableLayout layout) {
-        EngramTableSource out{.layout = std::move(layout), .hot_profile = std::nullopt};
+        EngramTableSource out{.layout      = std::move(layout),
+                              .row_format  = model.type,
+                              .hot_profile = std::nullopt};
         if (!read_hot_profile) { return out; }
         const auto& resources = selected.directory().component("engram").resources;
         const auto found      = resources.find("hot_profile");

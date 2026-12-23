@@ -253,13 +253,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                       std::uint64_t experts,
                                       artifact::Residency residency = artifact::Residency::Device) {
         const std::string m = p + "moe/";
-        layer.moe.gate_up = b.parameter(m + "gate_up", {experts * 2 * w, h}, {m + "input"}, {},
-                                        residency);
+        const bool split    = split_expert_banks(binder, m);
+        layer.moe.gate_up =
+            b.parameter(m + (split ? "gate" : "gate_up"), {experts * (split ? 1 : 2) * w, h},
+                        {m + "input"}, {}, residency);
+        if (split) {
+            layer.moe.up = b.parameter(m + "up", {experts * w, h}, {m + "input"}, {}, residency);
+        }
         layer.moe.down    = b.parameter(m + "down", {experts * h, w}, {m + "product"}, {},
                                         residency);
         if (residency == artifact::Residency::Device) {
             tail(b, *layer.moe.down);
             tail(b, *layer.moe.gate_up);
+            if (split) { tail(b, *layer.moe.up); }
         }
     };
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
@@ -285,18 +291,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             const auto residency = options.experts == ExpertResidency::Host
                                        ? artifact::Residency::PinnedOrFiles
                                            : artifact::Residency::Values;
-            expert_references.push_back({
-                binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
-                binder.parameter(m + "down", {e * h, w}, residency)});
-            // Uses still belong to the family contract, even without a resident operand.
-            for (const auto& use : {std::pair{m + "gate_up", m + "input"},
-                                    std::pair{m + "down", m + "product"}}) {
-                const auto& contract = binder.use(use.first, use.second);
-                if (!contract.activation_policy || !contract.auxiliaries.empty()) {
-                    throw artifact::ArtifactError(use.first +
-                        ": streamed GGUF experts require an activation policy and no auxiliaries");
-                }
-            }
+            expert_references.push_back(
+                expert_bank_references(binder, m, m + "input", m + "product", e, w, h, residency));
         } else {
             resident_experts(layer, p, e);
         }

@@ -58,6 +58,8 @@ struct AttentionWeights {
 struct MoeWeights {
     WeightId router, router_bias, shared_gate, shared_up, shared_down;
     std::optional<WeightId> gate_up, down;
+    // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
+    std::optional<WeightId> up;
 };
 
 struct EngramWeights {
