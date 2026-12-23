@@ -421,5 +421,10 @@ void dequantize_rows(GgmlType type, const void* weight, std::int64_t row_bytes, 
 void dequantize_rows(GgmlType type, const void* weight, std::int64_t row_bytes, int k,
                      const std::int32_t* row_ids, int rows, __half* out,
                      std::int64_t out_row_stride, cudaStream_t stream);
+// Rows row_ids[0, rows) of a BF16 table of k values a row, `out_row_stride` values apart.
+void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows, float* out,
+               std::int64_t out_row_stride, cudaStream_t stream);
+void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows,
+               __nv_bfloat16* out, std::int64_t out_row_stride, cudaStream_t stream);
 
 } // namespace ninfer::ops::gguf

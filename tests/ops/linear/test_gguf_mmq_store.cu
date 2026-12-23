@@ -570,11 +570,13 @@ void compare_moe_widths(const TypeCase& c, const AsyncCase& a) {
         compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)));
     }
     // Rows of 704 values (Gemma 4's expert down projections) are whole 32-value blocks but not
-    // whole 256-value steps: for the 32-value formats they start on 4 bytes only, and the async
-    // loop copies 4 bytes at a time.
+    // whole 256-value steps: for the 32-value formats but Q5_1 they start on 4 bytes only, and the
+    // async loop copies 4 bytes at a time.
     if (gguf::block_shape(c.type).elements == 32) {
         for (const int pairs : {128, 512, 1024}) {
-            compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)) != 0 ? 4 : 0, 704);
+            const int word = offered.at(column_tile(pairs / 8));
+            const int copy = word == 0 || row_bytes_of(c, 704) % word == 0 ? word : 4;
+            compare_moe_routes(c, a, pairs, copy, 704);
         }
     }
 }
@@ -740,13 +742,15 @@ int main() {
                                    offered.at(column_tile(columns)));
                 }
             }
-            // Gemma 4's 704- and 2112-wide inputs: 32-value formats' rows start on 4 bytes only.
+            // Gemma 4's 704- and 2112-wide inputs: 32-value formats' rows start on 4 bytes only,
+            // but for Q5_1's 24-byte blocks, whose even counts keep 16.
             if (gguf::block_shape(c.type).elements == 32) {
                 for (const int k : {704, 2112}) {
                     const auto host_weight = make_weight(c, 256, k, 0x3B07u + unsigned(k));
                     for (const int columns : {9, 64, 129}) {
-                        compare_routes(c, a, host_weight, 256, k, columns,
-                                       offered.at(column_tile(columns)) != 0 ? 4 : 0, true);
+                        const int word = offered.at(column_tile(columns));
+                        const int copy = word == 0 || row_bytes_of(c, k) % word == 0 ? word : 4;
+                        compare_routes(c, a, host_weight, 256, k, columns, copy, true);
                     }
                 }
             }

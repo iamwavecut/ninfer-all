@@ -78,7 +78,7 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import bf16_source, block_source
+from .gguf_blocks import FLOAT_WORDS, bf16_source, block_source
 from .methods import cast_direct, import_encoded, mxfp8_absmax, nvfp4_absmax
 from .resources import token_domain
 from .sources.gguf import TYPE_BF16, GGUFFile
@@ -373,17 +373,16 @@ def rotation_rows(head_dim: int) -> RowMap:
 
 def gguf_matrix(gguf: GGUFFile, tensor: str, shape: tuple[int, int], *,
                 select: RowMap | None = None, rows: int | None = None) -> LogicalSource:
-    """A stored matrix as the GGUF holds it (ggml blocks or BF16 words), zero rows after its own up to
-    `rows`."""
+    """A stored matrix as the GGUF holds it (ggml blocks or BF16 values), zero rows after its own up
+    to `rows`."""
 
     info = gguf.info(tensor)
     if tuple(info.shape) != shape:
         raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
     padded = (shape[0] if rows is None else rows, shape[1])
-    if info.type_id == TYPE_BF16 and select is None:
-        return bf16_source(gguf, tensor, padded, shape[0])
-    if info.type_id not in GGUF_FORMATS_BY_TYPE:
-        raise ValueError(f"{tensor}: expected ggml block rows, found {info.type_name}")
+    if info.type_id not in GGUF_FORMATS_BY_TYPE and info.type_id not in FLOAT_WORDS:
+        raise ValueError(f"{tensor}: expected ggml block rows or a BF16, F16 or F32 matrix, found "
+                         f"{info.type_name}")
     return block_source(gguf, tensor, padded, select or rows_as_stored(), stored_rows=shape[0])
 
 

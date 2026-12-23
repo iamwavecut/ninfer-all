@@ -6,7 +6,7 @@
 //    tail-ring preservation across speculative verification rollback)
 //  - mla_attention with learnable attn_sinks (SWA window, sparse visible positions, splits=1 vs 4)
 //    and mla_gate_mul
-//  - engram_decode_norm (independent FP64 decoding of packed Q4_0, IQ4_NL and Q8_0 blocks) and
+//  - engram_norm (of rows ops::ngram_embed_rows decodes; independent FP64 decoding of Q4_0 blocks) and
 //    engram_apply (HY_V4_FLASH_ENGRAM_EPS, kv_b bias, signed-sqrt gate + hc_scale, valid=0 no-op)
 //  - route_sigmoid_bias, swiglu, clamped_swiglu (min(g, 10) * clamp(u, -10, 10)), and its middles
 //    bit for bit as the CPU's share of the decode misses computes them (gguf_cpu_clamped_swiglu_bf16
@@ -17,6 +17,7 @@
 #include "core/qtype.h"
 #include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
+#include "ninfer/ops/ngram_rows.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -414,16 +415,19 @@ void test_engram_and_moe_ops(std::mt19937& rng, cudaStream_t stream) {
     d_raw.copy_from_host(raw.data(), raw.size());
     d_ln.copy_from_host(lnorm.data(), lnorm.size() * 4);
     d_val.copy_from_host(valid.data(), valid.size());
-    K::engram_decode_norm(QType::GGUF_Q4_0, static_cast<const std::uint8_t*>(d_raw.p), row_bytes, T,
-                          n_cols, hd, static_cast<const float*>(d_ln.p),
-                          static_cast<const std::uint8_t*>(d_val.p),
-                          static_cast<__nv_bfloat16*>(d_rows.p), stream);
+    DeviceBuffer d_decoded(rows_ref.size() * 4);
+    Tensor decoded(d_decoded.p, DType::FP32, {n_cols * hd, T});
+    ops::ngram_embed_rows(Tensor(d_raw.p, DType::U8, {row_bytes, n_cols * T}), QType::GGUF_Q4_0,
+                          n_cols, decoded, stream);
+    K::engram_norm(static_cast<const float*>(d_decoded.p), T, n_cols, hd,
+                   static_cast<const float*>(d_ln.p), static_cast<const std::uint8_t*>(d_val.p),
+                   static_cast<__nv_bfloat16*>(d_rows.p), stream);
     check_cuda_test(cudaStreamSynchronize(stream), "engram_decode sync");
     std::vector<__nv_bfloat16> rows_got_b(rows_ref.size());
     d_rows.copy_to_host(rows_got_b.data(), rows_got_b.size() * 2);
     std::vector<float> rows_got(rows_ref.size());
     for (std::size_t i = 0; i < rows_got.size(); ++i) { rows_got[i] = __bfloat162float(rows_got_b[i]); }
-    require(max_abs_diff(rows_got, rows_ref) < 2e-2F, "engram_decode_norm Q4_0 mismatch");
+    require(max_abs_diff(rows_got, rows_ref) < 2e-2F, "engram_norm of Q4_0 rows mismatch");
 
     // 2. engram_apply (valid[0]=1 updates h, valid[1]=0 leaves h untouched)
     auto h0   = rand_vec(rng, T * S * H, -1.0F, 1.0F);

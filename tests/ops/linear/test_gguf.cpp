@@ -867,6 +867,211 @@ int run_linear_together(std::uint32_t seed) {
     return failures;
 }
 
+// A mixed-format GGUF's BF16 matrices beside its blocks, through the functions the families call:
+// each BF16 row against an FP64 product of the exact values, each GGUF row with the bytes of its own
+// gguf_linear call, in one FP32 or BF16 output, accumulated, and as either half of a SwiGLU; at
+// widths of the vector and the matrix kernels, in a workspace of the size asked for. And token-table
+// rows of both kinds, exact.
+int run_bf16_mix(std::uint32_t seed, std::int32_t k) {
+    using ops::detail::GgufEpilogue;
+    constexpr std::int32_t kRows = 128;
+    const TypeCase* q8 = nullptr;
+    const auto all     = cases();
+    for (const auto& c : all) {
+        if (c.qtype == QType::GGUF_Q8_0) { q8 = &c; }
+    }
+    if (q8 == nullptr) { throw std::logic_error("bf16 mix: missing case"); }
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> dense(std::size_t(2 * kRows) * k);
+    for (auto& v : dense) { v = __float2bfloat16(normal(rng) * 0.03f); }
+    const auto blocks = random_blocks(*q8, kRows, k, rng);
+    DeviceBuffer d_dense(dense.size() * 2), d_blocks(blocks.size());
+    d_dense.copy_from_host(dense.data(), d_dense.bytes);
+    d_blocks.copy_from_host(blocks.data(), blocks.size());
+    const auto bf16 = [&](std::int32_t first, std::int32_t rows) {
+        Weight w;
+        w.qtype = QType::BF16;
+        w.qdata = w.payload = static_cast<const __nv_bfloat16*>(d_dense.p) + std::int64_t(first) * k;
+        w.n = w.shape[0] = w.padded_shape[0] = rows;
+        w.k = w.shape[1] = w.padded_shape[1] = k;
+        w.ndim = 2;
+        return w;
+    };
+    const Weight upper = bf16(0, kRows), lower = bf16(kRows, kRows), both = bf16(0, 2 * kRows);
+    const Weight block = gguf_weight(QType::GGUF_Q8_0, d_blocks.p, kRows, k);
+    int failures       = 0;
+    const auto fail    = [&](std::int32_t t, const std::string& what) {
+        std::cerr << "FAIL bf16 mix K=" << k << " T=" << t << ": " << what << '\n';
+        ++failures;
+    };
+    for (const std::int32_t t : {1, 3, 8, 9, 40, 130}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(k) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x_buffer(x_host.size() * 2);
+        x_buffer.copy_from_host(x_host.data(), x_buffer.bytes);
+        const Tensor x(x_buffer.p, DType::BF16, {k, t});
+        std::vector<double> exact(std::size_t(2 * kRows) * t);
+        for (std::int32_t c = 0; c < t; ++c) {
+            for (std::int32_t row = 0; row < 2 * kRows; ++row) {
+                double sum = 0;
+                for (std::int32_t j = 0; j < k; ++j) {
+                    sum += double(__bfloat162float(dense[std::size_t(row) * k + j])) *
+                           double(__bfloat162float(x_host[std::size_t(c) * k + j]));
+                }
+                exact[std::size_t(c) * 2 * kRows + row] = sum;
+            }
+        }
+        const ops::detail::GgufShape shapes[] = {{QType::BF16, kRows, k}, {QType::GGUF_Q8_0, kRows, k}};
+        const ops::detail::GgufShape fused{QType::BF16, 2 * kRows, k};
+        const std::size_t capacity =
+            std::max({ops::detail::gguf_project_workspace_bytes(shapes, t, t),
+                      ops::detail::gguf_swiglu_workspace_bytes(shapes[0], &shapes[1], t, t),
+                      ops::detail::gguf_swiglu_workspace_bytes(shapes[1], &shapes[0], t, t),
+                      ops::detail::gguf_swiglu_workspace_bytes(fused, nullptr, t, t)});
+        WorkspaceArena workspace(capacity);
+        // The GGUF rows alone.
+        DeviceBuffer d_alone(std::size_t(kRows) * t * 4);
+        Tensor alone_out(d_alone.p, DType::FP32, {kRows, t});
+        ops::detail::gguf_linear(x, block, alone_out, workspace, nullptr);
+        check(cudaDeviceSynchronize(), "bf16 mix alone");
+        std::vector<float> alone(std::size_t(kRows) * t);
+        d_alone.copy_to_host(alone.data(), d_alone.bytes);
+        for (const bool fp32 : {true, false}) {
+            for (const auto epilogue : {GgufEpilogue::Store, GgufEpilogue::Accumulate}) {
+                // Rows [upper (BF16); block; lower (BF16)] of one output that starts at `start`.
+                const std::size_t values = std::size_t(3 * kRows) * t;
+                std::vector<float> start(values);
+                std::vector<__nv_bfloat16> start16(values);
+                for (std::size_t i = 0; i < values; ++i) {
+                    start16[i] = __float2bfloat16(normal(rng));
+                    start[i]   = __bfloat162float(start16[i]);
+                }
+                DeviceBuffer out(values * (fp32 ? 4 : 2));
+                fp32 ? out.copy_from_host(start.data(), out.bytes)
+                     : out.copy_from_host(start16.data(), out.bytes);
+                Tensor tensor(out.p, fp32 ? DType::FP32 : DType::BF16, {3 * kRows, t});
+                std::vector<ops::detail::GgufProduct> products;
+                std::int32_t row = 0;
+                for (const Weight* w : {&upper, &block, &lower}) {
+                    ops::detail::GgufProduct p;
+                    p.weight   = w;
+                    p.row      = row;
+                    p.epilogue = epilogue;
+                    if (fp32) {
+                        p.f32      = static_cast<float*>(out.p);
+                        p.f32_rows = 3 * kRows;
+                    } else {
+                        p.out = &tensor;
+                    }
+                    products.push_back(p);
+                    row += kRows;
+                }
+                ops::detail::gguf_project(x, products, workspace, nullptr);
+                check(cudaDeviceSynchronize(), "bf16 mix");
+                std::vector<float> got(values);
+                if (fp32) {
+                    out.copy_to_host(got.data(), out.bytes);
+                } else {
+                    std::vector<__nv_bfloat16> got16(values);
+                    out.copy_to_host(got16.data(), out.bytes);
+                    got = to_float(got16);
+                }
+                std::vector<float> dense_got;
+                std::vector<double> dense_want;
+                std::size_t wrong = 0;
+                for (std::size_t c = 0; c < std::size_t(t); ++c) {
+                    for (std::size_t i = 0; i < std::size_t(3 * kRows); ++i) {
+                        const std::size_t at = c * 3 * kRows + i;
+                        const float base     = epilogue == GgufEpilogue::Store ? 0.0f : start[at];
+                        const std::size_t part = i / kRows, r = i % kRows;
+                        if (part == 1) {
+                            float want = base + alone[c * kRows + r];
+                            if (!fp32) { want = __bfloat162float(__float2bfloat16(want)); }
+                            wrong += got[at] != want;
+                        } else {
+                            dense_got.push_back(got[at]);
+                            dense_want.push_back(
+                                double(base) + exact[c * 2 * kRows + (part == 2 ? kRows : 0) + r]);
+                        }
+                    }
+                }
+                const Error e     = compare(dense_got, dense_want);
+                const double most = fp32 ? 2e-6 : 4e-3;
+                const std::string name = std::string(fp32 ? "fp32" : "bf16") +
+                                         (epilogue == GgufEpilogue::Store ? " store" : " accumulate");
+                if (wrong != 0) { fail(t, name + ": " + std::to_string(wrong) + " GGUF rows differ"); }
+                if (!(e.relative_rms < most)) {
+                    fail(t, name + ": BF16 rows rel " + std::to_string(e.relative_rms));
+                }
+            }
+        }
+        // SwiGLU: the fused BF16 parent, then BF16 as the gate or the up half beside blocks.
+        const auto silu = [](double v) { return v / (1.0 + std::exp(-v)); };
+        struct Form {
+            const Weight* gate;
+            const Weight* up;
+        };
+        for (const Form form : {Form{&both, nullptr}, Form{&upper, &block}, Form{&block, &lower}}) {
+            DeviceBuffer out(std::size_t(kRows) * t * 2);
+            Tensor tensor(out.p, DType::BF16, {kRows, t});
+            ops::detail::gguf_swiglu(x, *form.gate, form.up, tensor, workspace, nullptr);
+            check(cudaDeviceSynchronize(), "bf16 swiglu");
+            std::vector<__nv_bfloat16> got(std::size_t(kRows) * t);
+            out.copy_to_host(got.data(), out.bytes);
+            std::vector<double> want(got.size());
+            for (std::size_t c = 0; c < std::size_t(t); ++c) {
+                for (std::size_t r = 0; r < std::size_t(kRows); ++r) {
+                    const double hi = exact[c * 2 * kRows + r], lo = exact[c * 2 * kRows + kRows + r];
+                    const double b = alone[c * kRows + r];
+                    const double g = form.gate == &block ? b : hi;
+                    const double u = form.up == &block ? b : lo;
+                    want[c * kRows + r] = silu(g) * u;
+                }
+            }
+            const Error e = compare(to_float(got), want);
+            if (!(e.relative_rms < 4e-3)) {
+                fail(t, "swiglu rel " + std::to_string(e.relative_rms));
+            }
+        }
+        if (workspace.used() != 0 || workspace.peak_used() > capacity) {
+            fail(t, "workspace " + std::to_string(workspace.peak_used()) + " of " +
+                        std::to_string(capacity));
+        }
+    }
+    // Token-table rows.
+    const std::vector<std::int32_t> pick{0, 5, kRows - 1, 5};
+    DeviceBuffer d_pick(pick.size() * 4), rows32(pick.size() * std::size_t(k + 16) * 4),
+        rows16(pick.size() * std::size_t(k) * 2);
+    d_pick.copy_from_host(pick.data(), d_pick.bytes);
+    const auto decoded = host_decode(QType::GGUF_Q8_0, blocks);
+    for (const Weight* table : {&upper, &block}) {
+        const auto* ids = static_cast<const std::int32_t*>(d_pick.p);
+        ops::detail::table_rows(*table, ids, std::int32_t(pick.size()), static_cast<float*>(rows32.p),
+                                k + 16, nullptr);
+        Tensor embedded(rows16.p, DType::BF16, {k, std::int32_t(pick.size())});
+        ops::detail::gguf_embedding(*table, Tensor(d_pick.p, DType::I32, {std::int32_t(pick.size())}),
+                                    embedded, nullptr);
+        check(cudaDeviceSynchronize(), "table rows");
+        std::vector<float> got32(pick.size() * std::size_t(k + 16));
+        std::vector<__nv_bfloat16> got16(pick.size() * std::size_t(k));
+        rows32.copy_to_host(got32.data(), rows32.bytes);
+        rows16.copy_to_host(got16.data(), rows16.bytes);
+        std::size_t wrong = 0;
+        for (std::size_t i = 0; i < pick.size(); ++i) {
+            for (std::int32_t j = 0; j < k; ++j) {
+                const std::size_t at = std::size_t(pick[i]) * k + j;
+                const float want = table == &upper ? __bfloat162float(dense[at]) : decoded[at];
+                wrong += got32[i * (k + 16) + j] != want;
+                wrong += __bfloat162float(got16[i * k + j]) !=
+                         __bfloat162float(__float2bfloat16(want));
+            }
+        }
+        if (wrong != 0) { fail(0, "table rows: " + std::to_string(wrong) + " values differ"); }
+    }
+    return failures;
+}
+
 // The graph edges between kernel and memset nodes, as (from, to) pairs of node indices in
 // cudaGraphGetNodes order.
 std::vector<std::pair<std::size_t, std::size_t>> graph_edges(cudaGraph_t graph,
@@ -1437,6 +1642,11 @@ int main() {
         {
             const int f = run_linear_together(seed++);
             std::cout << (f == 0 ? "OK   " : "FAIL ") << "linear_together over GGUF problems\n";
+            failures += f;
+        }
+        for (const std::int32_t k : {2816, 2112, 704}) {
+            const int f = run_bf16_mix(seed++, k);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "BF16 matrices beside blocks K=" << k << '\n';
             failures += f;
         }
         // The latent widths of Edge0's routed experts: gate and up K = 1792 (145B) or 1280 (120B) in

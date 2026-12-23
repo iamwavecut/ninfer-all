@@ -246,6 +246,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // The Engram table, and the hot-row profile of a ram-hot table, are located before anything
     // loads, so a model without them fails at once.
     std::optional<models::qwen4_exp::NgramTableLayout> engram;
+    QType engram_format = QType::GGUF_IQ4_NL;
     std::vector<std::uint32_t> hot_rows;
     if (!table.disabled) {
         const bool ram_hot = table.residency == NgramResidency::RamHot;
@@ -262,7 +263,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                         "table artifact or --ngram-hot-profile PATH "
                                         "(ninfer-ngram-profile makes one)");
         }
-        engram = std::move(source.layout);
+        engram        = std::move(source.layout);
+        engram_format = source.row_format;
     }
     inspect.complete();
     install_device_route_profile_for(options, device);
@@ -377,6 +379,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // device's room for its expert cache and its bus speed.
     if (options.tensor_parallel) { executor.expert_split = options.tensor_split; }
     executor.engram_table       = std::move(engram);
+    executor.engram_format      = engram_format;
     // ram-hot holds the profile's leading rows in 4 GiB unless --ngram-ram-mib says otherwise.
     executor.engram_read = {
         .residency    = table.residency,

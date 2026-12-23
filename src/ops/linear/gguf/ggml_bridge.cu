@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <type_traits>
 
 // ggml's GGML_ABORT/GGML_ASSERT land here; only the vendored headers' own invariants reach it.
 extern "C" void ggml_abort(const char* file, int line, const char* fmt, ...) {
@@ -528,6 +529,22 @@ __global__ void store_plane_kernel(const float* __restrict__ in, std::int64_t in
     const int column = blockIdx.y;
     if (row >= rows) { return; }
     vec_store(out, row, column, in[column * in_column_stride + row]);
+}
+
+// Block (row, part): the row's values [256 part, 256 part + 256).
+template <typename T>
+__global__ void bf16_rows_kernel(const __nv_bfloat16* __restrict__ table, int k,
+                                 const std::int32_t* __restrict__ ids, T* __restrict__ out,
+                                 std::int64_t out_stride) {
+    const int i = int(blockIdx.y) * blockDim.x + int(threadIdx.x);
+    if (i >= k) { return; }
+    const std::int64_t r = blockIdx.x;
+    const __nv_bfloat16 v = table[std::int64_t(ids[r]) * k + i];
+    if constexpr (std::is_same_v<T, float>) {
+        out[r * out_stride + i] = __bfloat162float(v);
+    } else {
+        out[r * out_stride + i] = v;
+    }
 }
 
 __global__ void gather_columns_kernel(const __nv_bfloat16* __restrict__ x, int k,
@@ -2087,6 +2104,27 @@ void store_plane(const float* in, std::int64_t in_column_stride, int rows, int c
     detail::store_plane_kernel<<<dim3((rows + 255) / 256, columns, 1), 256, 0, stream>>>(
         in, in_column_stride, rows, store);
     detail::check(cudaGetLastError(), "store plane launch");
+}
+
+namespace {
+template <typename T>
+void launch_bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows,
+                      T* out, std::int64_t out_row_stride, cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    detail::bf16_rows_kernel<T><<<dim3(rows, (k + 255) / 256, 1), 256, 0, stream>>>(
+        table, k, row_ids, out, out_row_stride);
+    detail::check(cudaGetLastError(), "bf16 rows launch");
+}
+} // namespace
+
+void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows, float* out,
+               std::int64_t out_row_stride, cudaStream_t stream) {
+    launch_bf16_rows(table, k, row_ids, rows, out, out_row_stride, stream);
+}
+
+void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows,
+               __nv_bfloat16* out, std::int64_t out_row_stride, cudaStream_t stream) {
+    launch_bf16_rows(table, k, row_ids, rows, out, out_row_stride, stream);
 }
 
 void gather_columns(const __nv_bfloat16* x, int k, int columns, const std::int32_t* input_columns,

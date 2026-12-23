@@ -34,7 +34,7 @@
 //    gguf::quantize_moe_matrix_activation writes over clamped_swiglu's middles, every schedule
 //    and NVFP4's 4-bit activations on Blackwell),
 //    moe_combine (weighted rows and 2^-32 fixed-point sums).
-//  - engram_rows (IQ4_NL), engram_gate (image rows passed through); the Engram hash ids of dead
+//  - engram_gate (image rows passed through); the Engram hash ids of dead
 //    (image) positions and of the positions after them, in one call and across calls.
 //  - place_rows: an image's BF16 rows into stream 0 of their positions, nothing else written.
 //  - guard_columns (in one call and in calls of six columns) and unscale_columns, ring_copy,
@@ -2132,37 +2132,6 @@ void moe_combine(int tokens, std::mt19937& rng) {
 
 // ---- Engram -------------------------------------------------------------------------------------
 
-void engram_rows(std::mt19937& rng) {
-    constexpr int count = 72, row_bytes = 144, block_bytes = 18;
-    constexpr int kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                1,    13,   25,  38,  53,  69,  89,  113};
-    std::uniform_int_distribution<int> byte(0, 255);
-    std::uniform_real_distribution<float> scale(1e-3f, 0.2f);
-    std::vector<std::uint8_t> rows(std::size_t(count) * row_bytes);
-    for (auto& b : rows) { b = std::uint8_t(byte(rng)); }
-    for (std::size_t b = 0; b < rows.size(); b += block_bytes) {
-        const __half d = __float2half((byte(rng) & 1 ? -1.0f : 1.0f) * scale(rng));
-        std::memcpy(rows.data() + b, &d, 2);
-    }
-    DeviceBuffer dr = upload(rows), out(std::size_t(count) * 256 * 2);
-    k::engram_rows(as<std::uint8_t>(dr), count, as<bf16>(out), nullptr);
-    sync("engram_rows");
-    const auto got    = download<bf16>(out, std::size_t(count) * 256);
-    std::size_t wrong = 0;
-    for (std::size_t block = 0; block < rows.size() / block_bytes; ++block) {
-        const std::uint8_t* b = rows.data() + block * block_bytes;
-        __half d;
-        std::memcpy(&d, b, 2);
-        for (int j = 0; j < 32; ++j) {
-            const std::uint8_t q = b[2 + j % 16];
-            const int code       = j < 16 ? (q & 15) : (q >> 4);
-            const float want     = bf(double(__half2float(d)) * kIq4nl[code]);
-            wrong += val(got[block * 32 + std::size_t(j)]) != want ? 1 : 0;
-        }
-    }
-    report(wrong == 0, "engram_rows IQ4_NL: " + std::to_string(wrong) + " wrong");
-}
-
 // With `images`, odd rows are an image's, which the Engram leaves as they are.
 void engram_gate(int tokens, std::mt19937& rng, bool images = false) {
     constexpr int S = kStreams, H = kHidden;
@@ -2911,7 +2880,6 @@ int main() {
         moe_combine(1, rng);
         moe_combine(9, rng);
 
-        engram_rows(rng);
         engram_gate(3, rng);
         engram_gate(4, rng, true);
         engram_dead();

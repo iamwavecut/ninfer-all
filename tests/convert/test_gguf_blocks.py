@@ -315,20 +315,41 @@ def _header(head_type: int, vocabulary: int = gguf_blocks.VOCABULARY):
     return SimpleNamespace(path="header.gguf", kv=kv, tensors=tensors, truncated=lambda: False)
 
 
-def test_the_output_head_may_be_stored_blocks_or_bf16_words():
+def test_every_matrix_may_be_stored_blocks_or_floating_words():
     from tools.convert.sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32
 
-    gguf_blocks.validate(_header(TYPE_Q8_0))
-    gguf_blocks.validate(_header(TYPE_BF16))
-    for refused in (TYPE_F16, TYPE_F32):
-        with pytest.raises(ValueError, match=r"output.weight is F(16|32) \(ggml type [01]\), "
-                                             r"expected a block type of .* or BF16$"):
-            gguf_blocks.validate(_header(refused))
+    for stored in (TYPE_Q8_0, TYPE_BF16, TYPE_F16, TYPE_F32):
+        gguf_blocks.validate(_header(stored))
     table = _header(TYPE_BF16)
-    info = table.tensors["token_embd.weight"]
-    table.tensors["token_embd.weight"] = type(info)(info.name, info.shape, TYPE_BF16, info.offset)
-    with pytest.raises(ValueError, match="token_embd.weight is BF16"):
+    for name in ("token_embd.weight", "blk.0.ssm_out.weight", "blk.3.attn_q.weight",
+                 "blk.0.ssm_alpha.weight"):
+        info = table.tensors[name]
+        table.tensors[name] = type(info)(info.name, info.shape, TYPE_BF16, info.offset)
+    gguf_blocks.validate(table)
+    info = table.tensors["output_norm.weight"]
+    table.tensors["output_norm.weight"] = type(info)(info.name, info.shape, TYPE_BF16, info.offset)
+    with pytest.raises(ValueError, match="output_norm.weight is BF16"):
         gguf_blocks.validate(table)
+
+
+def test_a_bf16_gdn_output_returns_to_the_logical_input_order(tmp_path):
+    # ssm_out stores its columns tiled over the value heads; blocks carry that order to their Use,
+    # BF16 values are stored in the logical order.
+    from tools.convert.sources.gguf import TYPE_BF16
+
+    order = gguf_blocks.tiled_input_columns()
+    words = np.random.default_rng(3).integers(0, 0x7F80, size=(2, order.size), dtype=np.uint16)
+    path = tmp_path / "output.gguf"
+    write_gguf(path, {"general.architecture": "qwen35"},
+               [("blk.0.ssm_out.weight", words.shape, TYPE_BF16, words.tobytes())])
+    with GGUFFile(path) as gguf:
+        source = gguf_blocks.block_source(gguf, "blk.0.ssm_out.weight", words.shape,
+                                          gguf_blocks.rows(), order)
+        assert source.read_encoded is None
+        got = source.rows(0, 2).view(torch.int16).numpy().view(np.uint16)
+    logical = np.empty_like(words)
+    logical[:, order] = words
+    assert np.array_equal(got, logical)
 
 
 def test_a_condensed_token_table_is_read_at_its_own_rows():
@@ -421,7 +442,6 @@ def test_the_model_resources_must_describe_the_token_table():
 
 def test_a_bf16_output_head_keeps_its_exact_words(tmp_path):
     from tools.artifact.reader import Artifact
-    from tools.convert.methods import cast_direct
     from tools.convert.model import Model, Parameter
     from tools.convert.pipeline import convert
     from tools.convert.recipe import Recipe
@@ -437,8 +457,8 @@ def test_a_bf16_output_head_keeps_its_exact_words(tmp_path):
     # The head gains zero rows up to a whole 128-row tile, as a condensed vocabulary's does.
     padded = gguf_blocks.padded_rows(rows)
     with GGUFFile(path) as gguf:
-        source, stored_blocks = gguf_blocks.head_source(gguf)
-        assert not stored_blocks and source.read_encoded is None
+        source = gguf_blocks.head_source(gguf)
+        assert source.read_encoded is None
         assert source.shape == (padded, columns)
         assert np.array_equal(source.rows(2, 4).view(torch.int16).numpy().view(np.uint16),
                               words[2:4])
@@ -447,9 +467,7 @@ def test_a_bf16_output_head_keeps_its_exact_words(tmp_path):
         model = Model({"text": {"config": {}}})
         model.add(Parameter("text/output_head", (padded, columns), source, inputs=inputs))
         recipe = Recipe(model)
-        # As qwen3_8_27b_gguf assigns a direct source: the parameter's direct format.
-        recipe.assign("text/output_head", format=model.parameters["text/output_head"].direct_format,
-                      method=cast_direct, source=source)
+        assert gguf_blocks.assign_matrix(recipe, "text/output_head", source, "AllowA8") == "bf16"
         convert(model, recipe, tmp_path / "head.ninfer", device="cpu", rows_per_chunk=4)
     with Artifact(tmp_path / "head.ninfer") as artifact:
         obj = artifact.object(artifact.directory.bindings["text/output_head"]["object"])
@@ -473,23 +491,22 @@ def test_a_bf16_expert_bank_is_read_by_its_flattened_rows(tmp_path):
                  words.tobytes())])
     flat = words.reshape(experts * rows, columns)
     with GGUFFile(path) as gguf:
-        source = gguf_blocks.bf16_source(gguf, "blk.0.ffn_gate_up_exps.weight",
-                                         (experts * rows, columns))
+        source = gguf_blocks.matrix_source(gguf, "blk.0.ffn_gate_up_exps.weight",
+                                           (experts * rows, columns))
         assert source.read_encoded is None
         # A run across two experts' matrices, then the last expert's rows.
         for first, last in ((2, 7), (8, 12)):
             got = source.rows(first, last).view(torch.int16).numpy().view(np.uint16)
             assert np.array_equal(got, flat[first:last])
-        with pytest.raises(ValueError, match="expected BF16"):
-            gguf_blocks.bf16_source(gguf, "blk.0.ffn_gate_up_exps.weight", (experts, columns))
+        with pytest.raises(ValueError, match="rows x columns"):
+            gguf_blocks.matrix_source(gguf, "blk.0.ffn_gate_up_exps.weight", (experts, columns))
 
 
 def test_a_block_output_head_stays_stored_blocks(tmp_path):
     path, blocks = _q8_0_file(tmp_path, 4, 64, 13, "output.weight")
     with GGUFFile(path) as gguf:
-        source, stored_blocks = gguf_blocks.head_source(gguf)
-        rows = source.read_encoded(0, 4)
-    assert stored_blocks and rows.format == "gguf_q8_0" and rows.input_columns is None
+        rows = gguf_blocks.head_source(gguf).read_encoded(0, 4)
+    assert rows.format == "gguf_q8_0" and rows.input_columns is None
     assert torch.equal(rows.codes, torch.from_numpy(blocks.reshape(4, -1)))
 
 

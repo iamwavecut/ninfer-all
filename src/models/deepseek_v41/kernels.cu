@@ -1652,26 +1652,6 @@ __global__ void add_fixed_kernel(unsigned long long* sums, const unsigned long l
     sums[i] += products[i];
 }
 
-// ---- Engram -------------------------------------------------------------------------------------
-
-__constant__ signed char kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                       1,    13,   25,  38,  53,  69,  89,  113};
-
-// Thread per value: block b of 32 values is 18 bytes (F16 d, then 16 bytes of nibbles: value j
-// the low nibble of byte j, value j + 16 its high nibble).
-__global__ void engram_rows_kernel(const std::uint8_t* __restrict__ rows, std::int64_t values,
-                                   __nv_bfloat16* __restrict__ out) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= values) { return; }
-    const std::int64_t block = i / 32;
-    const int j              = int(i % 32);
-    const std::uint8_t* b    = rows + block * 18;
-    const float d            = __half2float(__ushort_as_half(std::uint16_t(b[0] | (b[1] << 8))));
-    const std::uint8_t q     = b[2 + (j % 16)];
-    const int code           = j < 16 ? (q & 15) : (q >> 4);
-    out[i]                   = __float2bfloat16(d * float(kIq4nl[code]));
-}
-
 // Block (t, s).
 __global__ void engram_gate_kernel(float* __restrict__ h, const float* __restrict__ kv,
                                    const float* __restrict__ w, int streams, int hidden, float eps,
@@ -2278,13 +2258,6 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
     moe_combine_kernel<<<dim3(blocks_for(args.hidden, 256), args.tokens), 256, 0, stream>>>(args);
     check_launch("moe_combine");
-}
-
-void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream) {
-    if (count <= 0) { return; }
-    const std::int64_t values = std::int64_t(count) * 256;
-    engram_rows_kernel<<<blocks_for(values, 256), 256, 0, stream>>>(rows, values, out);
-    check_launch("engram_rows");
 }
 
 void engram_gate(float* h, const float* kv, const float* w, int tokens, int streams, int hidden,

@@ -31,6 +31,7 @@ context lookup; DFlash and DFlash2 drafters are trained on the official ids.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Callable
 
@@ -41,7 +42,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
-from .sources.gguf import TYPE_BF16, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
+from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
 from .sources.logical import EncodedRows, LogicalSource, array_source
 from .ternary import (
     ATTENTION_HEAD_DIM,
@@ -70,10 +71,8 @@ from .ternary import (
 )
 
 MTP_BLOCK = LAYERS
-# The storage the GDN controls may have (gdn_control_source).
-GDN_CONTROL_TYPES = ("BF16", "Q8_0")
-# The storage the output head may have: stored blocks, or BF16 words (bf16_source).
-HEAD_TYPES = ("blocks", "BF16")
+# The floating-point types of a matrix stored as BF16 (bf16_source), by their words.
+FLOAT_WORDS = {TYPE_BF16: "<u2", TYPE_F16: "<f2", TYPE_F32: "<f4"}
 
 EXPECTED_HEADER = {
     "general.architecture": "qwen35",
@@ -206,12 +205,12 @@ def check_vocabulary(model, gguf: GGUFFile, vocabulary: int) -> None:
 def expected_tensors(
     mtp: bool, vocabulary: int = VOCABULARY
 ) -> dict[str, tuple[tuple[int, ...], str | tuple[str, ...]]]:
-    """Row-major shape and kinds of every tensor: "blocks" (any stored ggml block type) and the
-    ggml type names it may have."""
+    """Row-major shape and kinds of every tensor: "blocks" (any stored ggml block type, BF16, F16
+    or F32) and the ggml type names it may have."""
 
     out = {
         "token_embd.weight": ((vocabulary, HIDDEN), "blocks"),
-        "output.weight": ((vocabulary, HIDDEN), HEAD_TYPES),
+        "output.weight": ((vocabulary, HIDDEN), "blocks"),
         "output_norm.weight": ((HIDDEN,), "F32"),
     }
     for layer in range(LAYERS):
@@ -224,8 +223,8 @@ def expected_tensors(
             p + "attn_qkv.weight": ((GDN_CHANNELS, HIDDEN), "blocks"),
             p + "attn_gate.weight": ((GDN_VALUE_DIM, HIDDEN), "blocks"),
             p + "ssm_out.weight": ((HIDDEN, GDN_VALUE_DIM), "blocks"),
-            p + "ssm_alpha.weight": ((GDN_VALUE_HEADS, HIDDEN), GDN_CONTROL_TYPES),
-            p + "ssm_beta.weight": ((GDN_VALUE_HEADS, HIDDEN), GDN_CONTROL_TYPES),
+            p + "ssm_alpha.weight": ((GDN_VALUE_HEADS, HIDDEN), "blocks"),
+            p + "ssm_beta.weight": ((GDN_VALUE_HEADS, HIDDEN), "blocks"),
             p + "ssm_a": ((GDN_VALUE_HEADS,), "F32"),
             p + "ssm_dt.bias": ((GDN_VALUE_HEADS,), "F32"),
             p + "ssm_conv1d.weight": ((GDN_CHANNELS, GDN_TAPS), "F32"),
@@ -274,7 +273,8 @@ def validate(gguf: GGUFFile) -> None:
         info = gguf.tensors[name]
         kinds = (kind,) if isinstance(kind, str) else kind
         accepted = info.type_name in kinds or (
-            "blocks" in kinds and info.type_id in GGUF_FORMATS_BY_TYPE
+            "blocks" in kinds
+            and (info.type_id in GGUF_FORMATS_BY_TYPE or info.type_id in FLOAT_WORDS)
         )
         if info.shape != shape:
             raise ValueError(
@@ -283,7 +283,8 @@ def validate(gguf: GGUFFile) -> None:
         if not accepted:
             allowed = [kind for kind in kinds if kind != "blocks"]
             if "blocks" in kinds:
-                allowed.insert(0, "a block type of tools.artifact.formats.GGUF_FORMATS_BY_TYPE")
+                allowed.insert(0, "a block type of tools.artifact.formats.GGUF_FORMATS_BY_TYPE, "
+                                  "BF16, F16 or F32")
             raise ValueError(
                 f"{gguf.path}: {name} is {info.type_name} (ggml type {info.type_id}), "
                 f"expected {' or '.join(allowed)}"
@@ -531,7 +532,8 @@ def block_source(
     columns: np.ndarray | None = None,
     stored_rows: int | None = None,
 ) -> LogicalSource:
-    """Rows of a stored block matrix as encoded ggml rows, and their values on request.
+    """Rows of a stored matrix as encoded ggml rows, and their values on request; of a BF16, F16 or
+    F32 one as its BF16 values alone (bf16_source; no encoded rows).
 
     ``stored_rows`` is the number of rows the GGUF holds when ``shape[0]`` is larger: the logical
     rows past it are padding, all-zero blocks (a zero scale, so every value is zero).
@@ -542,6 +544,8 @@ def block_source(
     logical order, which every value-reading method quantises.
     """
 
+    if gguf.info(tensor).type_id in FLOAT_WORDS:
+        return bf16_source(gguf, tensor, shape, select, columns, stored_rows)
     format = block_format(gguf, tensor)
     empty = torch.empty(0, dtype=torch.float16)
     real = shape[0] if stored_rows is None else stored_rows
@@ -591,62 +595,173 @@ def block_source(
 
 
 def bf16_source(
-    gguf: GGUFFile, tensor: str, shape: tuple[int, int], stored_rows: int | None = None
+    gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap = rows(),
+    columns: np.ndarray | None = None, stored_rows: int | None = None,
 ) -> LogicalSource:
-    """A stored BF16 matrix as its exact words, read a run of rows at a time; rows past
-    ``stored_rows`` (when ``shape[0]`` is larger) are zero padding. A stack of matrices (an
-    expert bank ``[experts, rows, k]``) is addressed by its flattened rows, matrix-major, as the
-    file stores them."""
+    """Rows of a stored BF16 matrix as its exact words, or of an F16 or F32 one whose every value
+    BF16 holds (llama.cpp writes a BF16 release so; any other value is an error). The arguments are
+    block_source's; the values have their columns in the logical order."""
 
-    real = shape[0] if stored_rows is None else stored_rows
     info = gguf.info(tensor)
     stored = int(np.prod(info.shape[:-1])) if len(info.shape) > 1 else 1
-    if info.type_id != TYPE_BF16 or info.shape[-1] != shape[1] or stored != real:
-        raise ValueError(f"{tensor}: stored {info.type_name} {list(info.shape)}, expected BF16 "
-                         f"rows x columns ({real}, {shape[1]})")
-    row_bytes = 2 * shape[1]
+    real = shape[0] if stored_rows is None else stored_rows
+    if info.type_id not in FLOAT_WORDS or info.shape[-1] != shape[1]:
+        raise ValueError(f"{tensor}: stored {info.type_name} {list(info.shape)}, expected BF16, "
+                         f"F16 or F32 rows of {shape[1]} values")
+    word = np.dtype(FLOAT_WORDS[info.type_id])
+    row_bytes = word.itemsize * shape[1]
+    logical = None if columns is None else np.argsort(columns)
 
     def values(first: int, last: int) -> torch.Tensor:
-        parts = []
-        if first < min(last, real):
-            raw = gguf.tensor_bytes(tensor, first * row_bytes, min(last, real) * row_bytes)
-            words = np.frombuffer(raw, dtype="<u2").copy()
-            parts.append(
-                torch.from_numpy(words.view(np.int16)).view(torch.bfloat16).reshape(-1, shape[1])
-            )
-        padding = last - max(first, min(last, real))
-        if padding > 0:
-            parts.append(torch.zeros((padding, shape[1]), dtype=torch.bfloat16))
-        return parts[0] if len(parts) == 1 else torch.cat(parts)
+        count = max(min(last, real) - first, 0)
+        out = np.zeros((last - first, shape[1]), dtype="<u2")
+        if count:
+            index = np.asarray(select(first, first + count), dtype=np.int64)
+            if index.shape != (count,) or index.min() < 0 or index.max() >= stored:
+                raise ValueError(f"{tensor}: selected rows exceed its {stored} stored rows")
+            # Read runs of consecutive rows; a chunked conversion never holds a whole matrix.
+            unique, inverse = np.unique(index, return_inverse=True)
+            splits = np.flatnonzero(np.diff(unique) != 1) + 1
+            words = np.empty((unique.size, shape[1]), dtype=word)
+            for low, high in zip((0, *splits.tolist()), (*splits.tolist(), unique.size)):
+                raw = gguf.tensor_bytes(tensor, int(unique[low]) * row_bytes,
+                                        (int(unique[high - 1]) + 1) * row_bytes)
+                words[low:high] = np.frombuffer(raw, dtype=word).reshape(high - low, shape[1])
+            words = words[inverse]
+            if logical is not None:
+                words = words[:, logical]
+            if info.type_id != TYPE_BF16:
+                exact = np.ascontiguousarray(words, dtype="<f4").view("<u4")
+                if np.any(exact & 0xFFFF):
+                    raise ValueError(f"{tensor}: {info.type_name} values that BF16 does not hold")
+                words = (exact >> 16).astype("<u2")
+            out[:count] = words
+        return torch.from_numpy(out.view(np.int16)).view(torch.bfloat16)
 
     return LogicalSource(shape, f"{tensor}[BF16]{list(shape)}", _flat(values, shape[1]))
 
 
-def head_source(gguf: GGUFFile) -> tuple[LogicalSource, bool]:
-    """The output head: stored blocks as encoded rows (True), or BF16 words as values (False),
-    padded with zero rows up to a whole number of 128-row tiles."""
+def matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+    """Every row of a stored matrix (block_source), or of a stack of matrices (an expert bank
+    ``[experts, rows, k]``) by its flattened rows, matrix-major, as the file stores them."""
+
+    info = gguf.info(tensor)
+    if info.type_id not in GGUF_FORMATS_BY_TYPE and info.type_id not in FLOAT_WORDS:
+        raise ValueError(f"{tensor}: expected ggml block rows or a BF16, F16 or F32 matrix, found "
+                         f"{info.type_name}")
+    stored = (int(np.prod(info.shape[:-1])), info.shape[-1])
+    if stored != shape:
+        raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
+    return block_source(gguf, tensor, shape, rows())
+
+
+def fp32_source(gguf: GGUFFile, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
+    """A stored tensor's values as FP32: floating-point words of any width or decoded ggml blocks,
+    both exact in FP32."""
+
+    info = gguf.info(tensor)
+    if info.shape != tuple(shape):
+        raise ValueError(f"{tensor}: stored {info.type_name} {info.shape}, expected {shape}")
+    if info.type_id in GGUF_FORMATS_BY_TYPE:
+        values = _dequantize(gguf, tensor, 0, int(np.prod(shape[:-1]))).float().reshape(shape)
+        return array_source(values, tensor)
+    values = gguf.read_direct(tensor).astype(np.float32).reshape(shape)
+    return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor)
+
+
+def stacked(parts: list[LogicalSource], label: str) -> LogicalSource:
+    """The rows of `parts` one after the other: encoded rows where every part has them (blocks),
+    values alone where none does (BF16)."""
+
+    k = parts[0].shape[1]
+    if any(len(p.shape) != 2 or p.shape[1] != k for p in parts):
+        raise ValueError(f"{label}: stacked parts must be matrices of one width")
+    if len({p.read_encoded is None for p in parts}) != 1:
+        raise ValueError(f"{label}: stacked parts are stored in different formats")
+    starts = np.cumsum([0] + [p.shape[0] for p in parts]).tolist()
+
+    def pieces(begin: int, end: int):
+        for part, low, high in zip(parts, starts, starts[1:]):
+            a, b = max(begin, low), min(end, high)
+            if a < b:
+                yield part, a - low, b - low
+
+    def values(begin: int, end: int) -> torch.Tensor:
+        first, last = begin // k, -(-end // k)
+        flat = torch.cat([p.values(a * k, b * k) for p, a, b in pieces(first, last)])
+        return flat[begin - first * k:end - first * k]
+
+    def encoded(begin: int, end: int) -> EncodedRows:
+        blocks = [p.read_encoded(a, b) for p, a, b in pieces(begin, end)]
+        if len({b.format for b in blocks}) != 1:
+            raise ValueError(f"{label}: stacked parts are stored in different formats")
+        if len(blocks) == 1:
+            return blocks[0]
+        return EncodedRows(blocks[0].format, torch.cat([b.codes for b in blocks]),
+                           torch.cat([b.scales for b in blocks]))
+
+    return LogicalSource((starts[-1], k), label, values,
+                         None if parts[0].read_encoded is None else encoded)
+
+
+def assign_matrix(recipe, name: str, source: LogicalSource, policy: str | None) -> str:
+    """Assign a matrix_source as it is stored, blocks (with activation `policy`) or BF16 words
+    (A16Only); a parameter that is no projection has no policy (None). Returns its format."""
+
+    if source.read_encoded is None:
+        fmt, method, policy = "bf16", cast_direct, policy and "A16Only"
+    else:
+        fmt, method = source.read_encoded(0, 1).format, import_encoded
+    recipe.assign(name, format=fmt, method=method, source=source,
+                  **({} if policy is None else {"activation_policy": policy}))
+    return fmt
+
+
+def table_digest(gguf: GGUFFile, *tensors: str) -> str:
+    """SHA-256 of the bytes the artifact stores for the matrix_source of an n-gram table, or of the
+    `tensors` that hold it one after another: the GGUF's own, or the BF16 words of an F16 or F32
+    tensor."""
+
+    digest = hashlib.sha256()
+    for tensor in tensors:
+        info = gguf.info(tensor)
+        if info.type_id in FLOAT_WORDS and info.type_id != TYPE_BF16:
+            source = bf16_source(gguf, tensor, info.shape)
+            size, step = int(np.prod(info.shape)), info.shape[1] << 18
+            for begin in range(0, size, step):
+                words = source.values(begin, min(begin + step, size)).view(torch.int16)
+                digest.update(words.numpy().tobytes())
+            continue
+        size, step = info.nbytes, 1 << 28
+        for begin in range(0, size, step):
+            digest.update(gguf.tensor_bytes(tensor, begin, min(begin + step, size)))
+    return digest.hexdigest()
+
+
+def head_source(gguf: GGUFFile) -> LogicalSource:
+    """The output head as stored, padded with zero rows up to a whole number of 128-row tiles."""
 
     shape = tuple(gguf.info("output.weight").shape)
-    padded = (padded_rows(shape[0]), shape[1])
-    if gguf.info("output.weight").type_id == TYPE_BF16:
-        return bf16_source(gguf, "output.weight", padded, shape[0]), False
-    return block_source(gguf, "output.weight", padded, rows(), stored_rows=shape[0]), True
+    return block_source(gguf, "output.weight", (padded_rows(shape[0]), shape[1]), rows(),
+                        stored_rows=shape[0])
 
 
 def gdn_control_source(gguf: GGUFFile, tensor: str) -> LogicalSource:
-    """A GDN A/B control as its BF16 operand, its value heads in the grouped order: BF16 words
-    as stored, Q8_0 values rounded to BF16."""
+    """A GDN A/B control as its BF16 operand, its value heads in the grouped order: BF16 values
+    as stored, the values of ggml blocks rounded to BF16."""
 
-    if gguf.info(tensor).type_id == GGML_Q8_0:
+    if gguf.info(tensor).type_id not in FLOAT_WORDS:
         values = untile(_dequantize(gguf, tensor, 0, GDN_VALUE_HEADS).numpy(), 1)
         return array_source(
             torch.from_numpy(np.ascontiguousarray(values)).to(torch.bfloat16), tensor
         )
-    words = untile(gguf.read_bf16_words(tensor), 1)
-    return array_source(
-        torch.from_numpy(np.ascontiguousarray(words.view(np.int16))).view(torch.bfloat16),
-        tensor,
-    )
+    return bf16_source(gguf, tensor, (GDN_VALUE_HEADS, HIDDEN), untiled_controls)
+
+
+def untiled_controls(begin: int, end: int) -> np.ndarray:
+    """RowMap of the grouped order over the stored, tiled value heads."""
+
+    return untile(np.arange(GDN_VALUE_HEADS, dtype=np.int64), 1)[begin:end]
 
 
 def q2_native_source(
@@ -771,8 +886,8 @@ def _layer(
 def text_sources(
     gguf: GGUFFile, *, mtp: bool, vocabulary: int | None = None
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
-    """Encoded block sources and direct sources of every GGUF-backed text (and MTP) parameter; a
-    BF16 output head is a direct source."""
+    """Matrix sources (block_source) and direct sources of every GGUF-backed text (and MTP)
+    parameter."""
 
     vocabulary = stored_vocabulary(gguf) if vocabulary is None else vocabulary
     encoded = {
@@ -785,8 +900,7 @@ def text_sources(
         ),
     }
     direct = {"text/final_norm": _norm(gguf, "output_norm.weight", True)}
-    head, stored_blocks = head_source(gguf)
-    (encoded if stored_blocks else direct)["text/output_head"] = head
+    encoded["text/output_head"] = head_source(gguf)
     for layer in range(LAYERS):
         g, p = f"blk.{layer}.", f"text/layers/{layer}/"
         e, d = _layer(gguf, g, p)
@@ -960,11 +1074,7 @@ def qwen3_8_27b_gguf(model, recipe, sources):
     encoded, direct = text_sources(gguf, mtp=mtp, vocabulary=vocabulary)
     formats = {}
     for name, source in encoded.items():
-        format = source.read_encoded(0, 1).format
-        formats[name] = format
-        recipe.assign(
-            name, format=format, method=import_encoded, source=source, activation_policy="AllowA8"
-        )
+        formats[name] = assign_matrix(recipe, name, source, "AllowA8")
     for name, source in direct.items():
         recipe.assign(
             name,
@@ -996,6 +1106,7 @@ __all__ = [
     "RECIPES",
     "assign_vision",
     "block_format",
+    "assign_matrix",
     "bf16_source",
     "block_source",
     "check_vocabulary",

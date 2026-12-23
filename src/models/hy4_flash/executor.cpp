@@ -10,11 +10,14 @@
 #include "core/weight_view.h"
 #include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
+#include "models/expert_bank_formats.h"
 #include "models/kv_page_pool.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear_policy.h"
+#include "ninfer/ops/ngram_rows.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/moe_experts/dense_rows.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -78,7 +81,8 @@ LinearMatrix bind_linear(const Model& model, WeightId id, bool has_use = true) {
     m.rows = m.w.n;
     m.k    = m.w.k;
     if (m.w.qtype == QType::BF16) {
-        m.is_bf16 = true;
+        m.is_bf16   = true;
+        m.row_bytes = std::int64_t(m.k) * 2;
         m.bf16    = reinterpret_cast<const __nv_bfloat16*>(m.w.qdata);
     } else if (is_gguf(m.w.qtype)) {
         m.ggml      = ops::detail::gguf_type(m.w.qtype);
@@ -156,7 +160,7 @@ struct PreparedLayer {
     const float* router_bias = nullptr;
     LinearMatrix routed_down, routed_up;
     LinearMatrix shared_gate, shared_up, shared_down;
-    gguf::GgmlType exp_gu_ggml{}, exp_dn_ggml{};
+    models::ExpertBankFormats exp;
     std::int64_t exp_gu_rb = 0, exp_dn_rb = 0;
     DeviceBuffer exp_tables; // device-resident single GPU: [4 * E] (gate, up, gate_up, down)
     // Expert-parallel per rank tables and held masks
@@ -447,8 +451,7 @@ struct Executor::Impl {
                 pl.shared_down = bind_linear(model, mw.shared_down);
                 if (offload) {
                     const auto& bank = model.expert_banks()[std::size_t(pl.moe_idx)];
-                    pl.exp_gu_ggml   = ops::detail::gguf_type(bank.gate_up_type);
-                    pl.exp_dn_ggml   = ops::detail::gguf_type(bank.down_type);
+                    pl.exp.set_formats(bank.gate_up_type, bank.down_type);
                     pl.exp_gu_rb     = std::int64_t(bank.gate_up_row_bytes);
                     pl.exp_dn_rb     = std::int64_t(bank.down_row_bytes);
                 } else if (model.expert_parallel()) {
@@ -459,8 +462,7 @@ struct Executor::Impl {
                         device.activate_rank(r);
                         const auto gu   = bind_linear(model, mw.gate_up_shares[r]);
                         const auto dn   = bind_linear(model, mw.down_shares[r]);
-                        pl.exp_gu_ggml  = gu.ggml;
-                        pl.exp_dn_ggml  = dn.ggml;
+                        pl.exp.set_formats(gu.w.qtype, dn.w.qtype);
                         pl.exp_gu_rb    = gu.row_bytes;
                         pl.exp_dn_rb    = dn.row_bytes;
                         const auto held = model.experts_held(std::size_t(pl.moe_idx), r);
@@ -491,8 +493,7 @@ struct Executor::Impl {
                 } else {
                     const auto gu   = bind_linear(model, *mw.gate_up);
                     const auto dn   = bind_linear(model, *mw.down);
-                    pl.exp_gu_ggml  = gu.ggml;
-                    pl.exp_dn_ggml  = dn.ggml;
+                    pl.exp.set_formats(gu.w.qtype, dn.w.qtype);
                     pl.exp_gu_rb    = gu.row_bytes;
                     pl.exp_dn_rb    = dn.row_bytes;
                     const std::size_t E   = cfg.num_experts;
@@ -668,7 +669,10 @@ struct Executor::Impl {
 
         if (cfg.engram.enabled()) {
             d_eng_rows = alloc(std::size_t(max_t) * cfg.engram.columns() * cfg.engram.head_dim * 2);
-            d_eng_kv   = alloc(std::size_t(max_t) * (cfg.hc_mult + 1) * H * 4);
+            d_eng_kv   = alloc(std::size_t(max_t) *
+                             std::max(std::size_t(cfg.hc_mult + 1) * H,
+                                        std::size_t(cfg.engram.columns()) * cfg.engram.head_dim) *
+                             4);
         }
 
         d_mlp_gate     = alloc(std::size_t(max_t) * max_ff * 4);
@@ -892,48 +896,62 @@ struct Executor::Impl {
         gguf::MoeTable t_gu{tables + 2 * E, pl.exp_gu_rb, 2 * width, lat, true, options.nvfp4_a4};
         gguf::MoeTable t_dn{tables + 3 * E, pl.exp_dn_rb, lat, width, true, options.nvfp4_a4};
 
+        const bool bf16_gu = pl.exp.gate_up_format == QType::BF16;
+        const bool bf16_dn = pl.exp.down_format == QType::BF16;
         const bool use_mat_gu =
-            is_wide && gguf::moe_matrix_supported(pl.exp_gu_ggml, 2 * width, lat, true,
+            !bf16_gu && is_wide &&
+            gguf::moe_matrix_supported(pl.exp.gate_up_type, 2 * width, lat, true,
                                                   options.nvfp4_a4);
         const bool use_mat_dn =
-            is_wide &&
-            gguf::moe_matrix_supported(pl.exp_dn_ggml, lat, width, true, options.nvfp4_a4);
+            !bf16_dn && is_wide &&
+            gguf::moe_matrix_supported(pl.exp.down_type, lat, width, true, options.nvfp4_a4);
 
         const auto project = [&](const std::int32_t* active_ids) {
             const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
-            if (use_mat_gu) {
-                const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
+            if (bf16_gu) {
+                ops::bf16_expert_rows(tables + 2 * E, 2 * width, lat, routing.bounds, routing.sorted,
+                                      routing.active, routing.active_count, max_a, pairs, x_bf16, K,
+                                      static_cast<float*>(gu_buf.p), st);
+            } else if (use_mat_gu) {
+                const auto plan = gguf::moe_matrix_activation(pl.exp.gate_up_type, lat, options.nvfp4_a4);
                 gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf.p, st);
-                gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, act_buf.p,
+                gguf::moe_matrix_product(pl.exp.gate_up_type, t_gu, routing, max_a, pairs, true, act_buf.p,
                                          static_cast<float*>(gu_buf.p), st);
             } else {
                 gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf.p, st,
-                                                 gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+                                                 gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
                 gguf::MoeOutput mo;
                 mo.f32 = static_cast<float*>(gu_buf.p);
                 const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, act_buf.p, T, mo,
+                gguf::moe_vector_product(pl.exp.gate_up_type, t_gu, routing, max_a, K, K, act_buf.p, T, mo,
                                          chunk, st);
             }
 
             if (use_mat_dn) {
-                const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
+                const auto plan = gguf::moe_matrix_activation(pl.exp.down_type, width, options.nvfp4_a4);
                 kernels::clamped_swiglu_matrix(static_cast<const float*>(gu_buf.p), pairs, width,
                                                cfg.swiglu_limit, x_guard, K, plan, routing, act_buf.p, st);
-                gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, pairs, true, act_buf.p,
+                gguf::moe_matrix_product(pl.exp.down_type, t_dn, routing, max_a, pairs, true, act_buf.p,
                                          static_cast<float*>(dn_buf.p), st);
             } else {
                 kernels::clamped_swiglu(static_cast<const float*>(gu_buf.p), std::int64_t(2) * width,
                                         pairs, width, cfg.swiglu_limit, x_guard, K,
                                         static_cast<__nv_bfloat16*>(mid_buf.p), width, st);
+                if (bf16_dn) {
+                    ops::bf16_expert_rows(tables + 3 * E, lat, width, routing.bounds, routing.sorted,
+                                          routing.active, routing.active_count, max_a, pairs,
+                                          static_cast<const __nv_bfloat16*>(mid_buf.p), 1,
+                                          static_cast<float*>(dn_buf.p), st);
+                    return;
+                }
                 gguf::quantize_vector_activation(
                     static_cast<const __nv_bfloat16*>(mid_buf.p), width, pairs, nullptr, act_buf.p, st,
-                    gguf::vector_activation_transposed(pl.exp_dn_ggml, pairs));
+                    gguf::vector_activation_transposed(pl.exp.down_type, pairs));
                 gguf::MoeOutput mo;
                 mo.weighted = fixed_sums;
                 mo.weights  = weights;
                 const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, K, act_buf.p, pairs,
+                gguf::moe_vector_product(pl.exp.down_type, t_dn, routing, max_a, 1, K, act_buf.p, pairs,
                                          mo, chunk, st);
             }
         };
@@ -944,8 +962,8 @@ struct Executor::Impl {
         } else {
             project(ids);
         }
-        // Matrix products write disjoint rows for the two sets. Weigh all routed pairs once.
-        if (use_mat_dn) {
+        // Matrix and BF16 products write disjoint rows for the two sets. Weigh all routed pairs once.
+        if (use_mat_dn || bf16_dn) {
             gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
                                     fixed_sums, st);
         }
@@ -970,16 +988,8 @@ struct Executor::Impl {
         auto* h_ptr       = static_cast<float*>(d_h.p);
 
         // 1. Token embeddings -> stream 0, then replicate across S streams
-        if (token_embedding.is_bf16) {
-            kernels::gather_bf16_to_f32(token_embedding.bf16,
-                                        static_cast<const std::int32_t*>(d_tokens.p), T, H,
-                                        std::int64_t(S) * H, h_ptr, stream);
-        } else {
-            gguf::dequantize_rows(token_embedding.ggml, token_embedding.w.qdata,
-                                  token_embedding.row_bytes, H,
-                                  static_cast<const std::int32_t*>(d_tokens.p), T, h_ptr,
-                                  std::int64_t(S) * H, stream);
-        }
+        ops::detail::table_rows(token_embedding.w, static_cast<const std::int32_t*>(d_tokens.p), T,
+                                h_ptr, std::int64_t(S) * H, stream);
         kernels::expand_streams(h_ptr, T, S, H, stream);
 
         // 2. Layers
@@ -999,10 +1009,15 @@ struct Executor::Impl {
                     static_cast<const std::uint8_t*>(d_engram_raw.p) +
                     std::size_t(pl.engram_idx) * T * n_cols * engram_row_bytes;
                 (void)blk_stride;
-                kernels::engram_decode_norm(
-                    options.engram_format, raw_layer, int(engram_row_bytes), T, n_cols, hd,
-                    pl.eng_lookup_norm, static_cast<const std::uint8_t*>(d_engram_valid.p),
-                    static_cast<__nv_bfloat16*>(d_eng_rows.p), stream);
+                // d_eng_kv holds the decoded rows until the projection writes it.
+                Tensor decoded(d_eng_kv.p, DType::FP32, {n_cols * hd, T});
+                ops::ngram_embed_rows(Tensor(const_cast<std::uint8_t*>(raw_layer), DType::U8,
+                                             {int(engram_row_bytes), n_cols * T}),
+                                      options.engram_format, n_cols, decoded, stream);
+                kernels::engram_norm(static_cast<const float*>(d_eng_kv.p), T, n_cols, hd,
+                                     pl.eng_lookup_norm,
+                                     static_cast<const std::uint8_t*>(d_engram_valid.p),
+                                     static_cast<__nv_bfloat16*>(d_eng_rows.p), stream);
                 project_f32(pl.eng_kv, static_cast<const __nv_bfloat16*>(d_eng_rows.p), T,
                             static_cast<float*>(d_eng_kv.p));
                 kernels::engram_apply(
@@ -1173,8 +1188,9 @@ struct Executor::Impl {
                 kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p),
                                      static_cast<__nv_bfloat16*>(d_routed_bf16.p),
                                      std::int64_t(T) * lat, stream);
-                const bool need_guard = gguf::vector_activation_f16_sums(pl.exp_gu_ggml) ||
-                                        gguf::matrix_activation_f16_sums(pl.exp_gu_ggml);
+                const bool need_guard = pl.exp.gate_up_format != QType::BF16 &&
+                                        (gguf::vector_activation_f16_sums(pl.exp.gate_up_type) ||
+                                         gguf::matrix_activation_f16_sums(pl.exp.gate_up_type));
                 float* exp_guard = nullptr;
                 if (need_guard) {
                     kernels::guard_columns(static_cast<__nv_bfloat16*>(d_routed_bf16.p), lat, T,
@@ -1191,12 +1207,12 @@ struct Executor::Impl {
                 if (offload) {
                     const int pairs = T * top_k;
                     std::vector<ExpertDelivery::Input> cpu_in;
-                    if (cpu_experts != nullptr && !wide && T <= CpuExperts::kMaxTokens &&
+                    if (cpu_experts != nullptr && !pl.exp.bf16_experts() && !wide && T <= CpuExperts::kMaxTokens &&
                         cpu_experts->supports(std::size_t(pl.moe_idx))) {
                         gguf::quantize_vector_activation(
                             static_cast<const __nv_bfloat16*>(d_routed_bf16.p), lat, T, nullptr,
                             d_cpu_input_buf.p, stream,
-                            gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+                            gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
                         cpu_in.push_back({d_cpu_input_buf.p, cpu_experts->activation_bytes(T)});
                         cpu_in.push_back({d_exp_wt.p, cpu_experts->weight_bytes(T)});
                         cpu_in.push_back({exp_guard ? static_cast<void*>(exp_guard) : d_ones.p,

@@ -15,6 +15,7 @@
 #include "models/flint/cpu_experts.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
+#include "models/expert_bank_formats.h"
 #include "models/expert_matrix_scratch.h"
 #include "models/kv_page_pool.h"
 #include "models/sealed_sequences.h"
@@ -28,6 +29,7 @@
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/ggml_fattn.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/moe_experts/dense_rows.h"
 
 #include <cuda_fp16.h>
 
@@ -87,6 +89,7 @@ std::vector<Weight> matrices(const Model& model, std::initializer_list<WeightId>
 }
 
 std::int64_t row_bytes(const Weight& w) {
+    if (w.qtype == QType::BF16) { return std::int64_t(w.k) * 2; }
     const auto block = gguf_block_shape(w.qtype);
     return std::int64_t(w.k / block.elements) * block.bytes;
 }
@@ -123,7 +126,7 @@ struct KvArea {
     }
 };
 
-struct LayerPlan {
+struct LayerPlan : models::ExpertBankFormats {
     bool full = false, rope = false, moe = false;
     int qkv_rows = 0;
     std::vector<Weight> qkv; // one [Q; K; V] parent, or the parts of a mixed-format block
@@ -135,7 +138,6 @@ struct LayerPlan {
     // MoE.
     int delivery_layer = -1;
     const float* router = nullptr;
-    gguf::GgmlType gate_up_type{}, down_type{};
     std::int64_t gate_up_row_bytes = 0, down_row_bytes = 0;
     DeviceBuffer tables; // pointers: [E] gate, [E] up, [E] gate_up, [E] down
     bool gate_up_aligned16 = true, down_aligned16 = true;
@@ -226,6 +228,7 @@ struct Executor::Impl {
     // caches: an expert cache beside it keeps its size.
     std::unique_ptr<KvPagePool> pages;
     std::vector<LayerPlan> layers;
+    bool bf16_rows = false; // a matrix or an expert bank is BF16 (q8_rows())
     // The CPU's share of missing experts; it outlives the delivery that calls it.
     std::unique_ptr<CpuExperts> cpu_experts;
     std::unique_ptr<ExpertDelivery> delivery;
@@ -348,9 +351,11 @@ struct Executor::Impl {
         embedding     = native_weight(model.weight(w.token_embedding).view);
         head          = matrix(model, {w.output_head});
         final_norm    = fp32(model, w.final_norm, hidden);
-        if (!is_gguf(embedding.qtype) || !is_gguf(head.qtype)) {
-            throw std::invalid_argument("Flint runs GGUF block matrices");
+        if (!ops::detail::gguf_or_bf16(embedding.qtype) || !ops::detail::gguf_or_bf16(head.qtype)) {
+            throw std::invalid_argument("Flint runs GGUF block and BF16 matrices");
         }
+        // The token table is only read row by row.
+        bf16_rows = head.qtype == QType::BF16;
         if (options.dspine && (model.dspine() == nullptr || options.draft_tokens == 0 ||
                                options.draft_tokens + 1 > model.dspine()->config().block_size)) {
             throw std::invalid_argument("flint executor: DSpine drafting needs the model's drafter "
@@ -456,18 +461,12 @@ struct Executor::Impl {
                                                  std::span<const std::uint32_t> held) {
                         const Weight gate_up = matrix(model, {gate_up_id});
                         const Weight down    = matrix(model, {down_id});
-                        if (!is_gguf(gate_up.qtype) || !is_gguf(down.qtype)) {
-                            throw std::invalid_argument(
-                                "Flint experts must be GGUF block matrices");
-                        }
-                        const auto gate_up_type = ops::detail::gguf_type(gate_up.qtype);
-                        const auto down_type    = ops::detail::gguf_type(down.qtype);
                         if (p.gate_up_row_bytes == 0) {
-                            p.gate_up_type      = gate_up_type;
-                            p.down_type         = down_type;
+                            p.set_formats(gate_up.qtype, down.qtype);
                             p.gate_up_row_bytes = row_bytes(gate_up);
                             p.down_row_bytes    = row_bytes(down);
-                        } else if (gate_up_type != p.gate_up_type || down_type != p.down_type) {
+                        } else if (gate_up.qtype != p.gate_up_format ||
+                                   down.qtype != p.down_format) {
                             throw std::invalid_argument("Flint: one block's experts in different "
                                                         "formats");
                         }
@@ -521,24 +520,23 @@ struct Executor::Impl {
                 } else {
                     p.delivery_layer    = int(i - config.dense_layers);
                     const auto& bank    = model.expert_banks()[std::size_t(p.delivery_layer)];
-                    p.gate_up_type      = ops::detail::gguf_type(bank.gate_up_type);
-                    p.down_type         = ops::detail::gguf_type(bank.down_type);
+                    p.set_formats(bank.gate_up_type, bank.down_type);
                     p.gate_up_row_bytes = std::int64_t(bank.gate_up_row_bytes);
                     p.down_row_bytes    = std::int64_t(bank.down_row_bytes);
                 }
-                if (!gguf::moe_matrix_supported(p.gate_up_type, 2 * width, hidden, true,
-                                                options.nvfp4_a4) ||
-                    !gguf::moe_matrix_supported(p.down_type, hidden, width, true,
-                                                options.nvfp4_a4)) {
+                bf16_rows = bf16_rows || p.bf16_experts();
+                if (!p.experts_supported(width, hidden, options.nvfp4_a4)) {
                     throw std::invalid_argument(
                         "Flint: no integer expert kernel for these expert formats");
                 }
             }
-            for (const Weight* m : {&p.output, &p.gate_up, &p.down}) {
-                if (!is_gguf(m->qtype)) { throw std::invalid_argument("Flint runs GGUF block matrices"); }
-            }
-            for (const Weight& m : p.qkv) {
-                if (!is_gguf(m.qtype)) { throw std::invalid_argument("Flint runs GGUF block matrices"); }
+            std::vector<const Weight*> block{&p.output, &p.gate_up, &p.down};
+            for (const Weight& m : p.qkv) { block.push_back(&m); }
+            for (const Weight* m : block) {
+                if (!ops::detail::gguf_or_bf16(m->qtype)) {
+                    throw std::invalid_argument("Flint runs GGUF block and BF16 matrices");
+                }
+                bf16_rows = bf16_rows || m->qtype == QType::BF16;
             }
             p.slots       = p.full ? global_slots : ring;
             p.ring        = p.full ? 0 : ring;
@@ -738,10 +736,8 @@ struct Executor::Impl {
         target.domain = static_cast<std::int32_t>(model.resources().public_token_count);
         target.logits = DType::FP32;
         target.embed  = [this](const Tensor& ids, Tensor& rows, cudaStream_t on) {
-            gguf::dequantize_rows(ops::detail::gguf_type(embedding.qtype), embedding.qdata,
-                                  row_bytes(embedding), hidden,
-                                  static_cast<const std::int32_t*>(ids.data), ids.ne[0],
-                                  static_cast<__nv_bfloat16*>(rows.data), hidden, on);
+            ops::detail::table_rows(embedding, static_cast<const std::int32_t*>(ids.data), ids.ne[0],
+                                    static_cast<__nv_bfloat16*>(rows.data), hidden, on);
         };
         target.head = [this](const Tensor& x, Tensor& logits, WorkspaceArena& work,
                              cudaStream_t on) {
@@ -1446,17 +1442,18 @@ struct Executor::Impl {
                          gguf::kMaxVectorColumns});
     }
 
-    // The byte layout of a MoE call's packed input: the activation the experts read (up to 8
-    // tokens: their q8_1 vector form; wider: BF16 [T][H]), then the ids and weights, 256-aligned.
+    // The byte layout of a MoE call's packed input: the activation the experts read
+    // (`quantized`, up to 8 tokens of GGUF experts: their q8_1 vector form; else BF16 [T][H]), then
+    // the ids and weights, 256-aligned.
     struct ExpertInput {
         std::size_t activation = 0, ids = 0, weights = 0, bytes = 0;
     };
 
-    [[nodiscard]] ExpertInput expert_input(int t) const {
+    [[nodiscard]] ExpertInput expert_input(int t, bool quantized) const {
         const std::size_t pairs = std::size_t(t) * config.top_k_experts;
         ExpertInput out;
-        out.activation = t <= gguf::kMaxVectorColumns ? gguf::vector_activation_bytes(hidden, t)
-                                                      : std::size_t(t) * hidden * 2;
+        out.activation = quantized ? gguf::vector_activation_bytes(hidden, t)
+                                   : std::size_t(t) * hidden * 2;
         out.ids        = round_up(out.activation, kAlign);
         out.weights    = out.ids + round_up(pairs * 4, kAlign);
         out.bytes      = out.weights + pairs * 4;
@@ -1488,7 +1485,9 @@ struct Executor::Impl {
         if (!model.expert_parallel()) { return; }
         const int t = max_moe_tokens();
         const std::size_t input =
-            std::max(expert_input(t).bytes, expert_input(gguf::kMaxVectorColumns).bytes);
+            std::max(expert_input(t, false).bytes,
+                     std::max(expert_input(gguf::kMaxVectorColumns, false).bytes,
+                              expert_input(gguf::kMaxVectorColumns, true).bytes));
         const std::size_t part = std::size_t(t) * hidden * 8;
         expert_pack            = DeviceBuffer(input);
         expert_exchange        = std::make_unique<ExpertParallelExchange>(device, input, part);
@@ -1508,7 +1507,7 @@ struct Executor::Impl {
     // CUDA graphs.
     void divide_head() {
         const int columns = gguf::kMaxVectorColumns;
-        if (!models::DividedHead::divides(head, device.size())) { return; }
+        if (bf16_rows || !models::DividedHead::divides(head, device.size())) { return; }
         const auto speed        = rank_copy_bandwidth(device);
         const auto free         = rank_free_bytes(device);
         const std::size_t input = gguf::vector_activation_bytes(hidden, columns);
@@ -1544,6 +1543,45 @@ struct Executor::Impl {
         gguf::quantize_moe_matrix_activation(
             gguf::moe_matrix_activation(down, width, options.nvfp4_a4), middle, routing, pairs, 1,
             act, on);
+    }
+
+    // The FP32 product rows ([pairs][H], from `space`) of the pairs `routing` groups, x their
+    // tokens' BF16 rows, `middle` room for the pairs' BF16 middles and `weights` as
+    // down_activation() may scale them: each product by the integer matrix kernel of its block type,
+    // or over BF16 rows (ops::bf16_expert_rows).
+    float* expert_rows(const LayerPlan& p, const void* const* tables, const gguf::MoeTable& gate_up,
+                       const gguf::MoeTable& down, const gguf::MoeRouting& routing, int max_active,
+                       const __nv_bfloat16* x, int pairs, __nv_bfloat16* middle, float* weights,
+                       WorkspaceArena& space, cudaStream_t on) {
+        const int e = int(config.num_experts), k = int(config.top_k_experts);
+        const int width = int(config.moe_intermediate_size);
+        void* act =
+            space.alloc_bytes(ExpertMatrixScratch::activation_bytes(hidden, width, pairs)).data;
+        // The [gate; up] rows, then in their place the down rows.
+        auto* rows = static_cast<float*>(
+            space.alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
+        if (p.gate_up_format == QType::BF16) {
+            ops::bf16_expert_rows(tables + 2 * e, 2 * width, hidden, routing.bounds, routing.sorted,
+                                  routing.active, routing.active_count, max_active, pairs, x, k,
+                                  rows, on);
+        } else {
+            gguf::quantize_moe_matrix_activation(
+                gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), x, routing,
+                pairs, k, act, on);
+            gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true, act,
+                                     rows, on);
+        }
+        if (p.down_format == QType::BF16) {
+            kernels::swiglu_rows(rows, pairs, width, middle, nullptr, on);
+            ops::bf16_expert_rows(tables + 3 * e, hidden, width, routing.bounds, routing.sorted,
+                                  routing.active, routing.active_count, max_active, pairs, middle, 1,
+                                  rows, on);
+        } else {
+            down_activation(rows, pairs, p.down_type, routing, middle, weights, act, on);
+            gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
+                                     on);
+        }
+        return rows;
     }
 
     // Whether a call of t tokens runs block p's experts through the decode kernels.
@@ -1631,20 +1669,8 @@ struct Executor::Impl {
                                      chunk, on);
             return;
         }
-        void* rows_act =
-            space.alloc_bytes(ExpertMatrixScratch::activation_bytes(hidden, width, pairs)).data;
-        gguf::quantize_moe_matrix_activation(
-            gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), x, routing,
-            pairs, k, rows_act, on);
-        auto* gu = static_cast<float*>(
-            space.alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
-        gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true,
-                                 rows_act, gu, on);
-        void* act2 = rows_act;
-        down_activation(gu, pairs, p.down_type, routing, middle, weights, act2, on);
-        auto* rows = gu;
-        gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
-                                 on);
+        auto* rows = expert_rows(p, tables, gate_up, down, routing, max_active, x, pairs, middle,
+                                 weights, space, on);
         gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
     }
 
@@ -1659,9 +1685,9 @@ struct Executor::Impl {
                           kernels::FfnCombineArgs& combine, Shared&& shared) {
         const std::size_t pairs  = std::size_t(t) * config.top_k_experts;
         const std::size_t part   = std::size_t(t) * hidden * 8;
-        const ExpertInput layout = expert_input(t);
+        const ExpertInput layout = expert_input(t, act != nullptr);
         auto* pack               = static_cast<std::byte*>(expert_pack.p);
-        CUDA_CHECK(cudaMemcpyAsync(pack, t <= gguf::kMaxVectorColumns ? act : x, layout.activation,
+        CUDA_CHECK(cudaMemcpyAsync(pack, act != nullptr ? act : x, layout.activation,
                                    cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(
             cudaMemcpyAsync(pack + layout.ids, ids, pairs * 4, cudaMemcpyDeviceToDevice, stream));
@@ -1710,6 +1736,11 @@ struct Executor::Impl {
         return q;
     }
 
+    // Whether a call of t rows holds its activations in q8_1 for the vector kernels. A model with a
+    // BF16 matrix keeps BF16 rows at every width: its GGUF matrices quantize them themselves
+    // (ops::detail::gguf_project) into the same bytes.
+    [[nodiscard]] bool q8_rows(int t) const { return t <= gguf::kMaxVectorColumns && !bf16_rows; }
+
     // out[:, c] (+)= W x_c for the q8_1 rows x: FP32 columns `column_stride` apart, from row `row`.
     void vector_f32(const Q8Act& x, const Weight& w, int t, float* out, int column_stride,
                     int row = 0, bool accumulate = false) {
@@ -1739,6 +1770,10 @@ struct Executor::Impl {
     // could pass F16's range are scaled by a power of two, with their h columns, and h's columns
     // restored after the product (kernels::scale_columns).
     void project_residual(const Tensor& x, const Weight& w, float* h, int t) {
+        if (w.qtype == QType::BF16) {
+            project_f32(x, w, h, hidden, 0, true);
+            return;
+        }
         const auto type = ops::detail::gguf_type(w.qtype);
         if (!(t <= gguf::kMaxVectorColumns ? gguf::vector_activation_f16_sums(type)
                                            : gguf::matrix_activation_f16_sums(type))) {
@@ -1816,10 +1851,8 @@ struct Executor::Impl {
 
     // The embeddings of the staged tokens into FP32 h [T][H].
     void embed(int tokens, float* h) {
-        gguf::dequantize_rows(ops::detail::gguf_type(embedding.qtype), embedding.qdata,
-                              row_bytes(embedding), hidden,
-                              static_cast<const std::int32_t*>(d_tokens.p), tokens, h, hidden,
-                              stream);
+        ops::detail::table_rows(embedding, static_cast<const std::int32_t*>(d_tokens.p), tokens, h,
+                                hidden, stream);
     }
 
     // The weight read-ahead of narrow decode calls, with device experts on one device.
@@ -1917,7 +1950,7 @@ struct Executor::Impl {
     void block_tail(const LayerPlan& p, float* h, int t, const float* next_norm,
                     __nv_bfloat16* next, const Q8Act* next_q) {
         auto scope    = workspace->scope();
-        const bool q8 = t <= gguf::kMaxVectorColumns;
+        const bool q8 = q8_rows(t);
         Tensor y      = workspace->alloc(DType::BF16, {hidden, t});
         Q8Act yq;
         float* router_x = nullptr;
@@ -1989,6 +2022,7 @@ struct Executor::Impl {
     // kernels' rounds of 16 to 64 requests were up to a quarter slower there end to end, against
     // the route table's op measurements.
     [[nodiscard]] bool vector_call(const LayerPlan& p, int t) const {
+        if (p.bf16_experts()) { return false; }
         if (t <= gguf::kMaxVectorColumns) { return true; }
         if (prompt_pass || t > CpuExperts::kMaxTokens || !experts_can_miss(p)) { return false; }
         if (cpu_experts && cpu_experts->supports(std::size_t(p.delivery_layer))) { return true; }
@@ -2064,9 +2098,10 @@ struct Executor::Impl {
         // A decode or verification call may leave misses to the CPU, which reads the quantized
         // activation and the route weights.
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
-        const void* act = narrow ? xq->base : nullptr;
-        if (vector && !narrow && !model.expert_parallel()) {
-            // A wide vector call quantizes its BF16 rows here (expert_part does on every rank).
+        const void* act = narrow && xq != nullptr ? xq->base : nullptr;
+        if (vector && act == nullptr && (narrow || !model.expert_parallel())) {
+            // A wide vector call, or one of a model with BF16 matrices, quantizes its BF16 rows here
+            // (expert_part does a wide one's on every rank).
             void* own = workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data;
             gguf::quantize_vector_activation(x, hidden, t, nullptr, own, stream);
             act = own;
@@ -2167,21 +2202,8 @@ struct Executor::Impl {
         }
         shared();
         if (delivery) { delivery->await(stream); }
-        void* rows_act =
-            workspace->alloc_bytes(ExpertMatrixScratch::activation_bytes(hidden, width, pairs)).data;
-        gguf::quantize_moe_matrix_activation(
-            gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), x, routing,
-            pairs, k, rows_act, stream);
-        auto* gu = static_cast<float*>(
-            workspace->alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
-        gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true, rows_act,
-                                 gu, stream);
-        act2 = rows_act;
-        down_activation(gu, pairs, p.down_type, routing, middle, weights, act2, stream);
-        auto* rows = gu;
-        gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
-                                 stream);
-        combine.moe_rows    = rows;
+        combine.moe_rows    = expert_rows(p, tables, gate_up, down, routing, max_active, x, pairs, middle,
+                                          weights, *workspace, stream);
         combine.moe_weights = weights;
         combine.top_k       = k;
     }
@@ -2364,12 +2386,12 @@ struct Executor::Impl {
         auto* rows = static_cast<__nv_bfloat16*>(span_alloc(std::size_t(n) * hidden * 2));
         embed(n, h);
         // A last chunk of vector width keeps its normalized rows in q8_1, as pass() would.
-        const bool tail_q8 = last_t <= gguf::kMaxVectorColumns;
+        const bool tail_q8 = q8_rows(last_t);
         Q8Act tail_q;
         if (tail_q8) { tail_q = alloc_q8(hidden, last_t); }
         for (int row = 0; row < n; row += c) {
             const int t   = std::min(c, n - row);
-            const bool q8 = t <= gguf::kMaxVectorColumns;
+            const bool q8 = q8_rows(t);
             kernels::rms_norm(h + std::size_t(row) * hidden, layers.front().input_norm, hidden, t,
                               eps, q8 ? nullptr : rows + std::size_t(row) * hidden, stream,
                               q8 ? tail_q.rows : kernels::Q8Rows{});
@@ -2378,7 +2400,7 @@ struct Executor::Impl {
         for (std::size_t li = 0; li < layers.size(); ++li) {
             for (int row = 0; row < n; row += c) {
                 const int t      = std::min(c, n - row);
-                const bool q8    = t <= gguf::kMaxVectorColumns;
+                const bool q8    = q8_rows(t);
                 const bool ends  = row + t == n;
                 auto chunk_scope = workspace->scope();
                 PassPiece piece{.sequence   = sequence,
@@ -2415,7 +2437,7 @@ struct Executor::Impl {
         for (int row = 0; row < n; row += c) {
             const int t = std::min(c, n - row);
             if (!score.before(std::size_t(row + t))) { continue; }
-            if (t <= gguf::kMaxVectorColumns) {
+            if (q8_rows(t)) {
                 head_logits_q8(tail_q, t, t);
             } else {
                 head_logits(rows + std::int64_t(row) * hidden, t, 0);
@@ -2743,7 +2765,7 @@ struct Executor::Impl {
         const Windows windows = attention_windows(pieces, t, mask_ring, mask_full);
         // Each block's normalized input rows; after the last block, the final-normed rows (q8_1
         // for a vector-width chunk).
-        const bool q8 = t <= gguf::kMaxVectorColumns;
+        const bool q8 = q8_rows(t);
         Tensor x      = workspace->alloc(DType::BF16, {hidden, t});
         Q8Act xq;
         if (q8) { xq = alloc_q8(hidden, t); }
@@ -2880,7 +2902,7 @@ struct Executor::Impl {
         // Each block's normalized input rows in q8_1 form for the vector kernels; after the last
         // block, the final-normed rows. A decode step of more rows (up to ops::kMaximumDecodeRows)
         // takes BF16 rows and a prompt chunk's matrix kernels.
-        const bool q8 = b <= gguf::kMaxVectorColumns;
+        const bool q8 = q8_rows(b);
         Q8Act xq;
         Tensor x;
         if (q8) {

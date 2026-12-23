@@ -1624,12 +1624,12 @@ void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std
                    " pairs alone " + (apart ? "the same bits" : "DIFFER"));
     }
 
-    // bf16_rows_f32 of some table rows (the expert bank as a [experts rows][k] table).
+    // gguf::bf16_rows of some table rows (the expert bank as a [experts rows][k] table).
     const std::vector<std::int32_t> pick{0, 7, rows * experts - 1, 3};
     DeviceBuffer d_pick = upload(pick), d_rows(pick.size() * std::size_t(k_ + 16) * 4);
-    k::bf16_rows_f32(as<bf16>(d_w), k_, as<std::int32_t>(d_pick), int(pick.size()),
-                     as<float>(d_rows), k_ + 16, nullptr);
-    sync("bf16_rows_f32");
+    ops::gguf::bf16_rows(as<bf16>(d_w), k_, as<std::int32_t>(d_pick), int(pick.size()),
+                         as<float>(d_rows), k_ + 16, nullptr);
+    sync("bf16_rows");
     const auto table_rows = download<float>(d_rows, pick.size() * std::size_t(k_ + 16));
     std::size_t wrong = 0;
     for (std::size_t i = 0; i < pick.size(); ++i) {
@@ -1638,7 +1638,7 @@ void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std
                      __bfloat162float(w[std::size_t(pick[i]) * k_ + j]);
         }
     }
-    report(wrong == 0, "bf16_rows_f32 of " + std::to_string(pick.size()) + " rows of width " +
+    report(wrong == 0, "bf16_rows of " + std::to_string(pick.size()) + " rows of width " +
                            std::to_string(k_) + ": " + std::to_string(wrong) + " values differ");
 }
 
