@@ -93,7 +93,7 @@ prompt over its rate.
 | host | MTP 3 | 4,063 | 0.83 s | 4,880 tok/s | 167.5 tok/s |
 | host | MTP 3 | 63,875 | 9.2 s | 6,970 tok/s | 162.0 tok/s |
 
-An RTX 3090 (420 W, driver and build the same, one run a cell) reads the 4,063 tokens at 3,540
+An RTX 3090 (420 W, driver 610.57, the same build, one run a cell) reads the 4,063 tokens at 3,540
 tok/s and the 63,875 at 3,390 with device experts and decodes at 93.2 and 91.5 tok/s; with host
 experts and MTP 3 the shorter prompt takes 2,470 tok/s and decode reaches 132.8.
 
