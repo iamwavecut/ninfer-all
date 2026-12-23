@@ -1198,6 +1198,13 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                 }
             }
         }
+        if constexpr (kMultiplied<type>) {
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+                for (int j = 0; j < T; ++j) { acc[r][j] *= p.out.scale; }
+            }
+        }
         if (lane == 0) {
             if constexpr (Fused) {
 #pragma unroll
@@ -1592,6 +1599,20 @@ void jobs_columns(const VecJobs& args, int columns, cudaStream_t stream) {
 }
 
 
+// The middle act(gate) * up of a routed expert's sums, each first multiplied by the expert's factor
+// where the call has them.
+template <ggml_type type>
+__device__ __forceinline__ __nv_bfloat16 moe_middle(const MoeVecArgs& p, int expert, float gate,
+                                                    float up) {
+    if constexpr (kMultiplied<type>) {
+        if (p.scales != nullptr) {
+            gate *= p.scales[3 * expert];
+            up *= p.scales[3 * expert + 1];
+        }
+    }
+    return __float2bfloat16(vec_gate(gate, p.activation) * up);
+}
+
 // The MoE form: block (x, y) takes rows of the y-th active expert for every pair routed to it, up
 // to T of them per pass over the rows; a pass over fewer skips the missing columns, and every
 // column's arithmetic is the same at any T. A pair's activation column is pair / column_group.
@@ -1703,7 +1724,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_kernel(MoeVecArgs p) {
                 if (j >= n) { break; }
                 if constexpr (Fused) {
                     p.out_bf16[std::int64_t(pair[j]) * p.rows + row0] =
-                        __float2bfloat16(vec_gate(acc[0][j], p.activation) * acc[1][j]);
+                        moe_middle<type>(p, expert, acc[0][j], acc[1][j]);
                 } else {
 #pragma unroll
                     for (int r = 0; r < kRows; ++r) {
@@ -1889,8 +1910,8 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_rows_kernel(MoeVecArgs p) 
 #pragma unroll
                     for (int o = 0; o < kOut; ++o) {
                         if (row0 + o >= p.rows) { break; }
-                        p.out_bf16[std::int64_t(pair[j]) * p.rows + row0 + o] = __float2bfloat16(
-                            vec_gate(acc[2 * o][j], p.activation) * acc[2 * o + 1][j]);
+                        p.out_bf16[std::int64_t(pair[j]) * p.rows + row0 + o] =
+                            moe_middle<type>(p, expert, acc[2 * o][j], acc[2 * o + 1][j]);
                     }
                 }
             } else {
@@ -2594,11 +2615,6 @@ inline constexpr int kUpPasses      = 2;
 inline constexpr int kUpRows        = kUpWarps * kUpPasses;
 inline constexpr int kUpGroupBlocks = QK8_1 / kUpRows;
 
-// Whether the decode kernels of `type` apply an expert's multipliers (MoeDecodeUpArgs::scales):
-// NVFP4 banks alone carry them, and the other formats' kernels hold no code for them.
-template <ggml_type type>
-inline constexpr bool kMoeDecodeScaled = type == GGML_TYPE_NVFP4;
-
 // Block (x, y) takes rows [8 x, 8 x + 8) of slot y's gate and up, warp w rows 4 pass + w;
 // every pass's rows and every slice are unrolled with unconditional loads, so a lane's weight
 // loads are all issued before its products. Lane l accumulates slices l, l + 32, ... in that
@@ -2696,7 +2712,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     const int warp             = threadIdx.x >> 5;
     const int lane             = threadIdx.x & 31;
     const int row_begin        = blockIdx.x * kUpRows;
-    const bool scaled          = kMoeDecodeScaled<type> && p.scales != nullptr;
+    const bool scaled          = kMultiplied<type> && p.scales != nullptr;
     const float gate_scale     = scaled ? p.scales[3 * expert] : 1.0f;
     const float up_scale       = scaled ? p.scales[3 * expert + 1] : 1.0f;
     // An expert serves n of the call's columns; a chunk of fewer than T runs the narrower unrolling
@@ -2904,7 +2920,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
         const int* s_base         = prepared ? p.qsum : qsum;
         const std::uint8_t* first =
             (source == 0 ? p.table_a : p.table_b)[expert_shared];
-        const bool scaled              = kMoeDecodeScaled<type> && p.scales != nullptr;
+        const bool scaled              = kMultiplied<type> && p.scales != nullptr;
         const float down_scale = scaled ? p.scales[3 * expert_shared + 2] : 1.0f;
         const int warp                 = threadIdx.x >> 5;
         const int lane                 = threadIdx.x & 31;
@@ -3032,7 +3048,7 @@ inline constexpr int kDownSlots = kDecodeTokens * 10;
 template <ggml_type type, int T, int W>
 __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
-    const bool scaled       = kMoeDecodeScaled<type> && p.scales != nullptr;
+    const bool scaled       = kMultiplied<type> && p.scales != nullptr;
     using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;

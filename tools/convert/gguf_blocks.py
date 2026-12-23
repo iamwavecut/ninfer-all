@@ -38,11 +38,13 @@ from typing import Callable
 import numpy as np
 import torch
 
+from tools.artifact.codecs.fp8_row import encode_fp8_row_interleaved
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
-from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
+from .sources.gguf import (TYPE_BF16, TYPE_F8_E4M3, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, GGUFFile,
+                           decode_ptq1_0)
 from .sources.logical import EncodedRows, LogicalSource, array_source, select_rows
 from .ternary import (
     ATTENTION_HEAD_DIM,
@@ -451,6 +453,34 @@ def matrix_multiplier(gguf: GGUFFile, tensor: str) -> np.ndarray | None:
     return np.asarray(gguf.read_direct(name), dtype=np.float32).reshape(-1)
 
 
+def matrix_factor(gguf: GGUFFile, tensor: str) -> float | None:
+    """matrix_multiplier's factor of a single matrix, None for none or one of 1."""
+
+    factors = matrix_multiplier(gguf, tensor)
+    if factors is None or np.all(factors == 1.0):
+        return None
+    if factors.size != 1 or not np.isfinite(factors[0]) or factors[0] <= 0:
+        raise ValueError(f"{tensor.removesuffix('.weight')}.scale: expected one positive factor, "
+                         f"found {factors[:4]}")
+    return float(factors[0])
+
+
+def expert_factors(gguf: GGUFFile, tensors: tuple[str, str, str], experts: int) -> np.ndarray | None:
+    """FP32 ``[experts, 3]``: matrix_multiplier's factors of the experts' gate, up and down banks
+    ``tensors``; None where no bank has any but 1."""
+
+    out = np.ones((experts, 3), dtype=np.float32)
+    for column, tensor in enumerate(tensors):
+        factors = matrix_multiplier(gguf, tensor)
+        if factors is None:
+            continue
+        if factors.size not in (1, experts) or not np.all(np.isfinite(factors) & (factors > 0)):
+            raise ValueError(f"{tensor.removesuffix('.weight')}.scale: expected {experts} positive "
+                             f"factors, found {factors.size}")
+        out[:, column] = factors
+    return None if np.all(out == 1.0) else out
+
+
 def dequantize_mxfp4(blocks: np.ndarray) -> np.ndarray:
     """ggml MXFP4 rows: 32 values per 17-byte block, an E8M0 exponent byte e then 16 code bytes;
     value j is kvalues[c] * 2^(e - 128) (kvalues doubled), c the low nibble of byte j for j < 16
@@ -688,6 +718,20 @@ def matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int], *,
     return block_source(gguf, tensor, shape, rows(), scaled=scaled)
 
 
+def with_stored_experts(config: dict, gguf, key: str, field: str, used: str) -> dict:
+    """The text config with the GGUF's routed experts per block (metadata `key`): an expert-pruned
+    build is the release's model with fewer experts (`field`), at least the `used` ones a token
+    takes. A GGUF without the key keeps the config's count."""
+
+    count = gguf.kv.get(key)
+    if count is None or count == config[field]:
+        return config
+    if type(count) is not int or not config[used] <= count < config[field]:
+        raise ValueError(f"{gguf.path}: {count} routed experts per block cannot be a pruning of "
+                         f"the release's {config[field]}")
+    return {**config, field: count}
+
+
 def expert_gate_up(gate: LogicalSource, up: LogicalSource, label: str, experts: int,
                    width: int) -> LogicalSource | None:
     """The gate and up rows ``[experts * width, k]`` of a layer's experts as one bank, each expert's
@@ -771,14 +815,47 @@ def assign_matrix(recipe, name: str, source: LogicalSource, policy: str | None) 
     return fmt
 
 
+FP8_ROW = "fp8_e4m3fn_row_fp16"
+
+
+def table_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+    """The rows of an n-gram table as the artifact stores them: matrix_source's, except that F8_E4M3
+    rows keep their codes, each with a scale of one, in place of BF16 words of twice the size."""
+
+    info = gguf.info(tensor)
+    if gguf.stored_type(tensor) != TYPE_F8_E4M3:
+        return matrix_source(gguf, tensor, shape)
+    if info.shape != shape:
+        raise ValueError(f"{tensor}: stored F8_E4M3 {list(info.shape)}, expected {shape}")
+    width = shape[1]
+
+    def encoded(first: int, last: int) -> EncodedRows:
+        codes = gguf.stored_bytes(tensor, first * width, last * width).reshape(last - first, width)
+        return EncodedRows(FP8_ROW, torch.from_numpy(np.array(codes, copy=True)),
+                           torch.ones(last - first, dtype=torch.float16))
+
+    def values(first: int, last: int) -> torch.Tensor:
+        return encoded(first, last).codes.view(torch.float8_e4m3fn).to(torch.bfloat16)
+
+    return LogicalSource(shape, f"{tensor}[F8_E4M3]{list(shape)}", _flat(values, width),
+                         encoded)
+
+
 def table_digest(gguf: GGUFFile, *tensors: str) -> str:
-    """SHA-256 of the bytes the artifact stores for the matrix_source of an n-gram table, or of the
-    `tensors` that hold it one after another: the GGUF's own, or the BF16 words of an F16 or F32
-    tensor."""
+    """SHA-256 of the bytes the artifact stores for the table_source of an n-gram table, or of the
+    `tensors` that hold it one after another: the GGUF's own, the FP8 rows of an F8_E4M3 tensor or
+    the BF16 words of an F16 or F32 one."""
 
     digest = hashlib.sha256()
     for tensor in tensors:
         info = gguf.info(tensor)
+        if gguf.stored_type(tensor) == TYPE_F8_E4M3:
+            source, step = table_source(gguf, tensor, info.shape), 1 << 20
+            for begin in range(0, info.shape[0], step):
+                words = source.read_encoded(begin, min(begin + step, info.shape[0]))
+                digest.update(encode_fp8_row_interleaved(words.codes, words.scales,
+                                                         tuple(words.codes.shape)))
+            continue
         if info.type_id in FLOAT_WORDS and info.type_id != TYPE_BF16:
             source = bf16_source(gguf, tensor, info.shape)
             size, step = int(np.prod(info.shape)), info.shape[1] << 18

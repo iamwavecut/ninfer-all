@@ -41,7 +41,13 @@ The converter reads three more types as another one that holds the same values, 
 |---|---|---|
 | `TQ1_0`, `TQ2_0` (256 ternary values, one binary16 scale) | `Q2_0` | the codes -1, 0 and 1 exist in Q2_0, and each of its four 64-value blocks repeats the scale |
 | `PTQ1_0` in routed-expert banks | `Q2_0` | the same, two blocks for 128 values; dense PTQ1_0 matrices keep their blocks |
-| `F8_E4M3` | BF16 | BF16 holds every finite E4M3 value |
+| `F8_E4M3` | BF16; an n-gram or Engram table as `fp8_e4m3fn_row_fp16` rows | BF16 holds every finite E4M3 value; a table row keeps its codes with a scale of one, about half of BF16's bytes |
+
+An NVFP4 matrix may have a factor of its own beside it (`<name>.scale`; one an expert for a routed
+bank), as in the NVFP4 GGUFs of [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#converting), Inkling 2 Mini and Muse Glimmer.
+The products apply it in FP32: a matrix's to its sums before the epilogue, an expert's gate and up
+factors before SwiGLU and its down factor with the route weight. The recipes of the other families
+stop at a factor other than 1.
 
 `Q8_1`, `Q8_K`, `I16` and `F64` tensors stop the conversion with their name: llama.cpp has no product
 for weights of these types. A format being supported does not add a model architecture: the GGUF must

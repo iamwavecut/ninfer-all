@@ -9,6 +9,8 @@
 #include "artifact/schema.h"
 
 #include <cstdint>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace ninfer::models::flint {
@@ -36,6 +38,11 @@ struct TextConfig {
     std::uint32_t top_k_experts           = 0;
     std::uint32_t moe_intermediate_size   = 0;
     std::uint32_t shared_intermediate_size = 0;
+    // By parameter name, the factor an NVFP4 GGUF multiplies the matrix's products by
+    // (Weight::multiplier); 1 for a matrix it does not name.
+    std::map<std::string, float> matrix_multipliers;
+    // The MoE blocks that store their experts' factors (moe/expert_scales).
+    std::vector<std::uint32_t> expert_scales;
 
     [[nodiscard]] bool moe(std::uint32_t layer) const noexcept { return layer >= dense_layers; }
     [[nodiscard]] std::uint32_t moe_layers() const noexcept { return num_hidden_layers - dense_layers; }

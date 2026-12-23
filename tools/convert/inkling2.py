@@ -63,7 +63,8 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import GGML_MXFP4, dequantize_blocks, matrix_source, mxfp4_as_q8_0
+from .gguf_blocks import (GGML_MXFP4, dequantize_blocks, matrix_source, mxfp4_as_q8_0,
+                          with_stored_experts)
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .resources import _dump_json, token_domain
 from .sources.gguf import TYPE_BF16, GGUFFile
@@ -675,6 +676,9 @@ def build_model(base, gguf: GGUFFile, *, vision: GGUFFile | None = None,
     from .model import Model, Parameter
 
     config = text_config(base.config)
+    arch = gguf.kv.get("general.architecture")
+    config = with_stored_experts(config, gguf, f"{arch}.expert_count", "n_routed_experts",
+                                 "num_experts_per_tok")
     validate(gguf, config)
     config = gguf_reals(gguf, config)
     h, vocab = config["hidden_size"], config["vocab_size"]

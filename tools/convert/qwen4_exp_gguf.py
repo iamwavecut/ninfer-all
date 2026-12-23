@@ -56,6 +56,7 @@ from .gguf_blocks import (
     q8_native_source,
     quantize_q8_0,
     table_digest,
+    table_source,
 )
 from .gguf_blocks import matrix_source as stored_matrix
 from .methods import cast_direct, import_encoded
@@ -1038,8 +1039,8 @@ def configure_ngram_gguf(model, recipe, table):
     if not isinstance(table, GGUFFile):
         raise ValueError("--source ngram must name the release's n-gram table shard (.gguf)")
     descriptor = model.components["ngram"]["config"]
-    source = stored_matrix(table, NGRAM_TENSOR,
-                           (descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH)))
+    source = table_source(table, NGRAM_TENSOR,
+                          (descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH)))
     descriptor["format"] = ("bf16" if source.read_encoded is None
                             else source.read_encoded(0, 1).format)
     size = table.info(NGRAM_TENSOR).nbytes

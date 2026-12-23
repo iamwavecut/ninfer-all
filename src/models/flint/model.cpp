@@ -181,6 +181,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         moe.shared_up   = b.parameter(m + "shared_up", {s, h}, {m + "input"});
         moe.shared_down = b.parameter(m + "shared_down", {h, s}, {m + "shared_product"});
         tail(b, moe.shared_down);
+        if (std::ranges::find(config.expert_scales, i) != config.expert_scales.end()) {
+            moe.expert_scales = b.direct(m + "expert_scales", {e, 3}, QType::FP32);
+        }
         if (offload) {
             const auto residency = options.experts == ExpertResidency::Host
                                        ? artifact::Residency::PinnedOrFiles

@@ -82,7 +82,8 @@ import torch
 
 
 from .gguf_blocks import (assign_matrix, block_source, dequantize_q8_0, expert_gate_up, fp32_source,
-                          matrix_source, quantize_q8_0, stacked, table_digest)
+                          matrix_source, quantize_q8_0, stacked, table_digest, table_source,
+                          with_stored_experts)
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
@@ -276,19 +277,6 @@ def text_config(source: dict) -> dict:
         if key in source:
             out[key] = source[key]
     return out
-
-
-def with_gguf_expert_count(config: dict, gguf: GGUFShards) -> dict:
-    """The text config with the GGUF's routed experts per block: an expert-pruned build (the Coder
-    keeps 192 of the release's 384) is the release's model with fewer experts."""
-
-    count = gguf.kv.get("deepseek41.expert_count")
-    if type(count) is not int or count == config["n_routed_experts"]:
-        return config
-    if not config["num_experts_per_tok"] <= count < config["n_routed_experts"]:
-        raise ValueError(f"{gguf.path}: {count} routed experts per block cannot be a pruning of "
-                         f"the release's {config['n_routed_experts']}")
-    return {**config, "n_routed_experts": count}
 
 
 def validate(gguf: GGUFShards, config: dict) -> None:
@@ -820,7 +808,7 @@ def engram_table_source(table: GGUFFile, config: dict) -> LogicalSource:
     """The Engram GGUF's rows as one table, every Engram block's rows in order."""
 
     width = config["engram_head_dim"]
-    parts = [matrix_source(table, name, (count, width))
+    parts = [table_source(table, name, (count, width))
              for name, count in table_tensors(table, config)]
     return stacked(parts, f"{table.path}:engram") if len(parts) > 1 else parts[0]
 
@@ -889,7 +877,8 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
     if gguf is None:
         raise ValueError("DeepSeek-V4.1 converts its text component from --source gguf=SHARD1")
     edits = edited_tensors(edit, int(config["num_hidden_layers"])) if edit is not None else {}
-    config = with_gguf_expert_count(config, gguf)
+    config = with_stored_experts(config, gguf, "deepseek41.expert_count", "n_routed_experts",
+                                 "num_experts_per_tok")
     validate(gguf, config)
     constants = engram_constants(gguf, config)
     config["engram"] = {"multipliers": constants["multipliers"], "primes": constants["primes"],
