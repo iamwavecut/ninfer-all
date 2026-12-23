@@ -82,8 +82,8 @@ import torch
 
 
 from .gguf_blocks import (assign_matrix, block_source, dequantize_q8_0, expert_gate_up, fp32_source,
-                          matrix_source, quantize_q8_0, stacked, table_digest, table_source,
-                          with_stored_experts)
+                          matrix_source, quantize_q8_0, refuse_rotated, stacked, table_digest,
+                          table_source, with_stored_experts)
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
@@ -674,6 +674,7 @@ def _direct(gguf: GGUFShards, tensor: str, shape: tuple[int, ...]) -> LogicalSou
 
 
 def _matrix(gguf: GGUFShards, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+    refuse_rotated(gguf.kv, tensor)
     return matrix_source(gguf.file(tensor), tensor, shape)
 
 

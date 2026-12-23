@@ -934,6 +934,9 @@ struct ExpertMisses::Impl {
                 }
                 ops::gguf_cpu_swiglu_bf16(job.gate.data() + at, job.up.data() + at, width,
                                           job.middle_bf16.data() + at, backend);
+                if (!layer.middle_signs.empty()) {
+                    ops::gguf_cpu_rotate_bf16(job.middle_bf16.data() + at, layer.middle_signs.data(), width);
+                }
                 job.middle.quantize_bf16(piece.token, job.middle_bf16.data() + at, 0, width / 32);
             },
             [] {}, pin);

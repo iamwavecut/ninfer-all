@@ -85,6 +85,8 @@ inline constexpr std::string_view kLatentProfileFamily = "edge0";
 struct MoeWeights {
     WeightId router, shared_score;
     std::optional<WeightId> expert_scales;
+    // FP32 +-1 [hidden] and [moe_intermediate_size] (TextConfig::expert_rotation).
+    std::optional<WeightId> input_signs, middle_signs;
     // Edge0's latent experts: then each expert's gate and up are [640, width], its down [width, 640].
     std::optional<LatentWeights> latent;
     // One per expert; empty when the experts stay in the files, which `located` then describes.

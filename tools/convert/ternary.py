@@ -350,7 +350,7 @@ def ptq1_source(
 
     from .gguf_blocks import block_source
 
-    return block_source(gguf, tensor, shape, select)
+    return block_source(gguf, tensor, shape, select, rotated=True)
 
 
 def control_source(gguf: GGUFFile, tensor: str) -> LogicalSource:

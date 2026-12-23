@@ -577,6 +577,19 @@ def _dequantize_rows(gguf: GGUFFile, tensor: str, blocks: np.ndarray) -> torch.T
     return dequantize_blocks(gguf.info(tensor).type_id, blocks)
 
 
+# Agention's trellis types (artifact formats gguf_tq2_t .. gguf_tqp7).
+TRELLIS_TYPES = frozenset(range(144, 150))
+TRELLIS_STATE_BITS = "agention.trellis.state_bits"
+
+
+def refuse_rotated(kv: dict, tensor: str) -> None:
+    """Refuse a matrix that the GGUF metadata `kv` names as stored over rotated inputs."""
+
+    if tensor in (kv.get("prism.hadamard.weight_names") or ()):
+        raise ValueError(f"{tensor}: stored over Hadamard-rotated inputs, which this recipe does not "
+                         "read")
+
+
 def block_source(
     gguf: GGUFFile,
     tensor: str,
@@ -585,6 +598,7 @@ def block_source(
     columns: np.ndarray | None = None,
     stored_rows: int | None = None,
     scaled: bool = False,
+    rotated: bool = False,
 ) -> LogicalSource:
     """Rows of a stored matrix as encoded ggml rows, and their values on request; of a BF16, F16 or
     F32 one as its BF16 values alone (bf16_source; no encoded rows).
@@ -598,9 +612,19 @@ def block_source(
     logical order, which every value-reading method quantises.
 
     An NVFP4 matrix whose product llama.cpp multiplies by a factor of its own (matrix_multiplier) is
-    an error unless the caller, which passes ``scaled``, stores that factor.
+    an error unless the caller, which passes ``scaled``, stores that factor. So is a matrix over
+    rotated inputs (refuse_rotated) unless the caller passes ``rotated``. Trellis blocks have
+    products in routed experts alone.
     """
 
+    if not rotated:
+        refuse_rotated(gguf.kv, tensor)
+    if gguf.info(tensor).type_id in TRELLIS_TYPES:
+        if not tensor.endswith("_exps.weight"):
+            raise ValueError(f"{tensor}: {gguf.info(tensor).type_name} outside the routed experts")
+        if gguf.kv.get(TRELLIS_STATE_BITS, 15) != 15:
+            raise ValueError(f"{gguf.path}: {TRELLIS_STATE_BITS} = {gguf.kv[TRELLIS_STATE_BITS]!r}, "
+                             "expected 15")
     factors = None if scaled else matrix_multiplier(gguf, tensor)
     if factors is not None and np.any(factors != 1.0):
         raise ValueError(f"{tensor}: the GGUF multiplies this NVFP4 matrix's products by "
@@ -757,6 +781,7 @@ def fp32_source(gguf: GGUFFile, tensor: str, shape: tuple[int, ...]) -> LogicalS
     """A stored tensor's values as FP32: floating-point words of any width, which it holds exactly,
     or ggml blocks decoded in FP32 as ggml decodes them."""
 
+    refuse_rotated(gguf.kv, tensor)
     info = gguf.info(tensor)
     if info.elements != int(np.prod(shape)) or (len(shape) > 1 and info.shape[-1] != shape[-1]):
         raise ValueError(f"{tensor}: stored {info.type_name} {info.shape}, expected {shape}")

@@ -20,6 +20,12 @@ Both apply the scale to each 32-value dot before the activation scale. NInfer ru
 dense products only. Up to 20 tokens on Ampere and newer (eight on older GPUs) use NInfer's own
 PTQ1_0 kernel (`src/ops/linear/gguf/ggml_bridge_ptq1.cuh`).
 
+Agention's trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 (GGML types 144 to 149) come from
+[its llama.cpp](https://gitlab.com/agentionai-group/llama.cpp), commit `c33ceb8`, under the same license: the block structs,
+the state definitions and the int8 codebook in `ggml-common.h` and the lane decoder in `ggml-cuda/tq.cuh`.
+NInfer keeps none of its encoders. The matrix tile loader (`ggml_cuda_mmq_load_tiles_tq`) and the Ampere and
+Pascal config entries, copied from IQ2_XXS's, are NInfer's. They run for routed experts only.
+
 NInfer compiles ggml's integer tensor-core matrix multiplication (`ggml-cuda/mmq.cuh`) and its
 dequantizers through the bridge in `src/ops/linear/gguf/`, as a separate archive, and keeps only the
 headers that code includes. Products of up to eight tokens use NInfer's own kernel

@@ -43,6 +43,11 @@ The converter reads three more types as another one that holds the same values, 
 | `PTQ1_0` in routed-expert banks | `Q2_0` | the same, two blocks for 128 values; dense PTQ1_0 matrices keep their blocks |
 | `F8_E4M3` | BF16; an n-gram or Engram table as `fp8_e4m3fn_row_fp16` rows | BF16 holds every finite E4M3 value; a table row keeps its codes with a scale of one, about half of BF16's bytes |
 
+Agention's six trellis types, `TQ2_T`, `TQK6`, `TQK7`, `TQP5`, `TQP6` and `TQP7` (1.625 to 3.625 bits a
+value), hold the routed experts of its Gyro releases of Qwen3.8-Flash-Next ([Gyro
+GGUFs](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs)). They are stored as they are and run in routed experts
+only, on the vector and the matrix kernels and the CPU.
+
 An NVFP4 matrix may have a factor of its own beside it (`<name>.scale`; one an expert for a routed
 bank), as in the NVFP4 GGUFs of [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#converting), Inkling 2 Mini and Muse Glimmer.
 The products apply it in FP32: a matrix's to its sums before the epilogue, an expert's gate and up
