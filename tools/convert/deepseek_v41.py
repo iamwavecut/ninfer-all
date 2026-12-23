@@ -39,7 +39,8 @@ norm, the Markov bias tables (BF16) and the confidence head, imported as stored 
 The drafter of beamster's Sushi STQ pack (`--source dspark=PACK_DIR`, a directory with the pack's
 config.json, its index and its six `model-mtp*` files) forms the same component from the release's
 `mtp.0..2` tensors in STQ: each matrix its trellis words and sign vectors as stored
-(STQ_CODEBOOKS), its vectors as the release's.
+(STQ_CODEBOOKS), its vectors as the release's. The routed experts' tiles may come in either of
+sushi's orders, `trellis` or the pair-major `trellis_pm` of its 1214 packs; both give one artifact.
 
 The release's vision tower forms the `vision` component beside `text` (`--components
 text,engram,vision`): the ViT and the aligner from llama.cpp's `clip` file
@@ -1058,13 +1059,46 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
     return model
 
 
+def pair_major_tiles(pack: SafetensorsSource, tensor: str,
+                     shape: tuple[int, int, int, int]) -> LogicalSource:
+    """The trellis words ``[count, k/16, n/16, words]`` of a routed expert bank that an STQ pack
+    stores in sushi's pair-major order (`trellis_pm`, ``[count, n/32, k/16, 2, words]``: an expert's
+    tiles by pairs of output tiles): the same words, whole tiles moved."""
+
+    count, inputs, outputs, words = shape
+    info = pack.describe(tensor)
+    stored = (count, outputs // 2, inputs, 2, words)
+    if info.dtype != "U16" or outputs % 2 or tuple(info.shape) != stored:
+        raise ValueError(f"{tensor}: expected U16 {stored}, found {info.dtype} {list(info.shape)}")
+    size = inputs * outputs * words
+    # The writer asks for a few hundred tiles at a time, in order: keep the last expert.
+    last: tuple[int, torch.Tensor] | None = None
+
+    def expert(index: int) -> torch.Tensor:
+        nonlocal last
+        held = last
+        if held is None or held[0] != index:
+            tiles = pack.read_flat(tensor, index * size, (index + 1) * size)
+            held = last = (index, tiles.reshape(stored[1:]).permute(1, 0, 2, 3).reshape(-1))
+        return held[1]
+
+    def values(begin: int, end: int) -> torch.Tensor:
+        if begin == end:
+            return pack.read_flat(tensor, 0, 0)
+        return torch.cat([expert(e)[max(begin - e * size, 0):end - e * size]
+                          for e in range(begin // size, (end - 1) // size + 1)])
+
+    return LogicalSource(shape, f"{pack.path}:{tensor}[pack order]", values)
+
+
 def _stq_drafter(model, pack: SafetensorsSource, drafter: dict, config: dict) -> None:
     """The `dspark` component from an STQ pack's drafter (`mtp.0..2`, the release's names, the
     routed experts in the pack's one expert group): each STQ matrix as its trellis words
     (`NAME/trellis`, UINT16 [in/16][out/16][words], a leading [count] for the grouped output
     projection's groups and the routed experts), input signs (`NAME/suh`, FP16 [in]) and output
-    signs (`NAME/svh`, FP16 [out]), all as stored; the vectors FP32 (BF16 widened exactly), the
-    Markov tables BF16."""
+    signs (`NAME/svh`, FP16 [out]), all as stored, but for routed tiles in sushi's pair-major order
+    (pair_major_tiles), which return to the order above; the vectors FP32 (BF16 widened exactly),
+    the Markov tables BF16."""
 
     from .model import Parameter
 
@@ -1091,8 +1125,13 @@ def _stq_drafter(model, pack: SafetensorsSource, drafter: dict, config: dict) ->
 
     def stq(name, tensor, k, n, codebook, count=None):
         lead = () if count is None else (count,)
-        direct(name + "/trellis", tensor + ".trellis", lead + (k // 16, n // 16, STQ_WORDS[codebook]),
-               "uint16", ("U16",), exact=True)
+        tiles = lead + (k // 16, n // 16, STQ_WORDS[codebook])
+        if count is not None and pack.has(tensor + ".trellis_pm"):
+            model.add(Parameter(name + "/trellis", tiles,
+                                pair_major_tiles(pack, tensor + ".trellis_pm", tiles),
+                                direct_format="uint16"))
+        else:
+            direct(name + "/trellis", tensor + ".trellis", tiles, "uint16", ("U16",), exact=True)
         direct(name + "/suh", tensor + ".suh", lead + (k,), "fp16", ("F16",), exact=True)
         direct(name + "/svh", tensor + ".svh", lead + (n,), "fp16", ("F16",), exact=True)
 
@@ -1105,7 +1144,8 @@ def _stq_drafter(model, pack: SafetensorsSource, drafter: dict, config: dict) ->
     vector("dspark/confidence", last + "confidence_head.proj.weight", (h + rank,))
     for b in range(drafter["num_hidden_layers"]):
         g, p = f"mtp.{b}.", f"dspark/layers/{b}/"
-        if pack.has(g + "mlp.switch_mlp.gate_proj.g1.trellis"):
+        if any(pack.has(g + "mlp.switch_mlp.gate_proj.g1." + tiles)
+               for tiles in ("trellis", "trellis_pm")):
             raise ValueError(f"{pack.path}: drafter block {b} splits its experts into groups")
         for site, prefix in (("attn", "hc_attention/"), ("ffn", "hc_ffn/")):
             vector(p + prefix + "fn", g + f"hc_{site}_fn", (mixes, hc * h))
