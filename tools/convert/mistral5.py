@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from tools.artifact.formats import BF16_C12_G256
+from tools.artifact.layouts import COLUMN_TILES_M64_V1
 
 from .coded_bf16 import coded_bf16_source, coded_format
 from .gguf_blocks import dequantize_mxfp4, dequantize_q4_0, quantize_q4_0
@@ -272,6 +273,10 @@ CODED = re.compile(r"(text|mtp)/(output/weight|linear/weight|layers/\d+/("
 
 def configure(model, recipe):
     for name, parameter in model.parameters.items():
+        # Nano's experts leave most inputs of w2 zero, and the engine reads its other columns only.
+        # Flash (7168 columns) has no such kernels.
+        if name.endswith("/experts/w2") and parameter.shape[1] == 4096:
+            recipe.assign(name, layout=COLUMN_TILES_M64_V1.name)
         if parameter.direct_format in ("gguf_mxfp4", "gguf_q4_0", "mxfp8"):
             recipe.assign(name, method=import_encoded)
         elif (CODED.fullmatch(name) and coded_format(parameter.shape[1]) == BF16_C12_G256 and
