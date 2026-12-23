@@ -97,6 +97,9 @@ struct SpeculativeOptions {
     // DFlash2 proposal up to this limit when its suffix matches the context.
     // Qwen3.5-core models use ngram_draft_tokens to copy past the drafter's window.
     std::uint32_t lookup_draft_tokens = 0;
+    // The lookup proposes a table's next rows and no copies, unless lookup_draft_tokens is set: the
+    // Engine's choice beside a drafter that copies as well by itself (automatic).
+    bool lookup_rows_only = false;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
@@ -139,7 +142,8 @@ struct SpeculativeOptions {
     // device experts at max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
-    // kAutomaticDSparkMinP; Mistral 5 Nano at max_concurrency 1 with its MTP block,
+    // kAutomaticDSparkMinP, a lookup of kAutomaticLookupNgram tokens beside it for the rows of
+    // tables alone (lookup_rows_only) unless lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
     // kAutomaticNanoDraftTokens a round, with device experts, with host experts on Volta and
     // newer (also at max_concurrency up to kAutomaticNanoHostDraftConcurrency) and with disk
     // experts on those with at least kAutomaticNanoDiskDraftMemory bytes,

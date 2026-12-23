@@ -180,6 +180,10 @@ void a_lookup_round_has_its_own_widths() {
     require(is(lookup_widths(speculative, 4, 7, "test"), 4, 4), "both within the family's widest");
     require(is(lookup_widths(speculative, 127, 7, "test"), 7, kAutomaticRowDrafts),
             "rows stop at their own automatic width");
+    speculative.lookup_rows_only = true;
+    require(is(lookup_widths(speculative, 7, 3, "test"), 0, 7) && copy_drafts(speculative, 7, 3) == 0,
+            "rows alone");
+    speculative.lookup_rows_only = false;
     require(copy_drafts(speculative, 7, 3) == 3 && copy_drafts(speculative, 2, 3) == 2,
             "a copy's width within the Engine's");
     speculative.draft_tokens        = 2;
@@ -373,7 +377,7 @@ void a_lookup_prefers_the_next_row() {
 // The greedy rounds in which lookups of up to 31 drafts verify `text` after `before`, from its first
 // token on.
 std::size_t rounds(const Numbers& numbers, const std::string& before, const std::string& text,
-                   RowDrafts rows) {
+                   RowDrafts rows, std::uint32_t copies = 31) {
     auto ledger      = numbers.tokens(before);
     const auto truth = numbers.tokens(text);
     std::vector<TokenId> out(31);
@@ -381,7 +385,7 @@ std::size_t rounds(const Numbers& numbers, const std::string& before, const std:
     std::size_t count = 0;
     for (std::size_t at = 0; at < truth.size(); ++count) {
         ledger.push_back(truth[at++]);
-        const auto n = lookup_draft(ledger, 8, 31, out.data(), cursor, nullptr, rows);
+        const auto n = lookup_draft(ledger, 8, copies, out.data(), cursor, nullptr, rows);
         for (std::uint32_t i = 0; i < n && at < truth.size() && out[i] == truth[at]; ++i) {
             ledger.push_back(truth[at++]);
         }
@@ -411,6 +415,14 @@ void a_copied_table_stays_a_copy() {
                 plain, drawn);
     require(kept <= copied, "the rows must not break a copy");
     require(4 * drawn < 3 * plain, "a new table must take fewer rounds by its rows");
+    // Beside a drafter that copies by itself (lookup_rows_only) nothing but rows is proposed.
+    const std::string prose = "the quick brown fox jumps over the lazy dog and runs away again.\n";
+    require(rounds(numbers, prose + prose, prose, rows, 0) == numbers.tokens(prose).size(),
+            "no copies beside the rows");
+    const auto alone =
+        rounds(numbers, "", table("mnbvcxzlkjhgfdsapoiuytrewq", 700), rows, 0);
+    std::printf("the rows alone %zu\n", alone);
+    require(4 * alone < 3 * plain, "a new table must take fewer rounds by its rows alone");
 }
 
 void replacement_and_rewind_drop_old_links() {

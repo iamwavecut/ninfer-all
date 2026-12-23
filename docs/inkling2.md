@@ -229,7 +229,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
   ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). The target keeps a draft only while it equals the token
-  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, up to
+  it draws itself, so the output is plain decoding's. Beside that drafter a context lookup proposes the next
+  [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table), up to 7 tokens a round, and no copies. Context lookup (`--lookup-ngram`, up to
   `--lookup-draft-tokens` drafts, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained
   for this model (`--spec dspine --draft-model PATH`; none is published), which taps the visits'
   states; with a random drafter of this geometry the text equals plain decoding's, greedy and

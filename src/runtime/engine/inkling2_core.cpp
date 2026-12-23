@@ -505,6 +505,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            "Inkling 2: context-lookup speculative decoding, %u-token match, up to %u "
                            "drafts a round for a copy and %u for a table's rows",
                            speculative.lookup_ngram, lookups.copies, lookups.rows);
+    } else if (lookups.rows != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Inkling 2: speculative decoding of a table's rows, up to %u drafts a "
+                           "round",
+                           lookups.rows);
     }
     if (dspine) {
         const auto& drafter = *model->dspine();
@@ -512,7 +517,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            "Inkling 2: DSpine drafter %s, up to %u drafts a round%s, ring of %u "
                            "positions; weights %.0f MiB, ring, table and workspace %.0f MiB",
                            drafter.name().c_str(), speculative.draft_tokens,
-                           lookups.copies != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches"
+                           : lookups.rows != 0 ? " outside a table's rows"
+                                               : "",
                            models::dspine::ring_capacity(drafter.config(), options.max_context),
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
@@ -533,7 +540,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            dc.num_hidden_layers, dc.block_size,
                            speculative.draft_tokens != 0 ? speculative.draft_tokens
                                                          : dc.block_size - 1,
-                           lookups.copies != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches"
+                           : lookups.rows != 0 ? " outside a table's rows"
+                                               : "",
                            dc.sliding_window,
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
     }
@@ -545,7 +554,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            dc.num_hidden_layers, dc.block_size,
                            speculative.draft_tokens != 0 ? speculative.draft_tokens
                                                          : dc.block_size - 1,
-                           lookups.copies != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches"
+                           : lookups.rows != 0 ? " outside a table's rows"
+                                               : "",
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
     }
     ConstructedInkling2 out;

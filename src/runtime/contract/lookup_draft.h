@@ -220,7 +220,8 @@ struct RowDrafts {
                                                 std::uint32_t ngram, std::uint32_t max_drafts,
                                                 TokenId* out, LookupCursor& cursor,
                                                 LookupIndex* index = nullptr, RowDrafts rows = {}) {
-    if (ngram == 0 || max_drafts == 0 || out == nullptr) { return 0; }
+    if (rows.most == 0) { rows.digits = nullptr; }
+    if (ngram == 0 || (max_drafts == 0 && rows.digits == nullptr) || out == nullptr) { return 0; }
     const std::size_t size = ledger.size();
     if (size <= ngram) { return 0; }
 
@@ -240,6 +241,7 @@ struct RowDrafts {
             cursor.rows = true;
             return count;
         }
+        if (max_drafts == 0) { return 0; }
         row.assign(out, out + count);
     }
     const auto choose = [&](std::uint32_t copied) {
@@ -331,7 +333,8 @@ inline void extend_copy(std::span<const TokenId> history, TokenId anchor,
 // The most drafts a context lookup proposes a round, for a copy and for a table's next rows: 0
 // without --lookup-ngram, else --lookup-draft-tokens within `widest`, the family's widest
 // verification. Without that option a copy takes the family's `automatic` width, and a row, which
-// is seldom wrong, as many as `widest` allows up to kAutomaticRowDrafts. The widths are the
+// is seldom wrong, as many as `widest` allows up to kAutomaticRowDrafts; under lookup_rows_only a
+// copy takes none. The widths are the
 // lookup's own: a drafter's rounds keep --draft-tokens, and a round verifies as many drafts as its
 // proposals have.
 struct LookupWidths {
@@ -355,13 +358,15 @@ inline constexpr std::uint32_t kAutomaticRowDrafts = 31;
     if (const std::uint32_t both = speculative.lookup_draft_tokens; both != 0) {
         return {both, both};
     }
-    return {std::min(automatic, widest), std::min(kAutomaticRowDrafts, widest)};
+    return {speculative.lookup_rows_only ? 0 : std::min(automatic, widest),
+            std::min(kAutomaticRowDrafts, widest)};
 }
 
 // A copy's width in an Engine whose verifications take `most` drafts of a lookup.
 [[nodiscard]] inline std::uint32_t copy_drafts(const SpeculativeOptions& speculative,
                                                std::uint32_t most, std::uint32_t automatic) {
-    return speculative.lookup_draft_tokens != 0 ? most : std::min(most, automatic);
+    if (speculative.lookup_draft_tokens != 0) { return most; }
+    return speculative.lookup_rows_only ? 0 : std::min(most, automatic);
 }
 
 } // namespace ninfer::runtime
