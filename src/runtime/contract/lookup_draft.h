@@ -94,6 +94,8 @@ struct LookupCursor {
     std::size_t lag = 0;
     // The ledger's size when the copy's source last matched.
     std::size_t matched = 0;
+    // Whether the last proposal continued a table's rows instead (RowDrafts).
+    bool rows = false;
 };
 
 // The re-acquisition of a copy after an edit (see above): the tokens that must match near the copy's
@@ -197,8 +199,18 @@ private:
     }
 };
 
+// Whether the ledger's last `tokens` tokens are those before `cursor`'s source: after a lookup that
+// matched N of them, whether the sequence has followed the source for that long.
+[[nodiscard]] inline bool lookup_copies(std::span<const TokenId> ledger, const LookupCursor& cursor,
+                                        std::size_t tokens) noexcept {
+    if (cursor.lag == 0 || ledger.size() < tokens + cursor.lag) { return false; }
+    const TokenId* const end = ledger.data() + ledger.size();
+    return std::equal(end - tokens, end, end - tokens - cursor.lag);
+}
+
 // The rows a lookup may continue (SeriesDraft) and how many tokens of them: a predicted row is
-// nearly always right, so it may take a wider verification than a copy.
+// nearly always right, so it may take a wider verification than a copy. `out` holds the wider of
+// the two.
 struct RowDrafts {
     const DigitTokens* digits = nullptr;
     std::uint32_t most        = 0;
@@ -212,14 +224,30 @@ struct RowDrafts {
     const std::size_t size = ledger.size();
     if (size <= ngram) { return 0; }
 
-    // A table's next row, whose numbers count on, before a copy of the row above. The copy's
-    // cursor stays: the sequence may return to its source.
+    // A table's next rows, whose numbers count on, before a copy of the row above. Where they end
+    // early (free text), a copy that goes on for longer takes their place if it has followed its
+    // source through a whole row: the source is then the same table and not the row above.
+    std::vector<TokenId> row;
+    std::size_t length = 0;
+    cursor.rows        = false;
     if (rows.digits != nullptr) {
-        if (const auto row =
-                SeriesDraft::propose(ledger, *rows.digits, kSeriesLeast, rows.most, out)) {
-            return row;
+        const auto count =
+            SeriesDraft::propose(ledger, *rows.digits, kSeriesLeast, rows.most, out, &length);
+        if (count >= max_drafts) {
+            cursor.rows = true;
+            return count;
         }
+        row.assign(out, out + count);
     }
+    const auto choose = [&](std::uint32_t copied) {
+        if (row.empty() ||
+            (copied > row.size() && lookup_copies(ledger, cursor, std::max<std::size_t>(length, ngram)))) {
+            return copied;
+        }
+        std::copy(row.begin(), row.end(), out);
+        cursor.rows = true;
+        return static_cast<std::uint32_t>(row.size());
+    };
 
     // Whether the n tokens from `start` are the ledger's last n, whose last token is the one just
     // committed.
@@ -237,7 +265,7 @@ struct RowDrafts {
         for (std::uint32_t j = 0; j < count; ++j) { out[j] = ledger[follow + j]; }
         cursor.lag     = size - follow;
         cursor.matched = size;
-        return count;
+        return choose(count);
     };
 
     // The copy this sequence followed, where its source has advanced with the ledger, else near it.
@@ -269,7 +297,7 @@ struct RowDrafts {
         }
     }
     if (cursor.matched > size || size - cursor.matched > kLookupHotSpan) { cursor = {}; }
-    return 0;
+    return choose(0);
 }
 
 // A model proposal may already end in a copy. Extend it only from committed tokens.
@@ -298,15 +326,6 @@ inline void extend_copy(std::span<const TokenId> history, TokenId anchor,
         proposal.insert(proposal.end(), copy.begin(), copy.end());
         break;
     }
-}
-
-// Whether the ledger's last `tokens` tokens are those before `cursor`'s source: after a lookup that
-// matched N of them, whether the sequence has followed the source for that long.
-[[nodiscard]] inline bool lookup_copies(std::span<const TokenId> ledger, const LookupCursor& cursor,
-                                        std::size_t tokens) noexcept {
-    if (cursor.lag == 0 || ledger.size() < tokens + cursor.lag) { return false; }
-    const TokenId* const end = ledger.data() + ledger.size();
-    return std::equal(end - tokens, end, end - tokens - cursor.lag);
 }
 
 // The most drafts a context lookup proposes a round, for a copy and for a table's next rows: 0

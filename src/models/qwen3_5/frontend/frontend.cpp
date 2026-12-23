@@ -1314,7 +1314,7 @@ public:
         digits = std::make_shared<const runtime::DigitTokens>(
             static_cast<TokenId>(tokenizer->vocab_size()),
             [&](TokenId id) { return tokenizer->decode_token_bytes(id); },
-            tokenizer->encode("1000"));
+            [&](std::string_view text) { return tokenizer->encode(text); });
         ngram_sources_enabled = options.ngram_sources_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {

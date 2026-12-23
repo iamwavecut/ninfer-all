@@ -4075,7 +4075,8 @@ struct Qwen4ExpCore::Impl {
     // A context lookup (--lookup-ngram N) for a request whose last N tokens, its next one last,
     // appeared earlier in its sequence: up to `width` of the tokens that followed then, in place
     // of the drafter's guess, which is weakest where the output repeats its input; verification
-    // keeps it exact. With `copies_only` a request that is not copying (CopyWindow) proposes none.
+    // keeps it exact. With `copies_only` a request that neither copies (CopyWindow) nor continues a
+    // table's rows proposes none.
     [[nodiscard]] std::vector<TokenId> look_up(Request& r, std::uint32_t width, bool copies_only) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         const std::uint32_t room     = std::min(width, max_context - r.position - 1);
@@ -4088,7 +4089,7 @@ struct Qwen4ExpCore::Impl {
                                   {&instance.frontend.digit_tokens(), room});
         auto found =
             r.copy_window.limit(matched, width, ledger.size() - cursor.lag, r.prompt_tokens.size());
-        if (copies_only &&
+        if (copies_only && !cursor.rows &&
             !runtime::lookup_copies(ledger, cursor, models::qwen4_exp::CopyWindow::kCopied)) {
             found = 0;
         }

@@ -22,10 +22,13 @@ class DigitTokens {
 public:
     DigitTokens() = default;
 
-    // `bytes(id)` gives a token's text, `vocabulary` is one past the last token and `thousand` the
-    // tokens of "1000", which show the grouping. A grouping of another kind leaves no digit tokens.
-    template<class Bytes>
-    DigitTokens(TokenId vocabulary, Bytes&& bytes, std::span<const TokenId> thousand) {
+    // `bytes(id)` gives a token's text, `encode(text)` a text's tokens, and `vocabulary` is one past
+    // the last token. The tokens of "1000" show the grouping; one of another kind leaves no digit
+    // tokens. Of several tokens with one text (Gemma's byte tokens come before its digits) the
+    // tokenizer writes the one `encode` gives.
+    template<class Bytes, class Encode>
+    DigitTokens(TokenId vocabulary, Bytes&& bytes, Encode&& encode) {
+        const std::vector<TokenId> thousand = encode(std::string_view("1000"));
         const auto size = [&](std::size_t i) { return std::string_view(bytes(thousand[i])).size(); };
         if (thousand.size() == 4) {
             group_ = 1;
@@ -36,14 +39,18 @@ public:
             return;
         }
         for (TokenId id = 0; id < vocabulary; ++id) {
-            const std::string_view digits(bytes(id));
+            const std::string digits(bytes(id));
             if (digits.empty() || digits.size() > group_ ||
                 !std::all_of(digits.begin(), digits.end(),
                              [](char c) { return c >= '0' && c <= '9'; })) {
                 continue;
             }
             TokenId& known = tokens_[slot(digits)];
-            if (known != kNone) { continue; } // a second token of the same text is never written
+            if (known != kNone) {
+                const std::vector<TokenId> written = encode(std::string_view(digits));
+                if (written.size() != 1 || written.front() != id) { continue; }
+                texts_[std::size_t(known)] = {};
+            }
             known = id;
             if (texts_.size() <= std::size_t(id)) { texts_.resize(std::size_t(id) + 1); }
             Text& entry = texts_[std::size_t(id)];
@@ -115,9 +122,10 @@ private:
 class SeriesDraft {
 public:
     // Up to `most` tokens after `ledger`'s last one; 0 without a row that holds or when the
-    // proposal would end before `least` tokens.
+    // proposal would end before `least` tokens. `*length`: the tokens of the ledger's last row.
     static std::uint32_t propose(std::span<const TokenId> ledger, const DigitTokens& digits,
-                                 std::uint32_t least, std::uint32_t most, TokenId* out) {
+                                 std::uint32_t least, std::uint32_t most, TokenId* out,
+                                 std::size_t* length = nullptr) {
         if (most == 0 || out == nullptr || ledger.size() < 4 * kRight) { return 0; }
         std::array<Item, kItems> items;
         const auto [count, last] = read(ledger, digits, items);
@@ -127,13 +135,23 @@ public:
         const auto begun = open ? ledger.last(last) : std::span<const TokenId>();
         // The row that goes on the longest: a shorter one may hold for a few tokens within it.
         std::vector<TokenId> longest, rows;
+        std::size_t held = 0;
         for (std::size_t row = 1;
              row <= kRow && 3 * row + kRight <= done && longest.size() < most; ++row) {
             if (!holds(std::span(items).first(done), row)) { continue; }
             write(std::span(items).first(done), row, digits, begun, most, rows);
-            if (rows.size() > longest.size()) { longest.swap(rows); }
+            if (rows.size() > longest.size()) {
+                longest.swap(rows);
+                held = row;
+            }
         }
         if (longest.empty() || longest.size() < std::min(least, most)) { return 0; }
+        if (length != nullptr) {
+            *length = 0;
+            for (const Item& item : std::span(items).first(count).last(held)) {
+                *length += item.tokens;
+            }
+        }
         std::copy(longest.begin(), longest.end(), out);
         return static_cast<std::uint32_t>(longest.size());
     }
@@ -146,10 +164,11 @@ private:
     static constexpr std::size_t kPlaces = 18;   // the digits of the longest number
 
     struct Item {
-        std::int64_t value = 0; // the number, else the token
-        std::uint8_t width = 0; // the digits of a number that starts with a zero, else 0
-        bool number        = false;
-        bool known         = true; // false: nothing predicts it, and it predicts nothing
+        std::int64_t value   = 0; // the number, else the token
+        std::uint16_t tokens = 1;
+        std::uint8_t width   = 0; // the digits of a number that starts with a zero, else 0
+        bool number          = false;
+        bool known           = true; // false: nothing predicts it, and it predicts nothing
 
         [[nodiscard]] bool operator==(const Item& other) const noexcept {
             return known && other.known && value == other.value && width == other.width &&
@@ -187,6 +206,7 @@ private:
                     for (const char c : part) { item.value = 10 * item.value + (c - '0'); }
                 }
                 if (padded && places > 1 && item.known) { item.width = std::uint8_t(places); }
+                item.tokens = std::uint16_t(i - begin);
             }
             items[count++] = item;
         }

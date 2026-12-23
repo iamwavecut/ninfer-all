@@ -59,8 +59,10 @@ reads the last 1,024 tokens as rows and columns and proposes the next rows:
 
 A row length counts only if at least eight predictions of the last row are right and none is wrong,
 the columns without a prediction aside. Proposals of fewer than four tokens leave the round to the
-copy or the drafter. The target verifies the rows as it does any draft, so the text is the one the
-family's verification gives without them.
+copy or the drafter, and a copy that has followed its source through a whole row (the model repeats
+a table it has seen) keeps the round where the rows would end sooner. The target verifies the rows
+as it does any draft, in rounds of their width: where a family's text can change with the width of
+its rounds, it can change with these.
 
 A proposed row takes up to `--lookup-draft-tokens` drafts. Without that option it takes 31 on Muse
 Glimmer, the lookup's own width on the Flash-Next family, the drafter's window on Qwen3.5-core

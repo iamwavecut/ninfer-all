@@ -624,7 +624,8 @@ struct SequenceCore<Instance>::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+            (r.words_fed ? std::max(copy_drafts, model_drafts) : drafts) + 1,
+            static_cast<std::uint32_t>(r.feed.size()));
         const auto from =
             r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
         r.output.allow_bad_words_rewind(from <= at &&
@@ -2541,8 +2542,11 @@ struct SequenceCore<Instance>::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+                // While a banned word may be under way a table's rows take a copy's width: a
+                // wider round could move the word's first token out of reach (allow_rewinds).
                 const std::uint32_t room =
-                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                    std::min<std::uint32_t>(request->words_fed ? copy_steps : lookup_steps,
+                                            max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
