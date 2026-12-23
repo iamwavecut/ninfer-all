@@ -80,3 +80,10 @@ and Ada, and for IQ1_M's on Blackwell. The loaders negate
 bytes and test bits with integer arithmetic (`ggml_cuda_mmq_negate`, `ggml_cuda_mmq_ksigns`,
 `ggml_cuda_mmq_sub4`) in place of the SIMD video instructions that GPUs after Kepler emulate. The values are
 unchanged.
+
+`mul_mat_q` takes a `shared_scales` argument for activations whose 128 values hold one scale
+(`--gguf-shared-scales`): `ggml_cuda_mmq_get_shared_vec_dot` chooses products that add up the 128 values
+before they apply it, in INT32 where the weight's scale also covers them (PTQ1_0, Q6_K) or is a small integer
+times the block's (Q3_K, IQ2_XS and IQ2_S, whose loaders then keep the two apart,
+`ggml_cuda_mmq_integer_factors`), else in FP32 with the weight's scale. `ggml_cuda_mmq_shares_scales` lists the
+types. The bridge launches this form in 128-column tiles of dense products alone.

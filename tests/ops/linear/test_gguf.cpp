@@ -1502,6 +1502,20 @@ int main() {
                       << first_column_width(most) << ".." << most << '\n';
             failures += f;
         }
+        // --gguf-shared-scales: one activation scale per 128 values, against the same oracle.
+        ops::gguf::set_matrix_shared_scales(true);
+        for (const auto& c : cases()) {
+            const std::int32_t widths[] = {9, 17, 40, 70, 257};
+            const std::int32_t k        = 2816;
+            if (k % gguf_block_shape(c.qtype).elements != 0) { continue; }
+            const int f = run_type(c, seed++, k, 256, widths);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " shared scales"
+                      << (ops::gguf::matrix_shares_scales(ops::detail::gguf_type(c.qtype), 70) ? ""
+                                                                                          : " (no form)")
+                      << '\n';
+            failures += f;
+        }
+        ops::gguf::set_matrix_shared_scales(false);
         // Rows that are no whole number of the matrix kernel's 128-row tiles: Qwen4-35B-A3B's Gated
         // DeltaNet a and b projections (32 rows over K = 2048) and 200 rows. Up to 64 columns they
         // loop the vector kernel, above that they take the dequantized BF16 GEMM, in every format.

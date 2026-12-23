@@ -26,6 +26,13 @@ struct MoeTable {
     bool a4 = false;
 };
 
+// Whether a dense matrix product of `columns` columns with weights of `type` takes an activation
+// with one scale per 128 values (set_matrix_shared_scales) on the current device: more than 64
+// columns (narrower tiles gain nothing), the integer tensor cores of Turing and newer, every block
+// type but Q2_K, IQ1_M, MXFP4 and NVFP4. Products share an activation where this and their
+// matrix_activation_layout() agree.
+[[nodiscard]] bool matrix_shares_scales(GgmlType type, int columns);
+
 enum class Epilogue : int {
     Store,       // out = y
     Accumulate,  // out = out + y

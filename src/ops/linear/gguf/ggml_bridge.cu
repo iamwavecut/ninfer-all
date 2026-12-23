@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -445,9 +446,9 @@ static_assert(int(MMQ_Q8_1_DS_LAYOUT_D4) == matrix_detail::kD4 &&
 template <mmq_q8_1_ds_layout ds_layout>
 __device__ __forceinline__ void quantize_matrix_values(float4 xi, std::int64_t i0, int column,
                                                        block_q8_1_mmq* __restrict__ y,
-                                                       int columns) {
+                                                       int columns, bool shared = false) {
     matrix_detail::quantize_values<int(ds_layout)>(
-        xi, i0, column, reinterpret_cast<matrix_detail::Block*>(y), columns);
+        xi, i0, column, reinterpret_cast<matrix_detail::Block*>(y), columns, shared);
 }
 
 // Output column c reads x column column_map[c] / column_group (c without a map), its values
@@ -457,7 +458,7 @@ __global__ void quantize_matrix_kernel(const __nv_bfloat16* __restrict__ x,
                                        const std::int32_t* __restrict__ input_columns,
                                        const std::int32_t* __restrict__ column_map,
                                        int column_group, block_q8_1_mmq* __restrict__ y, int k,
-                                       int k_padded, int columns) {
+                                       int k_padded, int columns, bool shared) {
     const std::int64_t i0 = (std::int64_t(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= k_padded) { return; }
     const int column             = blockIdx.x;
@@ -477,7 +478,7 @@ __global__ void quantize_matrix_kernel(const __nv_bfloat16* __restrict__ x,
         const float2 hi   = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words.y));
         xi                = make_float4(lo.x, lo.y, hi.x, hi.y);
     }
-    quantize_matrix_values<ds_layout>(xi, i0, column, y, columns);
+    quantize_matrix_values<ds_layout>(xi, i0, column, y, columns, shared);
 }
 
 // FP32 columns of a MoE product in routing order: output column c reads x column
@@ -1238,6 +1239,19 @@ void moe_grouped_down(const MoeGroupedCall& call, cudaStream_t stream) {
 }
 
 
+namespace {
+
+std::atomic<bool> shared_scales{false};
+
+} // namespace
+
+void set_matrix_shared_scales(bool on) { shared_scales = on; }
+
+bool matrix_shares_scales(GgmlType type, int columns) {
+    return shared_scales && columns > 64 && ggml_cuda_mmq_shares_scales(detail::to_ggml(type)) &&
+           !current_device_pre_turing();
+}
+
 int matrix_activation_layout(GgmlType type) {
     return static_cast<int>(mmq_get_q8_1_ds_layout(detail::to_ggml(type)));
 }
@@ -1258,7 +1272,7 @@ std::size_t matrix_activation_bytes(int k, int columns) {
 namespace {
 
 // k_padded is a whole number of 128-value blocks, so every warp of the grid is wholly in or out.
-void quantize_matrix(int layout, const __nv_bfloat16* x, int k, int k_padded, int columns,
+void quantize_matrix(int layout, bool shared, const __nv_bfloat16* x, int k, int k_padded, int columns,
                      const std::int32_t* input_columns, const std::int32_t* column_map,
                      int column_group, void* out, cudaStream_t stream) {
     const dim3 blocks(columns,
@@ -1270,17 +1284,17 @@ void quantize_matrix(int layout, const __nv_bfloat16* x, int k, int k_padded, in
     case MMQ_Q8_1_DS_LAYOUT_D4:
         detail::quantize_matrix_kernel<MMQ_Q8_1_DS_LAYOUT_D4>
             <<<blocks, detail::kMatrixQuantizeThreads, 0, stream>>>(
-                x, input_columns, column_map, column_group, y, k, k_padded, columns);
+                x, input_columns, column_map, column_group, y, k, k_padded, columns, shared);
         break;
     case MMQ_Q8_1_DS_LAYOUT_DS4:
         detail::quantize_matrix_kernel<MMQ_Q8_1_DS_LAYOUT_DS4>
             <<<blocks, detail::kMatrixQuantizeThreads, 0, stream>>>(
-                x, input_columns, column_map, column_group, y, k, k_padded, columns);
+                x, input_columns, column_map, column_group, y, k, k_padded, columns, shared);
         break;
     case MMQ_Q8_1_DS_LAYOUT_D2S6:
         detail::quantize_matrix_kernel<MMQ_Q8_1_DS_LAYOUT_D2S6>
             <<<blocks, detail::kMatrixQuantizeThreads, 0, stream>>>(
-                x, input_columns, column_map, column_group, y, k, k_padded, columns);
+                x, input_columns, column_map, column_group, y, k, k_padded, columns, shared);
         break;
     }
     detail::check(cudaGetLastError(), "matrix activation launch");
@@ -1293,8 +1307,8 @@ void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, in
     if (k <= 0 || k % (4 * detail::kMatrixQuantizeThreads) != 0 || columns <= 0) {
         throw std::invalid_argument("gguf matrix activation: K must be whole 512-value groups");
     }
-    quantize_matrix(matrix_activation_layout(type), x, k, k, columns, input_columns, nullptr, 1,
-                    out, stream);
+    quantize_matrix(matrix_activation_layout(type), matrix_shares_scales(type, columns), x, k, k, columns,
+                    input_columns, nullptr, 1, out, stream);
 }
 
 namespace {
@@ -1434,8 +1448,8 @@ void quantize_matrix_activation_padded(GgmlType type, const __nv_bfloat16* x, in
     if (k <= 0 || k % 32 != 0 || columns <= 0) {
         throw std::invalid_argument("gguf padded matrix activation: K must be whole 32-value blocks");
     }
-    quantize_matrix(matrix_activation_layout(type), x, k, moe_padded_k(k), columns, input_columns,
-                    nullptr, 1, out, stream);
+    quantize_matrix(matrix_activation_layout(type), matrix_shares_scales(type, columns), x, k,
+                    moe_padded_k(k), columns, input_columns, nullptr, 1, out, stream);
 }
 
 namespace {
@@ -1511,8 +1525,8 @@ void quantize_moe_matrix_activation(const MoeMatrixActivation& plan, const __nv_
         detail::check(cudaGetLastError(), "moe matrix activation (fp4) launch");
         return;
     }
-    quantize_matrix(plan.layout, x, k, k_padded, pairs, nullptr, routing.sorted, column_group, out,
-                    stream);
+    quantize_matrix(plan.layout, false, x, k, k_padded, pairs, nullptr, routing.sorted,
+                    column_group, out, stream);
 }
 
 void quantize_moe_matrix_activation_f32(const MoeMatrixActivation& plan, const float* x,

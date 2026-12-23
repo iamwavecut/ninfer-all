@@ -776,7 +776,13 @@ int main() {
                                                      "--gumbel-sampling"}))
                               .gumbel_sampling,
                       "--gumbel-sampling did not reach the Engine options");
-    for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram"}) {
+    failures += check(!default_engine.gguf_shared_scales &&
+                          make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                     "--gguf-shared-scales"}))
+                              .gguf_shared_scales,
+                      "--gguf-shared-scales is on by default or did not reach the Engine options");
+    for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram",
+                             "--gguf-shared-scales"}) {
         failures += check(kv_help.find(flag) != std::string::npos,
                           "serve help omits an accepted prefill or drafting control");
     }

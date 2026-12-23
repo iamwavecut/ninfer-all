@@ -860,6 +860,7 @@ std::string format_server_start_json(
         {"nvfp4_w4a8_int", engine_options.nvfp4_w4a8_int},
         {"nvfp4_w4a16", engine_options.nvfp4_w4a16},
         {"fast_prefill", engine_options.fast_prefill},
+        {"gguf_shared_scales", engine_options.gguf_shared_scales},
         {"prefix_reuse", options.allow_prefix_reuse},
         {"speculative_backend",
          product::speculative_backend_name(engine_options.speculative.backend)},

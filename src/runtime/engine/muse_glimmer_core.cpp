@@ -348,7 +348,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            "Muse Glimmer: prompt passes on the int8 tensor cores (--fast-prefill)");
     } else if (options.fast_prefill && gguf_text) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Muse Glimmer: --fast-prefill does not apply to a GGUF's text blocks");
+                           "Muse Glimmer: --fast-prefill does not apply to a GGUF's text blocks "
+                           "(--gguf-shared-scales does)");
     } else if (options.fast_prefill && !int8_prompts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: --fast-prefill keeps this card's prompt routes, which "

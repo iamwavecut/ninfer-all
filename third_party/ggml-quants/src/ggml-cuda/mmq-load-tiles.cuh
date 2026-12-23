@@ -25,7 +25,7 @@ static __device__ __forceinline__ uint32_t ggml_cuda_mmq_ksigns(const uint32_t v
 // loader twice: `fetch` starts the loads into registers a step ahead and unpacks nothing, `take`
 // finds the words there in the same order.
 struct ggml_cuda_mmq_direct {
-    static constexpr bool unpacks = true, shared_grid = true;
+    static constexpr bool unpacks = true, shared_grid = true, integer_factors = false;
     __device__ __forceinline__ int      b2(const void * x, const int i) { return get_int_b2(x, i); }
     __device__ __forceinline__ uint32_t u32(const void * x)             { return *(const uint32_t *) x; }
     __device__ __forceinline__ uint32_t u16(const void * x)             { return *(const uint16_t *) x; }
@@ -33,7 +33,7 @@ struct ggml_cuda_mmq_direct {
 };
 
 struct ggml_cuda_mmq_fetch {
-    static constexpr bool unpacks = false, shared_grid = true;
+    static constexpr bool unpacks = false, shared_grid = true, integer_factors = false;
     uint32_t * words;
     int n = 0;
     __device__ __forceinline__ explicit ggml_cuda_mmq_fetch(uint32_t * words) : words(words) {}
@@ -44,7 +44,7 @@ struct ggml_cuda_mmq_fetch {
 };
 
 struct ggml_cuda_mmq_take {
-    static constexpr bool unpacks = true, shared_grid = true;
+    static constexpr bool unpacks = true, shared_grid = true, integer_factors = false;
     const uint32_t * words;
     int n = 0;
     __device__ __forceinline__ explicit ggml_cuda_mmq_take(const uint32_t * words) : words(words) {}
@@ -60,8 +60,26 @@ template <class Reader> struct ggml_cuda_mmq_global_grid : Reader {
     static constexpr bool shared_grid = false;
 };
 
+// The same reader for a tile whose 16-value scales d f / 8 stay apart as the block's FP16 word d above
+// the integer factor f (ggml_cuda_mmq_scale): the product of an activation with one scale per 128 values
+// adds up in INT32 (ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma).
+template <class Reader> struct ggml_cuda_mmq_integer_factors : Reader {
+    using Reader::Reader;
+    static constexpr bool integer_factors = true;
+};
+
 static __device__ __forceinline__ float ggml_cuda_mmq_half(const uint32_t bits) {
     return __half2float(__ushort_as_half((unsigned short) bits));
+}
+
+// The scale `scale` = d factor / 8 of 16 values as the reader's tile keeps it.
+template <class Reader>
+static __device__ __forceinline__ float ggml_cuda_mmq_scale(const uint32_t d_bits, const int factor, const float scale) {
+    if constexpr (Reader::integer_factors) {
+        return __uint_as_float((d_bits << 16) | (factor & 0xFFFF));
+    } else {
+        return scale;
+    }
 }
 
 // The bytes of `v` less the bytes of `c`, for bytes under 128 (__vsubss4 is emulated).
@@ -910,7 +928,8 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
         const int scales_low = rd.b2(bxi->scales, ksc_low);
         const int scales_high = rd.b2(bxi->scales, QI3_K/8);
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        const float d = ggml_cuda_mmq_half(rd.u16(&bxi->d));
+        const uint32_t d_bits = rd.u16(&bxi->d);
+        const float    d      = ggml_cuda_mmq_half(d_bits);
 #endif
         if constexpr (!Reader::unpacks) { continue; }
         const int sc_low = (scales_low >> shift_low) & 0x0F0F0F0F;
@@ -925,7 +944,7 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
 
 #pragma unroll
         for (int l = 0; l < int(sizeof(int)); ++l) {
-            x_df[i*sram_stride + sizeof(int)*ksc + l] = d*sc8[l];
+            x_df[i*sram_stride + sizeof(int)*ksc + l] = ggml_cuda_mmq_scale<Reader>(d_bits, 8*sc8[l], d*sc8[l]);
         }
 #else
         x_sc[i*(MMQ_TILE_NE_K/8) + i/8 + ksc] = sc;
@@ -1535,8 +1554,9 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
         q2_packed.y = rd.b2(bxi->qs, 2*kqsx+1);
         const uint16_t * q2 = (const uint16_t *) &q2_packed;
 
-        const int ls = rd.u8(bxi->scales + kqsx);
-        const float d = ggml_cuda_mmq_half(rd.u16(&bxi->d));
+        const int      ls     = rd.u8(bxi->scales + kqsx);
+        const uint32_t d_bits = rd.u16(&bxi->d);
+        const float    d      = ggml_cuda_mmq_half(d_bits);
         if constexpr (!Reader::unpacks) { continue; }
 
     #pragma unroll
@@ -1557,8 +1577,8 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
         }
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
-        x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
+        x_df[i*sram_stride                             + 2*kqsx+0] = ggml_cuda_mmq_scale<Reader>(d_bits, 2*(ls & 0x0F) + 1, ((ls &  0x0F)*d + d/2)/4);
+        x_df[i*sram_stride                             + 2*kqsx+1] = ggml_cuda_mmq_scale<Reader>(d_bits, 2*(ls >>   4) + 1, ((ls >>    4)*d + d/2)/4);
 #else
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
@@ -1605,8 +1625,9 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
         const int       signs_packed_32 = rd.b2(bxi->qs, QK_K/32 + kqsx);
         const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 
-        const int ls = rd.u8(bxi->scales + kqsx);
-        const float d = ggml_cuda_mmq_half(rd.u16(&bxi->d));
+        const int      ls     = rd.u8(bxi->scales + kqsx);
+        const uint32_t d_bits = rd.u16(&bxi->d);
+        const float    d      = ggml_cuda_mmq_half(d_bits);
         if constexpr (!Reader::unpacks) { continue; }
 
 #pragma unroll
@@ -1626,8 +1647,8 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
         }
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
-        x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
+        x_df[i*sram_stride                             + 2*kqsx+0] = ggml_cuda_mmq_scale<Reader>(d_bits, 2*(ls & 0x0F) + 1, ((ls &  0x0F)*d + d/2)/4);
+        x_df[i*sram_stride                             + 2*kqsx+1] = ggml_cuda_mmq_scale<Reader>(d_bits, 2*(ls >>   4) + 1, ((ls >>    4)*d + d/2)/4);
 #else
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;

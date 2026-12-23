@@ -133,6 +133,10 @@ void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, in
 // Activation for the matrix kernel, laid out for the type's scale/sum schedule. Types that share a
 // schedule share an activation, see matrix_activation_layout().
 [[nodiscard]] int matrix_activation_layout(GgmlType type);
+// Lossy, off by default: the activations of wide dense matrix products hold one scale per 128 values
+// where they hold one per 32, and the kernels multiply by it once per 128. Process-wide, set before
+// the first product (EngineOptions::gguf_shared_scales; matrix_shares_scales in ggml_bridge_args.h).
+void set_matrix_shared_scales(bool on);
 // Whether the type's matrix activation keeps each 32 values' sum in F16 (Q4_0, Q4_1, Q5_1, Q4_K,
 // Q5_K, IQ1_S): a sum past 65504 is infinite there, so callers whose rows can reach it scale them.
 [[nodiscard]] bool matrix_activation_f16_sums(GgmlType type);
