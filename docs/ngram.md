@@ -48,8 +48,9 @@ tool results and retained sessions as well; the two can be combined.
 ## Rows of a table
 
 A copy of the row above has the old numbers, so a table, a numbered list or a JSON array of records
-loses a copied proposal at its first id. On every family a context lookup (`--lookup-ngram`) first
-reads the last 1,024 tokens as rows and columns and proposes the next rows:
+loses a copied proposal at its first id. On every family a context lookup (`--lookup-ngram`), and
+on Qwen3.5-core models the copy proposals (`--ngram-draft-tokens`) too, first read the last 1,024
+tokens as rows and columns and propose the next rows:
 
 - a number that changed by the same amount over the last three rows counts on, through a longer or
   shorter one and with its leading zeros (`99`, `100`; `007`, `008`),
@@ -65,8 +66,9 @@ as it does any draft, in rounds of their width: where a family's text can change
 its rounds, it can change with these.
 
 A proposed row takes up to `--lookup-draft-tokens` drafts. Without that option it takes 31 on Muse
-Glimmer, the lookup's own width on the Flash-Next family, the drafter's window on Qwen3.5-core
-models and 7 on the others, where a copy may take fewer.
+Glimmer, the lookup's own width on the Flash-Next family and 7 on the others, where a copy may take
+fewer. On Qwen3.5-core models it takes the copies' window (`--ngram-draft-tokens`, 15 by default)
+where it is longer than the drafter's proposal, and the drafter's window with `--lookup-ngram`.
 
 ## Round shapes
 
