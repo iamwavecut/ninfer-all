@@ -711,12 +711,20 @@ __device__ __forceinline__ float route_selection(float logit, int e, const Exper
     return held.enabled() ? sigmoid(logit) + expert_route_bonus(held, e) : logit;
 }
 
+// A chosen expert's weight: its score over the chosen scores' sum, times the factor of its down rows
+// (PairScales) when given.
+__device__ __forceinline__ float route_weight(float score, float sum, int expert,
+                                              const float* scales) {
+    const float w = score / (sum + 1e-20f);
+    return scales != nullptr ? w * scales[3 * expert + 2] : w;
+}
+
 // One block per token, one thread per expert: each expert's rank among the logits (larger first,
 // lower id on ties; with `held`, among route_selection()) selects the top_k; their sigmoid scores
 // renormalized over the top_k.
 __global__ void route_topk_kernel(const float* __restrict__ logits, int experts, int top_k,
                                   std::int32_t* __restrict__ ids, float* __restrict__ weights,
-                                  ExpertRouteBias held) {
+                                  ExpertRouteBias held, const float* __restrict__ scales) {
     ninfer::pdl::arch_enter_glue();
     __shared__ float v[kTopkMaxExperts];
     __shared__ float chosen[kMaxExpertsPerToken];
@@ -742,7 +750,7 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
         float sum = 0.0f;
         for (int k = 0; k < top_k; ++k) { sum += chosen[k]; }
         ids[std::int64_t(t) * top_k + e]     = chosen_id[e];
-        weights[std::int64_t(t) * top_k + e] = chosen[e] / (sum + 1e-20f);
+        weights[std::int64_t(t) * top_k + e] = route_weight(chosen[e], sum, chosen_id[e], scales);
     }
 }
 
@@ -755,7 +763,7 @@ __device__ void select_routes(const float* logits, int tokens, int experts, int 
                               std::int32_t* __restrict__ bounds, std::int32_t* __restrict__ sorted,
                               std::int32_t* __restrict__ active,
                               std::int32_t* __restrict__ active_count,
-                              const ExpertRouteBias& held) {
+                              const ExpertRouteBias& held, const float* __restrict__ scales) {
     constexpr int kWarps = kTopkMaxExperts / 32;
     __shared__ float cand[kRouteTokens][kWarps * kMaxExpertsPerToken];
     __shared__ int cand_id[kRouteTokens][kWarps * kMaxExpertsPerToken];
@@ -798,7 +806,7 @@ __device__ void select_routes(const float* logits, int tokens, int experts, int 
         float sum      = 0.0f;
         for (int k = 0; k < top_k; ++k) { sum += chosen[base + k]; }
         ids[e]     = chosen_id[e];
-        weights[e] = chosen[e] / (sum + 1e-20f);
+        weights[e] = route_weight(chosen[e], sum, chosen_id[e], scales);
     }
     // Exclusive scans over the experts of their pair counts and of whether they have any.
     int count = 0;
@@ -851,7 +859,8 @@ __global__ void route_decode_kernel(const float* __restrict__ x, int hidden, int
                                     std::int32_t* __restrict__ active,
                                     std::int32_t* __restrict__ active_count,
                                     unsigned* __restrict__ done, ExpertRouteBias held,
-                                    unsigned long long* __restrict__ clear, int clear_count) {
+                                    unsigned long long* __restrict__ clear, int clear_count,
+                                    const float* __restrict__ scales) {
     ninfer::pdl::arch_enter_glue();
     __shared__ bool last;
     for (int i = int(blockIdx.x * blockDim.x + threadIdx.x); i < clear_count;
@@ -866,24 +875,36 @@ __global__ void route_decode_kernel(const float* __restrict__ x, int hidden, int
     if (!last) { return; }
     __threadfence();
     select_routes(logits, tokens, experts, top_k, ids, weights, bounds, sorted, active,
-                  active_count, held);
+                  active_count, held, scales);
     if (threadIdx.x == 0) { *done = 0; }
 }
 
 constexpr int kGuardThreads = 128;
 
+// Pair p's gate and up factors.
+__device__ __forceinline__ float2 pair_scale(const PairScales& s, std::int64_t p) {
+    if (s.scales == nullptr) { return make_float2(1.0f, 1.0f); }
+    const int e = s.ids[p];
+    return e < 0 ? make_float2(1.0f, 1.0f) : make_float2(s.scales[3 * e], s.scales[3 * e + 1]);
+}
+__device__ __forceinline__ __nv_bfloat16 swiglu_value(float gate, float up, float2 scale) {
+    return __float2bfloat16(ops::portable_silu(gate * scale.x) * (up * scale.y));
+}
+
 // One block per pair. A warp's step covers 32 aligned values, the span of one F16 sum.
 __global__ void swiglu_rows_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                    std::int64_t stride, int width,
-                                   __nv_bfloat16* __restrict__ out, float* __restrict__ weights) {
+                                   __nv_bfloat16* __restrict__ out, float* __restrict__ weights,
+                                   PairScales scales) {
     ninfer::pdl::arch_enter_glue();
     const std::int64_t p = blockIdx.x;
     const float* g       = gate + p * stride;
     const float* u       = up + p * stride;
     __nv_bfloat16* o     = out + p * width;
     float largest        = 0.0f;
+    const float2 scale   = pair_scale(scales, p);
     for (int r = threadIdx.x; r < width; r += blockDim.x) {
-        const __nv_bfloat16 v = __float2bfloat16(ops::portable_silu(g[r]) * u[r]);
+        const __nv_bfloat16 v = swiglu_value(g[r], u[r], scale);
         o[r]                  = v;
         if (weights != nullptr) { largest = fmaxf(largest, fabsf(warp_sum(__bfloat162float(v)))); }
     }
@@ -903,12 +924,14 @@ struct SwigluMiddle {
     const float* __restrict__ gate;
     const float* __restrict__ up;
     std::int64_t stride;
+    PairScales scales;
 
     __device__ __forceinline__ float4 operator()(int p, int i0) const {
         const float4 g = *reinterpret_cast<const float4*>(gate + p * stride + i0);
         const float4 u = *reinterpret_cast<const float4*>(up + p * stride + i0);
-        const auto one   = [](float a, float b) {
-            return __bfloat162float(__float2bfloat16(ops::portable_silu(a) * b));
+        const float2 s   = pair_scale(scales, p);
+        const auto one   = [s](float a, float b) {
+            return __bfloat162float(swiglu_value(a, b, s));
         };
         return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
     }
@@ -1199,7 +1222,7 @@ void route_logits(const float* x, int hidden, int tokens, const float* router, i
 
 void route(const float* x, int hidden, int tokens, const float* router, int experts, int top_k,
            float* logits, std::int32_t* ids, float* weights, cudaStream_t stream,
-           const ExpertRouteBias& held, bool decode) {
+           const ExpertRouteBias& held, bool decode, const float* scales) {
     if (top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
         throw std::invalid_argument("flint route: at most 16 of 256 experts over whole float4s");
     }
@@ -1214,7 +1237,7 @@ void route(const float* x, int hidden, int tokens, const float* router, int expe
     }
     check_launch("route logits");
     ninfer::pdl::launch_arch(tokens, (experts + 31) / 32 * 32, 0, stream, route_topk_kernel, logits,
-                             experts, top_k, ids, weights, held);
+                             experts, top_k, ids, weights, held, scales);
     check_launch("route top-k");
 }
 
@@ -1222,7 +1245,7 @@ void route_select(const float* x, int hidden, int tokens, const float* router, i
                   int top_k, float* logits, std::int32_t* ids, float* weights, std::int32_t* bounds,
                   std::int32_t* sorted, std::int32_t* active, std::int32_t* active_count,
                   std::uint32_t* done, cudaStream_t stream, const ExpertRouteBias& held,
-                  unsigned long long* clear) {
+                  unsigned long long* clear, const float* scales) {
     if (tokens > kRouteTokens || top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
         throw std::invalid_argument("flint route_select: at most 8 tokens, 16 of 256 experts");
@@ -1230,23 +1253,23 @@ void route_select(const float* x, int hidden, int tokens, const float* router, i
     ninfer::pdl::launch_arch(experts, kTopkMaxExperts, 0, stream, route_decode_kernel, x, hidden,
                              tokens, router, experts, top_k, logits, ids, weights, bounds, sorted,
                              active, active_count, done, held, clear,
-                             clear != nullptr ? tokens * hidden : 0);
+                             clear != nullptr ? tokens * hidden : 0, scales);
     check_launch("route_select");
 }
 
 void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float* weights,
-                 cudaStream_t stream, bool split) {
+                 cudaStream_t stream, bool split, const PairScales& scales) {
     if (width % 32 != 0) { throw std::invalid_argument("flint swiglu_rows: width % 32 != 0"); }
     if (pairs <= 0 || width <= 0) { return; }
     ninfer::pdl::launch_arch(pairs, kGuardThreads, 0, stream, swiglu_rows_kernel, x,
                              x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
-                             std::int64_t(split ? 1 : 2) * width, width, out, weights);
+                             std::int64_t(split ? 1 : 2) * width, width, out, weights, scales);
     check_launch("swiglu_rows");
 }
 
 void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
                    const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
-                   bool split) {
+                   bool split, const PairScales& scales) {
     if (width % 32 != 0 || plan.k != width) {
         throw std::invalid_argument("flint swiglu_matrix: whole 32-value groups of the plan's K");
     }
@@ -1254,7 +1277,7 @@ void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMat
     ops::gguf::quantize_moe_glu_activation(
         plan, routing, pairs,
         SwigluMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
-                     std::int64_t(split ? 1 : 2) * width},
+                     std::int64_t(split ? 1 : 2) * width, scales},
         out, stream);
 }
 

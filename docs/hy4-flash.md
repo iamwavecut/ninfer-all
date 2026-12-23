@@ -43,8 +43,8 @@ Recommended community GGUF quantizations:
   Engram shard.
 
 Other GGUFs of the model convert in any block type ([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)), those whose
-experts store gate and up rows in different types included. A GGUF with fewer experts than Tencent's
-checkpoint (a pruned one) does not.
+experts store gate and up rows in different types included, and expert-pruned ones: the artifact
+takes the GGUF's experts per block (384 of 512 in AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25`).
 
 The converter reads the config, tokenizer and chat template from Tencent's Hugging Face checkpoint.
 Pass the GGUF weights as named sources. For the dondon Q2_K_M release with the Q4_0 Engram table,

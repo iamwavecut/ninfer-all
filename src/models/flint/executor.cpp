@@ -65,14 +65,34 @@ const float* fp32(const Model& model, WeightId id, std::int32_t count) {
     return static_cast<const float*>(tensor.data);
 }
 
+// A matrix's own factor (TextConfig::matrix_multipliers).
+float multiplier(const Model& model, WeightId id) {
+    const auto& factors = model.config().matrix_multipliers;
+    const auto found    = factors.find(model.weight(id).name);
+    return found == factors.end() ? 1.0F : found->second;
+}
+
+// The rows of `ids`, one stored parent, as one matrix.
+Weight joined(const Model& model, std::span<const WeightId> ids,
+              std::span<const ops::WeightInput> inputs) {
+    Weight out = inputs.size() == 1 ? ops::prepare_linear_weight(inputs.front()).weight
+                                    : ops::prepare_linear_weight(inputs).weight;
+    out.multiplier = multiplier(model, ids.front());
+    for (const WeightId id : ids) {
+        if (multiplier(model, id) != out.multiplier) {
+            throw std::invalid_argument("flint: one stored parent has several multipliers");
+        }
+    }
+    return out;
+}
+
 Weight matrix(const Model& model, std::initializer_list<WeightId> ids) {
     std::vector<ops::WeightInput> inputs;
     for (const WeightId id : ids) { inputs.push_back(model.input(id)); }
-    if (inputs.size() == 1) { return ops::prepare_linear_weight(inputs.front()).weight; }
-    if (!ops::joins(inputs)) {
+    if (inputs.size() > 1 && !ops::joins(inputs)) {
         throw std::invalid_argument("flint: projection parts are not one stored parent");
     }
-    return ops::prepare_linear_weight(std::span<const ops::WeightInput>(inputs)).weight;
+    return joined(model, ids, inputs);
 }
 
 // The matrices of `ids`: one when they are rows of one stored parent, else each on its own (a
@@ -81,10 +101,10 @@ std::vector<Weight> matrices(const Model& model, std::initializer_list<WeightId>
     std::vector<ops::WeightInput> inputs;
     for (const WeightId id : ids) { inputs.push_back(model.input(id)); }
     if (inputs.size() > 1 && ops::joins(inputs)) {
-        return {ops::prepare_linear_weight(std::span<const ops::WeightInput>(inputs)).weight};
+        return {joined(model, ids, inputs)};
     }
     std::vector<Weight> out;
-    for (const auto& input : inputs) { out.push_back(ops::prepare_linear_weight(input).weight); }
+    for (const WeightId id : ids) { out.push_back(matrix(model, {id})); }
     return out;
 }
 
@@ -139,6 +159,15 @@ struct LayerPlan : models::ExpertBankFormats {
     // MoE.
     int delivery_layer = -1;
     const float* router = nullptr;
+    // [E][3]: the experts' own factors (kernels::PairScales), or null; rank r's copy (r > 0) in
+    // peer_scales.
+    const float* expert_scales = nullptr;
+    std::vector<DeviceBuffer> peer_scales;
+    [[nodiscard]] const float* scales(std::size_t rank) const {
+        return rank == 0 || expert_scales == nullptr
+                   ? expert_scales
+                   : static_cast<const float*>(peer_scales[rank].p);
+    }
     DeviceBuffer tables; // pointers: [E] gate, [E] up, [E] gate_up, [E] down
     bool gate_up_aligned16 = true, down_aligned16 = true;
     // Expert parallelism: rank r's tables (r > 0) in its device memory, entries of the experts it
@@ -455,6 +484,13 @@ struct Executor::Impl {
                 p.down    = matrix(model, {mw.shared_down});
                 p.width   = int(config.shared_intermediate_size);
                 p.router  = fp32(model, mw.router, e * hidden);
+                std::vector<float> scales;
+                if (mw.expert_scales) {
+                    p.expert_scales = fp32(model, *mw.expert_scales, 3 * e);
+                    scales.resize(3 * std::size_t(e));
+                    CUDA_CHECK(cudaMemcpy(scales.data(), p.expert_scales, scales.size() * 4,
+                                          cudaMemcpyDeviceToHost));
+                }
                 if (model.expert_residency() == ExpertResidency::Device) {
                     // The tables of the rank's experts `held` (ascending ids), in that order in the two banks.
                     const auto bank_tables = [&](WeightId gate_up_id, std::optional<WeightId> up_id,
@@ -490,6 +526,7 @@ struct Executor::Impl {
                         p.peer_tables.resize(device.size());
                         p.expert_held.resize(device.size());
                         p.expert_held_count.resize(device.size());
+                        p.peer_scales.resize(device.size());
                         for (std::size_t r = 0; r < device.size(); ++r) {
                             const auto held = model.experts_held(i - config.dense_layers, r);
                             RankBinding bind(device, r);
@@ -498,6 +535,10 @@ struct Executor::Impl {
                                 mw.up_shares.empty() ? std::nullopt
                                                      : std::optional(mw.up_shares.at(r)),
                                 mw.down_shares.at(r), held);
+                            if (r > 0 && !scales.empty()) {
+                                p.peer_scales[r] = DeviceBuffer(scales.size() * 4);
+                                p.peer_scales[r].copy_from_host(scales.data(), scales.size() * 4);
+                            }
                             std::vector<std::int32_t> flags(std::size_t(e), 0);
                             for (const std::uint32_t x : held) { flags[x] = 1; }
                             p.expert_held[r] = DeviceBuffer(flags.size() * sizeof(std::int32_t));
@@ -512,6 +553,11 @@ struct Executor::Impl {
                     p.set_banks(bank);
                 }
                 bf16_rows = bf16_rows || p.bf16_experts();
+                if (p.expert_scales != nullptr &&
+                    (p.split || p.gate_up_format != QType::GGUF_NVFP4 ||
+                     p.down_format != QType::GGUF_NVFP4)) {
+                    throw std::invalid_argument("Flint: only NVFP4 experts have factors");
+                }
                 if (!p.experts_supported(width, hidden, options.nvfp4_a4)) {
                     throw std::invalid_argument(
                         "Flint: no integer expert kernel for these expert formats");
@@ -920,11 +966,18 @@ struct Executor::Impl {
         }
         std::vector<CpuExpertLayer> cpu_layers;
         bool computes = false;
-        for (const auto& bank : model.expert_banks()) {
+        for (std::size_t l = 0; l < model.expert_banks().size(); ++l) {
+            const auto& bank = model.expert_banks()[l];
+            std::vector<float> scales;
+            if (const float* on_device = layers[config.dense_layers + l].expert_scales) {
+                scales.resize(3 * std::size_t(config.num_experts));
+                CUDA_CHECK(cudaMemcpy(scales.data(), on_device, scales.size() * 4,
+                                      cudaMemcpyDeviceToHost));
+            }
             cpu_layers.push_back({bank.gate_up_type, bank.down_type,
                                   std::int64_t(bank.gate_up_row_bytes),
                                   std::int64_t(bank.down_row_bytes), bank.split, bank.up_type,
-                                  std::int64_t(bank.up_row_bytes)});
+                                  std::int64_t(bank.up_row_bytes), std::move(scales)});
             computes = computes || CpuExperts::computes(cpu_layers.back(), hidden,
                                                         int(config.moe_intermediate_size));
         }
@@ -1524,7 +1577,7 @@ struct Executor::Impl {
     // stores them in different formats.
     void set_gate_up(LayerPlan& p, WeightId gate, WeightId up) const {
         const Weight first = matrix(model, {gate}), second = matrix(model, {up});
-        if (first.qtype == second.qtype) {
+        if (first.qtype == second.qtype && first.multiplier == second.multiplier) {
             p.gate_up = matrix(model, {gate, up});
             return;
         }
@@ -1539,15 +1592,16 @@ struct Executor::Impl {
     // `split`: the gate rows of every pair, then their up rows (ExpertBankFormats::split).
     void down_activation(const float* gu, int pairs, gguf::GgmlType down,
                          const gguf::MoeRouting& routing, __nv_bfloat16* middle, float* weights,
-                         void* act, bool split, cudaStream_t on) const {
+                         void* act, bool split, const kernels::PairScales& scales,
+                         cudaStream_t on) const {
         const int width = int(config.moe_intermediate_size);
         if (!gguf::matrix_activation_f16_sums(down)) {
             kernels::swiglu_matrix(gu, pairs, width,
                                    gguf::moe_matrix_activation(down, width, options.nvfp4_a4),
-                                   routing, act, on, split);
+                                   routing, act, on, split, scales);
             return;
         }
-        kernels::swiglu_rows(gu, pairs, width, middle, weights, on, split);
+        kernels::swiglu_rows(gu, pairs, width, middle, weights, on, split, scales);
         gguf::quantize_moe_matrix_activation(
             gguf::moe_matrix_activation(down, width, options.nvfp4_a4), middle, routing, pairs, 1,
             act, on);
@@ -1556,11 +1610,11 @@ struct Executor::Impl {
     // The FP32 product rows ([pairs][H], from `space`) of the pairs `routing` groups, x their
     // tokens' BF16 rows, `middle` room for the pairs' BF16 middles and `weights` as
     // down_activation() may scale them: each product by the integer matrix kernel of its block type,
-    // or over BF16 rows (ops::bf16_expert_rows).
+    // or over BF16 rows (ops::bf16_expert_rows). `scales`: the pairs' experts' own factors.
     float* expert_rows(const LayerPlan& p, const void* const* tables, const gguf::MoeTable& down,
                        const gguf::MoeRouting& routing, int max_active, const __nv_bfloat16* x,
-                       int pairs, __nv_bfloat16* middle, float* weights, WorkspaceArena& space,
-                       cudaStream_t on) {
+                       int pairs, __nv_bfloat16* middle, float* weights,
+                       const kernels::PairScales& scales, WorkspaceArena& space, cudaStream_t on) {
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
         void* act =
@@ -1590,7 +1644,8 @@ struct Executor::Impl {
                                   routing.active, routing.active_count, max_active, pairs, middle, 1,
                                   rows, on);
         } else {
-            down_activation(rows, pairs, p.down_type, routing, middle, weights, act, p.split, on);
+            down_activation(rows, pairs, p.down_type, routing, middle, weights, act, p.split, scales,
+                            on);
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      on);
         }
@@ -1607,14 +1662,15 @@ struct Executor::Impl {
     // The BF16 middles of `routing`'s pairs on the vector kernels.
     void vector_middles(const LayerPlan& p, const gguf::MoeTable& gate, const gguf::MoeTable& up,
                         const gguf::MoeRouting& routing, int max_active, const void* act, int t,
-                        float* gates, __nv_bfloat16* middle, int chunk, cudaStream_t on) const {
+                        float* gates, __nv_bfloat16* middle, const float* scales, int chunk,
+                        cudaStream_t on) const {
         const int k = int(config.top_k_experts);
         if (p.split) {
             gguf::moe_vector_swiglu_pair(p.gate_up_type, p.up_type, gate, up, routing, max_active,
                                          k, k, act, t, gates, middle, chunk, on);
         } else {
             gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
-                                    middle, chunk, on);
+                                    middle, chunk, on, gguf::GateActivation::Silu, scales);
         }
     }
 
@@ -1678,11 +1734,13 @@ struct Executor::Impl {
             const bool guard   = gguf::vector_activation_f16_sums(p.down_type);
             const bool decode  = grouped_experts(p, t);
             const gguf::MoeGroupedCall call{p.gate_up_type, p.down_type, gate, up, down, routing,
-                                            t, k, act, middle, act2, state, weights, fixed};
+                                            t, k, act, middle, act2, state, weights, fixed,
+                                            p.scales(rank)};
             if (decode) {
                 gguf::moe_grouped_up(call, !guard, on);
             } else {
-                vector_middles(p, gate, up, routing, max_active, act, t, gates, middle, chunk, on);
+                vector_middles(p, gate, up, routing, max_active, act, t, gates, middle,
+                               p.scales(rank), chunk, on);
             }
             // Every pair's middle is quantized; another rank's pairs are never read.
             if (guard) {
@@ -1703,7 +1761,8 @@ struct Executor::Impl {
             return;
         }
         auto* rows =
-            expert_rows(p, tables, down, routing, max_active, x, pairs, middle, weights, space, on);
+            expert_rows(p, tables, down, routing, max_active, x, pairs, middle, weights,
+                        {mine, p.scales(rank)}, space, on);
         gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
     }
 
@@ -1781,6 +1840,7 @@ struct Executor::Impl {
         o.f32           = out + row;
         o.column_stride = column_stride;
         o.epilogue      = accumulate ? gguf::Epilogue::Accumulate : gguf::Epilogue::Store;
+        o.scale         = w.multiplier;
         gguf::vector_product(ops::detail::gguf_type(w.qtype), w.qdata, row_bytes(w), w.n, w.k,
                              x.base, t, o, stream);
     }
@@ -2007,6 +2067,8 @@ struct Executor::Impl {
                     gguf::VectorOutput gate, product;
                     gate.f32                   = gates;
                     gate.column_stride         = p.width;
+                    gate.scale                 = p.gate_up.multiplier;
+                    product.scale              = p.up->multiplier;
                     product.bf16               = static_cast<__nv_bfloat16*>(middle.data);
                     product.column_stride      = p.width;
                     product.epilogue           = gguf::Epilogue::GateProduct;
@@ -2021,7 +2083,8 @@ struct Executor::Impl {
                 } else {
                     gguf::vector_swiglu(ops::detail::gguf_type(p.gate_up.qtype), p.gate_up.qdata,
                                         row_bytes(p.gate_up), p.width, hidden, yq.base, t,
-                                        static_cast<__nv_bfloat16*>(middle.data), p.width, stream);
+                                        static_cast<__nv_bfloat16*>(middle.data), p.width, stream,
+                                        gguf::GateActivation::Silu, p.gate_up.multiplier);
                 }
             } else {
                 ops::detail::gguf_swiglu(y, p.gate_up, p.up ? &*p.up : nullptr, middle, *workspace,
@@ -2151,10 +2214,11 @@ struct Executor::Impl {
             routing.active_count = base + e + 1 + pairs + e;
             kernels::route_select(router_x, hidden, t, p.router, e, k, logits, ids, weights, base,
                                   base + e + 1, base + e + 1 + pairs, base + e + 1 + pairs + e,
-                                  static_cast<std::uint32_t*>(route_done.p), stream, held, fixed);
+                                  static_cast<std::uint32_t*>(route_done.p), stream, held, fixed,
+                                  p.expert_scales);
         } else {
             kernels::route(router_x, hidden, t, p.router, e, k, logits, ids, weights, stream, held,
-                           !prompt_pass);
+                           !prompt_pass, p.expert_scales);
             if (!model.expert_parallel()) {
                 routing = gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
             }
@@ -2204,12 +2268,12 @@ struct Executor::Impl {
             const auto compute = [&](const gguf::MoeRouting& part) {
                 const gguf::MoeGroupedCall grouped_call{
                     p.gate_up_type, p.down_type, gate, up, down, part, t, k, act, middle, act2,
-                    grouped.p, weights, fixed};
+                    grouped.p, weights, fixed, p.expert_scales};
                 if (decode) {
                     gguf::moe_grouped_up(grouped_call, !guard, stream);
                 } else {
-                    vector_middles(p, gate, up, part, max_active, act, t, gates, middle, chunk,
-                                   stream);
+                    vector_middles(p, gate, up, part, max_active, act, t, gates, middle,
+                                   p.expert_scales, chunk, stream);
                 }
                 if (guard) {
                     kernels::quantize_pairs(middle, pairs, width, weights, middle_q, stream);
@@ -2258,7 +2322,7 @@ struct Executor::Impl {
         shared();
         if (delivery) { delivery->await(stream); }
         combine.moe_rows    = expert_rows(p, tables, down, routing, max_active, x, pairs, middle,
-                                          weights, *workspace, stream);
+                                          weights, {ids, p.expert_scales}, *workspace, stream);
         combine.moe_weights = weights;
         combine.top_k       = k;
     }
@@ -2295,6 +2359,7 @@ struct Executor::Impl {
                     gguf::VectorOutput o;
                     o.f32           = plane;
                     o.column_stride = piece.n;
+                    o.scale         = piece.multiplier;
                     gguf::vector_product(ops::detail::gguf_type(piece.qtype), piece.qdata,
                                          row_bytes(piece), piece.n, piece.k, input, t, o, on);
                     kernels::f32_to_bf16(plane + std::int64_t(t - rows) * piece.n, out,

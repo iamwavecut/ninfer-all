@@ -156,7 +156,8 @@ def test_the_table_artifact_stores_the_rows_and_their_digest(
 
 
 @pytest.mark.parametrize("type_name", ["F8_E4M3", "F16", "F32"])
-def test_a_table_of_other_floating_words_stores_the_bf16_words_of_its_values(tmp_path, type_name):
+def test_a_table_of_other_floating_words_keeps_its_values(tmp_path, type_name):
+    # F16 and F32 rows become BF16 words; F8_E4M3 rows keep their codes, each row with a scale of one.
     from tools.artifact.reader import Artifact
     from tools.convert.pipeline import convert
     from tools.convert.recipe import Recipe
@@ -177,7 +178,11 @@ def test_a_table_of_other_floating_words_stores_the_bf16_words_of_its_values(tmp
     shard = tmp_path / "table.gguf"
     write_gguf(shard, {"general.architecture": "qwen4exp"},
                [(qwen4_exp_gguf.NGRAM_TENSOR, (rows, 160), type_id, words.tobytes())])
-    expected = (values.view("<u4") >> 16).astype("<u2").tobytes()
+    expected, format = (values.view("<u4") >> 16).astype("<u2").tobytes(), "bf16"
+    if type_name == "F8_E4M3":
+        one = np.tile(np.array([0x00, 0x3C], dtype=np.uint8), (rows, 1))
+        expected = np.concatenate([codes.reshape(rows, 160), one], axis=1).tobytes()
+        format = "fp8_e4m3fn_row_fp16"
     with GGUFFile(shard) as table:
         model = qwen4_exp.build_model(Base(), components=("ngram",))
         recipe = Recipe(model)
@@ -186,7 +191,7 @@ def test_a_table_of_other_floating_words_stores_the_bf16_words_of_its_values(tmp
         convert(model, recipe, output, device="cpu")
     with Artifact(output) as artifact:
         descriptor = artifact.directory.components["ngram"]["config"]
-        assert descriptor["format"] == "bf16"
+        assert descriptor["format"] == format
         assert descriptor["table_sha256"] == hashlib.sha256(expected).hexdigest()
         assert artifact.read_object(artifact.directory.bindings["ngram/table"]["object"]) == expected
 

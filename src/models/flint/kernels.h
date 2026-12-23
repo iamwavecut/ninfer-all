@@ -141,10 +141,11 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);
 // scratch [T][E]. With `held` (core/expert_route_bias.h), the top_k by sigmoid score plus
 // held.bias for a held expert, weighted as without. A `decode` call of up to 64 tokens computes
 // each token's logits as a call of at most 8 tokens does (a prompt chunk's tiled product rounds
-// them differently).
+// them differently). With `scales` ([E][3] FP32, PairScales) a weight is multiplied by its expert's
+// entry 2, the factor of its down rows.
 void route(const float* x, int hidden, int tokens, const float* router, int experts, int top_k,
            float* logits, std::int32_t* ids, float* weights, cudaStream_t stream,
-           const ExpertRouteBias& held = {}, bool decode = false);
+           const ExpertRouteBias& held = {}, bool decode = false, const float* scales = nullptr);
 
 // route()'s logits alone: FP32 [T][E] = router . x for up to 64 tokens, as route() computes them
 // for a decode call.
@@ -161,7 +162,8 @@ void route_select(const float* x, int hidden, int tokens, const float* router, i
                   int top_k, float* logits, std::int32_t* ids, float* weights,
                   std::int32_t* bounds, std::int32_t* sorted, std::int32_t* active,
                   std::int32_t* active_count, std::uint32_t* done, cudaStream_t stream,
-                  const ExpertRouteBias& held = {}, unsigned long long* clear = nullptr);
+                  const ExpertRouteBias& held = {}, unsigned long long* clear = nullptr,
+                  const float* scales = nullptr);
 
 // A matrix activation that keeps each 32 values' sum in F16 (Q4_K, Q5_K and the like,
 // gguf::matrix_activation_f16_sums) is kept to sums of at most this magnitude: a row or column with
@@ -178,20 +180,29 @@ __host__ __device__ inline int f16_sum_exponent(float largest) {
     return k;
 }
 
+// The factors an NVFP4 GGUF multiplies its experts' products by: scales [E][3] FP32, expert e's gate,
+// up and down factors, and each pair's expert `ids` (a negative one's rows are never read). Null
+// scales: none.
+struct PairScales {
+    const std::int32_t* ids = nullptr;
+    const float* scales     = nullptr;
+};
+
 // out[p][r] = bf16(silu(x[p][r]) * x[p][width + r]) for pairs p of [2 * width] FP32 rows
 // (width % 32 == 0). With `weights` [pairs], a row whose largest sum of 32 values (r = 32i to
 // 32i + 31) passes kF16SumLimit is written times 2^-k, the least power of two that brings it under
 // the limit, and weights[p] is multiplied by 2^k: both factors are exact, so the weighted down
 // product is unchanged and its activation's F16 sums stay finite. With `split`, x holds the gate
-// rows of every pair and then their up rows, [pairs][width] each.
+// rows of every pair and then their up rows, [pairs][width] each. With `scales` the gate and up
+// values are first multiplied by their expert's factors.
 void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float* weights,
-                 cudaStream_t stream, bool split = false);
+                 cudaStream_t stream, bool split = false, const PairScales& scales = {});
 // swiglu_rows's middles without `weights` as the down product's matrix activation `out` of plan
 // `plan` (gguf::moe_matrix_activation of the down type over width, one without F16 sums): the
 // bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s order.
 void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
                    const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
-                   bool split = false);
+                   bool split = false, const PairScales& scales = {});
 
 // The vector activation (Q8Rows of [pairs][width]) of a decode or verification call's BF16 middle
 // rows [pairs][width] for a down product whose vector dot reads the F16 sums

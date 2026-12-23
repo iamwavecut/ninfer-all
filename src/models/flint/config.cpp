@@ -72,8 +72,30 @@ TextConfig parse_text_config(const Json& value) {
         if (!rope[i].is_boolean()) { throw ArtifactError("Flint config: rope_layers must be booleans"); }
         out.rope.push_back(rope[i].get<bool>());
     }
+    if (value.contains("matrix_multipliers")) {
+        const auto& factors = value.at("matrix_multipliers");
+        if (!factors.is_object()) {
+            throw ArtifactError("Flint config: matrix_multipliers must be an object");
+        }
+        for (const auto& [name, factor] : factors.items()) {
+            out.matrix_multipliers[name] = real(factors, name.c_str());
+        }
+    }
     if (out.dense_layers >= out.num_hidden_layers) {
         throw ArtifactError("Flint config: every block is dense");
+    }
+    if (value.contains("expert_scales")) {
+        const auto& blocks = value.at("expert_scales");
+        if (!blocks.is_array()) {
+            throw ArtifactError("Flint config: expert_scales must be a list of MoE blocks");
+        }
+        for (const auto& block : blocks) {
+            if (!block.is_number_unsigned() || block.get<std::uint64_t>() < out.dense_layers ||
+                block.get<std::uint64_t>() >= out.num_hidden_layers) {
+                throw ArtifactError("Flint config: expert_scales names a block without experts");
+            }
+            out.expert_scales.push_back(block.get<std::uint32_t>());
+        }
     }
     // The flash-attention and decode kernels implement width 128 with eight query heads per KV
     // head; the routing kernels at most 8 of 256 experts; the row kernels whole float4s of at most

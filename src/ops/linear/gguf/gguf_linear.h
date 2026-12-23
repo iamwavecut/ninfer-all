@@ -87,6 +87,9 @@ private:
 };
 [[nodiscard]] bool gguf_columns_alone();
 
+// A matrix with a multiplier of its own (Weight::multiplier) multiplies its sums by it before the
+// epilogue, here and in the functions below that take a Weight.
+//
 // Runs every product against one BF16 activation x [K,T], quantizing x once per activation layout
 // (and once more per distinct input gather). A caller that already holds x's vector activation
 // (gguf::quantize_vector_activation of x without a gather, transposed where

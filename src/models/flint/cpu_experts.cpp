@@ -171,6 +171,14 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         const auto [i, j]    = columns[index];
         Job& job             = jobs_[i];
         const std::size_t at = std::size_t(j) * width_;
+        if (!layer.scales.empty()) {
+            const float* factor = layer.scales.data() + 3 * std::size_t(job.expert);
+            float *gate = job.gate.data() + at, *up = job.up.data() + at;
+            for (int r = 0; r < width_; ++r) {
+                gate[r] *= factor[0];
+                up[r] *= factor[1];
+            }
+        }
         ops::gguf_cpu_swiglu_bf16(job.gate.data() + at, job.up.data() + at, std::size_t(width_),
                                  job.middle_bf16.data() + at, backend_);
         if (guard) {

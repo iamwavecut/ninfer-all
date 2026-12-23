@@ -313,6 +313,17 @@ class GGUFFile:
             return converted.reshape(-1)[byte_begin - first * bytes_out:end - first * bytes_out]
         return self._file_bytes(info, byte_begin, end)
 
+    def stored_type(self, name: str) -> int:
+        """The type the file itself gives a tensor, a type in STORED_AS included."""
+
+        self.info(name)
+        return self.stored[name].type_id
+
+    def stored_bytes(self, name: str, byte_begin: int, byte_end: int) -> np.ndarray:
+        """The file's own bytes of a tensor, a type in STORED_AS included."""
+
+        return self._file_bytes(self.stored[name], byte_begin, byte_end)
+
     def _file_bytes(self, info: TensorInfo, byte_begin: int, end: int) -> np.ndarray:
         """Bytes ``[byte_begin, end)`` of a tensor as the file stores it."""
 
@@ -582,6 +593,10 @@ class GGUFSplit(GGUFFile):
     ) -> np.ndarray:
         self.info(name)
         return self._owner[name].tensor_bytes(name, byte_begin, byte_end)
+
+    def stored_bytes(self, name: str, byte_begin: int, byte_end: int) -> np.ndarray:
+        self.info(name)
+        return self._owner[name].stored_bytes(name, byte_begin, byte_end)
 
 
 def open_gguf(path: str | Path) -> GGUFFile:

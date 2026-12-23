@@ -21,7 +21,7 @@ QType parse_row_format(const std::string& format, std::uint64_t width,
     if (!ops::ngram_row_supported(type, width)) {
         throw ArtifactError(artifact.string() + ": the Hy4-Flash Engram table is stored as " +
                             format + "; the runtime decodes rows of " + std::to_string(width) +
-                            " values in bf16 or GGUF blocks that fill them");
+                            " values in bf16, fp8_e4m3fn_row_fp16 or GGUF blocks that fill them");
     }
     return type;
 }
