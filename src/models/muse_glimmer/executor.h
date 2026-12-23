@@ -82,6 +82,8 @@ struct ExecutorOptions {
     // The blocks' and the vision tower's NVFP4 projections take int8 activations on the int8
     // tensor cores (W4A8, --nvfp4-w4a8-int) at every width, in place of their A16 or A4 routes.
     bool nvfp4_int8 = false;
+    // The blocks' and the head's packed INT4 projections take INT8 activations (--int4-w4a8).
+    bool int4_int8 = false;
     // Prompt passes (prompt chunks and causal scoring) run the blocks' NVFP4 projections on the
     // int8 tensor cores as nvfp4_int8 does; decode, drafted verification, the head and the vision
     // tower keep their routes (--fast-prefill, on the cards where that is faster).

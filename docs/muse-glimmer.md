@@ -1058,16 +1058,50 @@ For the target alone, omit `--source` and use `--components text`. Do not mix th
 Both INT4 models keep the trained [fractional Q4](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#38-fractional-q4)
 weights. Each group of 256 weights takes 132 bytes, its code bytes ordered for the tensor cores
 except in the token table. The engine reads the packed groups directly,
-including the embedding and output head. It expands the codes to BF16 in registers and accumulates
-in FP32. It uses BF16 tensor cores for multiple rows on Ampere and newer GPUs, and a warp per dot
-product for one row or on earlier GPUs. NVFP4 activation options do not change these matrices.
-Different checkpoints can produce different tokens.
+including the embedding and output head. By default the activations stay BF16: the engine expands the
+codes to BF16 in registers and accumulates in FP32, on BF16 tensor cores for multiple rows on Ampere
+and newer GPUs, and with a warp per dot product for one row or on earlier GPUs. NVFP4 activation
+options do not change these matrices. Different checkpoints can produce different tokens.
 
-On an RTX 4090 (450 W, Linux, CUDA 13.4) one greedy request with a 4,097-token document, 128 new
-tokens, low effort, INT8 KV and an 8,192-token context reaches its first token in 3.63 s and
-decodes at 77.8 tok/s with 7 drafts, and in 3.72 s and at 57.3 tok/s with 15. The NVFP4 model takes
-1.98 s and 111.7 tok/s, and 2.04 s and 109.0 tok/s. The matrix kernels stay within 5.48 × 10⁻⁶
-relative RMS of FP64 dots over the reconstructed weights (`ninfer_muse_kernels_test`).
+Meta trained the release with INT8 activations, one scale a token (`INT4w / INT8a` in its
+`qat_quantization_spec.json`). `--int4-w4a8` computes the text model's blocks and head so, on every
+card. The drafter's own matrices keep BF16 activations, and its proposals go through the model's head.
+Under `--tensor-parallel` each rank scales the part of an input it holds. An artifact converted before
+22 December 2026 stores the plain order (`fractional_q4_g256`), which the option does not run: startup
+says so, and a new conversion applies it. The specification also quantizes the full-attention blocks'
+keys and values to 4 bits, which the option leaves to `--kv-dtype`.
+
+One greedy request at a time through `ninfer-serve` (low effort, F16 cache, 256 new tokens, two runs a
+cell, the slower decode shown; CUDA 13.4, Linux), **time to first token / decode tok/s**:
+
+| Card | Drafts | Input tokens | BF16 activations (default) | `--int4-w4a8` |
+| --- | --- | ---: | ---: | ---: |
+| RTX 4090, 450 W | default | 4,066 | 2.21 s / 89.1 | 1.10 s / 117.4 |
+| | default | 63,994 | 35.1 s / 62.2 | 18.1 s / 78.9 |
+| | none | 4,066 | 2.20 s / 54.3 | 1.09 s / 53.7 |
+| RTX 3090, 420 W | default | 4,066 | 4.38 s / 78.7 | 2.21 s / 105.3 |
+| | default | 63,994 | 71.8 s / 51.0 | 37.9 s / 59.3 |
+| | none | 4,066 | 4.38 s / 38.5 | 2.20 s / 48.7 |
+
+`ninfer-perplexity --quick` over 371,110 tokens of `ninfer-ppl-heldout-2026-09-v1` (RTX 4090): 4.861651
+by default and 4.879279 with the option (+0.36%). The option is therefore off by default.
+
+The BF16 kernels stay within 5.64 × 10⁻⁶ relative RMS of FP64 dots over the reconstructed weights and
+the INT8 kernels within 3.5 × 10⁻⁷ of exact sums over the quantized activations
+(`ninfer_muse_kernels_test`). One product of the MLP's gate and up projections (39,936 × 6,656) takes,
+**BF16 / INT8 activations** in µs:
+
+| Card | 1 token | 8 tokens | 16 tokens | 128 tokens | 1,024 tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX 5090, 575 W | 94 / 91 | 174 / 95 | 293 / 94 | 521 / 248 | 3,835 / 1,742 |
+| RTX 4090, 450 W | 164 / 173 | 285 / 185 | 389 / 187 | 703 / 300 | 5,144 / 2,265 |
+| RTX 3090, 420 W | 221 / 181 | 270 / 196 | 416 / 206 | 1,412 / 640 | 9,806 / 4,747 |
+| A100 SXM4 40 GB, 400 W | 249 / 143 | 233 / 159 | 361 / 178 | 1,124 / 583 | 7,499 / 3,962 |
+| Tesla V100 PCIe, 250 W | 678 / 187 | 4,585 / 751 | 9,128 / 887 | 72,591 / 5,695 | 580,256 / 44,842 |
+| Tesla P40, 250 W | 1,323 / 816 | 8,721 / 1,371 | 17,396 / 1,579 | 138,899 / 12,364 | 1,110,886 / 97,780 |
+
+On the A100 and the RTX 5090 the narrower MLP output matrix (6,656 × 19,968) is slower with INT8
+activations at 2 to 8 tokens: 112 against 143 µs on the A100 and 65 against 70 µs on the RTX 5090 at 8.
 
 ### GGUF blocks
 

@@ -253,6 +253,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.draft_gemv_order = speculative.draft_gemv_order;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
+    executor.int4_int8     = options.int4_w4a8 && mg::has_packed_int4_text(reader);
     // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the
     // card's default W4A16 route (docs/muse-glimmer.md#fast-prefill); --nvfp4-w4a16 and
     // --nvfp4-w4a8-int name every pass's route themselves.
@@ -342,6 +343,14 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            "Muse Glimmer: vision tower resident, images up to %u rows and video "
                            "frame pairs up to %u; encode workspace %.0f MiB",
                            image_cells, frame_cells, double(memory.vision_encode_bytes) / 1048576.0);
+    }
+    if (options.int4_w4a8) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           executor.int4_int8
+                               ? "Muse Glimmer: INT8 activations for the packed INT4 weights "
+                                 "(--int4-w4a8)"
+                               : "Muse Glimmer: --int4-w4a8 does not apply: the text blocks are not "
+                                 "packed INT4 in the tensor cores' order (fractional_q4_g256_mma)");
     }
     if (executor.fast_prefill) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
