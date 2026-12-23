@@ -427,10 +427,13 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                             messages.end(),
                             [](const ChatMessage& later) { return later.role == ChatRole::User; });
     };
-    // Older Mistral 5 artifacts embed a template that always prints reasoning_content.
-    // Filter before grouping adjacent replies and apply the same rule to the next-turn probe.
-    const bool drop_history = options.tool_call_syntax == ToolCallSyntax::Mistral5 &&
-                              !context.value("preserve_thinking", false);
+    // Mistral 5 reads the reasoning of its earlier turns unless a request drops it. Published
+    // artifacts embed templates that drop it when the variable is undefined, so it is always
+    // defined here; others print it whatever the variable says, so a request that drops it filters
+    // the messages before adjacent replies are grouped, and the next-turn probe likewise.
+    const bool mistral = options.tool_call_syntax == ToolCallSyntax::Mistral5;
+    if (mistral && !context.contains("preserve_thinking")) context["preserve_thinking"] = true;
+    const bool drop_history = mistral && !context.value("preserve_thinking", true);
     std::size_t keep_from = 0;
     if (drop_history) {
         for (std::size_t i = messages.size(); i > 0; --i) {
