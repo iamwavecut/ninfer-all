@@ -21,6 +21,10 @@ void launch_q6_a16_rowsplit_gemv_t1(const Tensor& x, const Weight& weight, Tenso
                                     cudaStream_t stream);
 void launch_q6_a16_rowsplit_gemv_t2(const Tensor& x, const Weight& weight, Tensor& out,
                                     cudaStream_t stream);
+// Any number of tokens, each with the bits of launch_q6_a16_rowsplit_gemv_t1; eight share a weight
+// read.
+void launch_q6_a16_rowsplit_columns(const Tensor& x, const Weight& weight, Tensor& out,
+                                    cudaStream_t stream);
 // One m16 row tile per CTA, eight warps splitting K; up to 8 / 16 / 32 tokens
 // (q6_a16_small_t_mma.cu).
 void launch_q6_a16_small_t_c8(const Tensor& x, const Weight& weight, Tensor& out,
@@ -31,6 +35,12 @@ void launch_q6_a16_small_t_c32(const Tensor& x, const Weight& weight, Tensor& ou
                                cudaStream_t stream);
 void launch_q6_a16_gemv_r4_w2_g16(const Tensor& x, const Weight& weight, Tensor& out,
                                   cudaStream_t stream);
+// Several tokens, each with the bits launch_q6_a16_gemv_r4_w2_g16 and launch_q6_a16_simt_r8_t4 give
+// one; eight share a weight read.
+void launch_q6_a16_simt_r4_t8_w2_g16(const Tensor& x, const Weight& weight, Tensor& out,
+                                     cudaStream_t stream);
+void launch_q6_a16_simt_r8_t8(const Tensor& x, const Weight& weight, Tensor& out,
+                              cudaStream_t stream);
 void launch_q6_a16_sliced_r16_t8_w4_s2(const Tensor& x, const Weight& weight, Tensor& out,
                                        cudaStream_t stream);
 void launch_q6_a16_sliced_r32_t16_w4_s2(const Tensor& x, const Weight& weight, Tensor& out,

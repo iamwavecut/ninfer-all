@@ -475,7 +475,7 @@
         "gguf_projection/q8_0/6144x2048": [[4, ""], [5, "aligned_r2"], [6, "aligned_r4"], [8, "static_k"]],
         "moe_route/bf16/2048": [[3, ""], [4, "two_columns"], [8, ""]],
         "moe_route/bf16/2560": [[8, ""]],
-        "q6_head/248320x2048": [[8, ""]],
+        "q6_head/248320x2048": [[8, "small_t"]],
         "sparse_moe/prefill-tiles/q4-q5": [[1023, ""], [1024, "narrow"]],
         "attn_i8_small/h24/int8/w1": [[65536, "16x1x32"], [1048576, ""]],
         "attn_i8_small/h24/int8/w3": [[65536, "8x2x32qe"], [1048576, ""]],
