@@ -87,6 +87,17 @@ enum class QType : std::uint16_t {
     // low nibble of byte j, value j + 16 its high nibble.
     GGUF_Q4_1 = 41,
     GGUF_Q5_1 = 42,
+    // Agention's trellis types (its llama.cpp fork, GgufBlocks), 128 values of one binary16 d: d, then a
+    // circular bit stream of 32 steps of four values (TQ2_T 8 bits a step, TQK6 6, TQK7 7) or of 64
+    // steps of two (TQP5, TQP6, TQP7: 5, 6, 7 bits). A step's low 15 state bits hash to one or two
+    // points of a fixed codebook of 2048 int8 pairs (ggml-common.h's tq_lut_i8), a pair of values each.
+    // Routed experts only.
+    GGUF_TQ2_T = 43,
+    GGUF_TQK6  = 44,
+    GGUF_TQK7  = 45,
+    GGUF_TQP5  = 46,
+    GGUF_TQP6  = 47,
+    GGUF_TQP7  = 48,
 };
 
 [[nodiscard]] constexpr bool is_fractional_q4(QType q) {
@@ -97,7 +108,12 @@ enum class QType : std::uint16_t {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
            format == QType::GGUF_MXFP4 || format == QType::GGUF_NVFP4 ||
            format == QType::GGUF_PTQ1_0 ||
-           (format >= QType::GGUF_Q1_0 && format <= QType::GGUF_Q5_1);
+           (format >= QType::GGUF_Q1_0 && format <= QType::GGUF_TQP7);
+}
+
+// Agention's trellis types, whose expert rows multiply a rotated input (ops::GgufMoeWeights::rotation).
+[[nodiscard]] constexpr bool is_gguf_trellis(QType format) {
+    return format >= QType::GGUF_TQ2_T && format <= QType::GGUF_TQP7;
 }
 
 struct GgufBlockShape {
@@ -135,6 +151,12 @@ struct GgufBlockShape {
     case QType::GGUF_Q1_0: return {128, 18};
     case QType::GGUF_Q4_1: return {32, 20};
     case QType::GGUF_Q5_1: return {32, 24};
+    case QType::GGUF_TQ2_T: return {128, 34};
+    case QType::GGUF_TQK6: return {128, 26};
+    case QType::GGUF_TQK7: return {128, 30};
+    case QType::GGUF_TQP5: return {128, 42};
+    case QType::GGUF_TQP6: return {128, 50};
+    case QType::GGUF_TQP7: return {128, 58};
     default: return {};
     }
 }

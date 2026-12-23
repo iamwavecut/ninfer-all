@@ -38,6 +38,11 @@
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/expert_sum.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "ops/moe_experts/gguf_trellis.h"
+
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -229,6 +234,17 @@ struct Bank {
                                                 ? exact_q2_0(packed, int(element % 64))
                                                 : exact_nvfp4(packed, int(element % 64));
                 }
+            } else if (is_gguf_trellis(q)) {
+                for (std::size_t block_at = 0; block_at * 128 < exact.back().size(); ++block_at) {
+                    const auto* packed = bytes.data() + block_at * block.bytes;
+                    const double scale = exact_multiplier(packed) * double(TQ_LUT_I8_SCALE);
+                    for (int pair = 0; pair < 64; ++pair) {
+                        const std::uint16_t point = tq_lut_i8[ops::trellis_index(q, packed + 2, pair)];
+                        float* to = exact.back().data() + block_at * 128 + 2 * pair;
+                        to[0]     = float(scale * std::int8_t(point & 255));
+                        to[1]     = float(scale * std::int8_t(point >> 8));
+                    }
+                }
             } else {
                 DeviceBuffer values(std::size_t(rows) * k * sizeof(float));
                 ops::gguf::dequantize_rows(ops::detail::gguf_type(q), matrices.back().p, row_bytes, k,
@@ -259,6 +275,25 @@ struct Bank {
 
 double silu(double x) { return x / (1.0 + std::exp(-x)); }
 
+// H(signs * v) / sqrt(128) of every 128 values, from the matrix's definition in FP64.
+template <class T>
+std::vector<T> rotation(const std::vector<T>& v, const std::vector<float>& signs) {
+    std::vector<T> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        double sum = 0;
+        const std::size_t block = i / 128 * 128;
+        for (std::size_t j = 0; j < 128; ++j) {
+            const double term = double(v[block + j]) * signs[block + j];
+            sum += __builtin_popcountll((i % 128) & j) % 2 != 0 ? -term : term;
+        }
+        out[i] = T(sum / std::sqrt(128.0));
+    }
+    return out;
+}
+
+// A case's rotation signs (Case::rotated), or empty.
+std::vector<float> g_input_signs, g_middle_signs;
+
 // One expert's product for one token (BF16 words) on the CPU, as the miss service computes it.
 std::vector<float> cpu_expert(const Bank& gate, const Bank& up, const Bank& down, int expert,
                               const std::uint16_t* x, const float* scales = nullptr) {
@@ -268,6 +303,11 @@ std::vector<float> cpu_expert(const Bank& gate, const Bank& up, const Bank& down
     };
     constexpr auto backend = ops::GgufCpuBackend::Automatic;
     ops::GgufCpuActivation in(1, kHidden), in_up(1, kHidden), middle(1, kWidth);
+    std::vector<std::uint16_t> turned(x, x + kHidden);
+    if (!g_input_signs.empty()) {
+        ops::gguf_cpu_rotate_bf16(turned.data(), g_input_signs.data(), kHidden);
+        x = turned.data();
+    }
     in.prepare_bf16(gate.format, x, kHidden, 1);
     in_up.prepare_bf16(up.format, x, kHidden, 1);
     std::vector<float> g(kWidth), u(kWidth), y(kHidden);
@@ -281,6 +321,9 @@ std::vector<float> cpu_expert(const Bank& gate, const Bank& up, const Bank& down
     }
     std::vector<std::uint16_t> m(kWidth);
     ops::gguf_cpu_swiglu_bf16(g.data(), u.data(), kWidth, m.data(), backend);
+    if (!g_middle_signs.empty()) {
+        ops::gguf_cpu_rotate_bf16(m.data(), g_middle_signs.data(), kWidth);
+    }
     middle.prepare_bf16(down.format, m.data(), kWidth, 1);
     ops::gguf_cpu_rows(matrix(down, kHidden, kWidth), middle, 0, kHidden, y.data(), kHidden,
                        backend);
@@ -292,7 +335,8 @@ std::vector<float> cpu_expert(const Bank& gate, const Bank& up, const Bank& down
 
 // down . (silu(gate . x) * (up . x)) in FP64.
 std::vector<double> expert_output(const float* gate, const float* up, const float* down,
-                                  const std::vector<float>& x, const float* scales = nullptr) {
+                                  const std::vector<float>& x, const float* scales = nullptr,
+                                  bool rotated = false) {
     std::vector<double> middle(kWidth);
     for (int r = 0; r < kWidth; ++r) {
         double g = 0, u = 0;
@@ -304,6 +348,7 @@ std::vector<double> expert_output(const float* gate, const float* up, const floa
         }
         middle[r] = silu(g * (scales ? scales[0] : 1)) * u * (scales ? scales[1] : 1);
     }
+    if (rotated) { middle = rotation(middle, g_middle_signs); }
     std::vector<double> out(kHidden);
     for (int r = 0; r < kHidden; ++r) {
         double acc      = 0;
@@ -323,10 +368,30 @@ struct Case {
     bool scaled = false;
     // For the Q8_0 width comparison, route one slot to expert 0 then expert 1.
     int first_routes = 0;
+    bool rotated     = false; // GgufMoeWeights::input_signs and middle_signs
 };
 
 int run_case(const Case& c, std::uint32_t seed) {
     std::mt19937 rng(seed);
+    const auto draw_signs = [&](int count) {
+        std::vector<float> signs(c.rotated ? count : 0);
+        for (float& s : signs) { s = rng() % 2 != 0 ? -1.0F : 1.0F; }
+        return signs;
+    };
+    g_input_signs  = draw_signs(kHidden);
+    g_middle_signs = draw_signs(kWidth);
+    DeviceBuffer d_input_signs(g_input_signs.size() * 4), d_middle_signs(g_middle_signs.size() * 4);
+    if (c.rotated) {
+        d_input_signs.copy_from_host(g_input_signs.data(), g_input_signs.size() * 4);
+        d_middle_signs.copy_from_host(g_middle_signs.data(), g_middle_signs.size() * 4);
+    }
+    const auto rotate = [&](ops::GgufMoeWeights banks) {
+        if (c.rotated) {
+            banks.input_signs  = static_cast<const float*>(d_input_signs.p);
+            banks.middle_signs = static_cast<const float*>(d_middle_signs.p);
+        }
+        return banks;
+    };
     const Bank gate(c.gate, kWidth, kHidden, c.distinct, kExperts, rng);
     const Bank up(c.up, kWidth, kHidden, c.distinct, kExperts, rng);
     const Bank down(c.down, kHidden, kWidth, c.distinct, kExperts, rng);
@@ -344,7 +409,7 @@ int run_case(const Case& c, std::uint32_t seed) {
     int failures = 0;
     for (const int tokens : c.tokens) {
         const bool device_resident = true;
-        const ops::GgufMoeWeights banks{gate.view(),
+        const ops::GgufMoeWeights banks = rotate({gate.view(),
                                         up.view(),
                                         down.view(),
                                         sgate.view(),
@@ -355,7 +420,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                                         kWidth,
                                         true,
                                         static_cast<const float*>(d_scales.p),
-                                        kHidden, false, kTopK};
+                                        kHidden, false, kTopK});
         std::normal_distribution<float> normal(0.0f, 1.0f);
         std::uniform_real_distribution<float> unit(0.05f, 1.0f);
         std::vector<__nv_bfloat16> m(std::size_t(kHidden) * tokens);
@@ -395,7 +460,8 @@ int run_case(const Case& c, std::uint32_t seed) {
             t_ids(d_ids.p, DType::I32, {kTopK, tokens}), t_w(d_w.p, DType::FP32, {kTopK, tokens}),
             t_s(d_s.p, DType::FP32, {tokens}), t_y(d_y.p, DType::FP32, {kHidden, tokens});
         WorkspaceArena workspace(
-            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled, kTopK));
+            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled, kTopK,
+                                                  c.rotated));
         ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf");
         std::vector<float> got(std::size_t(kHidden) * tokens);
@@ -447,8 +513,9 @@ int run_case(const Case& c, std::uint32_t seed) {
                 const int e = ids[t * kTopK + j];
                 auto& o     = outputs[c.scaled ? e : e % c.distinct];
                 if (o.empty()) {
-                    o = expert_output(gate.rows_of(e), up.rows_of(e), down.rows_of(e), x,
-                                      c.scaled ? scales.data() + 3 * e : nullptr);
+                    o = expert_output(gate.rows_of(e), up.rows_of(e), down.rows_of(e),
+                                      c.rotated ? rotation(x, g_input_signs) : x,
+                                      c.scaled ? scales.data() + 3 * e : nullptr, c.rotated);
                 }
                 for (int r = 0; r < kHidden; ++r) { want[r] += weights[t * kTopK + j] * o[r]; }
             }
@@ -474,7 +541,21 @@ int run_case(const Case& c, std::uint32_t seed) {
                       << " rms=" << rms << " max=" << max << '\n';
             return ok ? 0 : 1;
         };
-        if (c.gate == QType::GGUF_NVFP4 && c.up == QType::GGUF_NVFP4 &&
+        if (c.rotated && c.gate == QType::GGUF_NVFP4) {
+            // Rotated experts keep the integer form whatever the owner permits.
+            ops::GgufMoeWeights tc = banks;
+            tc.tensor_core         = true;
+            tc.gate.aligned16 = tc.up.aligned16 = tc.down.aligned16 = true;
+            ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, tc, workspace, t_y, nullptr);
+            check(cudaDeviceSynchronize(), "rotated experts with tensor cores permitted");
+            std::vector<float> out(got.size());
+            d_y.copy_to_host(out.data(), out.size() * 4);
+            const bool same = std::memcmp(out.data(), got.data(), got.size() * 4) == 0;
+            std::cout << (same ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                      << ", tensor cores permitted\n";
+            failures += same ? 0 : 1;
+        }
+        if (!c.rotated && c.gate == QType::GGUF_NVFP4 && c.up == QType::GGUF_NVFP4 &&
             c.down == QType::GGUF_NVFP4 && tokens <= 8 && bf16_tensor_cores()) {
             // The tensor-core form: BF16 tensor-core products of the stored weights with the BF16
             // inputs and middles, no q8_1 activation. The routed sum differs from the FP64 oracle
@@ -553,7 +634,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
                     ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
-                                                               c.scaled, kTopK));
+                                                               c.scaled, kTopK, c.rotated));
                 for (std::size_t p = 0; p < n; ++p) {
                     const int begin = ends[p], end = ends[p + 1];
                     tables.push_back(gate.range_table(begin, end));
@@ -565,7 +646,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                                                     bank.row_bytes};
                     };
                     const std::size_t base = tables.size() - 3;
-                    const ops::GgufMoeWeights part_banks{view(gate, base),
+                    const ops::GgufMoeWeights part_banks = rotate({view(gate, base),
                                                          view(up, base + 1),
                                                          view(down, base + 2),
                                                          sgate.view(),
@@ -576,7 +657,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                                                          kWidth,
                                                          true,
                                                          static_cast<const float*>(d_scales.p),
-                                                         kHidden, false, kTopK};
+                                                         kHidden, false, kTopK});
                     fixed.emplace_back(std::size_t(kHidden) * tokens * 8);
                     parts.push_back(Tensor(fixed.back().p, DType::I64, {kHidden, tokens}));
                     ops::moe_experts_gguf_part(t_m, t_ids, t_w, p == at ? &t_s : nullptr,
@@ -618,7 +699,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
                     ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
-                                                               c.scaled, kTopK));
+                                                               c.scaled, kTopK, c.rotated));
                 const auto table_of = [&](const DeviceBuffer& run) {
                     DeviceBuffer table(sizeof(void*));
                     table.copy_from_host(&run.p, sizeof(void*));
@@ -667,7 +748,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                     buffers.push_back(table_of(up_run));
                     buffers.push_back(table_of(down_run));
                     const std::size_t base = buffers.size() - 6;
-                    const ops::GgufMoeWeights part_banks{
+                    const ops::GgufMoeWeights part_banks = rotate({
                         view(gate.format, buffers[base], gate.row_bytes),
                         view(up.format, buffers[base + 1], up.row_bytes),
                         view(down.format, buffers[base + 2], down.row_bytes),
@@ -679,7 +760,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                         width,
                         true,
                         static_cast<const float*>(d_scales.p),
-                        kHidden, false, kTopK};
+                        kHidden, false, kTopK});
                     buffers.push_back(std::move(gate_run));
                     buffers.push_back(std::move(up_run));
                     buffers.push_back(std::move(down_run));
@@ -727,7 +808,8 @@ int run_case(const Case& c, std::uint32_t seed) {
             };
             {
                 auto scope       = workspace.scope();
-                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
+                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK,
+                                                                banks.input_signs);
                 ops::moe_experts_gguf_add(stage, t_m, t_ids, t_w, &t_s, banks, workspace, nullptr);
                 ops::moe_experts_gguf_finish(stage, t_y, nullptr);
             }
@@ -774,7 +856,8 @@ int run_case(const Case& c, std::uint32_t seed) {
             }
             {
                 auto scope       = workspace.scope();
-                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
+                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK,
+                                                                banks.input_signs);
                 ops::moe_experts_gguf_add(stage, t_m, t_first, t_w, &t_s, banks, workspace, nullptr);
                 ops::moe_experts_gguf_add(stage, t_m, t_second, t_w, nullptr, banks, workspace,
                                           nullptr);
@@ -872,8 +955,16 @@ int run_case(const Case& c, std::uint32_t seed) {
                 const Tensor t_first(d_first.p, DType::I32, {kTopK, tokens});
                 const Tensor t_second(d_second.p, DType::I32, {kTopK, tokens});
                 {
-                    auto scope       = workspace.scope();
-                    const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
+                    // A caller that computes experts itself holds their rotated input in the same
+                    // workspace, and begin takes it.
+                    auto scope = workspace.scope();
+                    Tensor read;
+                    if (c.rotated) {
+                        read = workspace.alloc(DType::BF16, {kHidden, tokens});
+                        ops::moe_experts_rotate(t_m, banks.input_signs, read, nullptr);
+                    }
+                    const auto stage = ops::moe_experts_gguf_begin(
+                        t_m, workspace, nullptr, kTopK, banks.input_signs, c.rotated ? &read : nullptr);
                     ops::moe_experts_gguf_add(stage, t_m, t_first, t_w, &t_s, banks, workspace,
                                               nullptr);
                     ops::moe_experts_gguf_add(stage, t_m, t_second, t_w, nullptr, banks, workspace,
@@ -1358,6 +1449,99 @@ int main() {
              4,
              {1, 8, 24, 260},
              kExperts},
+            // Rotated inputs and middles over a type the other cases run without.
+            {"q2_0 rotated bank",
+             Q::GGUF_Q2_0,
+             Q::GGUF_Q2_0,
+             Q::GGUF_IQ4_NL,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 3, 8, 9, 64},
+             kExperts, false, 0, true},
+            // The tensor-core form reads the inputs as they are, so these keep the integer one.
+            {"nvfp4 rotated bank",
+             Q::GGUF_NVFP4,
+             Q::GGUF_NVFP4,
+             Q::GGUF_NVFP4,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 3, 8, 9},
+             kExperts, false, 0, true},
+            // Agention's trellis types: a Gyro release's pairs of them, on both kernels.
+            {"tq2_t rotated bank",
+             Q::GGUF_TQ2_T,
+             Q::GGUF_TQ2_T,
+             Q::GGUF_TQ2_T,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 2, 3, 8, 9, 24, 64, 260},
+             kExperts, false, 0, true},
+            {"tq2_t mixed routing",
+             Q::GGUF_TQ2_T,
+             Q::GGUF_TQ2_T,
+             Q::GGUF_TQ2_T,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {24, 64, 160},
+             30, false, 0, true},
+            {"tqk6/tqk7 rotated bank",
+             Q::GGUF_TQK6,
+             Q::GGUF_TQK6,
+             Q::GGUF_TQK7,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 3, 8, 24, 160},
+             30, false, 0, true},
+            {"tqk7/tqp5 unfused",
+             Q::GGUF_TQK7,
+             Q::GGUF_TQK6,
+             Q::GGUF_TQP5,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 5, 24, 160},
+             30, false, 0, true},
+            {"tqp5/tqp6 rotated bank",
+             Q::GGUF_TQP5,
+             Q::GGUF_TQP5,
+             Q::GGUF_TQP6,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 3, 8, 24, 160},
+             30, false, 0, true},
+            {"tqp6/tqp7 rotated bank",
+             Q::GGUF_TQP6,
+             Q::GGUF_TQP6,
+             Q::GGUF_TQP7,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 8, 24, 160},
+             30, false, 0, true},
+            {"tqp7/tqk6 rotated bank",
+             Q::GGUF_TQP7,
+             Q::GGUF_TQP7,
+             Q::GGUF_TQK6,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 8, 24, 160},
+             30, false, 0, true},
         };
         int failures       = 0;
         std::uint32_t seed = 4242;

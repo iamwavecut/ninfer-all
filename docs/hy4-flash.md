@@ -103,6 +103,18 @@ or warm expert cache at 0 and 512 MiB.
 `ninfer-serve --kv-page-budget N` keeps the sparse layers' latent KV and pooled index keys of every
 sequence in one pool of N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
+## Measurements
+
+AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25` (384 of 512 experts a block, 139,749,200,640 bytes with its FP8
+Engram table) on an RTX 4090 (450 W, driver 620.73, CUDA 13.4) with 385 GB of RAM, December 23, 2026:
+`--expert-residency host --max-context 66000`, one greedy request through `ninfer`, 256 tokens after a
+prompt of Wikipedia text, one run a cell, no drafts; the first token is the prompt over its rate.
+
+| Prompt | First token | Prefill | Decode |
+|---:|---:|---:|---:|
+| 4,074 | 5.7 s | 717 tok/s | 22.8 tok/s |
+| 63,807 | 90 s | 707 tok/s | 19.0 tok/s |
+
 ## Frontend Dialect
 
 Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:

@@ -364,6 +364,22 @@ repetitions, the first having spread ±22%.
 | RTX 4090 | 500 W | Ryzen 9 7950X | 13.4 | `89` |
 | RTX 3090 | 370 W | Threadripper PRO 3955WX | 12.8 | `86` |
 
+Recursive's NVFP4 build beside UD-Q4_K_XL on an RTX 4090 (450 W, driver 620.73, CUDA 13.4),
+December 23, 2026: one greedy request through `ninfer`, F16 KV but for the row marked INT8, 256
+tokens after a prompt of Wikipedia text, one run a cell; the first token is the prompt over its
+rate. The builds write different texts. NVFP4 is 22.9 GB, so its experts fit a 24 GB card beside a
+short context, or beside 65,536 tokens with `--kv-dtype int8 --prefill-chunk 1024`; UD-Q4_K_XL's do
+not.
+
+| Build | Experts | Prompt | First token | Prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| UD-Q4_K_XL | host | 4,064 | 0.23 s | 17,300 tok/s | 202.1 tok/s |
+| NVFP4 | host | 4,064 | 0.23 s | 17,400 tok/s | 262.4 tok/s |
+| NVFP4 | device, `--max-context 8192` | 4,064 | 0.25 s | 16,300 tok/s | 367.2 tok/s |
+| UD-Q4_K_XL | host | 63,974 | 6.1 s | 10,500 tok/s | 143.0 tok/s |
+| NVFP4 | host | 63,974 | 6.2 s | 10,400 tok/s | 171.6 tok/s |
+| NVFP4 | device, INT8 KV | 63,974 | 8.6 s | 7,450 tok/s | 210.1 tok/s |
+
 - **Context lookup.** `--lookup-ngram 4` at three drafts a round through `ninfer-serve` on the RTX
   5090, a greedy rewrite of a six-function Python module with type hints and docstrings (1,024 tokens, reasoning first):
   335.0 → 377.7 tok/s (1.13x), 164 of 255 proposed tokens accepted. The output equals plain

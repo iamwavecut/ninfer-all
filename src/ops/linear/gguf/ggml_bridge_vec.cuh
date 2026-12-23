@@ -129,6 +129,12 @@ constexpr std::string_view moe_columns_key(bool spread) {
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_IQ4_XS, "iq4_xs");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_MXFP4, "mxfp4");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_NVFP4, "nvfp4");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_TQ2_T, "tq2_t");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_TQK6, "tqk6");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_TQK7, "tqk7");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_TQP5, "tqp5");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_TQP6, "tqp6");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_TQP7, "tqp7");
     default: return {};
     }
 }
@@ -891,6 +897,39 @@ struct Decoder<GGML_TYPE_IQ2_XXS> {
         return cpu_product(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)));
     }
 };
+
+// Agention's trellis types: a block is four 32-value slices, each two lanes of eight codebook pairs
+// (tq.cuh); the value is d * TQ_LUT_I8_SCALE times the pair's int8.
+template <ggml_type type>
+struct TrellisDecoder {
+    static constexpr int kBlockElems = 128, kBlockBytes = sizeof(typename tq_block_info<type>::block_t),
+                         kTableWords = TQ_LUT_POINTS / 2;
+    __device__ static const std::uint32_t* table() {
+        return reinterpret_cast<const std::uint32_t*>(tq_lut_i8);
+    }
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
+                                                  const std::uint32_t* tab, Slice& s) {
+        const auto* lut = reinterpret_cast<const std::uint16_t*>(tab);
+        s.f[0]          = half_at(b) * TQ_LUT_I8_SCALE;
+        tq_lane_codes<type>(b + 2, 2 * u, lut, s.w);
+        tq_lane_codes<type>(b + 2, 2 * u + 1, lut, s.w + 4);
+    }
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
+        return cpu_product(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)));
+    }
+};
+template <>
+struct Decoder<GGML_TYPE_TQ2_T> : TrellisDecoder<GGML_TYPE_TQ2_T> {};
+template <>
+struct Decoder<GGML_TYPE_TQK6> : TrellisDecoder<GGML_TYPE_TQK6> {};
+template <>
+struct Decoder<GGML_TYPE_TQK7> : TrellisDecoder<GGML_TYPE_TQK7> {};
+template <>
+struct Decoder<GGML_TYPE_TQP5> : TrellisDecoder<GGML_TYPE_TQP5> {};
+template <>
+struct Decoder<GGML_TYPE_TQP6> : TrellisDecoder<GGML_TYPE_TQP6> {};
+template <>
+struct Decoder<GGML_TYPE_TQP7> : TrellisDecoder<GGML_TYPE_TQP7> {};
 
 template <>
 struct Decoder<GGML_TYPE_IQ2_XS> {
@@ -3564,9 +3603,8 @@ void slice_dequantize(const void* weight, std::int64_t row_bytes, int k, const s
     template void ninfer::ops::gguf::detail::slice_dequantize<TYPE, DST>(                          \
         const void*, std::int64_t, int, const std::int32_t*, int, DST*, std::int64_t, cudaStream_t)
 
-#define NINFER_GGUF_VECTOR_INSTANCE(TYPE)                                                          \
-    template void ninfer::ops::gguf::detail::vec_launch<TYPE>(                                     \
-        const ninfer::ops::gguf::detail::VecJobs&, int, bool, cudaStream_t);                       \
+// The routed experts' products alone (Agention's trellis types).
+#define NINFER_GGUF_MOE_VECTOR_INSTANCE(TYPE)                                                      \
     template void ninfer::ops::gguf::detail::moe_launch<TYPE>(                                     \
         const ninfer::ops::gguf::detail::MoeVecArgs&, int, int, bool, cudaStream_t);               \
     template void ninfer::ops::gguf::detail::moe_decode_up_launch<TYPE>(                           \
@@ -3574,7 +3612,12 @@ void slice_dequantize(const void* weight, std::int64_t row_bytes, int k, const s
     template void ninfer::ops::gguf::detail::moe_decode_down_launch<TYPE>(                         \
         const ninfer::ops::gguf::MoeDecodeDownArgs&, int, cudaStream_t);                           \
     template void ninfer::ops::gguf::detail::moe_decode_prep_launch<TYPE>(                         \
-        const ninfer::ops::gguf::MoeDecodePrepArgs&, cudaStream_t);                                \
+        const ninfer::ops::gguf::MoeDecodePrepArgs&, cudaStream_t)
+
+#define NINFER_GGUF_VECTOR_INSTANCE(TYPE)                                                          \
+    template void ninfer::ops::gguf::detail::vec_launch<TYPE>(                                     \
+        const ninfer::ops::gguf::detail::VecJobs&, int, bool, cudaStream_t);                       \
+    NINFER_GGUF_MOE_VECTOR_INSTANCE(TYPE);                                                         \
     NINFER_GGUF_SLICE_DEQUANTIZE_INSTANCE(TYPE, half);                                             \
     NINFER_GGUF_SLICE_DEQUANTIZE_INSTANCE(TYPE, __nv_bfloat16);                                    \
     NINFER_GGUF_SLICE_DEQUANTIZE_INSTANCE(TYPE, float)

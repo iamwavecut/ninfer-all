@@ -38,8 +38,8 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, table_digest,
-                          table_source as gguf_table_source,
+from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, refuse_rotated,
+                          table_digest, table_source as gguf_table_source,
                           with_stored_experts)
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
@@ -337,6 +337,7 @@ def _load_resources(root: Path, vocab: int, overrides: dict):
 
 
 def _matrix(gguf: Hy4GGUFShards, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+    refuse_rotated(gguf.kv, tensor)
     return matrix_source(gguf.file(tensor), tensor, shape)
 
 

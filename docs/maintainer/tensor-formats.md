@@ -88,9 +88,23 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 | `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
 | `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
 | `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
+| `gguf_tq2_t` | 144 | 128 | 34 | 2.125 |
+| `gguf_tqk6` | 145 | 128 | 26 | 1.625 |
+| `gguf_tqk7` | 146 | 128 | 30 | 1.875 |
+| `gguf_tqp5` | 147 | 128 | 42 | 2.625 |
+| `gguf_tqp6` | 148 | 128 | 50 | 3.125 |
+| `gguf_tqp7` | 149 | 128 | 58 | 3.625 |
 
 `gguf_q1_0` values are the scale or its negative; `gguf_q4_1` and `gguf_q5_1` values are an unsigned
 code times the first binary16 word plus the second.
+
+The last six are the trellis blocks of [Agention's llama.cpp](https://gitlab.com/agentionai-group/llama.cpp),
+stored for routed experts only: a binary16 scale `d`, then a circular bit stream of 32 steps of four
+values (`tq2_t`, `tqk6`, `tqk7`) or 64 of two. A step's state is 15 bits of the stream, its own and
+those of the steps before it; the high bits of the state times `0x9e3779b1` pick one of 2,048 points,
+two values each, and the next bits the step's second point. A value is `d` times an int8 coordinate
+times `3.984375 / 127`: Agention's CUDA kernels multiply by the same int8 codebook, which is its
+binary16 codebook rounded to one scale (relative RMS difference 0.0085).
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and

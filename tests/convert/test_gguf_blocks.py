@@ -37,6 +37,12 @@ GGML_BLOCKS = {
     41: (128, 18),
     42: (64, 18),
     143: (128, 28),
+    144: (128, 34),
+    145: (128, 26),
+    146: (128, 30),
+    147: (128, 42),
+    148: (128, 50),
+    149: (128, 58),
 }
 
 
@@ -567,6 +573,24 @@ def test_rotated_prismml_gguf_is_refused(tmp_path):
     with GGUFFile(path) as gguf:
         with pytest.raises(ValueError, match="bonsai2_27b_ternary"):
             gguf_blocks.validate(gguf)
+
+
+def test_rotated_and_trellis_matrices_stay_with_the_recipes_that_read_them(tmp_path):
+    # Every family's recipe reads its matrices here; only a recipe that stores the signs may read a
+    # rotated one, and only routed experts have products of trellis blocks.
+    path = tmp_path / "gyro.gguf"
+    kv = {"general.architecture": "x", "prism.hadamard.weight_names": ["blk.0.ffn_up_exps.weight"]}
+    write_gguf(path, kv, [("blk.0.ffn_up_exps.weight", (2, 128), 144, bytes(68)),
+                          ("blk.0.ffn_down_exps.weight", (2, 128), 144, bytes(68)),
+                          ("blk.0.ffn_up.weight", (2, 128), 144, bytes(68))])
+    with GGUFFile(path) as gguf:
+        gguf_blocks.matrix_source(gguf, "blk.0.ffn_down_exps.weight", (2, 128))
+        gguf_blocks.block_source(gguf, "blk.0.ffn_up_exps.weight", (2, 128), gguf_blocks.rows(),
+                                 rotated=True)
+        with pytest.raises(ValueError, match="Hadamard"):
+            gguf_blocks.matrix_source(gguf, "blk.0.ffn_up_exps.weight", (2, 128))
+        with pytest.raises(ValueError, match="outside the routed experts"):
+            gguf_blocks.matrix_source(gguf, "blk.0.ffn_up.weight", (2, 128))
 
 
 def test_nvfp4_blocks_keep_the_values_of_pair_packed_rows():

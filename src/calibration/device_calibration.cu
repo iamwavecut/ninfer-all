@@ -512,7 +512,8 @@ SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
                        qtype == QType::GGUF_IQ3_XXS || qtype == QType::GGUF_IQ3_S ||
                        qtype == QType::GGUF_IQ1_S || qtype == QType::GGUF_MXFP4 ||
                        qtype == QType::GGUF_PTQ1_0 || qtype == QType::GGUF_Q1_0 ||
-                       qtype == QType::GGUF_Q4_1 || qtype == QType::GGUF_Q5_1;
+                       qtype == QType::GGUF_Q4_1 || qtype == QType::GGUF_Q5_1 ||
+                       (qtype >= QType::GGUF_TQ2_T && qtype <= QType::GGUF_TQP7);
     if (!known || block.elements == 0 || k % block.elements != 0) {
         throw std::invalid_argument("calibration: unsupported GGUF vector weight format");
     }
@@ -1555,6 +1556,12 @@ constexpr MoeColumnsFormat kMoeColumnsFormats[] = {
     {QType::GGUF_IQ4_XS, "iq4_xs", ops::gguf::GgmlType::IQ4_XS},
     {QType::GGUF_MXFP4, "mxfp4", ops::gguf::GgmlType::MXFP4},
     {QType::GGUF_NVFP4, "nvfp4", ops::gguf::GgmlType::NVFP4},
+    {QType::GGUF_TQ2_T, "tq2_t", ops::gguf::GgmlType::TQ2_T},
+    {QType::GGUF_TQK6, "tqk6", ops::gguf::GgmlType::TQK6},
+    {QType::GGUF_TQK7, "tqk7", ops::gguf::GgmlType::TQK7},
+    {QType::GGUF_TQP5, "tqp5", ops::gguf::GgmlType::TQP5},
+    {QType::GGUF_TQP6, "tqp6", ops::gguf::GgmlType::TQP6},
+    {QType::GGUF_TQP7, "tqp7", ops::gguf::GgmlType::TQP7},
 };
 
 // One column a pass against the requested chunk of the MoE vector products, which compute the same
