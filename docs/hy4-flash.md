@@ -132,6 +132,6 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, 3 by default, at most 7) is supported; no standalone draft model or
+  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is supported; no standalone draft model or
   vision tower is part of the release.
 - No pipeline stages (`--devices` without `--tensor-parallel`).
