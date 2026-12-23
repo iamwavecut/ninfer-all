@@ -659,6 +659,16 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
+    // Beside Qwen3.8-Flash-Next's drafter a context lookup proposes the rows of tables alone, for
+    // one request on one device. The GSQ-RCO Q2_0 with host experts on an RTX 5090 decoded 7,230
+    // greedy tokens of a numbered JSON array at 602 tok/s with a lookup against 486, the same text;
+    // its copies helped an essay by 3.7% and lost 10.6% on a proof that repeats its terms.
+    const auto table_rows = [&] {
+        if (single && !latent && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram     = SpeculativeOptions::kAutomaticLookupNgram;
+            speculative.lookup_rows_only = true;
+        }
+    };
     // The block drafter keeps a slot for every request; past kMaximumSpeculativeRows requests MTP
     // drafts instead. Qwen4-35B-A3B keeps its MTP block beside RadixArk's drafter.
     if (flash_next && !a3b && !stages && components.contains("dflash2") &&
@@ -670,6 +680,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
         if (!speculative.draft_min_p) {
             speculative.draft_min_p = SpeculativeOptions::kAutomaticDFlash2MinP;
         }
+        table_rows();
         return options;
     }
     if (!components.contains("mtp")) { return options; }
@@ -693,6 +704,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (lookup && speculative.lookup_ngram == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
+    if (flash_next && !a3b) { table_rows(); }
     return options;
 }
 

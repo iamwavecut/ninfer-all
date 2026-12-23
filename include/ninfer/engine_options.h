@@ -129,7 +129,9 @@ struct SpeculativeOptions {
     // Qwen3.8-Flash-Next with host experts with its DFlash2 drafter, kAutomaticDFlash2Tokens a
     // round verified through the first draft at or below kAutomaticDFlash2MinP, or without one with
     // its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
-    // kAutomaticDraftMinP, a round of several requests with a CPU share verifying at most the
+    // kAutomaticDraftMinP, at max_concurrency 1 on one device beside a lookup for the rows of
+    // tables alone (lookup_rows_only), a round of several requests with a CPU share verifying at
+    // most the
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
     // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
     // max_concurrency up to kMaximumMtpRows on one device, with device or host experts

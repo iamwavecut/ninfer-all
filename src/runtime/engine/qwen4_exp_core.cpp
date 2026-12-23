@@ -365,12 +365,15 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
-    // A lookup's rounds verify as many drafts as it proposes, up to a width of its own; the
-    // drafter's rounds keep --draft-tokens.
-    const std::uint32_t lookup_drafts =
+    // A lookup's rounds verify as many drafts as it proposes, up to a width of its own, for copies
+    // and a table's rows alike; the drafter's rounds keep --draft-tokens.
+    const runtime::LookupWidths lookups =
         runtime::lookup_widths(speculative, models::qwen4_exp::kMaxLookupDrafts,
-                               SpeculativeOptions::kAutomaticLookupDraftTokens, family)
-            .copies;
+                               SpeculativeOptions::kAutomaticLookupDraftTokens, family);
+    const std::uint32_t lookup_drafts =
+        lookups.copies != 0 || lookups.rows == 0
+            ? lookups.copies
+            : std::min(lookups.rows, SpeculativeOptions::kAutomaticLookupDraftTokens);
     if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !drafts) {
         throw std::invalid_argument("--adaptive-mtp requires --spec mtp, dflash2 or dspine");
     }
@@ -1044,10 +1047,16 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                            speculative.draft_tokens,
                            proposal ? ", through the proposal head" : "");
         if (lookup_drafts != 0) {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                               "%s: context lookup, %u-token match, up to %u drafts a round",
-                               family.c_str(), speculative.lookup_ngram,
-                               instance->executor->options().lookup_tokens);
+            const std::uint32_t most = instance->executor->options().lookup_tokens;
+            if (lookups.copies != 0) {
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "%s: context lookup, %u-token match, up to %u drafts a round",
+                                   family.c_str(), speculative.lookup_ngram, most);
+            } else {
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "%s: a table's rows, up to %u drafts a round", family.c_str(),
+                                   most);
+            }
         }
         if (speculative.ngram_draft_tokens != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1317,6 +1326,7 @@ struct Qwen4ExpCore::Impl {
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     const std::uint32_t lookup_drafts; // the most drafts a context lookup proposes a round
+    const bool rows_only;              // the lookup proposes a table's rows and no copies
     const std::uint32_t verify_drafts; // the most drafts a round verifies: the wider of the two
     // Under the automatic drafting with a CPU share of host experts' misses, the widest
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
@@ -1445,6 +1455,8 @@ struct Qwen4ExpCore::Impl {
                                                             : 0),
           drafts(i.executor->draft_tokens()), lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
+          rows_only(options.speculative.lookup_rows_only &&
+                    options.speculative.lookup_draft_tokens == 0),
           verify_drafts(i.executor->verify_tokens()),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
           plain_width(i.executor->plain_step_width()), draft_rows(i.executor->speculative_rows()),
@@ -4085,8 +4097,8 @@ struct Qwen4ExpCore::Impl {
         ledger.push_back(r.feed.front());
         auto& cursor = slots[r.slot].lookup_cursor;
         const auto matched =
-            runtime::lookup_draft(ledger, lookup_ngram, room, out.data(), cursor, &r.lookup_index,
-                                  {&instance.frontend.digit_tokens(), room});
+            runtime::lookup_draft(ledger, lookup_ngram, rows_only ? 0 : room, out.data(), cursor,
+                                  &r.lookup_index, {&instance.frontend.digit_tokens(), room});
         auto found =
             r.copy_window.limit(matched, width, ledger.size() - cursor.lag, r.prompt_tokens.size());
         if (copies_only && !cursor.rows &&
