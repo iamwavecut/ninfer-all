@@ -267,7 +267,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                             !options.nvfp4_w4a16 &&
                             !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
-    executor.tensor_transport = options.tensor_parallel_transport;
+    executor.tensor_transport       = options.tensor_parallel_transport;
+    executor.tensor_prompt_partials = options.tensor_parallel_prompt_partials;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.image_cells   = image_cells;
     executor.frame_cells   = frame_cells;

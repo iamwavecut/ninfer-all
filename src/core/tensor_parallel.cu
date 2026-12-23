@@ -1341,6 +1341,9 @@ std::size_t TensorParallelExchange::device_bytes() const noexcept {
     if (rank.rounded[0] != nullptr) {
         bytes += kSlots * rounded_bytes(slot_bytes_ / sizeof(float));
     }
+    if (rank.staged != nullptr) {
+        bytes += (ranks_.size() - 1) * rounded_bytes(slot_bytes_ / sizeof(float));
+    }
     if (rank.inbox[0] != nullptr) {
         bytes += kSlots * (ranks_.size() - 1) * inbox_values_ * sizeof(float);
     }
@@ -1394,6 +1397,13 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
                 if (options.rounded_partials != TensorParallelPartials::Fp32) {
                     check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.rounded[slot]),
                                                 rounded_bytes(slot_bytes_ / sizeof(float))),
+                                     "cudaMalloc");
+                }
+                if (slot == 0 && options.stage_pieces &&
+                    options.rounded_partials != TensorParallelPartials::Fp32) {
+                    check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.staged),
+                                                (context.size() - 1) *
+                                                    rounded_bytes(slot_bytes_ / sizeof(float))),
                                      "cudaMalloc");
                 }
                 // Events cannot be created while a stream captures, so all exist up front. A
@@ -1493,6 +1503,8 @@ void TensorParallelExchange::release() noexcept {
                 *event = nullptr;
             }
         }
+        if (rank.staged != nullptr) { (void)ninfer::free_device_memory(rank.staged); }
+        rank.staged = nullptr;
         if (rank.side != nullptr) { (void)cudaStreamDestroy(rank.side); }
         rank.side = nullptr;
         if (rank.host_words != nullptr) { (void)ninfer::free_host_memory(rank.host_words); }
@@ -2386,6 +2398,17 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
             default:
                 rounded_parts[r] =
                     reinterpret_cast<const unsigned char*>(ranks_[r].host_slot[slot]) + start;
+                if (self.staged != nullptr && stream == self.side && r < contributors) {
+                    const std::size_t row = rounded_bytes(slot_bytes_ / sizeof(float));
+                    unsigned char* staged = self.staged + (r < rank ? r : r - 1) * row + start;
+                    check(cudaMemcpyAsync(staged + partial_bytes(partials, range.begin),
+                                          rounded_parts[r] + partial_bytes(partials, range.begin),
+                                          partial_bytes(partials, range.end) -
+                                              partial_bytes(partials, range.begin),
+                                          cudaMemcpyHostToDevice, stream),
+                          "staging copy");
+                    rounded_parts[r] = staged;
+                }
                 break;
             }
             continue;

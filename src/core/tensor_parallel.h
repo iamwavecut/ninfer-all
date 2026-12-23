@@ -208,6 +208,11 @@ struct TensorParallelExchangeOptions {
     std::vector<TensorParallelBand> routes;
     // Largest partial exchanged as words.
     std::size_t words_bytes = 32U << 10U;
+    // Under Host, bring the other ranks' rounded partials of a piece into device memory before its
+    // reduce, which otherwise reads them over the bus and holds the shaders for that long, beside
+    // a compute stream that wants them. It takes the device memory of one slot's rounded partials
+    // per other rank.
+    bool stage_pieces = false;
     // How many exchanges every rank has already counted (tests: an epoch close to the wrap).
     std::uint32_t words_count = 0;
     // The rounded partials prompt exchanges ask for, Bf16 or Int8 (Fp32: none). Each rank then
@@ -328,6 +333,9 @@ private:
         // The rank's partial rounded, per slot (`rounded_partials`): half a slot of bytes, BF16
         // values or 8-bit blocks.
         std::array<unsigned char*, kSlots> rounded{};
+        // `stage_pieces`: [ranks - 1] copies of a slot's rounded partials, the other ranks' in rank
+        // order without the rank itself, each piece at its place.
+        unsigned char* staged = nullptr;
         // PeerWrite: [ranks - 1][inbox_values_] partials, or owners' ranges of them, the other
         // ranks stored here, in rank order without the rank itself.
         std::array<float*, kSlots> inbox{};

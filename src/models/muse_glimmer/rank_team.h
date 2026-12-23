@@ -54,8 +54,19 @@ public:
     // Where `rank` writes its FP32 partial of the next exchange.
     [[nodiscard]] float* partial(std::size_t rank) const;
     // Stores the sum of the partials ranks [0, contributors) wrote, `count` FP32 values, at `out` on
-    // every rank (TensorParallelSum::StoreFp32), each rank's `out` its own.
-    void exchange(std::size_t rank, float* out, std::int64_t count, std::size_t contributors);
+    // every rank (TensorParallelSum::StoreFp32), each rank's `out` its own. `partials` other than
+    // FP32 cross rounded, which every rank asks alike and the team's exchange must hold copies for.
+    void exchange(std::size_t rank, float* out, std::int64_t count, std::size_t contributors,
+                  TensorParallelPartials partials = TensorParallelPartials::Fp32);
+    // The same for one run of an exchange's values, `count` from `piece.offset`, which crosses on
+    // the ranks' side streams while their own streams go on (Pieces in core/tensor_parallel.h).
+    // `out` is the run's own; what reads it follows take_back(). Runs come in order, and the
+    // exchange ends with its `last`.
+    void exchange_piece(std::size_t rank, TensorParallelPiece piece, float* out,
+                        std::int64_t count, std::size_t contributors,
+                        TensorParallelPartials partials, bool last);
+    // `rank`'s stream waits for the last exchange of run `index`. A run's next exchange follows it.
+    void take_back(std::size_t rank, std::size_t index);
     // Rank 0's `bytes` at its `buffer`, written on its stream, into every other rank's `buffer`;
     // rank 0's stream goes on once every copy has read them.
     void broadcast(std::size_t rank, void* buffer, std::size_t bytes);
@@ -83,6 +94,10 @@ private:
     std::array<std::vector<std::array<cudaEvent_t, 2>>, kKinds> marks_;
     std::size_t forks_ = 0, joins_ = 0, broadcasts_ = 0, serials_ = 0;
     // What each rank brings to the meeting in progress.
+    // Pieces: each rank's stream for its publishes, so that one piece leaves while the piece before
+    // it arrives on the side stream, and the events that end them.
+    std::vector<cudaStream_t> outward_;
+    std::vector<std::array<cudaEvent_t, TensorParallelExchange::kPieces>> sent_;
     std::vector<void*> pending_;
     std::vector<char> votes_;
 

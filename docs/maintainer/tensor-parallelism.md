@@ -652,6 +652,19 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
   between two sets of events. A pass exchanges twice a block, 104 times a decode step (102 when the
   last block skips its MLP). The decode and verification graphs are captured once over every rank's
   stream.
+- **Prompt passes in runs.** A pass of 512 rows or more divides its rows into up to four runs of
+  whole 64-row blocks (at least 256 rows, but for the last), and each run is a piece of both of a
+  block's exchanges (`RankTeam::exchange_piece`): its partials cross on streams beside the compute
+  stream, which goes on with the next run. A run attends over the keys up to its own last row; a
+  pass of several sequences or branches, or over quantized or sealed keys, attends in one call. The
+  block's MLP exchange stays under way into the next block, whose first step on each run adds it to
+  the residual. Two things keep the crossing off the compute stream's time: with rounded partials
+  over host memory, a card copies the other ranks' partials into device memory before it adds them
+  (`stage_pieces`), since a kernel that reads them over the bus holds the shaders meanwhile; and
+  each card publishes on a stream of its own, so that one run leaves while the run before arrives.
+  Two RTX 5060 Ti on PCIe 3.0 x8 without peer access, NVFP4 weights, 2048-token chunks, an
+  11,846-token prompt: 967 tok/s with whole FP32 exchanges, 1,843 with whole `int8` ones, 2,096
+  with `int8` runs alone and 3,629 with both changes, the greedy answers equal.
 - **Numerics.** A rank's partial is its own heads' or rows' FP32 sum; the exchange adds the
   partials in rank order, so the result differs from one device's sum in the last bits and the
   greedy text can differ from one card's. One device keeps its own path, bit for bit as before.

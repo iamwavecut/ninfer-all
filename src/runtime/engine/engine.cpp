@@ -323,10 +323,12 @@ EngineOptions with_family_attention(EngineOptions options) {
     }
     if (options.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32 &&
         own_family_artifact(options.artifact_path) &&
-        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--tensor-parallel-prompt-partials applies to Qwen3_5ForCausalLM, "
-            "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
+            "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM, Qwen4ForCausalLM and Muse Glimmer "
+            "artifacts");
     }
     return options;
 }
