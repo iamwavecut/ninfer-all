@@ -45,6 +45,27 @@ families a lookup round takes its own width, `--lookup-draft-tokens`). Copy
 proposals match at least `--ngram-min-match` tokens, reach past the neural window and draw on
 tool results and retained sessions as well; the two can be combined.
 
+## Rows of a table
+
+A copy of the row above has the old numbers, so a table, a numbered list or a JSON array of records
+loses a copied proposal at its first id. On every family a context lookup (`--lookup-ngram`) first
+reads the last 1,024 tokens as rows and columns and proposes the next rows:
+
+- a number that changed by the same amount over the last three rows counts on, through a longer or
+  shorter one and with its leading zeros (`99`, `100`; `007`, `008`),
+- words and numbers that come round every two to four rows come round again,
+- a column that stayed the same stays,
+- a column that does none of this ends the proposal at its place in the row.
+
+A row length counts only if at least eight predictions of the last row are right and none is wrong,
+the columns without a prediction aside. Proposals of fewer than four tokens leave the round to the
+copy or the drafter. The target verifies the rows as it does any draft, so the text is the one the
+family's verification gives without them.
+
+A proposed row takes up to `--lookup-draft-tokens` drafts. Without that option it takes 31 on Muse
+Glimmer, the lookup's own width on the Flash-Next family, the drafter's window on Qwen3.5-core
+models and 7 on the others, where a copy may take fewer.
+
 ## Round shapes
 
 A round in which at least one row has a copy proposal is a copy round and verifies at the ngram
