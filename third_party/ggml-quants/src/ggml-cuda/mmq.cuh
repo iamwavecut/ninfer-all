@@ -1107,6 +1107,13 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_async_tiles_supported(
     return ggml_cuda_mmq_async_row_bytes(type) != 0 && J % 16 == 0 && J <= 128 && !fallback;
 }
 
+// NInfer: tile_y-only cp.async double-buffering for Q6_K (whose 210B blocks don't fit 8B/16B x_raw staging
+// within 99 KiB SMEM at J=128). Adds only tile_y_next (+18.4 KiB at J=128 -> 74.5 KiB <= 99 KiB).
+static constexpr __host__ __device__ bool ggml_cuda_mmq_async_y_only(
+        const ggml_type type, const int J, const bool fallback) {
+    return type == GGML_TYPE_Q6_K && J % 16 == 0 && J <= 128 && !fallback;
+}
+
 static __host__ bool ggml_cuda_mmq_async_tiles_available(const int cc) {
     const int arch = ggml_cuda_highest_compiled_arch(cc);
     return GGML_CUDA_CC_IS_NVIDIA(cc) && arch >= GGML_CUDA_CC_AMPERE;
@@ -1253,6 +1260,29 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_next * qk / ne_block) * sz);
             vec_dot(tile_x, tile_y_next, sum, MMQ_TILE_NE_K, j_max);
             cp_async_wait_all();
+            __syncthreads();
+        }
+    } else if constexpr (ggml_cuda_mmq_async_y_only(type, J, fallback)) { // NInfer
+        int * tile_y_next = tile_x + ggml_cuda_mmq_get_tile_x_ints<type, J, fallback, prec_src1>() + ggml_cuda_mmq_grid_bytes(type, J, experts)/int(sizeof(int));
+
+        if (kb0_start < kb0_stop) {
+            ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_start * qk / ne_block) * sz);
+        }
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+            cp_async_wait_all();
+            __syncthreads();
+
+            ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y_next, y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
+            vec_dot(tile_x, tile_y, sum, 0, j_max);
+            cp_async_wait_all();
+            __syncthreads();
+
+            const int kb0_next = kb0 + blocks_per_iter;
+            if (kb0_next < kb0_stop) {
+                ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_next * qk / ne_block) * sz);
+            }
+            vec_dot(tile_x, tile_y_next, sum, MMQ_TILE_NE_K, j_max);
             __syncthreads();
         }
     } else
@@ -1815,7 +1845,9 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     const size_t nbs_y_padded = GGML_PAD(nbs_y, config.nthreads*sizeof(int));
     const size_t nbs_async = async_tiles && ggml_cuda_mmq_async_tiles_supported(config.type, config.J, config.fallback) ?
-        nbs_y_padded + size_t(config.I)*ggml_cuda_mmq_async_row_bytes(config.type) : 0;
+        nbs_y_padded + size_t(config.I)*ggml_cuda_mmq_async_row_bytes(config.type) :
+        (!async_tiles && ggml_cuda_mmq_async_tiles_available(cc) && ggml_cuda_mmq_async_y_only(config.type, config.J, config.fallback) ?
+            nbs_y_padded : 0);
     return nbs_ids + GGML_PAD(nbs_x, 8) + nbs_y_padded + grid + nbs_async;
 }
 
