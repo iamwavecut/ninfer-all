@@ -10,7 +10,7 @@ fine-tune, quantised to NVFP4. The family has its executor (`src/models/muse_gli
 (`src/runtime/engine/muse_glimmer_core`), with the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols.
 
-Three artifacts carry the text model, the vision tower and the release's
+Five artifacts carry the text model, the vision tower and the release's
 [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant):
 
 | Artifact | File | Bytes | Components |
@@ -18,13 +18,15 @@ Three artifacts carry the text model, the vision tower and the release's
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer` | 19,305,465,860 (17.98 GiB) | `text`, `vision`, `dflash2` |
 | [Muse Glimmer 1.5 30B Uncensored NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` | 19,308,251,140 (17.98 GiB) | `text`, `vision`, `dflash2`, `ablation` |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer` | 16,247,476,992 (15.13 GiB) | `text`, `vision`, `dflash2` |
+| [Muse Glimmer 1.5 30B GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-ninferall-v4.ninfer` | 15,425,387,776 (14.37 GiB) | `text`, `vision`, `dflash2` |
+| [Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer` | 14,608,936,192 (13.61 GiB) | `text`, `vision`, `dflash2` |
 
 The Uncensored artifact adds OpenUncensored's
 [runtime ablation](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) as its
-`ablation` component; its weights are the same bytes as the NVFP4 artifact's. The GSQ-RCO IQ3_XXS
-artifact takes its text model from ISTA-DASLab's
-[3-bit GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
-([below](#gsq-rco-iq3_xxs)), the tower and the drafter from Meta's release.
+`ablation` component; its weights are the same bytes as the NVFP4 artifact's. The GSQ-RCO
+artifacts take their text model from ISTA-DASLab's
+[GGUFs](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) of 3.00, 2.75 and 2.50 bits a weight
+([IQ3_XXS](#gsq-rco-iq3_xxs), [IQ2_S and IQ2_XS](#gsq-rco-iq2_xs-and-iq2_s)), the tower and the drafter from Meta's release.
 
 ## Run
 
@@ -1032,6 +1034,64 @@ exchanged data through host memory, decode without drafts rose from 55.6 to 68.3
 ISTA-DASLab [reports](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) for this GGUF in llama.cpp, at reasoning
 effort `xhigh`, AIME25 98.96, GPQA-Diamond 90.40 and LiveCodeBench v6 91.62, against 100.00, 90.74 and 91.05
 for the BF16 model. These benchmarks were not repeated in NInfer.
+
+### GSQ-RCO IQ2_XS and IQ2_S
+
+The two smaller builds of the same series put the text model on a 12 GB card. They differ from IQ3_XXS in the
+formats alone: the same BF16 token table in host memory, vision tower and DFlash2 drafter, and the same
+[conversion](#gguf-blocks) with the other file as `--source gguf=`.
+
+| | IQ2_XS | IQ2_S | IQ3_XXS |
+|---|---:|---:|---:|
+| Text weights, bits a weight on average | 2.50 | 2.75 | 3.00 |
+| Text weights on the GPU | 7.72 GiB | 8.48 GiB | 9.24 GiB |
+| [Artifact](https://iamwavecut.github.io/ninfer-all/docs/models.html#muse-glimmer-15) | 13.61 GiB | 14.37 GiB | 15.13 GiB |
+| Mean NLL of 2,013 text tokens, lower is better | 2.1163 | 1.9457 | 1.9242 |
+| AIME25 | 97.50 | 98.96 | 98.96 |
+| GPQA-Diamond | 86.87 | 87.21 | 90.40 |
+| LiveCodeBench v6 | 85.90 | 90.29 | 91.62 |
+
+The mean NLL is the engine's on an RTX 4090. The last three rows are
+[ISTA-DASLab's](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF), of the GGUFs in llama.cpp at reasoning
+effort `xhigh`, and were not repeated in NInfer. IQ2_XS loses the most, in plain text and in code: take IQ2_S where it fits.
+
+**On a 12 GB card.** An RTX 3060 at 170 W under Linux, without a display, `--embedding-residency host`. Greedy requests through
+`ninfer-serve` with 256 new tokens, two a cell, the slower decode shown, release 2026-12-23.1:
+
+| Build | Context | Drafts | GPU memory | Input tokens | First token | Prompt tok/s | Decode tok/s |
+|---|---:|---|---:|---:|---:|---:|---:|
+| IQ2_XS | 65,536 | default | 11.4 GiB | 4,066 | 7.0 s | 581 | 42.9 |
+|  |  |  |  | 63,987 | 2 min 0 s | 533 | 28.3 |
+| IQ2_XS | 65,536 | none | 10.0 GiB | 4,066 | 7.0 s | 584 | 30.1 |
+|  |  |  |  | 63,987 | 1 min 59 s | 536 | 25.8 |
+| IQ2_S | 32,768 | default | 11.5 GiB | 4,066 | 6.9 s | 586 | 42.1 |
+| IQ2_S | 65,536 | none | 10.8 GiB | 4,066 | 6.8 s | 597 | 28.7 |
+|  |  |  |  | 63,987 | 1 min 57 s | 547 | 27.3 |
+
+At 65,536 tokens the drafter does not fit beside IQ2_S, with an `int8` cache either; without `--spec` the Engine then
+runs without drafts and says so in its log. With `--vision` at 32,768 tokens neither build has room for the
+drafter: 11.2 GiB for IQ2_XS and 10.5 GiB for IQ2_S, and each answered a question about an image. A card that also drives a
+desktop has less memory than these runs had. Windows was not tried. `configs/muse-glimmer-iq2_xs.ini`
+serves 65,536 tokens and `configs/muse-glimmer-iq2_s.ini` 32,768, both with drafts and without images.
+
+**On an RTX 4090** at 450 W, the same requests and release with a 65,536-token context:
+
+| Build | GPU memory, drafts and none | Input tokens | First token | Prompt tok/s | Decode tok/s | Default drafts, tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| IQ2_XS | 12.2 and 10.3 GiB | 4,066 | 1.2 s | 3,283 | 87.2 | 178.2 |
+|  |  | 63,994 | 20.7 s | 3,088 | 81.1 | 119.7 |
+| IQ2_S | 12.9 and 11.1 GiB | 4,066 | 1.2 s | 3,340 | 81.0 | 173.8 |
+|  |  | 63,994 | 20.2 s | 3,165 | 83.6 | 139.3 |
+| IQ3_XXS | 13.7 and 11.8 GiB | 4,066 | 1.2 s | 3,381 | 75.3 | 139.6 |
+|  |  | 63,994 | 19.9 s | 3,215 | 70.8 | 108.8 |
+
+Without drafts IQ2_XS decodes 15–16% faster than IQ3_XXS and IQ2_S 8–18%, with drafts 10–28% and 24–28%. Prompts
+read 1–4% slower.
+
+**Numerical checks.** All 627 text tensors of each artifact are the GGUF's, byte for byte, rows in the release's order. On the
+2,013 tokens of the first table an FP64 run of the stored weights gave a mean NLL of 2.1125 for IQ2_XS and
+1.9446 for IQ2_S. The engine gave 2.1163 and 1.9457 on the RTX 4090, and 2.1120 and 1.9506 on the RTX 3060: up to 0.006
+from it. IQ3_XXS came within 0.0003 on another passage.
 
 ## Convert
 
