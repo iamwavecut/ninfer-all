@@ -205,7 +205,10 @@ in the trunk (SPEC1, 15-bit codewords, 4 bits a weight) and 32 in the routed exp
 codewords, 2 bits a weight). A hash of a weight's codeword selects two FP16 halves whose sum, times
 4,096, is the weight, and the matrix works between orthonormal 128-point Hadamard transforms with
 FP16 sign vectors: y = s_out ⊙ H(Wᵀ H(s_in ⊙ x)). The converter stores the words and signs as the
-pack does (`uint16` and `fp16` objects) and the drafter's vectors as the release's. The executor's
+pack does (`uint16` and `fp16` objects) and the drafter's vectors as the release's. The packs of
+DeepSeek-V4.1-Flash-1214 store the routed experts' tiles by pairs of output tiles (sushi's
+`pair_major` order, tensors named `trellis_pm`); the converter puts those tiles back in input and
+output order, so both orders give the same objects. The executor's
 STQ product decodes each tile in registers and keeps the activations in FP32, for the 5 rows of a
 draft and the ring's rows in tiles of 8; the grouped `wo_a` and the routed experts (3 of 128 a row,
 all on the card) run as products over ids. The rest of a round, the rings, the Markov term and the
