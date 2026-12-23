@@ -1707,6 +1707,13 @@ int main() {
             }
         }
         for (const auto& c : cases()) {
+            if (c.qtype != QType::GGUF_Q4_0 && c.qtype != QType::GGUF_Q5_0) { continue; }
+            constexpr std::array<std::int32_t, 7> widths{1, 2, 3, 5, 7, 8, 9};
+            const ops::DeviceRouteForce force(
+                c.qtype == QType::GGUF_Q4_0 ? "gguf_vector/q4_0" : "gguf_vector/q5_0", "w1");
+            failures += run_type(c, seed, 2048, 256, widths);
+        }
+        for (const auto& c : cases()) {
             if (c.qtype != QType::GGUF_Q5_K) { continue; }
             ops::DeviceRouteForce force("gguf_projection/q5_k/12288x2048", "static_k");
             const std::array<std::int32_t, 2> widths{3, 8};
