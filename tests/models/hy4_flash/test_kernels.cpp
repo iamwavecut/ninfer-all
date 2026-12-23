@@ -33,6 +33,7 @@
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -617,8 +618,9 @@ std::vector<std::uint8_t> expert_blocks(QType q, int rows, int depth, std::mt199
 // activation, the weighted down rows) and as the CPU computes them from the inputs ExpertDelivery
 // copies (CpuExperts), at Hy4-Flash's shape (latent 1536, width 1536, 16 experts a token): their
 // 2^-32 fixed-point sums must be the same bits, all on the CPU and split between the two.
+// With `up_type` the gate rows (gate_up_type) and the up rows are two banks.
 void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19937& rng,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, std::optional<QType> up_type = std::nullopt) {
     namespace gguf     = ops::gguf;
     namespace md       = models::hy4_flash;
     constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 64, distinct = 3;
@@ -627,25 +629,36 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
     const auto gu_block = gguf_block_shape(gate_up_type), dn_block = gguf_block_shape(down_type);
     const std::int64_t gu_row = std::int64_t(kLat / gu_block.elements) * gu_block.bytes;
     const std::int64_t dn_row = std::int64_t(kWidth / dn_block.elements) * dn_block.bytes;
-    std::vector<std::vector<std::uint8_t>> gate_up, down;
-    std::vector<DeviceBuffer> banks;
+    const bool apart          = up_type.has_value();
+    const int gate_rows       = apart ? kWidth : 2 * kWidth;
+    const auto up_block       = gguf_block_shape(up_type.value_or(gate_up_type));
+    const std::int64_t up_row = std::int64_t(kLat / up_block.elements) * up_block.bytes;
+    std::vector<std::vector<std::uint8_t>> gate_up, up, down;
+    std::vector<DeviceBuffer> banks, up_banks;
     for (int i = 0; i < distinct; ++i) {
-        gate_up.push_back(expert_blocks(gate_up_type, 2 * kWidth, kLat, rng));
+        gate_up.push_back(expert_blocks(gate_up_type, gate_rows, kLat, rng));
+        if (apart) {
+            up.push_back(expert_blocks(*up_type, kWidth, kLat, rng));
+            up_banks.emplace_back(up.back().size());
+            up_banks.back().copy_from_host(up.back().data(), up.back().size());
+        }
         down.push_back(expert_blocks(down_type, kLat, kWidth, rng));
         banks.emplace_back(gate_up.back().size());
         banks.back().copy_from_host(gate_up.back().data(), gate_up.back().size());
         banks.emplace_back(down.back().size());
         banks.back().copy_from_host(down.back().data(), down.back().size());
     }
-    std::vector<const void*> table(2 * std::size_t(kExperts));
+    std::vector<const void*> table(3 * std::size_t(kExperts));
     for (int e = 0; e < kExperts; ++e) {
         table[std::size_t(e)]            = banks[2 * std::size_t(e % distinct)].p;
         table[std::size_t(kExperts + e)] = banks[2 * std::size_t(e % distinct) + 1].p;
+        if (apart) { table[std::size_t(2 * kExperts + e)] = up_banks[std::size_t(e % distinct)].p; }
     }
     DeviceBuffer d_table(table.size() * sizeof(void*));
     d_table.copy_from_host(table.data(), d_table.bytes);
     const auto* tables = static_cast<const void* const*>(d_table.p);
-    const gguf::MoeTable gu_table{tables, gu_row, 2 * kWidth, kLat, true, false};
+    const gguf::MoeTable gu_table{tables, gu_row, gate_rows, kLat, true, false};
+    const gguf::MoeTable up_table{tables + 2 * kExperts, up_row, kWidth, kLat, true, false};
     const gguf::MoeTable dn_table{tables + kExperts, dn_row, kLat, kWidth, true, false};
     const auto gu_type = ops::detail::gguf_type(gate_up_type);
     const auto dn_type = ops::detail::gguf_type(down_type);
@@ -698,9 +711,14 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
         rows.f32 = static_cast<float*>(d_gu.p);
         gguf::moe_vector_product(gu_type, gu_table, part, max_active, kTopK, kTopK, d_xq.p, tokens,
                                  rows, chunk, stream);
-        K::clamped_swiglu(static_cast<const float*>(d_gu.p), 2 * kWidth, pairs, kWidth, limit,
-                          static_cast<const float*>(d_scale.p), kTopK,
-                          static_cast<__nv_bfloat16*>(d_mid.p), kWidth, stream);
+        if (apart) {
+            rows.f32 += std::size_t(pairs) * kWidth;
+            gguf::moe_vector_product(ops::detail::gguf_type(*up_type), up_table, part, max_active,
+                                     kTopK, kTopK, d_xq.p, tokens, rows, chunk, stream);
+        }
+        K::clamped_swiglu(static_cast<const float*>(d_gu.p), apart ? kWidth : 2 * kWidth, pairs,
+                          kWidth, limit, static_cast<const float*>(d_scale.p), kTopK,
+                          static_cast<__nv_bfloat16*>(d_mid.p), kWidth, stream, apart);
         gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_mid.p), kWidth, pairs,
                                          nullptr, d_act.p, stream,
                                          gguf::vector_activation_transposed(dn_type, pairs));
@@ -736,7 +754,7 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
                  all_tokens);
     std::size_t gu_wrong = 0;
     std::vector<float> rows(std::size_t(tokens) * 2 * kWidth);
-    for (int p = 0; p < pairs; ++p) {
+    for (int p = 0; p < pairs && !apart; ++p) { // split banks: the sums below cover their rows
         const auto b = std::size_t(ids[std::size_t(p)] % distinct);
         ops::gguf_cpu_rows({gate_up_type, gate_up[b].data(), gu_row, 2 * kWidth, kLat}, in, 0,
                            2 * kWidth, rows.data(), std::size_t(2 * kWidth), backend);
@@ -776,8 +794,9 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
     std::size_t down_wrong = 0;
     for (std::size_t i = 0; i < sums; ++i) { down_wrong += down_sums[i] != whole[i] ? 1 : 0; }
 
-    md::CpuExperts cpu({md::CpuExpertLayer{gate_up_type, down_type, gu_row, dn_row}}, kLat, kWidth,
-                       kTopK, limit);
+    md::CpuExperts cpu({md::CpuExpertLayer{gate_up_type, down_type, gu_row, dn_row, apart,
+                                           up_type.value_or(gate_up_type), up_row}},
+                       kLat, kWidth, kTopK, limit);
     std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
     std::memcpy(inputs.data(), xq.data(), cpu.activation_bytes(tokens));
     d_w.copy_to_host(inputs.data() + cpu.activation_bytes(tokens), cpu.weight_bytes(tokens));
@@ -787,8 +806,9 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
         std::vector<std::vector<const std::byte*>> blobs;
         for (const std::int32_t e : experts) {
             const auto b = std::size_t(e % distinct);
-            blobs.push_back({reinterpret_cast<const std::byte*>(gate_up[b].data()),
-                             reinterpret_cast<const std::byte*>(down[b].data())});
+            blobs.push_back({reinterpret_cast<const std::byte*>(gate_up[b].data())});
+            if (apart) { blobs.back().push_back(reinterpret_cast<const std::byte*>(up[b].data())); }
+            blobs.back().push_back(reinterpret_cast<const std::byte*>(down[b].data()));
         }
         ExpertCpuProducts::Work work;
         work.experts  = experts;
@@ -830,15 +850,15 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
     d_fixed.copy_to_host(split.data(), sums * 8);
     std::size_t split_wrong = 0;
     for (std::size_t i = 0; i < sums; ++i) { split_wrong += split[i] != whole[i] ? 1 : 0; }
-    const std::string what = std::string("Hy4-Flash CPU experts ") + format_name(gate_up_type) + "/" +
-                             format_name(down_type) + " T=" + std::to_string(tokens) + " (" +
-                             ops::gguf_cpu_backend_name(backend) + "): " +
-                             std::to_string(active.size()) + " experts, " + std::to_string(wrong) +
-                             " sums differ all on the CPU, " + std::to_string(split_wrong) +
-                             " split, " + std::to_string(zero) + " zero; stages: " +
-                             std::to_string(gu_wrong) + " gate/up rows, " +
-                             std::to_string(act_wrong) + " middle activation words, " +
-                             std::to_string(down_wrong) + " down sums";
+    const std::string what =
+        std::string("Hy4-Flash CPU experts ") + format_name(gate_up_type) + "/" +
+        (apart ? std::string(format_name(*up_type)) + "/" : std::string()) +
+        format_name(down_type) + " T=" + std::to_string(tokens) + " (" +
+        ops::gguf_cpu_backend_name(backend) + "): " + std::to_string(active.size()) + " experts, " +
+        std::to_string(wrong) + " sums differ all on the CPU, " + std::to_string(split_wrong) +
+        " split, " + std::to_string(zero) + " zero; stages: " + std::to_string(gu_wrong) +
+        " gate/up rows, " + std::to_string(act_wrong) + " middle activation words, " +
+        std::to_string(down_wrong) + " down sums";
     std::cout << what << '\n';
     require(wrong == 0 && split_wrong == 0 && zero * 100 < sums && !even.empty() && !odd.empty(),
             what);
@@ -860,6 +880,8 @@ int main() {
             test_cpu_experts(QType::GGUF_IQ1_S, QType::GGUF_IQ1_S, tokens, rng, stream);
             test_cpu_experts(QType::GGUF_IQ1_S, QType::GGUF_Q2_K, tokens, rng, stream);
             test_cpu_experts(QType::GGUF_IQ2_S, QType::GGUF_IQ3_S, tokens, rng, stream);
+            test_cpu_experts(QType::GGUF_IQ1_S, QType::GGUF_Q2_K, tokens, rng, stream,
+                             QType::GGUF_IQ2_S);
         }
         check_cuda_test(cudaStreamDestroy(stream), "stream destroy");
         std::cout << "hy4_flash_kernels_test: PASS\n";

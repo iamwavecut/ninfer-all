@@ -485,7 +485,9 @@ def build_model(base, gguf: GGUFFile, *, mtp: GGUFFile | None = None,
         _drafter(model, store, component, records[component]["config"])
 
     def matrix(name, tensor, shape, inputs, source=gguf):
-        model.add(Parameter(name, shape, matrix_source(source, tensor, shape), inputs=tuple(inputs),
+        model.add(Parameter(name, shape, matrix_source(source, tensor, shape,
+                                                       scaled=tensor.endswith("ffn_down_exps.weight")),
+                            inputs=tuple(inputs),
                             residency=name.split("/", 1)[0]))
 
     def vector(name, tensor, shape, source=gguf):

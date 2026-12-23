@@ -132,13 +132,13 @@ struct LayerPlan : models::ExpertBankFormats {
     std::vector<Weight> qkv; // one [Q; K; V] parent, or the parts of a mixed-format block
     // The dense MLP's, or a MoE block's shared expert's, [gate; up] parent and down rows.
     Weight output, gate_up, down;
+    std::optional<Weight> up; // where a GGUF stores the gate and up rows in two formats
     int width = 0;
     const float *input_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr,
                 *sinks = nullptr;
     // MoE.
     int delivery_layer = -1;
     const float* router = nullptr;
-    std::int64_t gate_up_row_bytes = 0, down_row_bytes = 0;
     DeviceBuffer tables; // pointers: [E] gate, [E] up, [E] gate_up, [E] down
     bool gate_up_aligned16 = true, down_aligned16 = true;
     // Expert parallelism: rank r's tables (r > 0) in its device memory, entries of the experts it
@@ -445,43 +445,29 @@ struct Executor::Impl {
             p.k_norm     = fp32(model, lw.attention.key_norm, head_dim);
             p.sinks      = fp32(model, lw.attention.sinks, query_heads);
             if (!p.moe) {
-                p.gate_up = matrix(model, {*lw.mlp_gate, *lw.mlp_up});
+                set_gate_up(p, *lw.mlp_gate, *lw.mlp_up);
                 p.down    = matrix(model, {*lw.mlp_down});
                 p.width   = int(config.intermediate_size);
             } else {
                 const MoeWeights& mw = *lw.moe;
                 const int e = int(config.num_experts), width = int(config.moe_intermediate_size);
-                p.gate_up = matrix(model, {mw.shared_gate, mw.shared_up});
+                set_gate_up(p, mw.shared_gate, mw.shared_up);
                 p.down    = matrix(model, {mw.shared_down});
                 p.width   = int(config.shared_intermediate_size);
                 p.router  = fp32(model, mw.router, e * hidden);
                 if (model.expert_residency() == ExpertResidency::Device) {
                     // The tables of the rank's experts `held` (ascending ids), in that order in the two banks.
-                    const auto bank_tables = [&](WeightId gate_up_id, WeightId down_id,
+                    const auto bank_tables = [&](WeightId gate_up_id, std::optional<WeightId> up_id,
+                                                 WeightId down_id,
                                                  std::span<const std::uint32_t> held) {
                         const Weight gate_up = matrix(model, {gate_up_id});
                         const Weight down    = matrix(model, {down_id});
-                        if (p.gate_up_row_bytes == 0) {
-                            p.set_formats(gate_up.qtype, down.qtype);
-                            p.gate_up_row_bytes = row_bytes(gate_up);
-                            p.down_row_bytes    = row_bytes(down);
-                        } else if (gate_up.qtype != p.gate_up_format ||
-                                   down.qtype != p.down_format) {
-                            throw std::invalid_argument("Flint: one block's experts in different "
-                                                        "formats");
-                        }
-                        std::vector<const void*> table(4 * std::size_t(e), nullptr);
-                        for (std::size_t local = 0; local < held.size(); ++local) {
-                            const std::uint32_t x = held[local];
-                            const auto* gu =
-                                static_cast<const std::byte*>(gate_up.qdata) +
-                                std::int64_t(local) * 2 * width * p.gate_up_row_bytes;
-                            table[x]         = gu;
-                            table[e + x]     = gu + std::int64_t(width) * p.gate_up_row_bytes;
-                            table[2 * e + x] = gu;
-                            table[3 * e + x] = static_cast<const std::byte*>(down.qdata) +
-                                               std::int64_t(local) * hidden * p.down_row_bytes;
-                        }
+                        const std::optional<Weight> up =
+                            up_id ? std::optional(matrix(model, {*up_id})) : std::nullopt;
+                        p.set_banks(gate_up, up ? &*up : nullptr, down);
+                        const auto table =
+                            models::expert_table(p, gate_up.qdata, up ? up->qdata : nullptr,
+                                                 down.qdata, e, width, hidden, held);
                         bool gate_up_aligned = true;
                         bool down_aligned    = true;
                         for (std::size_t i = 0; i < table.size(); ++i) {
@@ -499,7 +485,7 @@ struct Executor::Impl {
                     if (!model.expert_parallel()) {
                         std::vector<std::uint32_t> all(static_cast<std::size_t>(e), 0U);
                         std::iota(all.begin(), all.end(), 0U);
-                        p.tables = bank_tables(*mw.gate_up, *mw.down, all);
+                        p.tables = bank_tables(*mw.gate_up, mw.up, *mw.down, all);
                     } else {
                         p.peer_tables.resize(device.size());
                         p.expert_held.resize(device.size());
@@ -507,8 +493,11 @@ struct Executor::Impl {
                         for (std::size_t r = 0; r < device.size(); ++r) {
                             const auto held = model.experts_held(i - config.dense_layers, r);
                             RankBinding bind(device, r);
-                            (r == 0 ? p.tables : p.peer_tables[r]) =
-                                bank_tables(mw.gate_up_shares.at(r), mw.down_shares.at(r), held);
+                            (r == 0 ? p.tables : p.peer_tables[r]) = bank_tables(
+                                mw.gate_up_shares.at(r),
+                                mw.up_shares.empty() ? std::nullopt
+                                                     : std::optional(mw.up_shares.at(r)),
+                                mw.down_shares.at(r), held);
                             std::vector<std::int32_t> flags(std::size_t(e), 0);
                             for (const std::uint32_t x : held) { flags[x] = 1; }
                             p.expert_held[r] = DeviceBuffer(flags.size() * sizeof(std::int32_t));
@@ -520,9 +509,7 @@ struct Executor::Impl {
                 } else {
                     p.delivery_layer    = int(i - config.dense_layers);
                     const auto& bank    = model.expert_banks()[std::size_t(p.delivery_layer)];
-                    p.set_formats(bank.gate_up_type, bank.down_type);
-                    p.gate_up_row_bytes = std::int64_t(bank.gate_up_row_bytes);
-                    p.down_row_bytes    = std::int64_t(bank.down_row_bytes);
+                    p.set_banks(bank);
                 }
                 bf16_rows = bf16_rows || p.bf16_experts();
                 if (!p.experts_supported(width, hidden, options.nvfp4_a4)) {
@@ -531,6 +518,7 @@ struct Executor::Impl {
                 }
             }
             std::vector<const Weight*> block{&p.output, &p.gate_up, &p.down};
+            if (p.up) { block.push_back(&*p.up); }
             for (const Weight& m : p.qkv) { block.push_back(&m); }
             for (const Weight* m : block) {
                 if (!ops::detail::gguf_or_bf16(m->qtype)) {
@@ -935,7 +923,8 @@ struct Executor::Impl {
         for (const auto& bank : model.expert_banks()) {
             cpu_layers.push_back({bank.gate_up_type, bank.down_type,
                                   std::int64_t(bank.gate_up_row_bytes),
-                                  std::int64_t(bank.down_row_bytes)});
+                                  std::int64_t(bank.down_row_bytes), bank.split, bank.up_type,
+                                  std::int64_t(bank.up_row_bytes)});
             computes = computes || CpuExperts::computes(cpu_layers.back(), hidden,
                                                         int(config.moe_intermediate_size));
         }
@@ -1367,8 +1356,11 @@ struct Executor::Impl {
                                                           {&shape, 1}, 1, int(t)));
             }
             const ops::detail::GgufShape gu{p.gate_up.qtype, p.gate_up.n, p.gate_up.k};
-            gguf_scratch = std::max(gguf_scratch,
-                                    ops::detail::gguf_swiglu_workspace_bytes(gu, nullptr, 1, int(t)));
+            const ops::detail::GgufShape up =
+                p.up ? ops::detail::GgufShape{p.up->qtype, p.up->n, p.up->k}
+                     : ops::detail::GgufShape{};
+            gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_swiglu_workspace_bytes(
+                                                      gu, p.up ? &up : nullptr, 1, int(t)));
         }
         const ops::detail::GgufShape hs{head.qtype, std::min<int>(head.n, vocab), head.k};
         gguf_scratch = std::max(gguf_scratch,
@@ -1404,7 +1396,10 @@ struct Executor::Impl {
             const std::size_t vector =
                 round_up(gguf::vector_activation_bytes(int(h), int(vt)), kAlign) +
                 round_up(gguf::vector_activation_bytes(int(w), int(vp)), kAlign) +
-                round_up(vt * h * 8, kAlign);
+                round_up(vt * h * 8, kAlign) +
+                (std::any_of(layers.begin(), layers.end(), [](const auto& p) { return p.split; })
+                     ? round_up(vp * w * 4, kAlign) // the gate rows of split banks
+                     : 0);
             const std::size_t matrix =
                 round_up(ExpertMatrixScratch::activation_bytes(int(h), int(w), int(pairs)), kAlign);
             const std::size_t products =
@@ -1525,21 +1520,34 @@ struct Executor::Impl {
     }
     static constexpr std::size_t kHeadRoom = std::size_t(512) << 20;
 
+    // The [gate; up] parent of a dense MLP or a shared expert, or its two matrices where the GGUF
+    // stores them in different formats.
+    void set_gate_up(LayerPlan& p, WeightId gate, WeightId up) const {
+        const Weight first = matrix(model, {gate}), second = matrix(model, {up});
+        if (first.qtype == second.qtype) {
+            p.gate_up = matrix(model, {gate, up});
+            return;
+        }
+        p.gate_up = first;
+        p.up      = second;
+    }
+
     // The down product's matrix activation `act` (routing order) of a call's FP32 [gate; up] rows
     // `gu`: SwiGLU into it directly, or for a down type whose activation keeps F16 sums through the
     // BF16 plane `middle`, its rows scaled under the sums' limit and `weights` taking the
     // power-of-two factors.
+    // `split`: the gate rows of every pair, then their up rows (ExpertBankFormats::split).
     void down_activation(const float* gu, int pairs, gguf::GgmlType down,
                          const gguf::MoeRouting& routing, __nv_bfloat16* middle, float* weights,
-                         void* act, cudaStream_t on) const {
+                         void* act, bool split, cudaStream_t on) const {
         const int width = int(config.moe_intermediate_size);
         if (!gguf::matrix_activation_f16_sums(down)) {
             kernels::swiglu_matrix(gu, pairs, width,
                                    gguf::moe_matrix_activation(down, width, options.nvfp4_a4),
-                                   routing, act, on);
+                                   routing, act, on, split);
             return;
         }
-        kernels::swiglu_rows(gu, pairs, width, middle, weights, on);
+        kernels::swiglu_rows(gu, pairs, width, middle, weights, on, split);
         gguf::quantize_moe_matrix_activation(
             gguf::moe_matrix_activation(down, width, options.nvfp4_a4), middle, routing, pairs, 1,
             act, on);
@@ -1549,10 +1557,10 @@ struct Executor::Impl {
     // tokens' BF16 rows, `middle` room for the pairs' BF16 middles and `weights` as
     // down_activation() may scale them: each product by the integer matrix kernel of its block type,
     // or over BF16 rows (ops::bf16_expert_rows).
-    float* expert_rows(const LayerPlan& p, const void* const* tables, const gguf::MoeTable& gate_up,
-                       const gguf::MoeTable& down, const gguf::MoeRouting& routing, int max_active,
-                       const __nv_bfloat16* x, int pairs, __nv_bfloat16* middle, float* weights,
-                       WorkspaceArena& space, cudaStream_t on) {
+    float* expert_rows(const LayerPlan& p, const void* const* tables, const gguf::MoeTable& down,
+                       const gguf::MoeRouting& routing, int max_active, const __nv_bfloat16* x,
+                       int pairs, __nv_bfloat16* middle, float* weights, WorkspaceArena& space,
+                       cudaStream_t on) {
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
         void* act =
@@ -1560,33 +1568,60 @@ struct Executor::Impl {
         // The [gate; up] rows, then in their place the down rows.
         auto* rows = static_cast<float*>(
             space.alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
-        if (p.gate_up_format == QType::BF16) {
-            ops::bf16_expert_rows(tables + 2 * e, 2 * width, hidden, routing.bounds, routing.sorted,
-                                  routing.active, routing.active_count, max_active, pairs, x, k,
-                                  rows, on);
-        } else {
+        for (const auto& bank : p.gate_up_products(width, pairs)) {
+            const void* const* experts = tables + std::ptrdiff_t(bank.table) * e;
+            if (bank.format == QType::BF16) {
+                ops::bf16_expert_rows(experts, bank.rows, hidden, routing.bounds, routing.sorted,
+                                      routing.active, routing.active_count, max_active, pairs, x, k,
+                                      rows + bank.offset, on);
+                continue;
+            }
             gguf::quantize_moe_matrix_activation(
-                gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), x, routing,
-                pairs, k, act, on);
-            gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true, act,
-                                     rows, on);
+                gguf::moe_matrix_activation(bank.type, hidden, options.nvfp4_a4), x, routing, pairs,
+                k, act, on);
+            gguf::moe_matrix_product(
+                bank.type,
+                {experts, bank.row_bytes, bank.rows, hidden, p.gate_up_aligned16, options.nvfp4_a4},
+                routing, max_active, pairs, true, act, rows + bank.offset, on);
         }
         if (p.down_format == QType::BF16) {
-            kernels::swiglu_rows(rows, pairs, width, middle, nullptr, on);
+            kernels::swiglu_rows(rows, pairs, width, middle, nullptr, on, p.split);
             ops::bf16_expert_rows(tables + 3 * e, hidden, width, routing.bounds, routing.sorted,
                                   routing.active, routing.active_count, max_active, pairs, middle, 1,
                                   rows, on);
         } else {
-            down_activation(rows, pairs, p.down_type, routing, middle, weights, act, on);
+            down_activation(rows, pairs, p.down_type, routing, middle, weights, act, p.split, on);
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      on);
         }
         return rows;
     }
 
+    // The gate products of a vector call over split banks, which the up products then multiply by.
+    float* gate_plane(const LayerPlan& p, int pairs, WorkspaceArena& space) const {
+        if (!p.split) { return nullptr; }
+        return static_cast<float*>(
+            space.alloc_bytes(std::size_t(pairs) * config.moe_intermediate_size * 4).data);
+    }
+
+    // The BF16 middles of `routing`'s pairs on the vector kernels.
+    void vector_middles(const LayerPlan& p, const gguf::MoeTable& gate, const gguf::MoeTable& up,
+                        const gguf::MoeRouting& routing, int max_active, const void* act, int t,
+                        float* gates, __nv_bfloat16* middle, int chunk, cudaStream_t on) const {
+        const int k = int(config.top_k_experts);
+        if (p.split) {
+            gguf::moe_vector_swiglu_pair(p.gate_up_type, p.up_type, gate, up, routing, max_active,
+                                         k, k, act, t, gates, middle, chunk, on);
+        } else {
+            gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
+                                    middle, chunk, on);
+        }
+    }
+
     // Whether a call of t tokens runs block p's experts through the decode kernels.
     [[nodiscard]] bool grouped_experts(const LayerPlan& p, int t) const {
-        return gguf::moe_grouped_supported(p.gate_up_type, p.down_type, hidden,
+        return !p.split &&
+               gguf::moe_grouped_supported(p.gate_up_type, p.down_type, hidden,
                                            int(config.moe_intermediate_size), t,
                                            int(config.top_k_experts), gguf::GateActivation::Silu);
     }
@@ -1620,10 +1655,8 @@ struct Executor::Impl {
         const bool gate_up_aligned = p.gate_up_aligned16, down_aligned = p.down_aligned16;
         const gguf::MoeTable gate{tables, p.gate_up_row_bytes, width, hidden, gate_up_aligned,
                                   options.nvfp4_a4};
-        const gguf::MoeTable up{tables + e, p.gate_up_row_bytes, width, hidden, gate_up_aligned,
-                                options.nvfp4_a4};
-        const gguf::MoeTable gate_up{tables + 2 * e, p.gate_up_row_bytes, 2 * width, hidden,
-                                     gate_up_aligned, options.nvfp4_a4};
+        const gguf::MoeTable up{tables + e, p.up_row_bytes,  width,
+                                hidden,     gate_up_aligned, options.nvfp4_a4};
         const gguf::MoeTable down{tables + 3 * e, p.down_row_bytes, hidden, width, down_aligned,
                                   options.nvfp4_a4};
         const int max_active = std::max(1, std::min(pairs, p.expert_held_count[rank]));
@@ -1637,6 +1670,7 @@ struct Executor::Impl {
             }
             const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
             void* act2      = space.alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
+            float* gates    = gate_plane(p, pairs, space);
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, on));
             gguf::MoeOutput out;
             out.weighted = fixed;
@@ -1648,8 +1682,7 @@ struct Executor::Impl {
             if (decode) {
                 gguf::moe_grouped_up(call, !guard, on);
             } else {
-                gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
-                                        middle, chunk, on);
+                vector_middles(p, gate, up, routing, max_active, act, t, gates, middle, chunk, on);
             }
             // Every pair's middle is quantized; another rank's pairs are never read.
             if (guard) {
@@ -1669,8 +1702,8 @@ struct Executor::Impl {
                                      chunk, on);
             return;
         }
-        auto* rows = expert_rows(p, tables, gate_up, down, routing, max_active, x, pairs, middle,
-                                 weights, space, on);
+        auto* rows =
+            expert_rows(p, tables, down, routing, max_active, x, pairs, middle, weights, space, on);
         gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
     }
 
@@ -1874,6 +1907,7 @@ struct Executor::Impl {
         models::WeightSpans spans;
         spans.add(p.output);
         spans.add(p.gate_up);
+        if (p.up) { spans.add(*p.up); }
         spans.add(p.down);
         if (p.moe) { spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4); }
         if (li + 1 < layers.size()) {
@@ -1894,8 +1928,7 @@ struct Executor::Impl {
         std::size_t largest = 0;
         for (const LayerPlan& p : layers) {
             if (!p.moe) { continue; }
-            largest = std::max(largest, std::size_t(2 * width) * std::size_t(p.gate_up_row_bytes) +
-                                            std::size_t(hidden) * std::size_t(p.down_row_bytes));
+            largest = std::max(largest, p.expert_bytes(width, hidden));
         }
         // The guess's best four of the six: its lower ranks miss more often than their reads pay
         // for. On an RTX 5090 greedy decode ran 409.9, 412.2, 411.6 and 410.0 tok/s reading 3, 4, 5
@@ -1933,11 +1966,12 @@ struct Executor::Impl {
         CUDA_CHECK(cudaStreamWaitEvent(guess_stream, guess_fork, 0));
         const auto* const* tables = static_cast<const void* const*>(p.tables.p);
         ops::ExpertPrefetch pf;
-        pf.tables[0]   = tables + 2 * e;
-        pf.bytes[0]    = std::int64_t(2 * width) * p.gate_up_row_bytes;
-        pf.tables[1]   = tables + 3 * e;
-        pf.bytes[1]    = std::int64_t(hidden) * p.down_row_bytes;
-        pf.projections = 2;
+        for (const auto& bank : p.gate_up_products(width, 1)) {
+            pf.tables[pf.projections]  = tables + std::ptrdiff_t(bank.table) * e;
+            pf.bytes[pf.projections++] = bank.rows * bank.row_bytes;
+        }
+        pf.tables[pf.projections]  = tables + 3 * e;
+        pf.bytes[pf.projections++] = std::int64_t(hidden) * p.down_row_bytes;
         pf.experts     = e;
         pf.ids         = static_cast<const std::int32_t*>(guess_ids.p);
         pf.count       = guess_budget;
@@ -1967,11 +2001,31 @@ struct Executor::Impl {
             auto mlp_scope = workspace->scope();
             Tensor middle  = workspace->alloc(DType::BF16, {p.width, t});
             if (q8) {
-                gguf::vector_swiglu(ops::detail::gguf_type(p.gate_up.qtype), p.gate_up.qdata,
-                                    row_bytes(p.gate_up), p.width, hidden, yq.base, t,
-                                    static_cast<__nv_bfloat16*>(middle.data), p.width, stream);
+                if (p.up) {
+                    auto* gates = static_cast<float*>(
+                        workspace->alloc_bytes(std::size_t(p.width) * t * 4).data);
+                    gguf::VectorOutput gate, product;
+                    gate.f32                   = gates;
+                    gate.column_stride         = p.width;
+                    product.bf16               = static_cast<__nv_bfloat16*>(middle.data);
+                    product.column_stride      = p.width;
+                    product.epilogue           = gguf::Epilogue::GateProduct;
+                    product.gate               = gates;
+                    product.gate_column_stride = p.width;
+                    gguf::vector_product(ops::detail::gguf_type(p.gate_up.qtype), p.gate_up.qdata,
+                                         row_bytes(p.gate_up), p.width, hidden, yq.base, t, gate,
+                                         stream);
+                    gguf::vector_product(ops::detail::gguf_type(p.up->qtype), p.up->qdata,
+                                         row_bytes(*p.up), p.width, hidden, yq.base, t, product,
+                                         stream);
+                } else {
+                    gguf::vector_swiglu(ops::detail::gguf_type(p.gate_up.qtype), p.gate_up.qdata,
+                                        row_bytes(p.gate_up), p.width, hidden, yq.base, t,
+                                        static_cast<__nv_bfloat16*>(middle.data), p.width, stream);
+                }
             } else {
-                ops::detail::gguf_swiglu(y, p.gate_up, nullptr, middle, *workspace, stream);
+                ops::detail::gguf_swiglu(y, p.gate_up, p.up ? &*p.up : nullptr, middle, *workspace,
+                                         stream);
             }
             project_residual(middle, p.down, h, t);
         };
@@ -2028,7 +2082,7 @@ struct Executor::Impl {
         if (cpu_experts && cpu_experts->supports(std::size_t(p.delivery_layer))) { return true; }
         const std::int64_t pairs   = std::int64_t(t) * config.top_k_experts;
         const std::int64_t experts = config.num_experts;
-        return gguf::moe_vector_call_pays(p.gate_up_type, p.down_type, hidden,
+        return gguf::moe_vector_call_pays(p.gate_up_type, p.up_type, p.down_type, hidden,
                                           int(config.moe_intermediate_size), pairs, experts);
     }
 
@@ -2053,6 +2107,7 @@ struct Executor::Impl {
                 : ExpertRouteBias{};
         // In a split call each rank allocates its own middle and vector scratch in expert_part.
         __nv_bfloat16* middle     = nullptr;
+        float* gates              = nullptr;
         void* act2                = nullptr;
         unsigned long long* fixed = nullptr;
         if (!model.expert_parallel()) {
@@ -2061,6 +2116,7 @@ struct Executor::Impl {
         }
         if (vector && !model.expert_parallel()) {
             act2  = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
+            gates = gate_plane(p, pairs, *workspace);
             fixed = static_cast<unsigned long long*>(
                 workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
         }
@@ -2124,10 +2180,8 @@ struct Executor::Impl {
         const bool gate_up_aligned = p.gate_up_aligned16, down_aligned = p.down_aligned16;
         const gguf::MoeTable gate{tables, p.gate_up_row_bytes, width, hidden, gate_up_aligned,
                                   options.nvfp4_a4};
-        const gguf::MoeTable up{tables + e, p.gate_up_row_bytes, width, hidden, gate_up_aligned,
-                                options.nvfp4_a4};
-        const gguf::MoeTable gate_up{tables + 2 * e, p.gate_up_row_bytes, 2 * width, hidden,
-                                     gate_up_aligned, options.nvfp4_a4};
+        const gguf::MoeTable up{tables + e, p.up_row_bytes,  width,
+                                hidden,     gate_up_aligned, options.nvfp4_a4};
         const gguf::MoeTable down{tables + 3 * e, p.down_row_bytes, hidden, width, down_aligned,
                                   options.nvfp4_a4};
         const int max_active = std::min(pairs, e);
@@ -2153,8 +2207,8 @@ struct Executor::Impl {
                 if (decode) {
                     gguf::moe_grouped_up(grouped_call, !guard, stream);
                 } else {
-                    gguf::moe_vector_swiglu(p.gate_up_type, gate, up, part, max_active, k, act, t,
-                                            middle, chunk, stream);
+                    vector_middles(p, gate, up, part, max_active, act, t, gates, middle, chunk,
+                                   stream);
                 }
                 if (guard) {
                     kernels::quantize_pairs(middle, pairs, width, weights, middle_q, stream);
@@ -2202,7 +2256,7 @@ struct Executor::Impl {
         }
         shared();
         if (delivery) { delivery->await(stream); }
-        combine.moe_rows    = expert_rows(p, tables, gate_up, down, routing, max_active, x, pairs, middle,
+        combine.moe_rows    = expert_rows(p, tables, down, routing, max_active, x, pairs, middle,
                                           weights, *workspace, stream);
         combine.moe_weights = weights;
         combine.top_k       = k;

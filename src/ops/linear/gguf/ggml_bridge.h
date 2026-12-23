@@ -278,6 +278,13 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
                        const MoeRouting& routing, int max_active, int column_group,
                        const void* activation, int columns, __nv_bfloat16* out, int chunk,
                        cudaStream_t stream, GateActivation gate_activation = GateActivation::Silu);
+// The same from gate and up tables of two block types, as a product each: `gate_rows`
+// ([pairs][rows] FP32) takes the gate products. Every row is the one-type kernel's, bit for bit.
+// Neither type reads a transposed activation (vector_activation_transposed).
+void moe_vector_swiglu_pair(GgmlType gate_type, GgmlType up_type, const MoeTable& gate,
+                            const MoeTable& up, const MoeRouting& routing, int max_active,
+                            int column_group, int per_token, const void* activation, int columns,
+                            float* gate_rows, __nv_bfloat16* out, int chunk, cudaStream_t stream);
 
 // One decode or verification call's experts (up to 8 tokens) in few launches: moe_decode_up writes
 // silu(gate . x) * (up . x) of every listed pair to `middle`, quantizing its tokens' BF16 inputs
@@ -366,12 +373,11 @@ void moe_grouped_down(const MoeGroupedCall& call, cudaStream_t stream);
 // matrix kernel, infinity for one never measured.
 [[nodiscard]] double moe_vector_matrix_ratio(GgmlType type, int k, std::int64_t pairs,
                                              std::int64_t experts);
-// Whether a decode call's routed experts, [gate; up] products of `gate_up` (2 x width rows over
-// hidden) and down products of `down` (hidden rows over width), take no longer with both on the
-// vector kernels than with both on the matrix kernel: the products' ratios weighted by their
-// weights' bytes.
-[[nodiscard]] bool moe_vector_call_pays(GgmlType gate_up, GgmlType down, int hidden, int width,
-                                        std::int64_t pairs, std::int64_t experts);
+// Whether a decode call's routed experts, products of `gate` and `up` (width rows over hidden each)
+// and of `down` (hidden rows over width), take no longer with all on the vector kernels than with
+// all on the matrix kernel: the products' ratios weighted by their weights' bytes.
+[[nodiscard]] bool moe_vector_call_pays(GgmlType gate, GgmlType up, GgmlType down, int hidden,
+                                        int width, std::int64_t pairs, std::int64_t experts);
 // The activation is moe_matrix_activation(type, table.k, table.a4)'s.
 void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& routing,
                         int max_active, int pairs, bool tail, const void* activation, float* out,

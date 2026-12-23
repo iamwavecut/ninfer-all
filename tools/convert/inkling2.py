@@ -392,7 +392,8 @@ def _expert_banks(gguf: GGUFFile, gate_up: str, gate_up_shape: tuple[int, int], 
 def _matrix(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
     """A matrix as stored: ggml block rows (encoded), or BF16 words (values, no read_encoded)."""
 
-    source = matrix_source(gguf, tensor, shape)
+    # The experts' factors are parameters of their own (gate_up_scale, down_scale).
+    source = matrix_source(gguf, tensor, shape, scaled=tensor.endswith("_exps.weight"))
     if gguf.info(tensor).type_id != GGML_MXFP4:
         return source
 

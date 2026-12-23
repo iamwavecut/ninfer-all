@@ -38,11 +38,11 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import assign_matrix, fp32_source, matrix_source, stacked, table_digest
+from .gguf_blocks import assign_matrix, expert_gate_up, fp32_source, matrix_source, table_digest
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
-from .sources.logical import LogicalSource, array_source, select_rows
+from .sources.logical import LogicalSource
 from .ternary import rows
 
 ARCHITECTURES = ("HYV4FlashForConditionalGeneration", "HYV4FlashForCausalLM")
@@ -84,7 +84,8 @@ class Hy4GGUFShards:
             if path == paths[-1] and not path.exists():
                 continue
             self.files.append(GGUFFile(path))
-        if int(self.kv.get("split.count", 1)) != len(paths):
+        # A merged file may keep the count of the shards it was joined from.
+        if match is not None and int(self.kv.get("split.count", 1)) != len(paths):
             raise ValueError(f"{first}: split.count is {self.kv.get('split.count')}, "
                              f"{len(paths)} files named")
         self.path = first
@@ -295,9 +296,11 @@ def validate(gguf: Hy4GGUFShards, config: dict) -> dict:
     for key, value in expected.items():
         if kv.get(P + key) != value:
             raise ValueError(f"{gguf.path}: {P}{key} is {kv.get(P + key)!r}, expected {value!r}")
-    if [bool(x) for x in kv.get(P + "attention.sliding_window_pattern", [])] != config["sliding_window_pattern"]:
+    layers = config["num_hidden_layers"]
+    if [bool(x) for x in kv.get(P + "attention.sliding_window_pattern", [])][:layers] != \
+            config["sliding_window_pattern"]:
         raise ValueError(f"{gguf.path}: sliding_window_pattern differs from config.json")
-    if [int(x) for x in kv.get(P + "attention.head_count", [])] != config["head_counts"]:
+    if [int(x) for x in kv.get(P + "attention.head_count", [])][:layers] != config["head_counts"]:
         raise ValueError(f"{gguf.path}: attention.head_count differs from config.json")
     for key, field in (
         ("rope.freq_base", "rope_theta"),
@@ -335,21 +338,19 @@ def _matrix(gguf: Hy4GGUFShards, tensor: str, shape: tuple[int, int]) -> Logical
     return matrix_source(gguf.file(tensor), tensor, shape)
 
 
-def expert_gate_up(gguf: Hy4GGUFShards, layer: int, experts: int, width: int,
-                   latent: int) -> LogicalSource:
-    """Interleave `ffn_gate_exps` and `ffn_up_exps` per expert: [gate; up] for each expert."""
+def expert_banks(gguf: Hy4GGUFShards, layer: int, experts: int, width: int,
+                 hidden: int) -> list[tuple[str, int, LogicalSource]]:
+    """A block's `ffn_gate_exps` and `ffn_up_exps`: the bank `gate_up` of every expert's gate and up
+    rows (the name, an expert's rows, the source), or `gate` and `up` where the GGUF stores them in
+    different formats."""
 
     g = f"blk.{layer}."
-    gate = _matrix(gguf, g + "ffn_gate_exps.weight", (experts * width, latent))
-    up = _matrix(gguf, g + "ffn_up_exps.weight", (experts * width, latent))
-    if gguf.info(g + "ffn_gate_exps.weight").type_id != gguf.info(g + "ffn_up_exps.weight").type_id:
-        raise ValueError(f"{g}: expert gate and up banks are stored in different formats")
-    both = stacked([gate, up], f"{g}ffn_gate_exps+ffn_up_exps")
-    up_base = experts * width
-    spans = []
-    for e in range(experts):
-        spans += [(e * width, (e + 1) * width), (up_base + e * width, up_base + (e + 1) * width)]
-    return select_rows(both, tuple(spans))
+    gate = _matrix(gguf, g + "ffn_gate_exps.weight", (experts * width, hidden))
+    up = _matrix(gguf, g + "ffn_up_exps.weight", (experts * width, hidden))
+    both = expert_gate_up(gate, up, f"{g}ffn_gate_exps+ffn_up_exps", experts, width)
+    if both is None:
+        return [("gate", width, gate), ("up", width, up)]
+    return [("gate_up", 2 * width, both)]
 
 
 def _resolve_table_file(gguf: Hy4GGUFShards | None, engram: GGUFFile | None) -> GGUFFile:
@@ -545,8 +546,8 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
                 vector(m + "router_bias", g + "exp_probs_b.bias", (e,))
             matrix(m + "routed_down", g + "ffn_routed_down.weight", (lat, h), (m + "input",))
             matrix(m + "routed_up", g + "ffn_routed_up.weight", (h, lat), (m + "routed_out",))
-            matrix(m + "gate_up", None, (e * 2 * w, lat), (m + "routed_in",),
-                   expert_gate_up(gguf, i, e, w, lat))
+            for name, rows, source in expert_banks(gguf, i, e, w, lat):
+                matrix(m + name, None, (e * rows, lat), (m + "routed_in",), source)
             matrix(m + "down", g + "ffn_down_exps.weight", (e * lat, w), (m + "product",))
             matrix(m + "shared_gate", g + "ffn_gate_shexp.weight", (s, h), (m + "input",))
             matrix(m + "shared_up", g + "ffn_up_shexp.weight", (s, h), (m + "input",))

@@ -242,8 +242,7 @@ runtime options and measurements:
 
 `qwen3_8_flash_next_gguf` reads Unsloth's Qwen4-35B-A3B GGUFs with the release's `config.json` and
 `tokenizer-compat` files as `--model`. Each quantized release is two shards, the model and the
-n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values; the runtime decodes IQ4_NL and Q8_0 rows,
-not Q5_1). A BF16 table GGUF, as ISTA-DASLab and Unsloth publish it, converts with `--components ngram`
+n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values, all of which the runtime decodes). A BF16 table GGUF, as ISTA-DASLab and Unsloth publish it, converts with `--components ngram`
 and is the recommended table ([the n-gram tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)). The model
 shard holds the MTP block after the 40 layers (`nextn_predict_layers` 1), which the `mtp` component
 reads without `--source mtp`, and llama.cpp's concatenated matrices (`attn_qkv_gate`,
@@ -317,6 +316,8 @@ GGUF's metadata against the config (the block geometry, the sliding-window and r
 the RoPE base, sigmoid gating with normalized weights, the expert widths) and imports every row as
 stored: llama.cpp keeps the experts' gate and up projections as two banks, which the artifact
 interleaves per expert ([gate rows; up rows] of expert 0, then expert 1), moving whole rows only.
+Where the two have different block types, as in many of bartowski's files, they stay two banks; so do
+Hy4-Flash's and DeepSeek-V4.1's.
 Commands, runtime defaults and measurements: [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html).
 
 ## DeepSeek-V4.1-Flash GGUF releases

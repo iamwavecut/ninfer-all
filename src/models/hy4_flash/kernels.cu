@@ -874,7 +874,8 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
     if (i < total) { out[i] = __float2bfloat16(silu_f(gate[i]) * up[i]); }
 }
 
-__global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t x_stride, int rows,
+__global__ void clamped_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      std::int64_t x_stride, int rows,
                                       int width, float limit, const float* __restrict__ scale,
                                       int per_token, __nv_bfloat16* __restrict__ out,
                                       std::int64_t out_stride) {
@@ -882,9 +883,9 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows || i >= width) { return; }
     const float sc = scale != nullptr ? scale[r / per_token] : 1.0F;
-    const float* p = x + std::int64_t(r) * x_stride;
-    const float g  = fminf(p[i] * sc, limit);
-    const float u  = fminf(fmaxf(p[width + i] * sc, -limit), limit);
+    const std::int64_t at = std::int64_t(r) * x_stride + i;
+    const float g         = fminf(gate[at] * sc, limit);
+    const float u         = fminf(fmaxf(up[at] * sc, -limit), limit);
     // silu.h's SiLU, which the CPU's share of the decode misses computes bit for bit
     // (gguf_cpu_clamped_swiglu_bf16 without BF16 inputs).
     out[std::int64_t(r) * out_stride + i] = __float2bfloat16(ops::portable_silu(g) * u);
@@ -1210,26 +1211,26 @@ void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat
 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool split) {
     dim3 block(256);
     dim3 grid((width + 255) / 256, rows);
     clamped_swiglu_kernel<<<grid, block, 0, stream>>>(
-        x, x_stride, rows, width, limit, scale, per_token, out, out_stride);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, rows, width, limit, scale, per_token, out, out_stride);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
 struct ClampedMiddle {
-    const float* __restrict__ x;
-    int width;
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    std::int64_t stride;
     float limit;
     const float* __restrict__ scale;
     int per_token;
 
     __device__ __forceinline__ float4 operator()(int pair, int i0) const {
         const float sc   = scale != nullptr ? scale[pair / per_token] : 1.0F;
-        const float* p   = x + std::int64_t(pair) * (2 * width);
-        const float4 g4  = *reinterpret_cast<const float4*>(p + i0);
-        const float4 u4  = *reinterpret_cast<const float4*>(p + width + i0);
+        const float4 g4  = *reinterpret_cast<const float4*>(gate + pair * stride + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(up + pair * stride + i0);
         const auto one   = [this, sc](float a, float b) {
             const float g = fminf(a * sc, limit);
             const float u = fminf(fmaxf(b * sc, -limit), limit);
@@ -1241,10 +1242,13 @@ struct ClampedMiddle {
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split) {
     ops::gguf::quantize_moe_glu_activation(
-        plan, routing, pairs, ClampedMiddle{x, width, limit, scale, std::max(per_token, 1)}, out,
-        stream);
+        plan, routing, pairs,
+        ClampedMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                      std::int64_t(split ? 1 : 2) * width, limit, scale, std::max(per_token, 1)},
+        out, stream);
 }
 
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,

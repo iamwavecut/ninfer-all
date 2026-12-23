@@ -72,6 +72,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -375,6 +376,18 @@ void gemm(int m, int n, int depth, std::mt19937& rng) {
                               std::to_string(n) + " rows: worst " + num(worst));
 }
 
+// Products [pairs][2 width] (each pair's gate row, then its up row) as split banks give them: every
+// pair's gate row, then every pair's up row.
+std::vector<float> split_rows(const std::vector<float>& x, int pairs, int width) {
+    std::vector<float> out(x.size());
+    for (int p = 0; p < pairs; ++p) {
+        const float* row = x.data() + std::size_t(p) * 2 * width;
+        std::copy_n(row, width, out.data() + std::size_t(p) * width);
+        std::copy_n(row + width, width, out.data() + std::size_t(pairs + p) * width);
+    }
+    return out;
+}
+
 void swiglu_vector_q8() {
     std::mt19937 rng(4118);
     for (const int width : {32, 288, kWidth}) {
@@ -397,6 +410,24 @@ void swiglu_vector_q8() {
             report(download<std::uint8_t>(ref, bytes) == download<std::uint8_t>(fused, bytes),
                    "SwiGLU q8_1 width=" + std::to_string(width) +
                        (scaled ? " scaled" : " unscaled"));
+            // The same products from split banks: every pair's gate row, then the up rows.
+            std::vector<float> packed(std::size_t(pairs) * 2 * width);
+            for (int p = 0; p < pairs; ++p) {
+                std::copy_n(input.data() + std::size_t(p) * stride, 2 * width,
+                            packed.data() + std::size_t(p) * 2 * width);
+            }
+            DeviceBuffer apart = upload(split_rows(packed, pairs, width)),
+                         words(width * pairs * sizeof(bf16));
+            fused.fill(0x5A);
+            k::clamped_swiglu(as<float>(apart), width, pairs, width, 7.0f, sc, kTopK,
+                              as<bf16>(words), width, nullptr, true);
+            k::clamped_swiglu_vector(as<float>(apart), width, pairs, width, 7.0f, sc, kTopK,
+                                     fused.p, nullptr, true);
+            sync("split clamped_swiglu");
+            report(download<std::uint8_t>(ref, bytes) == download<std::uint8_t>(fused, bytes) &&
+                       download<std::uint8_t>(mid, width * pairs * 2) ==
+                           download<std::uint8_t>(words, width * pairs * 2),
+                   "SwiGLU of split banks, width=" + std::to_string(width));
         }
     }
 }
@@ -2070,6 +2101,13 @@ void swiglu_matrix(int tokens, std::mt19937& rng) {
                                    : std::to_string(gguf::matrix_activation_layout(down))) +
                          (same ? ": the same bytes as" : ": DIFFERS from") +
                          " quantize_moe_matrix_activation over clamped_swiglu");
+        DeviceBuffer apart = upload(split_rows(x, pairs, kWidth));
+        got.fill(0x5A);
+        k::clamped_swiglu_matrix(as<float>(apart), pairs, kWidth, limit, as<float>(ds), kTopK, plan,
+                                 routing, got.p, nullptr, true);
+        sync("split clamped_swiglu_matrix");
+        report(download<std::uint8_t>(want, bytes) == download<std::uint8_t>(got, bytes),
+               "clamped_swiglu_matrix of split banks");
     }
 }
 
@@ -2575,31 +2613,42 @@ void grouped_output(int tokens, std::mt19937& rng) {
 // rows) and on the CPU from the inputs ExpertDelivery copies (CpuExperts): their 2^-32 fixed-point
 // sums must be the same bits, with every expert on the CPU and with the GPU's experts of a half
 // added to the CPU's of the other.
+// With `up_type` the gate rows (gate_up_type) and the up rows are two banks.
 void cpu_experts(const char* name, QType gate_up_type, QType down_type, int tokens,
-                 std::mt19937& rng) {
+                 std::mt19937& rng, std::optional<QType> up_type = std::nullopt) {
     constexpr int distinct = 3, pool_size = 14;
     constexpr float limit  = 10.0f;
     const int pairs        = tokens * kTopK;
     const auto gu_block = gguf_block_shape(gate_up_type), down_block = gguf_block_shape(down_type);
     const std::int64_t gu_row   = std::int64_t(kHidden / gu_block.elements) * gu_block.bytes;
     const std::int64_t down_row = std::int64_t(kWidth / down_block.elements) * down_block.bytes;
-    std::vector<std::vector<std::uint8_t>> gate_up, down;
-    std::vector<DeviceBuffer> banks;
+    const bool apart            = up_type.has_value();
+    const int gate_rows         = apart ? kWidth : 2 * kWidth;
+    const auto up_block         = gguf_block_shape(up_type.value_or(gate_up_type));
+    const std::int64_t up_row   = std::int64_t(kHidden / up_block.elements) * up_block.bytes;
+    std::vector<std::vector<std::uint8_t>> gate_up, up, down;
+    std::vector<DeviceBuffer> banks, up_banks;
     for (int i = 0; i < distinct; ++i) {
-        gate_up.push_back(expert_blocks(gate_up_type, 2 * kWidth, kHidden, rng));
+        gate_up.push_back(expert_blocks(gate_up_type, gate_rows, kHidden, rng));
+        if (apart) {
+            up.push_back(expert_blocks(*up_type, kWidth, kHidden, rng));
+            up_banks.push_back(upload(up.back()));
+        }
         down.push_back(expert_blocks(down_type, kHidden, kWidth, rng));
         banks.push_back(upload(gate_up.back()));
         banks.push_back(upload(down.back()));
     }
     // Expert e's matrices are bank e % distinct's: [gate; up] pointers, then down.
-    std::vector<const void*> table(2 * std::size_t(kExperts));
+    std::vector<const void*> table(3 * std::size_t(kExperts));
     for (int e = 0; e < kExperts; ++e) {
         table[std::size_t(e)]            = banks[2 * std::size_t(e % distinct)].p;
         table[std::size_t(kExperts + e)] = banks[2 * std::size_t(e % distinct) + 1].p;
+        if (apart) { table[std::size_t(2 * kExperts + e)] = up_banks[std::size_t(e % distinct)].p; }
     }
     DeviceBuffer d_table = upload(table);
     const auto* tables   = static_cast<const void* const*>(d_table.p);
-    const gguf::MoeTable gu_table{tables, gu_row, 2 * kWidth, kHidden};
+    const gguf::MoeTable gu_table{tables, gu_row, gate_rows, kHidden};
+    const gguf::MoeTable up_table{tables + 2 * kExperts, up_row, kWidth, kHidden};
     const gguf::MoeTable down_table{tables + kExperts, down_row, kHidden, kWidth};
 
     // The last token large enough that the guard scales it.
@@ -2648,8 +2697,13 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
         const int max_active = std::min(pairs, kExperts);
         gguf::moe_vector_product(ops::detail::gguf_type(gate_up_type), gu_table, part, max_active,
                                  kTopK, kTopK, d_xq.p, tokens, rows, chunk, nullptr);
-        k::clamped_swiglu_vector(as<float>(d_gu), 2 * kWidth, pairs, kWidth, limit,
-                                 as<float>(d_scale), kTopK, d_act.p, nullptr);
+        if (apart) {
+            rows.f32 += std::size_t(pairs) * kWidth;
+            gguf::moe_vector_product(ops::detail::gguf_type(*up_type), up_table, part, max_active,
+                                     kTopK, kTopK, d_xq.p, tokens, rows, chunk, nullptr);
+        }
+        k::clamped_swiglu_vector(as<float>(d_gu), apart ? kWidth : 2 * kWidth, pairs, kWidth, limit,
+                                 as<float>(d_scale), kTopK, d_act.p, nullptr, apart);
         gguf::moe_vector_product(ops::detail::gguf_type(down_type), down_table, part, max_active, 1,
                                  kTopK, d_act.p, pairs, out, chunk, nullptr);
     };
@@ -2657,8 +2711,9 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
     sync("routed experts");
     const auto whole = download<unsigned long long>(d_fixed, sums);
 
-    md::CpuExperts cpu({md::CpuExpertLayer{gate_up_type, down_type, gu_row, down_row}}, kHidden,
-                       kWidth, kTopK, limit);
+    md::CpuExperts cpu({md::CpuExpertLayer{gate_up_type, down_type, gu_row, down_row, apart,
+                                           up_type.value_or(gate_up_type), up_row}},
+                       kHidden, kWidth, kTopK, limit);
     std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
     d_xq.copy_to_host(inputs.data(), cpu.activation_bytes(tokens));
     d_w.copy_to_host(inputs.data() + cpu.activation_bytes(tokens), cpu.weight_bytes(tokens));
@@ -2669,8 +2724,9 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
         std::vector<std::vector<const std::byte*>> blobs;
         for (const std::int32_t e : experts) {
             const auto b = std::size_t(e % distinct);
-            blobs.push_back({reinterpret_cast<const std::byte*>(gate_up[b].data()),
-                             reinterpret_cast<const std::byte*>(down[b].data())});
+            blobs.push_back({reinterpret_cast<const std::byte*>(gate_up[b].data())});
+            if (apart) { blobs.back().push_back(reinterpret_cast<const std::byte*>(up[b].data())); }
+            blobs.back().push_back(reinterpret_cast<const std::byte*>(down[b].data()));
         }
         ExpertCpuProducts::Work work;
         work.experts  = experts;
@@ -2892,6 +2948,10 @@ int main() {
         cpu_experts("IQ2_XXS/IQ1_S", QType::GGUF_IQ2_XXS, QType::GGUF_IQ1_S, 3, rng);
         cpu_experts("IQ1_M/IQ2_S", QType::GGUF_IQ1_M, QType::GGUF_IQ2_S, 8, rng);
         cpu_experts("IQ2_S/IQ2_XXS", QType::GGUF_IQ2_S, QType::GGUF_IQ2_XXS, 5, rng);
+        cpu_experts("IQ1_M+IQ2_XXS/IQ2_S", QType::GGUF_IQ1_M, QType::GGUF_IQ2_S, 1, rng,
+                    QType::GGUF_IQ2_XXS);
+        cpu_experts("IQ2_S+IQ1_S/IQ1_M", QType::GGUF_IQ2_S, QType::GGUF_IQ1_M, 8, rng,
+                    QType::GGUF_IQ1_S);
         // A wide decode call (an ordinary round of 9..64 requests) on the vector kernels.
         cpu_experts("IQ1_M/IQ2_S", QType::GGUF_IQ1_M, QType::GGUF_IQ2_S, 17, rng);
         cpu_experts("IQ1_S/IQ1_M", QType::GGUF_IQ1_S, QType::GGUF_IQ1_M, 64, rng);

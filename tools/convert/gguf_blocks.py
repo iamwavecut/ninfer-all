@@ -43,7 +43,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
 from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
-from .sources.logical import EncodedRows, LogicalSource, array_source
+from .sources.logical import EncodedRows, LogicalSource, array_source, select_rows
 from .ternary import (
     ATTENTION_HEAD_DIM,
     ATTENTION_KV_ROWS,
@@ -428,6 +428,29 @@ def nvfp4_blocks(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return out.reshape(rows, -1)
 
 
+def nvfp4_words(blocks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The inverse of nvfp4_blocks: the pair-packed codes ``[rows, k / 2]`` and E4M3 scales
+    ``[rows, k / 16]`` of ggml NVFP4 rows. ggml takes a 0x7F scale as zero; E4M3 stores 0x00."""
+
+    rows = blocks.shape[0]
+    b = np.ascontiguousarray(blocks).reshape(rows, -1, 36)
+    scales = b[..., :4].reshape(rows, -1) & 0x7F
+    q = b[..., 4:].reshape(rows, -1, 8)
+    values = np.concatenate([q & 15, q >> 4], axis=-1)
+    codes = (values[..., 0::2] | (values[..., 1::2] << 4)).reshape(rows, -1)
+    return codes, np.where(scales == 0x7F, np.uint8(0), scales)
+
+
+def matrix_multiplier(gguf: GGUFFile, tensor: str) -> np.ndarray | None:
+    """The FP32 factors llama.cpp multiplies an NVFP4 matrix's products by (``<name>.scale``: one a
+    matrix, or one an expert of a bank), beside its blocks; None without them."""
+
+    name = tensor.removesuffix(".weight") + ".scale"
+    if gguf.info(tensor).type_id != GGML_NVFP4 or name not in gguf.tensors:
+        return None
+    return np.asarray(gguf.read_direct(name), dtype=np.float32).reshape(-1)
+
+
 def dequantize_mxfp4(blocks: np.ndarray) -> np.ndarray:
     """ggml MXFP4 rows: 32 values per 17-byte block, an E8M0 exponent byte e then 16 code bytes;
     value j is kvalues[c] * 2^(e - 128) (kvalues doubled), c the low nibble of byte j for j < 16
@@ -531,6 +554,7 @@ def block_source(
     select: RowMap,
     columns: np.ndarray | None = None,
     stored_rows: int | None = None,
+    scaled: bool = False,
 ) -> LogicalSource:
     """Rows of a stored matrix as encoded ggml rows, and their values on request; of a BF16, F16 or
     F32 one as its BF16 values alone (bf16_source; no encoded rows).
@@ -542,7 +566,15 @@ def block_source(
     multiplies logical input element ``columns[c]``. The encoded rows keep the stored order and
     carry it (EncodedRows.input_columns) to the Use that imports them; the values return to the
     logical order, which every value-reading method quantises.
+
+    An NVFP4 matrix whose product llama.cpp multiplies by a factor of its own (matrix_multiplier) is
+    an error unless the caller, which passes ``scaled``, stores that factor.
     """
+
+    factors = None if scaled else matrix_multiplier(gguf, tensor)
+    if factors is not None and np.any(factors != 1.0):
+        raise ValueError(f"{tensor}: the GGUF multiplies this NVFP4 matrix's products by "
+                         f"{tensor.removesuffix('.weight')}.scale, which this recipe does not store")
 
     if gguf.info(tensor).type_id in FLOAT_WORDS:
         return bf16_source(gguf, tensor, shape, select, columns, stored_rows)
@@ -641,7 +673,8 @@ def bf16_source(
     return LogicalSource(shape, f"{tensor}[BF16]{list(shape)}", _flat(values, shape[1]))
 
 
-def matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+def matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int], *,
+                  scaled: bool = False) -> LogicalSource:
     """Every row of a stored matrix (block_source), or of a stack of matrices (an expert bank
     ``[experts, rows, k]``) by its flattened rows, matrix-major, as the file stores them."""
 
@@ -652,18 +685,39 @@ def matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> Logica
     stored = (int(np.prod(info.shape[:-1])), info.shape[-1])
     if stored != shape:
         raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
-    return block_source(gguf, tensor, shape, rows())
+    return block_source(gguf, tensor, shape, rows(), scaled=scaled)
+
+
+def expert_gate_up(gate: LogicalSource, up: LogicalSource, label: str, experts: int,
+                   width: int) -> LogicalSource | None:
+    """The gate and up rows ``[experts * width, k]`` of a layer's experts as one bank, each expert's
+    gate rows followed by its up rows; None where they are stored in different formats, which keep
+    a bank each."""
+
+    if stored_format(gate) != stored_format(up):
+        return None
+    spans = []
+    for e in range(experts):
+        spans += [(e * width, (e + 1) * width),
+                  ((experts + e) * width, (experts + e + 1) * width)]
+    return select_rows(stacked([gate, up], label), tuple(spans))
+
+
+def stored_format(source: LogicalSource) -> str:
+    """The artifact format of a matrix_source."""
+
+    return "bf16" if source.read_encoded is None else source.read_encoded(0, 1).format
 
 
 def fp32_source(gguf: GGUFFile, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
-    """A stored tensor's values as FP32: floating-point words of any width or decoded ggml blocks,
-    both exact in FP32."""
+    """A stored tensor's values as FP32: floating-point words of any width, which it holds exactly,
+    or ggml blocks decoded in FP32 as ggml decodes them."""
 
     info = gguf.info(tensor)
-    if info.shape != tuple(shape):
+    if info.elements != int(np.prod(shape)) or (len(shape) > 1 and info.shape[-1] != shape[-1]):
         raise ValueError(f"{tensor}: stored {info.type_name} {info.shape}, expected {shape}")
     if info.type_id in GGUF_FORMATS_BY_TYPE:
-        values = _dequantize(gguf, tensor, 0, int(np.prod(shape[:-1]))).float().reshape(shape)
+        values = _dequantize(gguf, tensor, 0, int(np.prod(info.shape[:-1]))).float().reshape(shape)
         return array_source(values, tensor)
     values = gguf.read_direct(tensor).astype(np.float32).reshape(shape)
     return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor)

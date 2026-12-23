@@ -25,8 +25,15 @@ dense products only; stored as the `gguf_*` formats of the `gguf_blocks_v1` layo
 ([tensor formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#36-gguf-block-formats),
 [storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#6-gguf_blocks_v1)). A projection may mix types:
 the parts of a fused projection that share a type are multiplied together, the others one by one
-against the same activation. A dense release's untied BF16 output head is stored and multiplied as
-BF16.
+against the same activation. A layer's gate and up matrices, dense, shared or routed, may have
+different types too: routed experts whose types differ are stored as two banks (`gate` and `up`) in
+place of the joined `gate_up` one, and run as two products whose result has the joined product's
+bits.
+
+`BF16`, `F16` and `F32` matrices, routed-expert banks included, are stored as BF16 words and
+multiplied by the BF16 activation with FP32 sums. An `F16` or `F32` matrix with a value that BF16
+does not hold stops the conversion. A block with BF16 experts keeps its calls' activations in BF16.
+A token table may have any stored type: its rows are decoded as they are read.
 
 The converter reads three more types as another one that holds the same values, bit for bit:
 

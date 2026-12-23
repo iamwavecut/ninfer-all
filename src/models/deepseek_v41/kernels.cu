@@ -1591,15 +1591,16 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
     }
 }
 
-__global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+__global__ void clamped_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      std::int64_t x_stride, int width,
                                       float limit, const float* __restrict__ scale, int per_token,
                                       __nv_bfloat16* __restrict__ out, std::int64_t out_stride) {
     const std::int64_t r = blockIdx.y;
     const int i          = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) { return; }
     const float sc = scale != nullptr ? scale[r / per_token] : 1.0f;
-    const float g  = bf16r(x[r * x_stride + i] * sc);
-    const float u  = bf16r(x[r * x_stride + width + i] * sc);
+    const float g  = bf16r(gate[r * x_stride + i] * sc);
+    const float u  = bf16r(up[r * x_stride + i] * sc);
     out[r * out_stride + i] =
         __float2bfloat16(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
 }
@@ -1607,17 +1608,17 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
 // clamped_swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for
 // quantize_moe_glu_activation.
 struct ClampedSwigluMiddle {
-    const float* __restrict__ x;
-    int width;
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    std::int64_t stride;
     float limit;
     const float* __restrict__ scale;
     int per_token;
 
     __device__ __forceinline__ float4 operator()(int p, int i0) const {
         const float sc  = scale != nullptr ? scale[p / per_token] : 1.0f;
-        const float* row = x + std::int64_t(p) * 2 * width;
-        const float4 g4  = *reinterpret_cast<const float4*>(row + i0);
-        const float4 u4  = *reinterpret_cast<const float4*>(row + width + i0);
+        const float4 g4  = *reinterpret_cast<const float4*>(gate + p * stride + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(up + p * stride + i0);
         const auto one   = [this, sc](float a, float b) {
             const float g = bf16r(a * sc);
             const float u = bf16r(b * sc);
@@ -1698,16 +1699,16 @@ __global__ void guard_columns_kernel(__nv_bfloat16* __restrict__ x, int rows, fl
 }
 
 __global__ void __launch_bounds__(256)
-    clamped_swiglu_vector_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+    clamped_swiglu_vector_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                 std::int64_t x_stride, int width,
                                  float limit, const float* __restrict__ scale, int per_token,
                                  std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) { return; }
     const int row  = blockIdx.y;
     const float sc = scale != nullptr ? scale[row / per_token] : 1.0f;
-    const float* p = x + std::int64_t(row) * x_stride;
-    const float g  = bf16r(p[i] * sc);
-    const float u  = bf16r(p[width + i] * sc);
+    const float g  = bf16r(gate[std::int64_t(row) * x_stride + i] * sc);
+    const float u  = bf16r(up[std::int64_t(row) * x_stride + i] * sc);
     const float y  = bf16r(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
     ops::gguf::quantize_q8_1_value<true>(y, i, row, qs, ds, width, false);
 }
@@ -2213,27 +2214,32 @@ void route(const float* logits, const float* bias, int tokens, int experts, int 
 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool split) {
     if (rows <= 0 || width <= 0) { return; }
     clamped_swiglu_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
-        x, x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
     check_launch("clamped_swiglu");
 }
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split) {
     if (width % 32 != 0 || plan.k != width) {
         throw std::invalid_argument("deepseek_v41 clamped_swiglu_matrix: whole 32-value groups");
     }
     if (pairs <= 0) { return; }
     ops::gguf::quantize_moe_glu_activation(
         plan, routing, pairs,
-        ClampedSwigluMiddle{x, width, limit, scale, std::max(per_token, 1)}, out, stream);
+        ClampedSwigluMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                            std::int64_t(split ? 1 : 2) * width, limit, scale,
+                            std::max(per_token, 1)},
+        out, stream);
 }
 
 void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
-                           const float* scale, int per_token, void* out_q8, cudaStream_t stream) {
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream,
+                           bool split) {
     if (width % 32 != 0) {
         throw std::invalid_argument("deepseek_v41 clamped_swiglu_vector: width % 32 != 0");
     }
@@ -2242,7 +2248,7 @@ void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int 
     auto* ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
                                         ops::gguf::vector_activation_scales_offset(width, rows));
     clamped_swiglu_vector_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
-        x, x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
     check_launch("clamped_swiglu_vector");
 }
 

@@ -27,6 +27,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -161,7 +162,6 @@ struct PreparedLayer {
     LinearMatrix routed_down, routed_up;
     LinearMatrix shared_gate, shared_up, shared_down;
     models::ExpertBankFormats exp;
-    std::int64_t exp_gu_rb = 0, exp_dn_rb = 0;
     DeviceBuffer exp_tables; // device-resident single GPU: [4 * E] (gate, up, gate_up, down)
     // Expert-parallel per rank tables and held masks
     std::vector<DeviceBuffer> rank_tables;
@@ -451,9 +451,7 @@ struct Executor::Impl {
                 pl.shared_down = bind_linear(model, mw.shared_down);
                 if (offload) {
                     const auto& bank = model.expert_banks()[std::size_t(pl.moe_idx)];
-                    pl.exp.set_formats(bank.gate_up_type, bank.down_type);
-                    pl.exp_gu_rb     = std::int64_t(bank.gate_up_row_bytes);
-                    pl.exp_dn_rb     = std::int64_t(bank.down_row_bytes);
+                    pl.exp.set_banks(bank);
                 } else if (model.expert_parallel()) {
                     const std::size_t nr = device.size();
                     pl.rank_tables.resize(nr);
@@ -462,28 +460,17 @@ struct Executor::Impl {
                         device.activate_rank(r);
                         const auto gu   = bind_linear(model, mw.gate_up_shares[r]);
                         const auto dn   = bind_linear(model, mw.down_shares[r]);
-                        pl.exp.set_formats(gu.w.qtype, dn.w.qtype);
-                        pl.exp_gu_rb    = gu.row_bytes;
-                        pl.exp_dn_rb    = dn.row_bytes;
+                        const auto up   = mw.up_shares.empty()
+                                              ? std::nullopt
+                                              : std::optional(bind_linear(model, mw.up_shares[r]));
+                        pl.exp.set_banks(gu.w, up ? &up->w : nullptr, dn.w);
                         const auto held = model.experts_held(std::size_t(pl.moe_idx), r);
                         std::vector<std::int32_t> mask(cfg.num_experts, 0);
-                        std::vector<const void*> ptrs(std::size_t(4) * cfg.num_experts, nullptr);
-                        const std::size_t E   = cfg.num_experts;
-                        const std::size_t w   = cfg.moe_intermediate;
-                        const std::size_t lat = cfg.expert_latent_size;
-                        const auto* gu_base   = static_cast<const std::byte*>(gu.w.qdata);
-                        const auto* dn_base   = static_cast<const std::byte*>(dn.w.qdata);
-                        for (std::size_t idx = 0; idx < held.size(); ++idx) {
-                            const std::uint32_t e = held[idx];
-                            mask[e]               = 1;
-                            const auto* gptr      = gu_base + idx * 2 * w * std::size_t(gu.row_bytes);
-                            const auto* uptr      = gptr + w * std::size_t(gu.row_bytes);
-                            const auto* dptr      = dn_base + idx * lat * std::size_t(dn.row_bytes);
-                            ptrs[0 * E + e]       = gptr;
-                            ptrs[1 * E + e]       = uptr;
-                            ptrs[2 * E + e]       = gptr;
-                            ptrs[3 * E + e]       = dptr;
-                        }
+                        for (const std::uint32_t e : held) { mask[e] = 1; }
+                        const auto ptrs = models::expert_table(
+                            pl.exp, gu.w.qdata, up ? up->w.qdata : nullptr, dn.w.qdata,
+                            int(cfg.num_experts), int(cfg.moe_intermediate),
+                            int(cfg.expert_latent_size), held);
                         pl.rank_tables[r] = DeviceBuffer(ptrs.size() * sizeof(void*));
                         pl.rank_tables[r].copy_from_host(ptrs.data(), ptrs.size() * sizeof(void*));
                         pl.rank_held[r] = DeviceBuffer(mask.size() * sizeof(std::int32_t));
@@ -491,26 +478,17 @@ struct Executor::Impl {
                     }
                     device.activate_rank(0);
                 } else {
-                    const auto gu   = bind_linear(model, *mw.gate_up);
-                    const auto dn   = bind_linear(model, *mw.down);
-                    pl.exp.set_formats(gu.w.qtype, dn.w.qtype);
-                    pl.exp_gu_rb    = gu.row_bytes;
-                    pl.exp_dn_rb    = dn.row_bytes;
-                    const std::size_t E   = cfg.num_experts;
-                    const std::size_t w   = cfg.moe_intermediate;
-                    const std::size_t lat = cfg.expert_latent_size;
-                    std::vector<const void*> ptrs(4 * E);
-                    const auto* gu_base = static_cast<const std::byte*>(gu.w.qdata);
-                    const auto* dn_base = static_cast<const std::byte*>(dn.w.qdata);
-                    for (std::size_t e = 0; e < E; ++e) {
-                        const auto* gptr = gu_base + e * 2 * w * std::size_t(gu.row_bytes);
-                        const auto* uptr = gptr + w * std::size_t(gu.row_bytes);
-                        const auto* dptr = dn_base + e * lat * std::size_t(dn.row_bytes);
-                        ptrs[0 * E + e]  = gptr;
-                        ptrs[1 * E + e]  = uptr;
-                        ptrs[2 * E + e]  = gptr;
-                        ptrs[3 * E + e]  = dptr;
-                    }
+                    const auto gu = bind_linear(model, *mw.gate_up);
+                    const auto dn = bind_linear(model, *mw.down);
+                    const auto up =
+                        mw.up ? std::optional(bind_linear(model, *mw.up)) : std::nullopt;
+                    pl.exp.set_banks(gu.w, up ? &up->w : nullptr, dn.w);
+                    std::vector<std::uint32_t> all(cfg.num_experts, 0U);
+                    std::iota(all.begin(), all.end(), 0U);
+                    const auto ptrs = models::expert_table(
+                        pl.exp, gu.w.qdata, up ? up->w.qdata : nullptr, dn.w.qdata,
+                        int(cfg.num_experts), int(cfg.moe_intermediate),
+                        int(cfg.expert_latent_size), all);
                     pl.exp_tables = DeviceBuffer(ptrs.size() * sizeof(void*));
                     pl.exp_tables.copy_from_host(ptrs.data(), ptrs.size() * sizeof(void*));
                 }
@@ -745,7 +723,8 @@ struct Executor::Impl {
                 del_layers.push_back(bank.delivery);
                 cpu_layers.push_back({bank.gate_up_type, bank.down_type,
                                       std::int64_t(bank.gate_up_row_bytes),
-                                      std::int64_t(bank.down_row_bytes)});
+                                      std::int64_t(bank.down_row_bytes), bank.split, bank.up_type,
+                                      std::int64_t(bank.up_row_bytes)});
             }
             bool any_cpu = false;
             for (const auto& cl : cpu_layers) {
@@ -893,50 +872,62 @@ struct Executor::Impl {
         const int pairs = T * K;
         const int max_a = std::min(pairs, E);
 
-        gguf::MoeTable t_gu{tables + 2 * E, pl.exp_gu_rb, 2 * width, lat, true, options.nvfp4_a4};
-        gguf::MoeTable t_dn{tables + 3 * E, pl.exp_dn_rb, lat, width, true, options.nvfp4_a4};
+        gguf::MoeTable t_dn{tables + 3 * E, pl.exp.down_row_bytes, lat, width,
+                            true,           options.nvfp4_a4};
 
-        const bool bf16_gu = pl.exp.gate_up_format == QType::BF16;
         const bool bf16_dn = pl.exp.down_format == QType::BF16;
-        const bool use_mat_gu =
-            !bf16_gu && is_wide &&
-            gguf::moe_matrix_supported(pl.exp.gate_up_type, 2 * width, lat, true,
-                                                  options.nvfp4_a4);
         const bool use_mat_dn =
             !bf16_dn && is_wide &&
             gguf::moe_matrix_supported(pl.exp.down_type, lat, width, true, options.nvfp4_a4);
 
         const auto project = [&](const std::int32_t* active_ids) {
             const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
-            if (bf16_gu) {
-                ops::bf16_expert_rows(tables + 2 * E, 2 * width, lat, routing.bounds, routing.sorted,
-                                      routing.active, routing.active_count, max_a, pairs, x_bf16, K,
-                                      static_cast<float*>(gu_buf.p), st);
-            } else if (use_mat_gu) {
-                const auto plan = gguf::moe_matrix_activation(pl.exp.gate_up_type, lat, options.nvfp4_a4);
-                gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf.p, st);
-                gguf::moe_matrix_product(pl.exp.gate_up_type, t_gu, routing, max_a, pairs, true, act_buf.p,
-                                         static_cast<float*>(gu_buf.p), st);
-            } else {
-                gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf.p, st,
-                                                 gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
-                gguf::MoeOutput mo;
-                mo.f32 = static_cast<float*>(gu_buf.p);
-                const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp.gate_up_type, t_gu, routing, max_a, K, K, act_buf.p, T, mo,
-                                         chunk, st);
+            const auto* quantized = static_cast<const void*>(nullptr); // the vector activation
+            for (const auto& bank : pl.exp.gate_up_products(width, pairs)) {
+                const void* const* experts = tables + std::ptrdiff_t(bank.table) * E;
+                float* rows                = static_cast<float*>(gu_buf.p) + bank.offset;
+                const gguf::MoeTable table{experts, bank.row_bytes, bank.rows,
+                                           lat,     true,           options.nvfp4_a4};
+                if (bank.format == QType::BF16) {
+                    ops::bf16_expert_rows(experts, bank.rows, lat, routing.bounds, routing.sorted,
+                                          routing.active, routing.active_count, max_a, pairs,
+                                          x_bf16, K, rows, st);
+                } else if (is_wide && gguf::moe_matrix_supported(bank.type, bank.rows, lat, true,
+                                                                 options.nvfp4_a4)) {
+                    const auto plan = gguf::moe_matrix_activation(bank.type, lat, options.nvfp4_a4);
+                    gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf.p,
+                                                         st);
+                    gguf::moe_matrix_product(bank.type, table, routing, max_a, pairs, true,
+                                             act_buf.p, rows, st);
+                    quantized = nullptr;
+                } else {
+                    // Split banks share the vector activation unless one reads it transposed.
+                    const bool transposed = gguf::vector_activation_transposed(bank.type, T);
+                    if (quantized == nullptr || transposed) {
+                        gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf.p, st,
+                                                         transposed);
+                    }
+                    quantized = transposed ? nullptr : act_buf.p;
+                    gguf::MoeOutput mo;
+                    mo.f32          = rows;
+                    const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+                    gguf::moe_vector_product(bank.type, table, routing, max_a, K, K, act_buf.p, T,
+                                             mo, chunk, st);
+                }
             }
 
             if (use_mat_dn) {
                 const auto plan = gguf::moe_matrix_activation(pl.exp.down_type, width, options.nvfp4_a4);
                 kernels::clamped_swiglu_matrix(static_cast<const float*>(gu_buf.p), pairs, width,
-                                               cfg.swiglu_limit, x_guard, K, plan, routing, act_buf.p, st);
+                                               cfg.swiglu_limit, x_guard, K, plan, routing,
+                                               act_buf.p, st, pl.exp.split);
                 gguf::moe_matrix_product(pl.exp.down_type, t_dn, routing, max_a, pairs, true, act_buf.p,
                                          static_cast<float*>(dn_buf.p), st);
             } else {
-                kernels::clamped_swiglu(static_cast<const float*>(gu_buf.p), std::int64_t(2) * width,
-                                        pairs, width, cfg.swiglu_limit, x_guard, K,
-                                        static_cast<__nv_bfloat16*>(mid_buf.p), width, st);
+                kernels::clamped_swiglu(
+                    static_cast<const float*>(gu_buf.p), pl.exp.gate_up_stride(width), pairs, width,
+                    cfg.swiglu_limit, x_guard, K, static_cast<__nv_bfloat16*>(mid_buf.p), width, st,
+                    pl.exp.split);
                 if (bf16_dn) {
                     ops::bf16_expert_rows(tables + 3 * E, lat, width, routing.bounds, routing.sorted,
                                           routing.active, routing.active_count, max_a, pairs,
@@ -1188,9 +1179,12 @@ struct Executor::Impl {
                 kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p),
                                      static_cast<__nv_bfloat16*>(d_routed_bf16.p),
                                      std::int64_t(T) * lat, stream);
-                const bool need_guard = pl.exp.gate_up_format != QType::BF16 &&
-                                        (gguf::vector_activation_f16_sums(pl.exp.gate_up_type) ||
-                                         gguf::matrix_activation_f16_sums(pl.exp.gate_up_type));
+                bool need_guard = false;
+                for (const auto& bank : pl.exp.gate_up_products(1, 1)) {
+                    need_guard = need_guard || (bank.format != QType::BF16 &&
+                                                (gguf::vector_activation_f16_sums(bank.type) ||
+                                                 gguf::matrix_activation_f16_sums(bank.type)));
+                }
                 float* exp_guard = nullptr;
                 if (need_guard) {
                     kernels::guard_columns(static_cast<__nv_bfloat16*>(d_routed_bf16.p), lat, T,

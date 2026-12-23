@@ -224,14 +224,17 @@ void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int 
 void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat16* out,
             cudaStream_t stream);
 
-// Clamped SwiGLU (routed experts): out = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)).
+// Clamped SwiGLU (routed experts): out = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)). With
+// `split`, x holds the gate rows of every pair and then their up rows, [pairs][width] each
+// (x_stride = width).
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream);
+                    cudaStream_t stream, bool split = false);
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split = false);
 
 // y[t] = sum_k weights[t*top_k+k] * rows[t*top_k+k] (or from 2^-32 fixed-point sums).
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,

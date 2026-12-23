@@ -81,8 +81,8 @@ import numpy as np
 import torch
 
 
-from .gguf_blocks import (assign_matrix, block_source, dequantize_q8_0, matrix_source, quantize_q8_0,
-                          stacked, table_digest)
+from .gguf_blocks import (assign_matrix, block_source, dequantize_q8_0, expert_gate_up, fp32_source,
+                          matrix_source, quantize_q8_0, stacked, table_digest)
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
@@ -169,7 +169,8 @@ class GGUFShards:
             if path == paths[-1] and self.upstream and not path.exists():
                 continue
             self.files.append(GGUFFile(path))
-        if int(self.kv.get("split.count", 1)) != len(paths):
+        # A merged file may keep the count of the shards it was joined from.
+        if match is not None and int(self.kv.get("split.count", 1)) != len(paths):
             raise ValueError(f"{first}: split.count is {self.kv.get('split.count')}, "
                              f"{len(paths)} files named")
         self.path = first
@@ -679,13 +680,9 @@ def _load_resources(root: Path, vocab: int, overrides: dict):
 
 
 def _direct(gguf: GGUFShards, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
-    """F32 as stored, BF16 and F16 widened exactly."""
+    """FP32 values: floating-point words widened, ggml blocks decoded."""
 
-    info = gguf.info(tensor)
-    if info.type_name not in ("F32", "BF16", "F16"):
-        raise ValueError(f"{tensor}: expected a float vector or matrix, found {info.type_name}")
-    values = gguf.file(tensor).read_direct(tensor).astype(np.float32).reshape(shape)
-    return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor)
+    return fp32_source(gguf.file(tensor), tensor, shape)
 
 
 def _matrix(gguf: GGUFShards, tensor: str, shape: tuple[int, int]) -> LogicalSource:
@@ -783,22 +780,19 @@ def image_router_bias(source, layers: int, experts: int) -> LogicalSource:
         rows.append(source.read_flat(name))
     return array_source(torch.stack(rows).contiguous(), "bias_vl")
 
-def expert_gate_up(gguf: GGUFShards, layer: int, experts: int, width: int,
-                   hidden: int) -> LogicalSource:
-    """`ffn_gate_exps` and `ffn_up_exps` of a block as one bank, each expert's gate rows followed by
-    its up rows."""
+def expert_banks(gguf: GGUFShards, layer: int, experts: int, width: int,
+                 hidden: int) -> list[tuple[str, int, LogicalSource]]:
+    """A block's `ffn_gate_exps` and `ffn_up_exps`: the bank `gate_up` of every expert's gate and up
+    rows (the name, an expert's rows, the source), or `gate` and `up` where the GGUF stores them in
+    different formats."""
 
     g = f"blk.{layer}."
     gate = _matrix(gguf, g + "ffn_gate_exps.weight", (experts * width, hidden))
     up = _matrix(gguf, g + "ffn_up_exps.weight", (experts * width, hidden))
-    if gguf.info(g + "ffn_gate_exps.weight").type_id != gguf.info(g + "ffn_up_exps.weight").type_id:
-        raise ValueError(f"{g}: expert gate and up banks are stored in different formats")
-    both = stacked([gate, up], f"{g}ffn_gate_exps+ffn_up_exps")
-    up_base = experts * width
-    spans = []
-    for e in range(experts):
-        spans += [(e * width, (e + 1) * width), (up_base + e * width, up_base + (e + 1) * width)]
-    return select_rows(both, tuple(spans))
+    both = expert_gate_up(gate, up, f"{g}ffn_gate_exps+ffn_up_exps", experts, width)
+    if both is None:
+        return [("gate", width, gate), ("up", width, up)]
+    return [("gate_up", 2 * width, both)]
 
 
 def table_tensors(table: GGUFFile, config: dict) -> list[tuple[str, int]]:
@@ -967,8 +961,8 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
         g, m = f"blk.{index}.", p + "moe/"
         vector(m + "router", g + "ffn_gate_inp.weight", (e, h), file=file)
         vector(m + "router_bias", g + "exp_probs_b.bias", (e,), file=file)
-        matrix(m + "gate_up", None, (e * 2 * w, h), (m + "input",),
-               expert_gate_up(file, index, e, w, h))
+        for name, rows, source in expert_banks(file, index, e, w, h):
+            matrix(m + name, None, (e * rows, h), (m + "input",), source)
         matrix(m + "down", g + "ffn_down_exps.weight", (e * h, w), (m + "product",), file=file)
         matrix(m + "shared_gate", g + "ffn_gate_shexp.weight", (w, h), (m + "input",), file=file)
         matrix(m + "shared_up", g + "ffn_up_shexp.weight", (w, h), (m + "input",), file=file)
@@ -1222,9 +1216,8 @@ def deepseek_v41_gguf(model, recipe, sources):
         if formats[pair[0]] == formats[pair[1]]:
             recipe.group(pair)
         pair = [p + "moe/shared_gate", p + "moe/shared_up"]
-        if formats[pair[0]] != formats[pair[1]]:
-            raise ValueError(f"{p}: shared gate and up are stored in different formats")
-        recipe.group(pair)
+        if formats[pair[0]] == formats[pair[1]]:
+            recipe.group(pair)
     if "vision" in model.components:
         for i in range(model.components["vision"]["config"]["num_hidden_layers"]):
             recipe.group([f"vision/layers/{i}/mlp/gate", f"vision/layers/{i}/mlp/up"])

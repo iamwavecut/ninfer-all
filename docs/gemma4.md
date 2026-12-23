@@ -31,9 +31,9 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   integer matrix kernels for prompt chunks and other wider calls, the
   expert products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
   quantization with Q6_K values, Q6_K MLP up projections beside Q4_K gates, Q5_0 or Q8_0 expert
-  down projections) converts and runs the same way, each matrix in its own format: an MLP's gate
-  and up are one parent under the fused kernel where their formats match, and two products where
-  they differ.
+  down projections; Q5_1 down projections in Unsloth's UD-Q4_K_M; BF16 experts in its UD-Q8_K_XL)
+  converts and runs the same way, each matrix in its own format: an MLP's gate and up are one
+  parent under the fused kernel where their formats match, and two products where they differ.
 - **The full-attention cache holds values only.** Those blocks' keys are their values times the
   key norm's gamma, rotated: the cache keeps V (10 KiB per token for the five blocks) and the
   attention derives each key from it as it reads it, with the same rotations the keys were stored

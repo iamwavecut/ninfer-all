@@ -1232,6 +1232,21 @@ void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t 
         type)(args, stream);
 }
 
+void moe_vector_swiglu_pair(GgmlType gate_type, GgmlType up_type, const MoeTable& gate,
+                            const MoeTable& up, const MoeRouting& routing, int max_active,
+                            int column_group, int per_token, const void* activation, int columns,
+                            float* gate_rows, __nv_bfloat16* out, int chunk, cudaStream_t stream) {
+    MoeOutput gates;
+    gates.f32 = gate_rows;
+    moe_vector_product(gate_type, gate, routing, max_active, column_group, per_token, activation,
+                       columns, gates, chunk, stream);
+    MoeOutput middles;
+    middles.bf16 = out;
+    middles.gate = gate_rows;
+    moe_vector_product(up_type, up, routing, max_active, column_group, per_token, activation,
+                       columns, middles, chunk, stream);
+}
+
 bool moe_decode_transposed(GgmlType type) {
     // Decoder<type>::kTransposed of ggml_bridge_vec.cuh.
     return type == GgmlType::Q2_0;
@@ -1823,10 +1838,11 @@ namespace {
 
 // The vector kernel's time over the matrix kernel's for one product of routed experts: a line in
 // the call's routed rows per expert of the layer, fitted for the 9 to 64 tokens of decode calls by
-// tools/bench/gguf_moe_route_table.py over ninfer_gguf_moe_matrix_bench on an RTX 3090 (350 W,
-// PCIe 4.0 x16), November 27, 2026, at the expert shapes of Flint (k 2048 and 512), Gemma 4 26B
-// (2816 and 704, 768 for the 256-value blocks), Inkling 2 (3072 and 1152, 1280 for the 256-value
-// blocks) and DeepSeek-V4.1 (5120 and 2304). Rows sorted by type and k.
+// tools/bench/gguf_moe_route_table.py over ninfer_gguf_moe_matrix_bench on an RTX 3090 (350 W, PCIe
+// 4.0 x16), November 27, 2026 (Q1_0, Q4_1 and Q5_1: 420 W, December 23, 2026), at the expert shapes
+// of Flint (k 2048 and 512), Gemma 4 26B (2816 and 704, 768 for the 256-value blocks), Inkling 2
+// (3072 and 1152, 1280 for the 256-value blocks) and DeepSeek-V4.1 (5120 and 2304). Rows sorted by
+// type and k.
 struct MoeRouteFit {
     GgmlType type;
     int k;
@@ -1903,6 +1919,15 @@ constexpr MoeRouteFit kMoeRouteFits[] = {
     {GgmlType::NVFP4, 2048, 0.655F, 0.133F},
     {GgmlType::NVFP4, 2816, 0.621F, 0.105F},
     {GgmlType::NVFP4, 3072, 0.587F, 0.089F},
+    {GgmlType::Q1_0, 512, 1.341F, 0.420F},
+    {GgmlType::Q1_0, 768, 0.997F, 0.328F},
+    {GgmlType::Q1_0, 1152, 0.519F, 0.184F},
+    {GgmlType::Q1_0, 1280, 0.608F, 0.212F},
+    {GgmlType::Q1_0, 2048, 0.681F, 0.254F},
+    {GgmlType::Q1_0, 2304, 0.548F, 0.111F},
+    {GgmlType::Q1_0, 2816, 0.479F, 0.148F},
+    {GgmlType::Q1_0, 3072, 0.631F, 0.146F},
+    {GgmlType::Q1_0, 5120, 0.565F, 0.121F},
     {GgmlType::Q2_0, 512, 1.264F, 0.359F},
     {GgmlType::Q2_0, 704, 0.902F, 0.245F},
     {GgmlType::Q2_0, 1152, 0.654F, 0.151F},
@@ -1927,6 +1952,14 @@ constexpr MoeRouteFit kMoeRouteFits[] = {
     {GgmlType::Q4_0, 2048, 0.582F, 0.130F},
     {GgmlType::Q4_0, 2816, 0.460F, 0.088F},
     {GgmlType::Q4_0, 3072, 0.509F, 0.091F},
+    {GgmlType::Q4_1, 512, 0.803F, 0.198F},
+    {GgmlType::Q4_1, 704, 0.611F, 0.190F},
+    {GgmlType::Q4_1, 1152, 0.498F, 0.103F},
+    {GgmlType::Q4_1, 2048, 0.581F, 0.125F},
+    {GgmlType::Q4_1, 2304, 0.497F, 0.034F},
+    {GgmlType::Q4_1, 2816, 0.465F, 0.066F},
+    {GgmlType::Q4_1, 3072, 0.504F, 0.094F},
+    {GgmlType::Q4_1, 5120, 0.492F, 0.075F},
     {GgmlType::Q4_K, 512, 0.919F, 0.233F},
     {GgmlType::Q4_K, 768, 0.785F, 0.186F},
     {GgmlType::Q4_K, 1280, 0.587F, 0.127F},
@@ -1939,6 +1972,14 @@ constexpr MoeRouteFit kMoeRouteFits[] = {
     {GgmlType::Q5_0, 2048, 0.552F, 0.142F},
     {GgmlType::Q5_0, 2816, 0.481F, 0.077F},
     {GgmlType::Q5_0, 3072, 0.516F, 0.082F},
+    {GgmlType::Q5_1, 512, 0.867F, 0.197F},
+    {GgmlType::Q5_1, 704, 0.682F, 0.167F},
+    {GgmlType::Q5_1, 1152, 0.540F, 0.098F},
+    {GgmlType::Q5_1, 2048, 0.628F, 0.123F},
+    {GgmlType::Q5_1, 2304, 0.560F, 0.042F},
+    {GgmlType::Q5_1, 2816, 0.529F, 0.066F},
+    {GgmlType::Q5_1, 3072, 0.559F, 0.088F},
+    {GgmlType::Q5_1, 5120, 0.560F, 0.063F},
     {GgmlType::Q5_K, 512, 0.972F, 0.234F},
     {GgmlType::Q5_K, 768, 0.840F, 0.194F},
     {GgmlType::Q5_K, 1280, 0.629F, 0.139F},
@@ -1984,19 +2025,22 @@ double moe_vector_matrix_ratio(GgmlType type, int k, std::int64_t pairs, std::in
     return (1.0 - w) * at(*below) + w * at(*above);
 }
 
-bool moe_vector_call_pays(GgmlType gate_up, GgmlType down, int hidden, int width,
+bool moe_vector_call_pays(GgmlType gate, GgmlType up, GgmlType down, int hidden, int width,
                           std::int64_t pairs, std::int64_t experts) {
-    const BlockShape g = block_shape(gate_up);
-    const BlockShape d = block_shape(down);
-    // The matrix kernel's time follows the products' weights: [gate; up] has 2 x width rows over
+    // The matrix kernel's time follows the products' weights: gate and up have width rows over
     // hidden, down hidden rows over width.
-    const double gate_up_bytes =
-        2.0 * width * hidden * static_cast<double>(g.bytes) / static_cast<double>(g.elements);
-    const double down_bytes =
-        static_cast<double>(hidden) * width * static_cast<double>(d.bytes) / static_cast<double>(d.elements);
-    return gate_up_bytes * moe_vector_matrix_ratio(gate_up, hidden, pairs, experts) +
-               down_bytes * moe_vector_matrix_ratio(down, width, pairs, experts) <=
-           gate_up_bytes + down_bytes;
+    double vector = 0, matrix = 0;
+    const auto add = [&](GgmlType type, int k) {
+        const BlockShape block = block_shape(type);
+        const double bytes     = static_cast<double>(hidden) * width *
+                             static_cast<double>(block.bytes) / static_cast<double>(block.elements);
+        vector += bytes * moe_vector_matrix_ratio(type, k, pairs, experts);
+        matrix += bytes;
+    };
+    add(gate, hidden);
+    add(up, hidden);
+    add(down, width);
+    return vector <= matrix;
 }
 
 
