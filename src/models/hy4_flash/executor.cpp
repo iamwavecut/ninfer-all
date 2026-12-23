@@ -63,22 +63,7 @@ struct LinearMatrix {
 LinearMatrix bind_linear(const Model& model, WeightId id, bool has_use = true) {
     LinearMatrix m;
     const auto& bw = model.weight(id);
-    if (has_use) {
-        m.w = ops::prepare_linear_weight(model.input(id)).weight;
-    } else {
-        const auto region = contiguous_weight_region(bw.view);
-        const auto& g     = region.parent->geometry;
-        m.w.qtype         = g.format;
-        m.w.n             = static_cast<std::int32_t>(bw.view.shape[0]);
-        m.w.k             = static_cast<std::int32_t>(bw.view.shape[1]);
-        m.w.qdata         = region.parent->data;
-        if (is_gguf(g.format)) {
-            const auto blk = gguf_block_shape(g.format);
-            m.w.qdata = region.parent->data + (region.begin / blk.elements) * blk.bytes;
-        } else if (g.format == QType::BF16) {
-            m.w.qdata = region.parent->data + region.begin * 2;
-        }
-    }
+    m.w = has_use ? ops::prepare_linear_weight(model.input(id)).weight : native_weight(bw.view);
     m.rows = m.w.n;
     m.k    = m.w.k;
     if (m.w.qtype == QType::BF16) {
