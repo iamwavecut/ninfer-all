@@ -61,6 +61,10 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace ninfer::runtime {
 
@@ -355,6 +359,7 @@ public:
     ContextImageStore& operator=(const ContextImageStore&) = delete;
 
     ~ContextImageStore() {
+        settle_writes();
         {
             std::lock_guard lock(writer_mutex);
             writer_stopped = true;
@@ -384,6 +389,18 @@ public:
         std::uint32_t hits      = 0;
         std::shared_ptr<Anchor> anchor;
         Votes ancestors;
+    };
+
+    // A cold image's file is written by this store's own thread, so an eviction never blocks the
+    // engine loop. The writer keeps the pages alive (they still count against the budget) and the
+    // engine thread gives them back when it drains the finished writes.
+    struct PendingWrite {
+        std::vector<Page> pages;
+        std::vector<std::byte> fields; // header, profile, the family's fields, tokens, media
+        std::filesystem::path temporary;
+        std::filesystem::path path;
+        std::uint64_t bytes = 0;
+        std::uint64_t size  = 0;
     };
 
     // `profile` names what an image's bytes mean; `image_bytes` is the executor's image size at a
@@ -432,14 +449,17 @@ public:
     // tests and a clean stop do.
     void settle_writes() {
         for (;;) {
-            {
-                std::unique_lock lock(writer_mutex);
-                writer_cv.wait(lock, [&] {
-                    return writer_stopped || (writer_queue.empty() && writer_done.empty());
-                });
-                if (writer_stopped) { break; }
-            }
             drain_writer();
+            std::unique_lock lock(writer_mutex);
+            if (writer_stopped ||
+                (writer_queue.empty() && !writer_active && writer_done.empty())) {
+                return;
+            }
+            writer_cv.wait(lock, [&] {
+                return writer_stopped || !writer_done.empty() ||
+                       (writer_queue.empty() && !writer_active);
+            });
+            lock.unlock();
         }
     }
     // The pinned pages: those the images hold and the free ones.
@@ -1118,6 +1138,12 @@ private:
         collect_lent();
         adopt_behind();
         if (free_pages_.size() < more) { drain_behind(); }
+        // An evicted image's pages come back to the free pool when its file is written: wait for
+        // that rather than pin pages past the store's budget.
+        if (free_pages_.size() < more) { settle_writes(); }
+        if (host_used_ + static_cast<std::uint64_t>(more) * kPageBytes > host_budget_) {
+            return {};
+        }
         if (free_pages_.size() < more && !pin_within_room(more - free_pages_.size())) {
             return {};
         }
@@ -1294,7 +1320,29 @@ private:
             give_back(victim);
         }
         drop_dead();
-        return true;
+        drain_writer();
+        if (host_used_ + bytes <= host_budget_) { return true; }
+        // The victims' pages are back only once their files are written: wait for enough of them.
+        return wait_writer_room(bytes);
+    }
+
+    // Waits for the writer's in-flight evictions to release pages until `bytes` fit the budget,
+    // or until nothing is left in flight.
+    bool wait_writer_room(std::uint64_t bytes) {
+        for (;;) {
+            drain_writer();
+            if (host_used_ + bytes <= host_budget_) { return true; }
+            std::unique_lock lock(writer_mutex);
+            if (writer_stopped ||
+                (!writer_active && writer_queue.empty() && writer_done.empty())) {
+                return false;
+            }
+            writer_cv.wait(lock, [&] {
+                return writer_stopped || !writer_done.empty() ||
+                       (!writer_active && writer_queue.empty());
+            });
+            lock.unlock();
+        }
     }
 
     void drop_dead() {
@@ -1527,6 +1575,60 @@ private:
         return true;
     }
 
+    // Writes a pending record's bytes. On Linux the pages go in chunks of eight pages, each
+    // written back with sync_file_range and dropped from the page cache with POSIX_FADV_DONTNEED:
+    // the cache holds a chunk at a time instead of the whole record, so the write is not throttled
+    // by dirty-page writeback under the memory cgroup's ceiling.
+    bool write_pending(const PendingWrite& task) {
+#ifdef _WIN32
+        std::ofstream out(task.temporary, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(task.fields.data()),
+                  static_cast<std::streamsize>(task.fields.size()));
+        for (std::uint64_t at = 0; at < task.bytes; at += kPageBytes) {
+            out.write(reinterpret_cast<const char*>(task.pages[at / kPageBytes].get()),
+                      static_cast<std::streamsize>(
+                          std::min<std::uint64_t>(kPageBytes, task.bytes - at)));
+        }
+        return static_cast<bool>(out);
+#else
+        const auto path = task.temporary.string();
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) { return false; }
+        const auto put = [fd](const void* data, std::size_t bytes) {
+            const auto* p = static_cast<const char*>(data);
+            while (bytes != 0) {
+                const auto n = ::write(fd, p, bytes);
+                if (n <= 0) { return false; }
+                p += n;
+                bytes -= static_cast<std::size_t>(n);
+            }
+            return true;
+        };
+        bool ok = task.fields.empty() || put(task.fields.data(), task.fields.size());
+        constexpr std::uint64_t kChunkPages = 8;
+        for (std::uint64_t at = 0; ok && at < task.bytes; at += kChunkPages * kPageBytes) {
+            const std::uint64_t end = std::min<std::uint64_t>(
+                task.bytes, at + kChunkPages * kPageBytes);
+            for (std::uint64_t page = at; ok && page < end; page += kPageBytes) {
+                ok = put(task.pages[page / kPageBytes].get(),
+                         static_cast<std::size_t>(std::min<std::uint64_t>(kPageBytes, end - page)));
+            }
+            if (!ok) { break; }
+            const auto offset = static_cast<off_t>(at);
+            const auto length = static_cast<off_t>(end - at);
+            if (::sync_file_range(fd, offset, length,
+                                  SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                                      SYNC_FILE_RANGE_WAIT_AFTER) != 0) {
+                ok = false;
+                break;
+            }
+            (void)::posix_fadvise(fd, offset, length, POSIX_FADV_DONTNEED);
+        }
+        if (::close(fd) != 0) { ok = false; }
+        return ok;
+#endif
+    }
+
     void writer_loop() {
         for (;;) {
             PendingWrite task;
@@ -1536,19 +1638,9 @@ private:
                 if (writer_stopped) { return; }
                 task = std::move(writer_queue.front());
                 writer_queue.pop_front();
+                writer_active = true;
             }
-            bool failed = false;
-            {
-                std::ofstream out(task.temporary, std::ios::binary | std::ios::trunc);
-                out.write(reinterpret_cast<const char*>(task.fields.data()),
-                          static_cast<std::streamsize>(task.fields.size()));
-                for (std::uint64_t at = 0; at < task.bytes; at += kPageBytes) {
-                    out.write(reinterpret_cast<const char*>(task.pages[at / kPageBytes].get()),
-                              static_cast<std::streamsize>(
-                                  std::min<std::uint64_t>(kPageBytes, task.bytes - at)));
-                }
-                if (!out) { failed = true; }
-            }
+            bool failed = !write_pending(task);
             if (!failed) {
                 std::error_code ec;
                 std::filesystem::rename(task.temporary, task.path, ec);
@@ -1562,6 +1654,7 @@ private:
             }
             {
                 std::lock_guard lock(writer_mutex);
+                writer_active = false;
                 writer_done.push_back(std::move(task));
             }
             writer_cv.notify_all();
@@ -1628,24 +1721,13 @@ private:
     // (record()), and the images.
     std::vector<std::shared_ptr<const std::vector<Page>>> lent_;
     std::vector<Image> images_;
-
-    // A cold image's file is written by this store's own thread, so an eviction never blocks the
-    // engine loop. The writer keeps the pages alive (they still count against the budget) and the
-    // engine thread gives them back when it drains the finished writes.
-    struct PendingWrite {
-        std::vector<Page> pages;
-        std::vector<std::byte> fields; // header, profile, the family's fields, tokens, media
-        std::filesystem::path temporary;
-        std::filesystem::path path;
-        std::uint64_t bytes = 0;
-        std::uint64_t size  = 0;
-    };
     std::mutex writer_mutex;
     std::condition_variable writer_cv;
     std::deque<PendingWrite> writer_queue;
     std::deque<PendingWrite> writer_done;
     std::thread writer_thread;
     bool writer_stopped = false;
+    bool writer_active = false;
 };
 
 // The prefix cache file (--prefix-cache-file) of a family's store: read at startup and written at

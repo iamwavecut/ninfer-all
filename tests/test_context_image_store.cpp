@@ -506,6 +506,8 @@ void check_disk_tier(const std::filesystem::path& root) {
         (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3));
         check(on_disk(dir) == 1 && store.disk_used() > image_bytes(100),
               "the least recently used image spills to the disk tier");
+        check(store.host_used() <= 8 * kPage && store.host_pinned() <= 8 * kPage,
+              "the evictions stay within the host budget");
         check(store.images().size() == 3, "a spilled image stays in the store");
         const auto [served, length] = store.best([&](const Store::Image& image) {
             return image.tokens == a ? 100U : 0U;
