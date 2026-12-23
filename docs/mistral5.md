@@ -424,6 +424,35 @@ matched the separate division byte for byte at every count from one
 through ten for both models and both thread counts. These measurements
 do not establish a speed change for a full generation.
 
+### Expert columns
+
+An expert's second matrix `w2` multiplies the squared ReLU of the first one's outputs, and most of
+those are zero: 86% over 10,536 recorded decode calls of Nano with its experts in RAM. The
+converter stores Nano's `w2` in [column tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#61-column_tiles_m64_v1),
+where the codes of a column lie together, and the products of a decode step or a verification read
+the scales and the columns with other inputs only. Every sum still takes its terms in the same
+order, and a zero term leaves it as it is, so the results are those of the rows bit for bit. The
+file, the experts and the GPU cache keep their sizes. A prompt chunk's products read every column,
+as they do from rows, and those of the CPU's experts skip the zero columns on every AVX2 processor.
+
+On an RTX 3090 and an RTX 3060 (PCIe 4.0 x8 each) with the experts in RAM, MTP drafts and the
+OpenUncensored adapter, means of two runs; the products on the recorded inputs of real calls:
+
+| | rows | column tiles | |
+|---|---:|---:|---:|
+| `w2` of a 3-token decode call, RTX 3090 / 3060 | 52.8 / 85.8 µs | 31.3 / 45.2 µs | −41 / −47% |
+| `w2` of a 4,096-token prompt chunk, RTX 3090 / 3060 | 3,759 / 8,659 µs | 3,417 / 7,831 µs | −9 / −10% |
+| greedy essay, 400 tokens | 105.6 tok/s | 110.2 tok/s | +4.4% |
+| code, 1,200 tokens, seeds 1 / 2 | 119.0 / 119.9 tok/s | 122.7 / 123.8 tok/s | +3.1 / +3.2% |
+| prose, 1,200 tokens, seeds 1 / 2 | 94.2 / 95.8 tok/s | 97.8 / 99.5 tok/s | +3.9 / +3.9% |
+| reading 6.7K / 120K / 193K tokens | 3,667 / 3,737 / 3,514 tok/s | 3,715 / 3,770 / 3,546 tok/s | +1.3 / +0.9 / +0.9% |
+
+RTX 30, RTX 40 and A100 class cards read the layout with the experts on the GPU, in RAM or on
+disk; it was measured on the RTX 3090 and the RTX 3060. Other cards refuse such an artifact at
+load and take one in rows, which every card still reads: the [repacker](#convert) writes either
+from the other. Flash's experts stay in rows. With `--fast-prefill` the routed experts of an
+artifact in column tiles keep their default lossless products, because the lossy ones read rows.
+
 ### AVX2 host experts
 
 For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
@@ -696,7 +725,8 @@ which keep their FP16 tensor cores, and the A100 class and cards whose
 [profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) names BF16 (RTX A6000), which keep BF16.
 The first device runs the dense products, including with expert parallelism. The
 routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
-int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
+int8 products on Ampere (including both the RTX 3090 and the RTX A6000), unless their artifact is in
+[column tiles](#expert-columns)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
@@ -809,12 +839,24 @@ python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
 
 The recipe adds the draft head, the output matrix as ggml Q4_0 blocks.
 It joins the experts of each projection into a bank. Each 32-value block keeps
-its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order. A matrix with a
+its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order, and lays Nano's
+`w2` out [by column](#expert-columns). A matrix with a
 `qscale_weight` takes MXFP8 codes: each value divided by its scale, clamped to ±448 and rounded to
 the nearest E4M3 value, as Mistral's inference computes them at load. Another dense matrix whose
 blocks of 256 values all fit takes its BF16 words in 12 bits each; the embedding,
 the router's FP32 matrices and the other weights retain their BF16 or FP32 representation. One
 file supplies all components.
+
+An artifact from before the column layout takes it without the release's files, in a second copy
+that differs only in the order of `w2`'s bytes. The tool reads the source and publishes the output
+when it is complete and verified against the source's hashes:
+
+```bash
+python3.11 -m tools.artifact.pack repack NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  NemoChonk-Nano-95B-A7B-Preview-MXFP4-tiles.ninfer --expert-layout tiles
+```
+
+`--expert-layout rows` turns such an artifact back into rows, which every card reads.
 
 The same command converts a release with the Preview's tensors and files, such as
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
