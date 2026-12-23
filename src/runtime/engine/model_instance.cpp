@@ -8,6 +8,7 @@
 #include "calibration/route_catalog.h"
 #include "core/arena.h"
 #include "ops/common/device_route.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/device_profile.h"
@@ -715,11 +716,19 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
 } // namespace
 
 void install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device) {
+    // A calibration below times and saves the routes of the default kernels.
+    ops::gguf::set_matrix_shared_scales(false);
     std::vector<int> installed;
     for (const int id : device.device_ids()) {
         if (std::find(installed.begin(), installed.end(), id) != installed.end()) { continue; }
         install_device_route_profile_on(options, id);
         installed.push_back(id);
+    }
+    if (options.gguf_shared_scales) {
+        ops::gguf::set_matrix_shared_scales(true);
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "dense matrix products of GGUF weights take one activation scale per 128 "
+                           "values on Turing and newer cards (--gguf-shared-scales, lossy)");
     }
 }
 

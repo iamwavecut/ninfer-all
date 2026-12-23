@@ -35,7 +35,9 @@ the types whose products read the sum (Q4_K, Q5_K and IQ1_S among them): a 32-va
 largest magnitude passes 127 × 65,504 (about 8.3 million) overflows such a scale, and one whose sum
 passes 65,504 overflows the sum. Flint's routed SwiGLU
 products reach the second limit, so its executor scales them ([F16 activation
-sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sums)).
+sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sums)). With
+[`--gguf-shared-scales`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#shared-activation-scales) (lossy, off by default) the 128 values of a block share one scale in
+dense products of more than 64 columns.
 
 - **Up to eight columns** (decode, speculative verification, small batches; `PTQ1_0` up to 20 on
   sm_80 and newer), the vector kernel

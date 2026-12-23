@@ -53,6 +53,8 @@ an `fp8` cache with its in-register dequant kernel (as
 `ninfer-serve --fast-prefill-kernel` prefills); `report.json` records it as `fast_prefill_kernel`.
 `--fast-prefill` scores through the lossy prompt routes it turns on (Mistral 5's integer
 products, Muse Glimmer's int8 tensor cores on Ada cards); `report.json` records it as `fast_prefill`.
+`--gguf-shared-scales` scores a GGUF's products with one activation scale per 128 values;
+`report.json` records it as `gguf_shared_scales`.
 Use the [experimental MoE routing options](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing) to compare expert
 counts on the same corpus. The report's `prefill_signature` and default output path include
 the override, for example `-k16` or `-k16-token-alpha`.

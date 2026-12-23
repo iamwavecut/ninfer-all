@@ -954,6 +954,67 @@ static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() 
     return ggml_cuda_mmq_get_util_funcs<type, J, fallback, prec_src1>().vec_dot;
 }
 
+// NInfer: whether the type's tensor-core products have a form for activations that hold one scale per 128-value
+// block (the lossy --gguf-shared-scales).
+static constexpr __host__ __device__ bool ggml_cuda_mmq_shares_scales(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// NInfer: the types with a scale per 16 values, a small integer times the block's.
+static constexpr __host__ __device__ bool ggml_cuda_mmq_integer_factors_supported(const ggml_type type) {
+    return type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
+}
+
+template <ggml_type type, int J, bool fallback>
+static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_shared_vec_dot() {
+    static_assert(ggml_cuda_mmq_shares_scales(type), "no product for one scale per 128 values");
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+            return ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_DS4, true>;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ1_S:
+            return ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback, true>;
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+            return ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback, GGML_PREC_Q8, true>;
+        case GGML_TYPE_Q6_K:
+            return ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma<type, J, fallback, true>;
+        default:
+            return ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, true>;
+    }
+}
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool shared_scales>
+static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_choose_vec_dot() {
+#if defined(TURING_MMA_AVAILABLE)
+    if constexpr (shared_scales) { return ggml_cuda_mmq_get_shared_vec_dot<type, J, fallback>(); } else
+#endif
+    { return ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>(); }
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8>
 static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_back() {
     return ggml_cuda_mmq_get_util_funcs<type, J, fallback, prec_src1>().write_back;
@@ -1057,10 +1118,16 @@ static __device__ __forceinline__ void ggml_cuda_mmq_stage_tile_x(
 #endif
 
 // NInfer: the format's loader, or its form that reads the codebook in global memory.
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool global_grid>
+// NInfer: the readers of a kernel (mmq-load-tiles.cuh): the codebook in global memory, the scales as integer factors.
+template <class Reader, bool global_grid, bool integer_factors>
+using ggml_cuda_mmq_reader = std::conditional_t<integer_factors,
+    ggml_cuda_mmq_integer_factors<std::conditional_t<global_grid, ggml_cuda_mmq_global_grid<Reader>, Reader>>,
+    std::conditional_t<global_grid, ggml_cuda_mmq_global_grid<Reader>, Reader>>;
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool global_grid, bool integer_factors>
 static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_loader() {
-    if constexpr (global_grid) {
-        return ggml_cuda_mmq_load_tiles_direct<type, J, fallback, ggml_cuda_mmq_global_grid<ggml_cuda_mmq_direct>>;
+    if constexpr (global_grid || integer_factors) {
+        return ggml_cuda_mmq_load_tiles_direct<type, J, fallback, ggml_cuda_mmq_reader<ggml_cuda_mmq_direct, global_grid, integer_factors>>;
     } else {
         return ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1>();
     }
@@ -1068,7 +1135,7 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_loader(
 
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1 = GGML_PREC_Q8,
           typename Dst = float, bool accumulate = false, int async_tiles = 0,
-          bool partial_tiles = false, bool experts = false>
+          bool partial_tiles = false, bool experts = false, bool shared_scales = false>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, Dst * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -1092,8 +1159,10 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     // experts (NInfer): a routed-expert product, whose codebook may stay in global memory
     // (ggml_cuda_mmq_grid_bytes).
     constexpr bool global_grid = ggml_cuda_mmq_grid_bytes(type, J, false) > 0 && ggml_cuda_mmq_grid_bytes(type, J, experts) == 0;
-    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_loader<type, J, fallback, prec_src1, global_grid>();
-    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
+    // shared_scales (NInfer): each 128-value block of the activation holds one scale.
+    constexpr bool integer_factors = shared_scales && ggml_cuda_mmq_integer_factors_supported(type);
+    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_loader<type, J, fallback, prec_src1, global_grid, integer_factors>();
+    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_choose_vec_dot<type, J, fallback, prec_src1, shared_scales>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, J, fallback, prec_src1>();
 
     extern __shared__ int data_mul_mat_q[];
@@ -1145,8 +1214,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     } else
 #endif
     if constexpr (ggml_cuda_mmq_reads_ahead(type, J, experts)) { // NInfer
-        using fetch = std::conditional_t<global_grid, ggml_cuda_mmq_global_grid<ggml_cuda_mmq_fetch>, ggml_cuda_mmq_fetch>;
-        using take  = std::conditional_t<global_grid, ggml_cuda_mmq_global_grid<ggml_cuda_mmq_take>, ggml_cuda_mmq_take>;
+        using fetch = ggml_cuda_mmq_reader<ggml_cuda_mmq_fetch, global_grid, integer_factors>;
+        using take  = ggml_cuda_mmq_reader<ggml_cuda_mmq_take, global_grid, integer_factors>;
         constexpr int nthreads = nwarps * warp_size;
         constexpr int y_words  = (J*MMQ_TILE_Y_K + nthreads - 1) / nthreads;
         const int tid          = threadIdx.y*warp_size + threadIdx.x;
@@ -1242,7 +1311,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8,
-          typename Dst = float, bool accumulate = false, int async_tiles = 0>
+          typename Dst = float, bool accumulate = false, int async_tiles = 0, bool shared_scales = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -1346,7 +1415,7 @@ static __global__ void mul_mat_q(
         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
         constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, Dst, accumulate, async_tiles>
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, Dst, accumulate, async_tiles, false, false, shared_scales>
             (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
@@ -1444,7 +1513,7 @@ static __global__ void mul_mat_q(
             if (kb0_start != 0) { partial = dst_partial + jt*J*partial_stride + it*I; }
         }
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, Dst, accumulate, async_tiles>
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, Dst, accumulate, async_tiles, false, false, shared_scales>
             (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, partial, partial_stride);
@@ -1528,7 +1597,7 @@ static __global__ void mul_mat_q(
     const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
-    mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, Dst, accumulate, async_tiles>
+    mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, Dst, accumulate, async_tiles, false, false, shared_scales>
         (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
          tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);

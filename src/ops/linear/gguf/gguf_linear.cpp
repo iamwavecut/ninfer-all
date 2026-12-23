@@ -557,6 +557,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
 
     struct Activation {
         int layout;
+        bool shared_scales;
         const std::int32_t* columns;
         void* data;
     };
@@ -585,9 +586,11 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         float* out        = direct ? p.f32 + p.row : plane;
         const std::int64_t stride = direct ? p.f32_rows : w.n;
         if (matrix_kernel(w)) {
-            const int layout = gguf::matrix_activation_layout(type);
+            const int layout         = gguf::matrix_activation_layout(type);
+            const bool shared_scales = gguf::matrix_shares_scales(type, t);
             auto found = std::find_if(activations.begin(), activations.end(), [&](const Activation& a) {
-                return a.layout == layout && a.columns == w.input_columns;
+                return a.layout == layout && a.shared_scales == shared_scales &&
+                       a.columns == w.input_columns;
             });
             // Rows that are not whole 256-value steps (Gemma 4's 2112- and 704-wide inputs) read
             // past their end into the next row and the zeros the loader places after the last
@@ -602,7 +605,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                 } else {
                     gguf::quantize_matrix_activation(type, xb, k, t, w.input_columns, data, stream);
                 }
-                activations.push_back({layout, w.input_columns, data});
+                activations.push_back({layout, shared_scales, w.input_columns, data});
                 found = activations.end() - 1;
             }
             try {

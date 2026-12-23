@@ -346,6 +346,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                Muse Glimmer on Ada: int8 for NVFP4 blocks).\n"
            "                                Decode keeps its usual routes. Off by\n"
            "                                default\n"
+           "  --gguf-shared-scales          lossy: round the activations of GGUF weights' matrix\n"
+           "                                products with one scale per 128 values instead of\n"
+           "                                one per 32 (faster prompts on Turing and newer).\n"
+           "                                Off by default\n"
            "  --mlp-a8-decode               integer-activation MLP gate_up at decode and\n"
            "                                verify widths\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -2006,6 +2010,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "fast-prefill",
                                    [&](bool on) { options.fast_prefill = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "gguf-shared-scales",
+                                   [&](bool on) { options.gguf_shared_scales = on; })) {
             continue;
         }
         if (arg == "--lookup-ngram") {

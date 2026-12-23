@@ -348,6 +348,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;
     engine_options.fast_prefill             = options.fast_prefill;
+    engine_options.gguf_shared_scales       = options.gguf_shared_scales;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.speculative              = options.speculative;
     engine_options.gumbel_sampling          = options.gumbel_sampling;

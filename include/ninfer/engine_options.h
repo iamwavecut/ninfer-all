@@ -896,6 +896,12 @@ struct EngineOptions {
     // Q8_1, on every card but Volta. Decode and the other families are unchanged.
     // docs/maintainer/quality-trade-experiments.md has the costs.
     bool fast_prefill                      = false;
+    // Lossy, off by default (--gguf-shared-scales): dense products of GGUF weights of more than 64
+    // columns round their activations with one scale per 128 values where they have one per 32, and
+    // multiply by it once. The integer tensor cores of Turing and newer take it, for every block type
+    // but Q2_K, IQ1_M, MXFP4 and NVFP4. One value per process, the last Engine's:
+    // no other Engine may run while one with another value is built.
+    bool gguf_shared_scales                = false;
     // Extends prefill_cublas to the attention and GDN input projections, which hold about a fifth
     // of the linear parameters. Worth +13% prefill for +0.071% perplexity on top of what the route
     // already costs, the GDN half carrying nearly all of both. Separable because that is a
