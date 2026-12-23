@@ -49,6 +49,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -284,7 +285,7 @@ std::vector<T> rotation(const std::vector<T>& v, const std::vector<float>& signs
         const std::size_t block = i / 128 * 128;
         for (std::size_t j = 0; j < 128; ++j) {
             const double term = double(v[block + j]) * signs[block + j];
-            sum += __builtin_popcountll((i % 128) & j) % 2 != 0 ? -term : term;
+            sum += std::popcount((i % 128) & j) % 2 != 0 ? -term : term;
         }
         out[i] = T(sum / std::sqrt(128.0));
     }
