@@ -94,10 +94,6 @@ private:
     std::array<std::vector<std::array<cudaEvent_t, 2>>, kKinds> marks_;
     std::size_t forks_ = 0, joins_ = 0, broadcasts_ = 0, serials_ = 0;
     // What each rank brings to the meeting in progress.
-    // Pieces: each rank's stream for its publishes, so that one piece leaves while the piece before
-    // it arrives on the side stream, and the events that end them.
-    std::vector<cudaStream_t> outward_;
-    std::vector<std::array<cudaEvent_t, TensorParallelExchange::kPieces>> sent_;
     std::vector<void*> pending_;
     std::vector<char> votes_;
 

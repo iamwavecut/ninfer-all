@@ -3497,12 +3497,17 @@ struct Executor::Impl {
                                                projection_workspace(p.down, t, true), updates});
     }
 
+    // Whether the widest prompt chunk runs in pieces (tensor_pieces). They exchange FP32 prompt
+    // partials; BF16 and 8-bit partials cross the bus fast enough that a whole chunk prefilled
+    // faster than its pieces.
+    [[nodiscard]] bool prompt_pieces() const {
+        return tensor() && options.prefill_chunk > std::uint32_t(kTensorPieceColumns) &&
+               options.tensor_parallel_prompt_partials == TensorParallelPartials::Fp32;
+    }
+
     void allocate_ranks() {
         const std::uint64_t t     = options.prefill_chunk;
-        // Prompt pieces (tensor_pieces) exchange FP32 prompt partials; BF16 and 8-bit partials
-        // cross the bus fast enough that a whole chunk prefilled faster than its pieces.
-        const bool pieces = tensor() && t > std::uint64_t(kTensorPieceColumns) &&
-                            options.tensor_parallel_prompt_partials == TensorParallelPartials::Fp32;
+        const bool pieces         = prompt_pieces();
         const std::uint64_t h     = config.hidden_size;
         const std::uint64_t width = std::uint64_t(config.hc_count) * h;
         // Flash-Next FP32 K/V plus BF16 index projections occupy 5,376 bytes/column;
@@ -3687,6 +3692,7 @@ struct Executor::Impl {
         tensor_exchange         = std::make_unique<TensorParallelExchange>(
             device, TensorParallelExchangeOptions{.slot_bytes = bytes,
                                                   .transport  = options.tensor_parallel_transport,
+                                                  .stage_pieces = prompt_pieces(),
                                                   .rounded_partials =
                                                       options.tensor_parallel_prompt_partials});
         for (std::size_t r = 0; r < device.size(); ++r) {
@@ -9285,11 +9291,8 @@ struct Executor::Impl {
                         take_back(r, rank, p);
                         const bool contributes = r < contributors;
                         compute(r, rank, p, contributes ? exchange.partial(r, slot) : nullptr);
-                        const cudaStream_t side = exchange.side_stream(r);
-                        CUDA_CHECK(cudaEventRecord(exchange.piece_ready(r, p), rank.stream));
-                        CUDA_CHECK(cudaStreamWaitEvent(side, exchange.piece_ready(r, p), 0));
-                        exchange.publish(r, slot, contributes ? std::size_t(values) * 4 : 0,
-                                         out(rank, run), side, sum, fence, partials);
+                        exchange.publish_piece(r, slot, contributes ? std::size_t(values) * 4 : 0,
+                                               out(rank, run), rank.stream, sum, fence, partials);
                     });
                 }
                 for (std::size_t r = 0; r < n; ++r) {

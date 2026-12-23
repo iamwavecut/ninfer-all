@@ -210,9 +210,12 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
 - **Prompt pieces.** A text prompt chunk of at least 768 tokens of a model with dense FFNs
   exchanges each step in two to four pieces of whole 64-column blocks, each at least 384 columns
   wide (`run_tensor_parallel`; Pieces in `core/tensor_parallel.h`). Every rank computes a piece on
-  its own stream and hands it to a side stream of its own, which publishes, reduces and completes
-  that piece's exchange while the rank's stream computes the next piece; the rank's next step on a
-  piece waits for that piece's exchange. A piece attends over the keys up to its own last position
+  its own stream and hands it to two streams of its own (`publish_piece`): the first publishes the
+  piece, the second reduces and completes its exchange, so that one piece leaves while the piece
+  before arrives and the rank's stream computes the next; the rank's next step on a piece waits for
+  that piece's exchange. Over host memory the second stream copies the other ranks' partials to its
+  card before it adds them (`stage_pieces`, a slot of them per other rank): a kernel that reads them
+  over the bus holds the shaders meanwhile. A piece attends over the keys up to its own last position
   and carries the Gated DeltaNet state to the next piece, so it computes what a prompt chunk of its
   width computes: in pieces of 384, 384 and 221 columns a 989-token prompt gave the greedy text of
   `--prefill-chunk 384` without pieces, character for character. Verification, DFlash taps,

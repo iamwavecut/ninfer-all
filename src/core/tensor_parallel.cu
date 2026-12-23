@@ -1315,10 +1315,17 @@ std::vector<double> rank_host_copy_bandwidth(const DeviceContext& context) {
 
 std::size_t TensorParallelExchange::device_bytes(std::size_t slot_bytes, std::size_t ranks,
                                                  bool peer, TensorParallelTransport transport,
-                                                 bool rounded_partials) {
+                                                 TensorParallelPartials rounded_partials,
+                                                 bool stage_pieces) {
     const std::size_t values = slot_bytes / sizeof(float);
     std::size_t bytes        = kSlots * slot_bytes + 2 * sizeof(std::uint32_t);
-    if (rounded_partials) { bytes += kSlots * rounded_bytes(values); }
+    if (rounded_partials != TensorParallelPartials::Fp32) {
+        bytes += kSlots * rounded_bytes(values);
+    }
+    if (stage_pieces && ranks > 1 && (!peer || transport == TensorParallelTransport::Host)) {
+        bytes += (ranks - 1) *
+                 partial_bytes(rounded_partials, static_cast<std::int64_t>(values));
+    }
     if (peer && ranks > 1 &&
         (transport == TensorParallelTransport::Auto ||
          transport == TensorParallelTransport::PeerWrite)) {
@@ -1342,7 +1349,7 @@ std::size_t TensorParallelExchange::device_bytes() const noexcept {
         bytes += kSlots * rounded_bytes(slot_bytes_ / sizeof(float));
     }
     if (rank.staged != nullptr) {
-        bytes += (ranks_.size() - 1) * rounded_bytes(slot_bytes_ / sizeof(float));
+        bytes += (ranks_.size() - 1) * staged_bytes();
     }
     if (rank.inbox[0] != nullptr) {
         bytes += kSlots * (ranks_.size() - 1) * inbox_values_ * sizeof(float);
@@ -1399,13 +1406,6 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
                                                 rounded_bytes(slot_bytes_ / sizeof(float))),
                                      "cudaMalloc");
                 }
-                if (slot == 0 && options.stage_pieces &&
-                    options.rounded_partials != TensorParallelPartials::Fp32) {
-                    check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.staged),
-                                                (context.size() - 1) *
-                                                    rounded_bytes(slot_bytes_ / sizeof(float))),
-                                     "cudaMalloc");
-                }
                 // Events cannot be created while a stream captures, so all exist up front. A
                 // rank records its own events.
                 for (std::size_t piece = 0; piece < kPieces; ++piece) {
@@ -1418,8 +1418,11 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
                 }
             }
             check(cudaStreamCreateWithFlags(&rank.side, cudaStreamNonBlocking), "cudaStreamCreate");
+            check(cudaStreamCreateWithFlags(&rank.send, cudaStreamNonBlocking), "cudaStreamCreate");
             for (std::size_t piece = 0; piece < kPieces; ++piece) {
                 check(cudaEventCreateWithFlags(&rank.piece_ready[piece], cudaEventDisableTiming),
+                      "cudaEventCreate");
+                check(cudaEventCreateWithFlags(&rank.piece_sent[piece], cudaEventDisableTiming),
                       "cudaEventCreate");
                 check(cudaEventCreateWithFlags(&rank.piece_done[piece], cudaEventDisableTiming),
                       "cudaEventCreate");
@@ -1464,6 +1467,19 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             }
             measure(transports);
         }
+        // Pieces reduce whole or scatter, so the routes of a peer transport never stage.
+        const auto& prompt = rounded_bands();
+        if (options.stage_pieces &&
+            std::any_of(prompt.begin(), prompt.end(), [](const TensorParallelBand& band) {
+                return band.route.transport == TensorParallelTransport::Host;
+            })) {
+            for (Rank& rank : ranks_) {
+                DeviceBinding bind(rank.device);
+                check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.staged),
+                                            (ranks_.size() - 1) * staged_bytes()),
+                                 "cudaMalloc");
+            }
+        }
     } catch (...) {
         release();
         throw;
@@ -1498,7 +1514,8 @@ void TensorParallelExchange::release() noexcept {
             rank.inbox[slot]       = nullptr;
         }
         for (std::size_t piece = 0; piece < kPieces; ++piece) {
-            for (cudaEvent_t* event : {&rank.piece_ready[piece], &rank.piece_done[piece]}) {
+            for (cudaEvent_t* event :
+                 {&rank.piece_ready[piece], &rank.piece_sent[piece], &rank.piece_done[piece]}) {
                 if (*event != nullptr) { (void)cudaEventDestroy(*event); }
                 *event = nullptr;
             }
@@ -1506,7 +1523,9 @@ void TensorParallelExchange::release() noexcept {
         if (rank.staged != nullptr) { (void)ninfer::free_device_memory(rank.staged); }
         rank.staged = nullptr;
         if (rank.side != nullptr) { (void)cudaStreamDestroy(rank.side); }
+        if (rank.send != nullptr) { (void)cudaStreamDestroy(rank.send); }
         rank.side = nullptr;
+        rank.send = nullptr;
         if (rank.host_words != nullptr) { (void)ninfer::free_host_memory(rank.host_words); }
         if (rank.peer_words != nullptr) { (void)ninfer::free_device_memory(rank.peer_words); }
         if (rank.epoch != nullptr) { (void)ninfer::free_device_memory(rank.epoch); }
@@ -2138,9 +2157,25 @@ cudaStream_t TensorParallelExchange::side_stream(std::size_t rank) const {
     return ranks_[rank].side;
 }
 
-cudaEvent_t TensorParallelExchange::piece_ready(std::size_t rank, std::size_t piece) const {
-    check_slot(rank, 0, 0);
-    return ranks_[rank].piece_ready.at(piece);
+void TensorParallelExchange::publish_piece(std::size_t rank, std::size_t slot, std::size_t bytes,
+                                           void* out, cudaStream_t stream, TensorParallelSum sum,
+                                           TensorParallelPiece piece,
+                                           TensorParallelPartials partials) {
+    check_piece(rank, slot, bytes, piece);
+    const Rank& self = ranks_[rank];
+    DeviceBinding bind(self.device);
+    const cudaEvent_t ready = self.piece_ready[piece.index];
+    const cudaEvent_t sent  = self.piece_sent[piece.index];
+    check(cudaEventRecord(ready, stream), "piece hand-over");
+    check(cudaStreamWaitEvent(self.send, ready, 0), "piece hand-over");
+    publish(rank, slot, bytes, out, self.send, sum, piece, partials);
+    // The rank's own reduce reads what the publish rounded.
+    check(cudaEventRecord(sent, self.send), "piece hand-over");
+    check(cudaStreamWaitEvent(self.side, sent, 0), "piece hand-over");
+}
+
+std::size_t TensorParallelExchange::staged_bytes() const noexcept {
+    return partial_bytes(rounded_, static_cast<std::int64_t>(slot_bytes_ / sizeof(float)));
 }
 
 cudaEvent_t TensorParallelExchange::piece_done(std::size_t rank, std::size_t piece) const {
@@ -2375,6 +2410,23 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
     std::array<const unsigned char*, kMaxRanks> rounded_parts{};
     std::array<std::int64_t, kMaxRanks> firsts{};
     const std::size_t start = partial_bytes(partials, piece.offset);
+    // Rank r's partial of the piece as the host holds it, or the copy of the values this rank
+    // reduces that the side stream first brings to its device (`stage_pieces`).
+    const auto from_host = [&](std::size_t r) {
+        const unsigned char* host =
+            reinterpret_cast<const unsigned char*>(ranks_[r].host_slot[slot]) + start;
+        if (self.staged == nullptr || stream != self.side || partials != rounded_ ||
+            r >= contributors) {
+            return host;
+        }
+        unsigned char* staged   = self.staged + (r < rank ? r : r - 1) * staged_bytes() + start;
+        const std::size_t begin = partial_bytes(partials, range.begin);
+        check(cudaMemcpyAsync(staged + begin, host + begin,
+                              partial_bytes(partials, range.end) - begin, cudaMemcpyHostToDevice,
+                              stream),
+              "staging copy");
+        return static_cast<const unsigned char*>(staged);
+    };
     for (std::size_t r = 0; r < ranks_.size(); ++r) {
         if (rounded) {
             // The rank's own rounded partial on its device; the others' where the transport puts
@@ -2396,19 +2448,7 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
                 firsts[r] = range.begin;
                 break;
             default:
-                rounded_parts[r] =
-                    reinterpret_cast<const unsigned char*>(ranks_[r].host_slot[slot]) + start;
-                if (self.staged != nullptr && stream == self.side && r < contributors) {
-                    const std::size_t row = rounded_bytes(slot_bytes_ / sizeof(float));
-                    unsigned char* staged = self.staged + (r < rank ? r : r - 1) * row + start;
-                    check(cudaMemcpyAsync(staged + partial_bytes(partials, range.begin),
-                                          rounded_parts[r] + partial_bytes(partials, range.begin),
-                                          partial_bytes(partials, range.end) -
-                                              partial_bytes(partials, range.begin),
-                                          cudaMemcpyHostToDevice, stream),
-                          "staging copy");
-                    rounded_parts[r] = staged;
-                }
+                rounded_parts[r] = from_host(r);
                 break;
             }
             continue;
@@ -2428,7 +2468,7 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
             firsts[r] = range.begin;
             break;
         default:
-            parts[r] = ranks_[r].host_slot[slot] + piece.offset;
+            parts[r] = reinterpret_cast<const float*>(from_host(r));
             break;
         }
     }
