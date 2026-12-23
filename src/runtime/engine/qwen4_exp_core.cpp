@@ -367,9 +367,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     }
     // A lookup's rounds verify as many drafts as it proposes, up to a width of its own; the
     // drafter's rounds keep --draft-tokens.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
-        speculative, models::qwen4_exp::kMaxLookupDrafts,
-        SpeculativeOptions::kAutomaticLookupDraftTokens, family);
+    const std::uint32_t lookup_drafts =
+        runtime::lookup_widths(speculative, models::qwen4_exp::kMaxLookupDrafts,
+                               SpeculativeOptions::kAutomaticLookupDraftTokens, family)
+            .copies;
     if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !drafts) {
         throw std::invalid_argument("--adaptive-mtp requires --spec mtp, dflash2 or dspine");
     }
@@ -4083,7 +4084,8 @@ struct Qwen4ExpCore::Impl {
         ledger.push_back(r.feed.front());
         auto& cursor = slots[r.slot].lookup_cursor;
         const auto matched =
-            runtime::lookup_draft(ledger, lookup_ngram, room, out.data(), cursor, &r.lookup_index);
+            runtime::lookup_draft(ledger, lookup_ngram, room, out.data(), cursor, &r.lookup_index,
+                                  {&instance.frontend.digit_tokens(), room});
         auto found =
             r.copy_window.limit(matched, width, ledger.size() - cursor.lag, r.prompt_tokens.size());
         if (copies_only &&

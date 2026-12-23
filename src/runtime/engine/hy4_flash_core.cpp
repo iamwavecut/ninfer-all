@@ -117,7 +117,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
     // seven drafts; three by default, as on the other families with experts in many layers whose
     // wider default is unmeasured.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
     if (speculative.draft_tokens != 0) {
         throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; a context "
@@ -252,7 +252,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
-    executor.draft_tokens              = lookup_drafts;
+    executor.draft_tokens              = lookups.rows;
     executor.kv_page_budget_bytes      = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
     executor.expert_dma_share          = hybrid.dma_share;
@@ -350,11 +350,11 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             executor.expert_profile ? "from --expert-profile" : "by the first requests");
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Hy4-Flash: context-lookup speculative decoding, %u-token match, up to %u "
-                           "drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     ConstructedHy4Flash out;
     const auto& stats              = model->storage_stats();
@@ -551,6 +551,7 @@ struct Hy4FlashCore::Impl {
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const std::uint32_t copy_drafts;  // a copy's drafts a round; a table's rows take `drafts`
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -634,6 +635,8 @@ struct Hy4FlashCore::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          copy_drafts(runtime::copy_drafts(options.speculative, drafts,
+                                           SpeculativeOptions::kNarrowLookupDraftTokens)),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -2497,7 +2500,8 @@ struct Hy4FlashCore::Impl {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
+            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
     }

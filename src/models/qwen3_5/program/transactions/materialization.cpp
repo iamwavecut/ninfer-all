@@ -320,6 +320,7 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
         if (prompt.has_media() && !request_plan.vision) { prompt.release_all_media_payloads(); }
 
         materialization_ledger_.assign(prompt.token_ids.begin(), prompt.token_ids.end());
+        request.digits = prompt.digits;
         if (ngram_draft_window != 0) { take_ngram_index(request, prompt); }
         materialization_identity_.assign(prompt);
         materialization_prefix_digests_.assign(prompt);

@@ -169,7 +169,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Gemma 4");
     if (!mtp && !block && speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
         throw std::invalid_argument(
@@ -273,7 +273,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
     executor.draft_min_p   = mtp ? floor : 0.0F;
-    executor.lookup_tokens = lookup_drafts;
+    executor.lookup_tokens = lookups.rows;
     executor.dspine        = block;
     executor.kv_cache      = options.kv_cache;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
@@ -444,10 +444,11 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                            speculative.lookup_ngram != 0 ? " where no context lookup matches" : "",
                            double(instance->executor->memory().dspine_bytes) / 1048576.0);
     }
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Gemma 4: context lookup, %u-token match, up to %u drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "Gemma 4: context lookup, %u-token match, up to %u drafts a round for a copy "
+                           "and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     if ((mtp || block) && speculative.ngram_draft_tokens != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -3096,7 +3097,8 @@ struct Gemma4Core::Impl {
                     lookup_steps, max_context - batch[j]->position - 1);
                 const std::uint32_t found = runtime::lookup_draft(
                     ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
-                    slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index);
+                    slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index,
+                    {&instance.frontend.digit_tokens(), room});
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;
