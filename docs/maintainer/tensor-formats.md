@@ -439,7 +439,9 @@ consumer is the hyper-connection Op.
 only in the order of a group's code bytes. For each unsigned 4-bit code `q`,
 add the group's FP16 offset in FP32, multiply the sum by the FP16 scale in FP32, then round
 once to BF16, nearest with ties to even. The offset can be fractional. Preserve the two finite
-FP16 words and every code on import. The placement is
+FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a group's product is
+`scale * (sum(q a) + offset * sum(a)) * s`, both sums exact in INT32, for a token's activations
+`a = clamp(rtne(x / s), -127, 127)` and scale `s = fp16(max(max|x| / 127, 2^-24))`. The placement is
 [`row_blocks_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1).
 
 ## 4. Grouped signed-integer tensor model

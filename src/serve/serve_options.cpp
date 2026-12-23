@@ -339,6 +339,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
            "                                routes instead of W4A4 (GGUF NVFP4 experts:\n"
            "                                int8 activations)\n"
+           "  --int4-w4a8                   packed INT4 weights (Muse Glimmer INT4): INT8\n"
+           "                                activations, one scale a token, as the release was\n"
+           "                                trained; default BF16\n"
            "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
            "                                core: --prefill-cublas. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
@@ -2006,6 +2009,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "nvfp4-w4a16", [&](bool on) { options.nvfp4_w4a16 = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "int4-w4a8", [&](bool on) { options.int4_w4a8 = on; })) {
             continue;
         }
         if (product::switch_option(arg, "fast-prefill",

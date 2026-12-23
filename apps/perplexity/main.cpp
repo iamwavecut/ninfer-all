@@ -113,6 +113,7 @@ struct Options {
     bool prefill_cublas                 = false;
     bool fast_prefill                   = false;
     bool gguf_shared_scales             = false;
+    bool int4_w4a8                      = false;
     bool prefill_cublas_projections     = true;
     bool fast_prefill_kernel            = false;
     // NVFP4 W4A8 (int8 tensor cores): the family needs the model layer's admission flag, the same
@@ -177,6 +178,8 @@ std::string usage_text() {
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
            "       [--nvfp4-w4a16]     (NVFP4 weights on the A16 routes of a native-FP4 card\n"
            "        instead of W4A4; wins over --nvfp4-w4a8-int)\n"
+           "       [--int4-w4a8]       (packed INT4 weights with INT8 activations, one scale a\n"
+           "        token, as the release was trained)\n"
            "       [--ada-fp8]         (FP8 A8 routes on sm_89 cards where the shape is\n"
            "        registered; a build without the sm_89 A8 unit refuses the flag)\n"
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
@@ -395,6 +398,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.prefill_cublas = on; })) {
         } else if (ninfer::product::switch_option(option, "fast-prefill",
                                                    [&](bool on) { out.fast_prefill = on; })) {
+        } else if (ninfer::product::switch_option(option, "int4-w4a8",
+                                                   [&](bool on) { out.int4_w4a8 = on; })) {
         } else if (ninfer::product::switch_option(option, "gguf-shared-scales",
                                                    [&](bool on) { out.gguf_shared_scales = on; })) {
         } else if (ninfer::product::switch_option(option, "prefill-cublas-projections",
@@ -596,6 +601,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.prefill_cublas   = options.prefill_cublas;
     engine_options.fast_prefill     = options.fast_prefill;
     engine_options.gguf_shared_scales = options.gguf_shared_scales;
+    engine_options.int4_w4a8          = options.int4_w4a8;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
     engine_options.nvfp4_w4a8_int             = options.nvfp4_w4a8_int;
@@ -784,6 +790,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"rope_scaling_original_context", options.rope_scaling_original_context},
           {"fast_prefill", options.fast_prefill},
           {"gguf_shared_scales", options.gguf_shared_scales},
+          {"int4_w4a8", options.int4_w4a8},
           {"fast_prefill_kernel", options.fast_prefill_kernel},
           {"stride_tokens", options.disjoint ? options.context : options.stride},
           {"windows", options.disjoint ? "disjoint" : "sliding"},

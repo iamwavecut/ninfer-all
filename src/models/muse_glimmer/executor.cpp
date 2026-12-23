@@ -85,6 +85,14 @@ void route_nvfp4_int8(ops::SingleProjectionWeight& w) {
     if (takes_nvfp4_int8(w)) { w.policy = ops::LinearPolicy::AllowNvfp4Int8; }
 }
 
+// --int4-w4a8: a packed INT4 projection in the tensor cores' order takes INT8 activations at every
+// width.
+void route_int4_int8(ops::SingleProjectionWeight& w) {
+    if (w.weight.qtype == QType::FRACTIONAL_Q4_G256_MMA) {
+        w.policy = ops::LinearPolicy::AllowA8Int;
+    }
+}
+
 // The rows of several projections of one input, one part after the other: one part where they are
 // rows of one stored parent (the release's formats), a part per projection where each is a matrix
 // of its own (a GGUF's blocks, whose format differs from matrix to matrix).
@@ -422,6 +430,7 @@ struct Executor::Impl {
         final_norm = fp32(model, rw.final_norm, hidden);
         if (root()) {
             head = projection(model, {w.output_head}, true);
+            if (options.int4_int8) { route_int4_int8(head); }
             if (head.weight.n != padded_vocab || head.weight.k != hidden) {
                 throw std::invalid_argument("muse_glimmer: the head must be [" +
                                             std::to_string(padded_vocab) + ", " +
@@ -526,6 +535,14 @@ struct Executor::Impl {
                 }
                 for (auto& part : p.gate_up.parts) { route_nvfp4_int8(part); }
                 route_nvfp4_int8(p.down);
+            }
+            if (options.int4_int8) {
+                if (kv_heads > 0) {
+                    for (auto& part : p.qkvg.parts) { route_int4_int8(part); }
+                    route_int4_int8(p.output);
+                }
+                for (auto& part : p.gate_up.parts) { route_int4_int8(part); }
+                route_int4_int8(p.down);
             }
             if ((kv_heads > 0 && (p.qkvg.rows != qkvg_rows || p.output.weight.n != hidden)) ||
                 p.gate_up.rows != 2 * width || p.down.weight.n != hidden) {
