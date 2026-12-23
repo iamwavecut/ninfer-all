@@ -935,6 +935,21 @@ and 21.7 GiB of the GPU without drafts, 28.8 and 21.1 GiB with them: on 24 GB th
 chunk to 1,024 tokens to make room for the drafter. The P40 ran in 1,024-token chunks without drafts too,
 in 19.4 GiB.
 
+The decode columns of this table overstate steady decoding: 25 of the 128 tokens are control tokens the
+Engine writes at the end of the reasoning in one pass. 256 new tokens through
+`ninfer-serve` contain none of them. Greedy requests, F16 cache, two a cell, the slower decode shown,
+builds of 22 and 23 December 2026:
+
+| Card | Input tokens | First token | Prompt tok/s | Decode tok/s | Default drafts, tok/s |
+|---|---:|---:|---:|---:|---:|
+| RTX 4090, 450 W | 4,066 | 1.2 s | 3,410 | 75.0 | 143.4 |
+|  | 63,994 | 19.7 s | 3,240 | 70.7 | 111.8 |
+| RTX 3090, 420 W | 4,066 | 2.4 s | 1,680 | 61.4 | 93.7 |
+|  | 63,994 | 41.8 s | 1,530 | 54.5 | 70.3 |
+| Tesla V100 PCIe 16 GB, 250 W | 4,066 | 4.1 s | 980 | 48.2 | 61.4 |
+|  | 63,994 | 1 min 15 s | 857 | 43.8 | 48.9 |
+| Tesla P40, 250 W | 4,066 | 16.0 s | 253 | 7.3 | 10.0 |
+
 **Beside NVFP4.** On each card the same build and documents with the
 [NVFP4 artifact](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all), at 7 drafts (4 on the V100):
 
