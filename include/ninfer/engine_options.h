@@ -162,12 +162,12 @@ struct SpeculativeOptions {
     // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
     // (draft_confidence), unless lookup_ngram is set; Muse Glimmer with its DFlash2 drafter at
-    // max_concurrency 1 or 2. One request on a single Volta or newer GPU uses up to
+    // max_concurrency up to kMaximumSpeculativeRows. One request on a single Volta or newer GPU uses up to
     // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on Ampere and newer an
     // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card
-    // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. At
-    // max_concurrency 1 a lookup of kAutomaticLookupNgram tokens runs beside the drafter
-    // unless lookup_ngram is set, or alone without the drafter. Others run without drafts.
+    // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. A lookup of
+    // kAutomaticLookupNgram tokens runs beside the drafter unless lookup_ngram is set, or alone
+    // without the drafter. Others run without drafts.
     // options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
