@@ -231,6 +231,8 @@ struct ContextImageStoreOptions {
     // Prompts may resume from images only on disk (those a previous run left included); off
     // leaves the tier write-only.
     bool disk_restore = false;
+    // Evicted images and the clean stop are written to the disk tier; off drops them instead.
+    bool disk_write = true;
     // The stable bytes at the start of an image at a position (see above), in which images of one
     // state share pages; without a function, each image has pages of its own.
     std::function<std::uint64_t(std::uint32_t)> stable_bytes;
@@ -292,6 +294,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
         out.disk_budget  = cache.disk_kv_capacity_bytes != 0 ? cache.disk_kv_capacity_bytes
                                                              : (std::uint64_t(64) << 30);
         out.disk_restore = cache.disk_kv_restore;
+        out.disk_write   = cache.disk_kv_write;
     }
     return out;
 }
@@ -421,6 +424,7 @@ public:
         disk_dir_     = options.disk_dir;
         disk_budget_  = options.disk_budget;
         disk_restore_ = options.disk_restore;
+        disk_write_   = options.disk_write;
         std::filesystem::create_directories(disk_dir_);
         if (disk_restore_) { scan_disk(); }
     }
@@ -720,7 +724,7 @@ public:
     // Returns how many and their bytes.
     std::pair<std::uint32_t, std::uint64_t> spill_to_disk() {
         drain_writer();
-        if (disk_dir_.empty()) { return {0, 0}; }
+        if (disk_dir_.empty() || !disk_write_) { return {0, 0}; }
         std::vector<std::size_t> order;
         for (std::size_t i = 0; i < images_.size(); ++i) {
             if (!images_[i].pages.empty() && images_[i].file.empty()) { order.push_back(i); }
@@ -1316,7 +1320,9 @@ private:
         }
         for (std::size_t i = 0; i < count; ++i) {
             Image& victim = images_[order[i]];
-            if (!write_file_async(victim)) { write_file(victim); }
+            if (disk_write_) {
+                if (!write_file_async(victim)) { write_file(victim); }
+            }
             give_back(victim);
         }
         drop_dead();
@@ -1482,7 +1488,9 @@ private:
 
     // Spill cold files first. The caller drops images left with neither copy.
     void write_file(Image& image) {
-        if (disk_dir_.empty() || !image.file.empty() || image.pages.empty()) { return; }
+        if (disk_dir_.empty() || !disk_write_ || !image.file.empty() || image.pages.empty()) {
+            return;
+        }
         const std::uint64_t size = record_bytes(image);
         if (size > disk_budget_) { return; }
         while (disk_used_ + size > disk_budget_) {
@@ -1538,7 +1546,9 @@ private:
     // the image is already on a file, or it is too big for the tier. The pages stay the task's
     // until drain_writer() gives them back; until then they still count as used.
     bool write_file_async(Image& image) {
-        if (disk_dir_.empty() || !image.file.empty() || image.pages.empty()) { return false; }
+        if (disk_dir_.empty() || !disk_write_ || !image.file.empty() || image.pages.empty()) {
+            return false;
+        }
         const std::uint64_t size = record_bytes(image);
         if (size > disk_budget_) { return false; }
         while (disk_used_.load() + size > disk_budget_) {
@@ -1703,6 +1713,7 @@ private:
     std::uint64_t disk_budget_ = 0;
     std::atomic<std::uint64_t> disk_used_{0};
     bool disk_restore_      = false;
+    bool disk_write_        = true;
     bool pinning_stopped_   = false;
     std::uint64_t publication_ = 0;
     std::uint64_t clock_       = 0;

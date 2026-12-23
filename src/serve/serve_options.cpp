@@ -547,6 +547,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --disk-kv-gib N               disk tier budget (default 64)\n"
            "  --disk-kv-restore             seed a new request's matching prefix from the\n"
            "                                disk tier\n"
+           "  --disk-kv-write / --no-disk-kv-write\n"
+           "                                write evicted images and the clean stop to the\n"
+           "                                disk tier (default; --no- drops them and keeps\n"
+           "                                restores)\n"
            "  --disk-kv-directstorage       read restores through DirectStorage (Windows\n"
            "                                builds with NINFER_DIRECTSTORAGE)\n"
            "  --slot-save-path DIR          enable POST /slots/{id}?action=save|restore|erase,\n"
@@ -1360,6 +1364,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "disk-kv-restore", [&](bool on) { options.context_cache.disk_kv_restore = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "disk-kv-write", [&](bool on) { options.context_cache.disk_kv_write = on; })) {
             continue;
         }
         if (product::switch_option(arg, "disk-kv-directstorage", [&](bool on) { options.context_cache.disk_kv_directstorage = on; })) {
