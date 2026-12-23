@@ -988,7 +988,7 @@ added row than an NVFP4 one, and little more past them: 15 drafts gain on code a
 lone request on Ampere and newer therefore adapts each round between 1 and 15 drafts (`--adaptive-mtp`) to
 how far the drafts survive and what the rounds of each width cost. Before Ada it steps over 5 to 7 drafts, whose
 six to eight rows take longer than nine; with `--adaptive-mtp` a `--draft-tokens` limit of 5 to 7 therefore acts
-as 4 there. The measured costs carry over between requests: the first rounds of a new request rescale them
+as 4 there. The measured costs carry over between requests: the median of the first three rounds of a new request rescales them
 to its context length. The fixed widths before it (4 on the RTX 5090 and 4090, 3 on the
 RTX 3090) and the adaptive one, greedy, low effort, tok/s:
 

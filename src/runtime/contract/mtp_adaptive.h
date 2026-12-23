@@ -127,10 +127,12 @@ public:
         std::uint16_t& counts   = samples_[batch][width];
         const auto sample       = static_cast<float>(seconds);
         if (drift_rounds_[batch] != 0 && counts >= kMeasuredRounds && !current_[batch][width]) {
-            drift_[batch] += sample / cost / static_cast<float>(kDriftRounds);
-            if (--drift_rounds_[batch] == 0) {
+            auto& drift                   = drift_[batch];
+            drift[--drift_rounds_[batch]] = sample / cost;
+            if (drift_rounds_[batch] == 0) {
+                std::sort(drift.begin(), drift.end());
                 for (std::size_t other = 0; other < kAdaptiveMtpMaximumDrafts; ++other) {
-                    if (!current_[batch][other]) { seconds_[batch][other] *= drift_[batch]; }
+                    if (!current_[batch][other]) { seconds_[batch][other] *= drift[kDriftRounds / 2]; }
                     current_[batch][other] = true;
                 }
             }
@@ -143,8 +145,9 @@ public:
         if (counts == kWarmRounds + 1U) { current_[batch][width] = true; }
     }
 
-    // Other requests run from here on, with contexts of other lengths: the first kDriftRounds rounds
-    // of a measured width rescale every cost measured before.
+    // Other requests run from here on, with contexts of other lengths: the median of the first
+    // kDriftRounds rounds of measured widths against their costs rescales every cost measured
+    // before (a request's first round and single interruptions are slow at any length).
     void requests_changed() noexcept {
         drift_ = {};
         drift_rounds_.fill(kDriftRounds);
@@ -186,7 +189,7 @@ private:
     std::array<std::array<float, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> seconds_{};
     std::array<std::array<std::uint16_t, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch>
         samples_{};
-    std::array<float, kAdaptiveMtpMaximumBatch> drift_{};
+    std::array<std::array<float, kDriftRounds>, kAdaptiveMtpMaximumBatch> drift_{};
     std::array<std::uint8_t, kAdaptiveMtpMaximumBatch> drift_rounds_{};
     // Costs in the time scale of the requests that run now.
     std::array<std::array<bool, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> current_{};
