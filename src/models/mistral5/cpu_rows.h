@@ -25,5 +25,9 @@ struct CpuRowsCall {
 void cpu_rows_scalar(const CpuRowsCall& call);
 void cpu_rows_avx2(const CpuRowsCall& call);
 void cpu_rows_avx512(const CpuRowsCall& call);
+// The same sums, never activated, from weights in column tiles (QuantLayout::ColumnTiles): begin
+// and end are whole tiles. The AVX2 form reads only the columns whose inputs are not zero.
+void cpu_tiles_scalar(const CpuRowsCall& call);
+void cpu_tiles_avx2(const CpuRowsCall& call);
 
 } // namespace ninfer::models::mistral5

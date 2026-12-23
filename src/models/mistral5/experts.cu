@@ -44,8 +44,9 @@ __device__ __forceinline__ void codes_bf16(unsigned codes, int shift, unsigned& 
 // rows and 64 at a time for 128. Thread (row, quarter) unpacks eight codes of its row a step, and
 // of the row 64 below in a tile of 128, from two aligned words loaded two steps ahead. Staged, it
 // also stores a quarter step of the inputs of a pair, or of two, loaded with them; otherwise the
-// inputs arrive in three cp.async stages.
-template <int K, int N, bool Up, int Rows, bool Staged>
+// inputs arrive in three cp.async stages. Tiled, the rows are a column tile (narrow_tiled_kernel)
+// and lane 16 h + c of warp g unpacks its columns 2 c and 2 c + 1 of the four rows from 8 g + 4 h.
+template <int K, int N, bool Up, int Rows, bool Staged, bool Tiled = false>
 __global__ void __launch_bounds__(kWarps * 32, 2)
     grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                    const int* __restrict__ sorted, const int* __restrict__ active,
@@ -57,6 +58,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     constexpr int kRowWarps = Rows / 32;
     static_assert(N % Rows == 0 && K % kCols == 0 && K / kCols % 2 == 0 &&
                   kRowWarps * kTile / 32 == kWarps);
+    static_assert(!Tiled || (!Up && Rows == kDownTile));
     if (int(blockIdx.y) >= *active_count) { return; }
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
     __shared__ __align__(16) B ws[2][Rows][kPitch];
@@ -66,9 +68,10 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const int wm = warp % kRowWarps, wn = warp / kRowWarps, row0 = blockIdx.x * Rows;
     const int own = tid >> 2, quarter = tid & 3;
+    const int column = 2 * (lane & 15), nibble = lane >> 4; // Tiled
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    w += (row0 + own) * kStride + 1 + 4 * quarter;
+    w += Tiled ? row0 * kStride : (row0 + own) * kStride + 1 + 4 * quarter;
 
     struct Codes {
         unsigned low[kRowSets], high[kRowSets], scale[kRowSets];
@@ -78,13 +81,21 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     const B* from[kPairSets];
     const auto fetch = [&](Codes& c, int step) {
         if (step >= kSteps) { return; }
+        if constexpr (Tiled) {
+            const auto* block = w + step * (kDownTile * kBlock);
+            const auto* codes = block + kDownTile + column * (kDownTile / 2) + 4 * warp;
+            c.low[0]          = *reinterpret_cast<const unsigned*>(codes);
+            c.high[0]         = *reinterpret_cast<const unsigned*>(codes + kDownTile / 2);
+            if (tid < kDownTile) { c.scale[0] = block[tid]; }
+        } else {
 #    pragma unroll
-        for (int r = 0; r < kRowSets; ++r) {
-            const auto* row = w + 64 * r * kStride + step * kBlock;
-            const auto at   = reinterpret_cast<std::uintptr_t>(row);
-            c.low[r]        = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
-            c.high[r]       = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
-            if (quarter == 0) { c.scale[r] = row[-1]; }
+            for (int r = 0; r < kRowSets; ++r) {
+                const auto* row = w + 64 * r * kStride + step * kBlock;
+                const auto at   = reinterpret_cast<std::uintptr_t>(row);
+                c.low[r]        = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
+                c.high[r]       = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
+                if (quarter == 0) { c.scale[r] = row[-1]; }
+            }
         }
 #    pragma unroll
         for (int i = 0; i < kPairSets; ++i) {
@@ -95,18 +106,33 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     };
     const auto unpack = [&](const Codes& c, int step) {
         if (step >= kSteps) { return; }
+        if constexpr (Tiled) {
+            uint2 a, b; // four rows of one column, and of the next
+            codes_bf16(c.low[0], 4 * nibble, a.x, a.y);
+            codes_bf16(c.high[0], 4 * nibble, b.x, b.y);
+            const auto put = [&](int row, unsigned two) {
+                *reinterpret_cast<unsigned*>(&ws[step & 1][8 * warp + 4 * nibble + row][column]) =
+                    two;
+            };
+            put(0, __byte_perm(a.x, b.x, 0x5410));
+            put(1, __byte_perm(a.x, b.x, 0x7632));
+            put(2, __byte_perm(a.y, b.y, 0x5410));
+            put(3, __byte_perm(a.y, b.y, 0x7632));
+            if (tid < kDownTile) { scales[step & 1][tid] = block_scale(c.scale[0]); }
+        } else {
 #    pragma unroll
-        for (int r = 0; r < kRowSets; ++r) {
-            const auto* at = w + 64 * r * kStride + step * kBlock;
-            const unsigned shift = 8 * (unsigned(reinterpret_cast<std::uintptr_t>(at)) & 3);
-            const unsigned codes = __funnelshift_rc(c.low[r], c.high[r], shift);
-            uint2 a, b;
-            codes_bf16(codes, 0, a.x, a.y);
-            codes_bf16(codes, 4, b.x, b.y);
-            B* row                                            = ws[step & 1][64 * r + own];
-            *reinterpret_cast<uint2*>(row + 4 * quarter)      = a;
-            *reinterpret_cast<uint2*>(row + 16 + 4 * quarter) = b;
-            if (quarter == 0) { scales[step & 1][64 * r + own] = block_scale(c.scale[r]); }
+            for (int r = 0; r < kRowSets; ++r) {
+                const auto* at = w + 64 * r * kStride + step * kBlock;
+                const unsigned shift = 8 * (unsigned(reinterpret_cast<std::uintptr_t>(at)) & 3);
+                const unsigned codes = __funnelshift_rc(c.low[r], c.high[r], shift);
+                uint2 a, b;
+                codes_bf16(codes, 0, a.x, a.y);
+                codes_bf16(codes, 4, b.x, b.y);
+                B* row                                            = ws[step & 1][64 * r + own];
+                *reinterpret_cast<uint2*>(row + 4 * quarter)      = a;
+                *reinterpret_cast<uint2*>(row + 16 + 4 * quarter) = b;
+                if (quarter == 0) { scales[step & 1][64 * r + own] = block_scale(c.scale[r]); }
+            }
         }
 #    pragma unroll
         for (int i = 0; i < kPairSets; ++i) {
@@ -683,6 +709,190 @@ __global__ void __launch_bounds__(128)
     }
 }
 
+// The down products of an artifact in column tiles (kDownTile rows; QuantLayout::ColumnTiles): 32
+// columns of a tile are its rows' scale bytes and then, column by column, 32 bytes of codes, of
+// which byte 4 g + i has row 8 g + i in its low nibble and row 8 g + 4 + i in the high one.
+// Block (tile, pair): the tile's rows of one expert for the expert's first pair in the call and its
+// later ones, kTogether at a time. Warp w holds rows 8 w to 8 w + 7, lane l the FP32 sums of the
+// columns l modulo 32. The experts' squared ReLU leaves most inputs zero: a lane walks the others
+// in column order and reads the codes of those columns only. Its sums are narrow_kernel's bit for
+// bit, because a product with zero leaves a sum as it is.
+template <int K, int N>
+__global__ void __launch_bounds__(kDownTile * 4)
+    narrow_tiled_kernel(Weight base, const void* const* table, int count,
+                        const int* __restrict__ ids, const B* __restrict__ x, B* __restrict__ y) {
+    constexpr int kSteps = K / kCols, kParts = kSteps / 32, kThreads = kDownTile * 4;
+    constexpr int kTogether = 2, kAhead = 8, kTileBlock = kDownTile * kBlock;
+    constexpr int kQuads = kDownTile / 16, kLoads = kSteps * kQuads / kThreads;
+    static_assert(N % kDownTile == 0 && K % 1024 == 0 && kSteps * kQuads % kThreads == 0);
+    __shared__ __align__(16) B xs[kTogether][K];
+    // The tile's scales as BF16; eight more a block keep a lane's reads off one bank.
+    __shared__ __align__(16) unsigned short scales[kSteps][kDownTile + 8];
+    __shared__ unsigned masks[kParts][32]; // [p][lane], bit b: read column 32 (32 p + b) + lane
+    __shared__ int list[grouped_pairs], members;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int pair = blockIdx.y, pairs = int(gridDim.y), e = ids[pair];
+    if (e < 0) { return; }
+    bool seen = false;
+    for (int q = tid; q < pair; q += kThreads) { seen |= ids[q] == e; }
+    if (__syncthreads_or(seen)) { return; }
+    if (!warp) {
+        int found = 0;
+        for (int first = pair; first < pairs; first += 32) {
+            const int q         = first + lane;
+            const bool same     = q < pairs && ids[q] == e;
+            const unsigned mask = __ballot_sync(0xffffffffU, same);
+            if (same) { list[found + __popc(mask & ((1U << lane) - 1))] = q; }
+            found += __popc(mask);
+        }
+        if (!lane) { members = found; }
+    }
+    const auto* w = table ? static_cast<const unsigned char*>(table[3 * count + e])
+                          : static_cast<const unsigned char*>(base) +
+                                std::int64_t(e) * N * kSteps * kBlock;
+    w += std::int64_t(blockIdx.x) * kSteps * kTileBlock;
+    uint4 bytes[kLoads];
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+        const int at = i * kThreads + tid;
+        bytes[i] =
+            *reinterpret_cast<const uint4*>(w + at / kQuads * kTileBlock + at % kQuads * 16);
+    }
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+        const int at        = i * kThreads + tid;
+        const unsigned v[4] = {bytes[i].x, bytes[i].y, bytes[i].z, bytes[i].w};
+        unsigned words[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            // block_scale's powers of two are exact in BF16, the subnormal 2^-127 too.
+            const unsigned two = v[k / 2] >> 16 * (k & 1), a = two & 0xffU, b = two >> 8 & 0xffU;
+            words[k] = (a ? a << 7 : 0x40U) | (b ? b << 7 : 0x40U) << 16;
+        }
+        auto* to = reinterpret_cast<uint4*>(&scales[at / kQuads][at % kQuads * 16]);
+        to[0]    = make_uint4(words[0], words[1], words[2], words[3]);
+        to[1]    = make_uint4(words[4], words[5], words[6], words[7]);
+    }
+    __syncthreads();
+    const unsigned char* codes = w + kDownTile + lane * (kDownTile / 2) + warp * 4;
+    const auto pass            = [&]<int Now>(int done) {
+#pragma unroll
+        for (int g = 0; g < Now; ++g) {
+            const auto* from = reinterpret_cast<const uint4*>(x + std::int64_t(list[done + g]) * K);
+            for (int i = tid; i < K / 8; i += kThreads) {
+                reinterpret_cast<uint4*>(xs[g])[i] = from[i];
+            }
+        }
+        __syncthreads();
+        if (warp < kParts) {
+            unsigned bits = 0;
+#pragma unroll 8
+            for (int b = 0; b < 32; ++b) {
+                bool any = false;
+#pragma unroll
+                for (int g = 0; g < Now; ++g) {
+                    any |= *reinterpret_cast<const unsigned short*>(
+                               &xs[g][(32 * warp + b) * kCols + lane]) != 0;
+                }
+                bits |= unsigned(any) << b;
+            }
+            masks[warp][lane] = bits;
+        }
+        __syncthreads();
+        float sums[Now][8] = {};
+        int part           = 0;
+        unsigned left      = masks[0][lane];
+        const auto step    = [&] { // the next block of 32 columns the lane reads, or -1
+            while (!left) {
+                if (part == kParts - 1) { return -1; }
+                left = masks[++part][lane];
+            }
+            const int bit = __ffs(left) - 1;
+            left &= left - 1;
+            return 32 * part + bit;
+        };
+        while (true) {
+            int at[kAhead];
+            unsigned c[kAhead];
+#pragma unroll
+            for (int a = 0; a < kAhead; ++a) {
+                at[a] = step();
+                if (at[a] >= 0) {
+                    c[a] = *reinterpret_cast<const unsigned*>(codes + at[a] * kTileBlock);
+                }
+            }
+            if (at[0] < 0) { break; }
+#pragma unroll
+            for (int a = 0; a < kAhead; ++a) {
+                if (at[a] < 0) { break; }
+                float in[Now];
+#pragma unroll
+                for (int g = 0; g < Now; ++g) {
+                    in[g] = __bfloat162float(xs[g][at[a] * kCols + lane]);
+                }
+                const uint4 four  = *reinterpret_cast<const uint4*>(&scales[at[a]][8 * warp]);
+                const float2 s[4] = {pair_of(four.x), pair_of(four.y), pair_of(four.z),
+                                     pair_of(four.w)};
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    unsigned p, q;
+                    codes_bf16(c[a], 4 * half, p, q);
+                    const float2 u = pair_of(p), v = pair_of(q);
+                    const float f[4] = {
+                        __fmul_rn(u.x, s[2 * half].x), __fmul_rn(u.y, s[2 * half].y),
+                        __fmul_rn(v.x, s[2 * half + 1].x), __fmul_rn(v.y, s[2 * half + 1].y)};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                        for (int g = 0; g < Now; ++g) {
+                            float& sum = sums[g][4 * half + i];
+                            sum        = __fmaf_rn(f[i], in[g], sum);
+                        }
+                    }
+                }
+            }
+        }
+        // narrow_kernel's tree over the lanes: columns 16 apart, then 1, 2, 4 and 8. Each of the
+        // first three additions leaves a lane half as many rows, the last two a row on many lanes.
+#pragma unroll
+        for (int g = 0; g < Now; ++g) {
+            float* v    = sums[g];
+            int row     = 0;
+            bool writes = true;
+#pragma unroll
+            for (int s = 0; s < 5; ++s) {
+                const int apart  = s == 0 ? 16 : 1 << (s - 1);
+                const bool upper = lane & apart;
+                if (s < 3) {
+                    const int rows = 4 >> s;
+#pragma unroll
+                    for (int i = 0; i < rows; ++i) {
+                        const float give = upper ? v[i] : v[i + rows];
+                        const float keep = upper ? v[i + rows] : v[i];
+                        v[i]             = keep + __shfl_xor_sync(0xffffffffU, give, apart);
+                    }
+                    row += upper ? rows : 0;
+                } else {
+                    v[0] += __shfl_xor_sync(0xffffffffU, v[0], apart);
+                    writes = writes && !upper;
+                }
+            }
+            if (writes) {
+                y[std::int64_t(list[done + g]) * N + int(blockIdx.x) * kDownTile + 8 * warp + row] =
+                    __float2bfloat16_rn(v[0]);
+            }
+        }
+        __syncthreads();
+    };
+    for (int done = 0; done < members; done += kTogether) {
+        if (members - done > 1) {
+            pass.template operator()<2>(done);
+        } else {
+            pass.template operator()<1>(done);
+        }
+    }
+}
+
 // Block p: the CPU's row of pair p, which neither stage of the call computed.
 template <class G>
 __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, const int* missing,
@@ -805,6 +1015,15 @@ void narrow_experts(const Layer& l, const void* const* table, int count, const i
     constexpr int latent = G::latent, width = G::width;
     narrow_kernel<latent, width, true><<<dim3(width / 32, n * routes), 128, 0, stream>>>(
         l.w1, table, count, ids, input, intermediate, routes);
+    if constexpr (G::down_tiles) {
+        if (l.tiled) {
+            narrow_tiled_kernel<width, latent>
+                <<<dim3(latent / kDownTile, n * routes), kDownTile * 4, 0, stream>>>(
+                    l.w2, table, count, ids, intermediate, products);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
         l.w2, table, count, ids, intermediate, products, routes);
     CUDA_CHECK(cudaGetLastError());
@@ -843,6 +1062,7 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
     const int pairs = n * routes;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
     const int slots = std::min(pairs, count);
+    if (l.tiled) { fast = false; } // --fast-prefill's products read rows
     if (fast && ops::current_device_fp8_mma()) {
         e4m3_experts<G>(l, table, count, r.bounds, r.sorted, r.active, r.active_count, slots, input,
                         intermediate, products, n, routes, stream);
@@ -889,10 +1109,19 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                 <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
                     l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
                     intermediate, routes);
-            grouped_kernel<width, latent, false, kRows, Staged>
-                <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
-                    l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate,
-                    products, routes);
+            const auto down = [&]<bool Tiled>() {
+                grouped_kernel<width, latent, false, kRows, Staged, Tiled>
+                    <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
+                        l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count,
+                        intermediate, products, routes);
+            };
+            if constexpr (G::down_tiles) {
+                if (l.tiled) {
+                    down.template operator()<true>();
+                    return;
+                }
+            }
+            down.template operator()<false>();
         };
         if (ops::current_device_tier() == ops::DeviceTier::Blackwell) {
             run.template operator()<false>();

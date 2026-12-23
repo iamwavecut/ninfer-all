@@ -16,8 +16,8 @@ namespace ninfer::models::mistral5 {
 class CpuExperts final : public ExpertCpuProducts {
 public:
     // The experts of a model whose latent rows have `latent` values and whose experts `width` rows,
-    // `routes` of them a token (kernels::route).
-    CpuExperts(int latent, int width, int routes,
+    // `routes` of them a token (kernels::route); `tiled`: their w2 is in column tiles.
+    CpuExperts(int latent, int width, int routes, bool tiled,
                ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic);
 
     // The tokens' BF16 latents [tokens][latent], what a call passes to ExpertDelivery::begin.
@@ -41,6 +41,7 @@ private:
 
     int latent_, width_, routes_;
     ops::GgufCpuBackend backend_;
+    bool tiled_;
     std::vector<Group> groups_;
     std::vector<float> inputs_, middle_, rows_;
 };

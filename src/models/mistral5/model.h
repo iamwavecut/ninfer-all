@@ -62,6 +62,7 @@ struct Model {
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
     std::vector<ExpertBanks> banks;
+    bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
     int recurrent = 0, attention = 0, routed = 0;
 
     // Expert parallelism with the routed experts on the devices: rank r holds owners[bank][r] of

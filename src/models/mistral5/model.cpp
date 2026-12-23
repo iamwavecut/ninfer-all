@@ -3,9 +3,12 @@
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "ops/common/device_tier.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -21,6 +24,31 @@ bool is_mistral5(const artifact::Reader& reader) {
 }
 
 namespace {
+
+// Whether a layer's stored experts have w2 in column tiles, which only w2 and only the kernels of
+// one geometry and device tier read.
+template <class G>
+bool stored_tiles(const artifact::Reader& reader, const std::string& layer,
+                  artifact::ObjectHandle w1, artifact::ObjectHandle w2,
+                  const DeviceContext& device) {
+    if (reader.geometry(w1).layout != QuantLayout::GgufBlocks) {
+        throw artifact::ArtifactError(layer + "experts/w1 needs rows of MXFP4 blocks");
+    }
+    if (reader.geometry(w2).layout == QuantLayout::GgufBlocks) { return false; }
+    const std::string stored = layer + "experts/w2 is stored in column tiles (column_tiles_m64_v1)";
+    if (!G::down_tiles) {
+        throw artifact::ArtifactError(stored + ", which " + G::name + " has no kernels for");
+    }
+    for (std::size_t r = 0; r < device.size(); ++r) {
+        if (ops::device_tier(device.rank(r).device) != ops::DeviceTier::Ampere) {
+            throw artifact::ArtifactError(
+                stored + ", which only RTX 30, RTX 40 and A100 class devices read so far: rewrite "
+                         "the artifact with python3.11 -m tools.artifact.pack repack SOURCE "
+                         "OUTPUT --expert-layout rows");
+        }
+    }
+    return true;
+}
 
 template <class G>
 std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesystem::path& path,
@@ -250,6 +278,8 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
                            : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
                                                                 : artifact::Residency::Values;
+        std::array<artifact::ObjectHandle, 2> stored_as;
+        if constexpr (G::down_tiles) { binder.read_column_tiles(component + p + "experts/w2"); }
         if (!out.owners.empty()) {
             // Each rank's rows of the two banks, expert after expert, on its own device.
             for (const auto& [name, rows, columns, second] :
@@ -263,6 +293,7 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                     reader.geometry(found->second.parts[0].object).format != QType::GGUF_MXFP4) {
                     throw artifact::ArtifactError(name + " needs one MXFP4 object of every expert");
                 }
+                stored_as[second] = found->second.parts[0].object;
                 for (std::size_t r = 0; r < ranks; ++r) {
                     artifact::ObjectSelection selection;
                     for (const std::uint32_t e : out.owners[std::size_t(l.bank)][r]) {
@@ -285,10 +316,16 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                            where);
             auto w2 = bind(l.w2, p + "experts/w2", {experts * latent, width}, QType::GGUF_MXFP4,
                            where);
+            stored_as = {w1.binding.parts[0].object, w2.binding.parts[0].object};
             if (where != artifact::Residency::Device) {
                 banks.push_back({std::move(w1), std::move(w2)});
             }
         }
+        l.tiled = stored_tiles<G>(reader, p, stored_as[0], stored_as[1], device);
+        if (l.bank > 0 && l.tiled != out.tiled) {
+            throw artifact::ArtifactError(p + "experts/w2 needs the layout of the other layers'");
+        }
+        out.tiled = l.tiled;
     }
     if (vision) {
         const auto& config = reader.directory().component("vision").config;
@@ -330,7 +367,11 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         drafts = binder.parameter("proposal/head", {vocab, hidden}, artifact::Residency::Device);
     }
     StoredExpertBanks stored(reader, banks,
-                             {.experts = experts, .width = width, .input = latent, .gated = false});
+                             {.experts    = experts,
+                              .width      = width,
+                              .input      = latent,
+                              .gated      = false,
+                              .down_tiles = G::down_tiles});
     out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
                                         nullptr, materialize);
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }

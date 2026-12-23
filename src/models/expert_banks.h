@@ -4,13 +4,15 @@
 // rows and then every expert's down rows (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Hy4-Flash), as
 // ExpertDelivery copies them for host and disk placements. A layer whose GGUF stores gate and up
 // rows in different formats has a bank of each (Flint, DeepSeek-V4.1, Hy4-Flash). Rows stay as
-// stored: GGUF blocks, BF16, or MXFP8 (codes, and scales apart).
+// stored: GGUF blocks, BF16, or MXFP8 (codes, and scales apart), or for a family that reads them so
+// the down rows in column tiles, each expert's tiles in its rows' place.
 
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "core/expert_delivery.h"
 #include "core/qtype.h"
+#include "core/weight.h"
 #include "models/expert_pinning.h"
 
 #include <cstdint>
@@ -26,7 +28,8 @@ struct ExpertBanks {
     // same bank's without `split`.
     QType gate_up_type{}, up_type{}, down_type{};
     std::uint64_t gate_up_row_bytes = 0, up_row_bytes = 0, down_row_bytes = 0;
-    bool split = false;
+    bool split      = false;
+    bool down_tiles = false; // the down rows in column tiles (QuantLayout::ColumnTiles)
     ExpertDeliveryLayer delivery;
 };
 
@@ -50,6 +53,7 @@ struct ExpertBankShape {
     std::uint64_t experts = 0, width = 0, input = 0; // of a layer; gate and up are width x input
     bool gated = true; // An ungated MLP has only the up rows in the first bank.
     bool mxfp8_rows = false; // the family's products take MXFP8 rows too
+    bool down_tiles = false; // the family's down products also take column tiles
 };
 
 // Every layer's banks before they are materialized: their formats, and where each expert lies.
