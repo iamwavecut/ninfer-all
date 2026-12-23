@@ -18,6 +18,7 @@ The storage registry contains exactly these identities:
 | `row_interleaved_v1` | tensor layout | `fp8_e4m3fn_row_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `gguf_blocks_v1` | tensor layout | the nineteen `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `row_blocks_v1` | tensor layout | `bf16_c12_g256`, `bf16_c12_g320`, `fractional_q4_g256`, `fractional_q4_g256_mma` | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
+| `column_tiles_m64_v1` | tensor layout | `gguf_mxfp4` | rank 2 `[N,K]`, `N % 64 == 0`, `K % 32 == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
@@ -373,6 +374,30 @@ copy of whole `row_bytes` spans, and an imported tensor's payload equals the GGU
 (after any row permutation the recipe records, such as llama.cpp's tiled GDN value heads).
 Blocks carry their own scales; the layout adds none.
 
+### 6.1 `column_tiles_m64_v1`
+
+The same MXFP4 blocks for a product that skips columns whose inputs are zero: the codes of a column
+lie together instead of those of a row. The rows are cut into tiles of 64. A tile has the bytes
+its 64 rows have in `gguf_blocks_v1` and starts at the same offset, so the payload keeps its size
+and a slice of whole tiles is one span. Within a tile, each 32 columns take 1,088 bytes, in column
+order:
+
+| Bytes | Content |
+|---|---|
+| `0 .. 63` | the 64 rows' E8M0 scale bytes, in row order |
+| `64 + 32 c .. 95 + 32 c` | the codes of column `c` (`0 .. 31`): byte `4 g + i` (`g` in `0 .. 7`, `i` in `0 .. 3`) has row `8 g + i` in its low nibble and row `8 g + 4 + i` in its high one |
+
+```text
+tile_bytes    = 64 * (K / 32) * 17
+payload_bytes = (N / 64) * tile_bytes
+```
+
+There is no padding. The layout has no stored row, so it gives no row view; a selection takes whole
+tiles. [`column_tiles.py`](../../tools/artifact/codecs/column_tiles.py) converts both ways. An
+engine without the layout refuses the artifact by its name, and the binder refuses an object in it
+to every model that has not asked for it (`Binder::read_column_tiles`).
+[Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns) stores its experts' second matrix so.
+
 ## 7. `row_blocks_v1`
 
 The payload is the matrix's rows in order, each row its `K / block_values` blocks in order, without
@@ -429,6 +454,7 @@ Layout decoding yields only persistent logical words:
   row;
 - `row_interleaved_v1` yields each row's E4M3FN codes and binary16 multiplier;
 - `gguf_blocks_v1` yields the ggml blocks of each row, unchanged;
+- `column_tiles_m64_v1` yields the same MXFP4 scales and codes as `gguf_blocks_v1`;
 - `row_blocks_v1` yields the BF16 words of each row;
 - `raw_bytes_v1` yields the enclosing resource bytes.
 

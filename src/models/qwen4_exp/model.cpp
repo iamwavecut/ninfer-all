@@ -479,7 +479,8 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
         }
         return out;
     }
-    if (!is_gguf(geometry.format) || geometry.shape.size() != 2 || geometry.shape[1] != k ||
+    if (!is_gguf(geometry.format) || geometry.layout != QuantLayout::GgufBlocks ||
+        geometry.shape.size() != 2 || geometry.shape[1] != k ||
         part.end - part.begin != rows * k || part.begin % k != 0) {
         throw artifact::ArtifactError(name + ": disk-resident experts must be GGUF block rows");
     }

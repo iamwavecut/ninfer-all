@@ -8,10 +8,10 @@
 namespace ninfer::artifact {
 namespace {
 
-// One plane of a stored object as lines of bytes. A line covers `rows` rows of the object (one,
-// or an NVFP4 scale tile's 128, or an NVFP4 divisor's rows) and holds `unit_bytes` per column unit,
-// or, for a per-line record such as a row scale, `record_bytes` that every piece of the line
-// repeats whole.
+// One plane of a stored object as lines of bytes. A line covers `rows` rows of the object (one, a
+// column tile's 64, an NVFP4 scale tile's 128, or an NVFP4 divisor's rows) and holds `unit_bytes`
+// per column unit, or, for a per-line record such as a row scale, `record_bytes` that every piece
+// of the line repeats whole.
 struct Plane {
     std::uint64_t offset       = 0;
     std::uint64_t stride       = 0; // bytes from one line to the next
@@ -46,6 +46,12 @@ Layout describe(const WeightGeometry& g) {
         const std::uint64_t count = units(g.group_size);
         out.planes.push_back(
             {.offset = 0, .stride = g.code_bytes_per_row, .unit_bytes = g.code_bytes_per_row / count});
+    } else if (g.layout == QuantLayout::ColumnTiles) {
+        const std::uint64_t count = units(g.group_size);
+        const std::uint64_t tile  = g.code_bytes_per_row * kColumnTileRows;
+        out.row_unit              = kColumnTileRows;
+        out.planes.push_back(
+            {.offset = 0, .stride = tile, .rows = kColumnTileRows, .unit_bytes = tile / count});
     } else if (g.layout == QuantLayout::RowSplit) {
         // Whole 128-column runs: the rows are padded to 128 columns, which every group divides.
         const std::uint64_t count = units(128);

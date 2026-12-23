@@ -29,6 +29,7 @@ from .formats import (
 
 PLANE_ALIGNMENT = 256
 K_ALIGNMENT = 128
+COLUMN_TILE_ROWS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +123,7 @@ ROW_INTERLEAVED_V1 = Layout(
 )
 GGUF_BLOCKS_V1 = Layout("gguf_blocks_v1", 256, frozenset(GGUF_FORMATS))
 ROW_BLOCKS_V1 = Layout("row_blocks_v1", 256, frozenset(ROW_BLOCK_FORMATS))
+COLUMN_TILES_M64_V1 = Layout("column_tiles_m64_v1", 256, frozenset(("gguf_mxfp4",)))
 
 LAYOUTS = MappingProxyType(
     {
@@ -134,6 +136,7 @@ LAYOUTS = MappingProxyType(
             ROW_INTERLEAVED_V1,
             GGUF_BLOCKS_V1,
             ROW_BLOCKS_V1,
+            COLUMN_TILES_M64_V1,
         )
     }
 )
@@ -319,6 +322,21 @@ def row_blocks_geometry(
     return _row_blocks_geometry("row_blocks_v1", spec, shape)
 
 
+def column_tiles_geometry(
+    format: str | GgufFormat, shape: Sequence[int]
+) -> RowBlocksGeometry:
+    """A tile of 64 rows takes its rows' bytes; no row of its own lies together."""
+    spec = _format(format)
+    if spec.name not in COLUMN_TILES_M64_V1.formats:
+        raise ValueError("column_tiles_m64_v1 requires gguf_mxfp4")
+    geometry = _row_blocks_geometry("column_tiles_m64_v1", spec, shape)
+    if geometry.n % COLUMN_TILE_ROWS:
+        raise ValueError(
+            f"column_tiles_m64_v1 requires N divisible by {COLUMN_TILE_ROWS}, got {geometry.n}"
+        )
+    return geometry
+
+
 def _row_blocks_geometry(
     layout: str, spec: GgufFormat | RowBlockFormat, shape: Sequence[int]
 ) -> RowBlocksGeometry:
@@ -379,4 +397,6 @@ def encoded_size(
         return gguf_blocks_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is ROW_BLOCKS_V1:
         return row_blocks_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is COLUMN_TILES_M64_V1:
+        return column_tiles_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

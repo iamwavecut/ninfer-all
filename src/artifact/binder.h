@@ -68,6 +68,10 @@ public:
     // The object must already have a device demand, or be a selected piece, and admit the layout
     // (a piece by its own rows), and every consumer must read QuantLayout::RowSplitPanel.
     void panel_device(ObjectHandle object);
+    // Lets the objects of `parameter` be stored in column tiles (QuantLayout::ColumnTiles), which
+    // keep no row together: a model whose products read the tiles asks before it binds or selects
+    // them. The binder refuses that layout for every other object.
+    void read_column_tiles(std::string_view parameter);
     // Moves a device object into the arena's evictable tail. Ranked objects follow every resident
     // object; ascending rank places the highest rank at the arena end, which an eviction pool
     // borrows first. A repeated request keeps the highest rank.
@@ -120,6 +124,7 @@ private:
         std::optional<std::uint64_t> pinned_order;
         bool pinned_required = false; // some caller requires the object pinned
         bool mapped = false;
+        bool column_tiles = false; // read_column_tiles
         std::vector<std::byte> host_data;
     };
 
@@ -134,6 +139,7 @@ private:
     };
 
     [[nodiscard]] Selected& selected_entry(ObjectHandle object);
+    void check_layout(ObjectHandle object, std::string_view name) const;
 
     const Reader& reader_;
     std::vector<Demand> demands_;

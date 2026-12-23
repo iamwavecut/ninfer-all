@@ -25,7 +25,13 @@ enum class QuantLayout : std::uint16_t {
     RowInterleaved = 6,
     // Rows of whole blocks of this project's own formats.
     RowBlocks = 7,
+    // GGUF_MXFP4 blocks in tiles of kColumnTileRows rows whose code bytes lie together by column,
+    // so that a product reads only the columns whose inputs are not zero. A tile takes the bytes
+    // its rows take in GgufBlocks, at the same offset.
+    ColumnTiles = 8,
 };
+
+inline constexpr int kColumnTileRows = 64;
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the
 // prefill kernels need (measured flat from 2 to 64 in tools/w4a8_marlin_probe.cu), and it is the

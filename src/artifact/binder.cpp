@@ -53,6 +53,7 @@ ParameterReference Binder::binding(std::string name, const Binding& binding, Sha
     }
     for (const auto& part : binding.parts) {
         const auto& geometry = reader_.geometry(part.object);
+        check_layout(part.object, name);
         if (exact_format && geometry.format != *exact_format) {
             throw ArtifactError(name +
                                 ": representation does not match its mathematical value type");
@@ -88,6 +89,7 @@ ObjectHandle Binder::select_device(ObjectHandle source, ObjectSelection selectio
     if (selected(source)) { throw ArtifactError("a selection cannot select from another one"); }
     reader_.validate_object(source);
     const auto& stored = reader_.geometry(source);
+    check_layout(source, reader_.directory().tensor(source).id);
     Selected entry{.source    = source,
                    .selection = std::move(selection),
                    .geometry  = {},
@@ -96,6 +98,25 @@ ObjectHandle Binder::select_device(ObjectHandle source, ObjectSelection selectio
     entry.geometry = selected_geometry(stored, entry.selection);
     selected_.push_back(std::move(entry));
     return ObjectHandle{demands_.size() + selected_.size() - 1};
+}
+
+void Binder::read_column_tiles(std::string_view parameter) {
+    const auto found = reader_.directory().bindings.find(parameter);
+    if (found == reader_.directory().bindings.end()) {
+        throw ArtifactError("missing logical parameter " + std::string(parameter));
+    }
+    for (const auto& part : found->second.parts) {
+        demands_.at(part.object.index).column_tiles = true;
+    }
+}
+
+void Binder::check_layout(ObjectHandle object, std::string_view name) const {
+    if (reader_.geometry(object).layout == QuantLayout::ColumnTiles &&
+        !demands_.at(object.index).column_tiles) {
+        throw ArtifactError(std::string(name) +
+                            ": stored in column tiles (column_tiles_m64_v1), which this model "
+                            "does not read");
+    }
 }
 
 Binder::Selected& Binder::selected_entry(ObjectHandle object) {
