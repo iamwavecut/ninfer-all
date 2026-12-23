@@ -60,7 +60,7 @@ reads the last 1,024 tokens as rows and columns and proposes the next rows:
 A row length counts only if at least eight predictions of the last row are right and none is wrong,
 the columns without a prediction aside. Proposals of fewer than four tokens leave the round to the
 copy or the drafter, and a copy that has followed its source through a whole row (the model repeats
-a table it has seen) keeps the round where the rows would end sooner. The target verifies the rows
+a table it has seen) keeps the round unless the rows go on for longer. The target verifies the rows
 as it does any draft, in rounds of their width: where a family's text can change with the width of
 its rounds, it can change with these.
 

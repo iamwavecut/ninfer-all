@@ -224,26 +224,26 @@ struct RowDrafts {
     const std::size_t size = ledger.size();
     if (size <= ngram) { return 0; }
 
-    // A table's next rows, whose numbers count on, before a copy of the row above. Where they end
-    // early (free text), a copy that goes on for longer takes their place if it has followed its
-    // source through a whole row: the source is then the same table and not the row above.
+    // A table's next rows, whose numbers count on, before a copy of the row above. A copy that goes
+    // on for as long takes their place if it has followed its source through a whole row: the source
+    // is then the same table and not the row above.
     std::vector<TokenId> row;
     std::size_t length = 0;
     cursor.rows        = false;
+    const auto same_table = [&] {
+        return lookup_copies(ledger, cursor, std::max<std::size_t>(length, ngram));
+    };
     if (rows.digits != nullptr) {
         const auto count =
             SeriesDraft::propose(ledger, *rows.digits, kSeriesLeast, rows.most, out, &length);
-        if (count >= max_drafts) {
+        if (count > max_drafts || (count == max_drafts && !same_table())) {
             cursor.rows = true;
             return count;
         }
         row.assign(out, out + count);
     }
     const auto choose = [&](std::uint32_t copied) {
-        if (row.empty() ||
-            (copied > row.size() && lookup_copies(ledger, cursor, std::max<std::size_t>(length, ngram)))) {
-            return copied;
-        }
+        if (row.empty() || (copied >= row.size() && same_table())) { return copied; }
         std::copy(row.begin(), row.end(), out);
         cursor.rows = true;
         return static_cast<std::uint32_t>(row.size());
