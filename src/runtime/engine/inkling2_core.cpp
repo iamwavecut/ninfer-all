@@ -1135,11 +1135,18 @@ struct Inkling2Core::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+            (r.words_fed ? held_drafts() : drafts) + 1, static_cast<std::uint32_t>(r.feed.size()));
         const auto from =
             r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
         r.output.allow_bad_words_rewind(from <= at &&
                                         at + ahead - from <= executor.rewind_reach(r.slot, from));
+    }
+
+    // The most drafts a round takes while a banned word may be under way: a table's rows then
+    // take no more than the drafter and a copy do, since a wider round could move the word's first
+    // token out of reach.
+    [[nodiscard]] std::uint32_t held_drafts() const noexcept {
+        return std::max({copy_drafts, spine_drafts, block_drafts});
     }
 
     // After a structured request's accepted tokens: one that decodes plainly starts its next mask
@@ -3045,8 +3052,9 @@ struct Inkling2Core::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
-                const std::uint32_t room =
-                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                const std::uint32_t room = std::min<std::uint32_t>(
+                    request->words_fed ? std::min(lookup_steps, held_drafts()) : lookup_steps,
+                    max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
