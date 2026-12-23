@@ -531,7 +531,8 @@ __global__ void store_plane_kernel(const float* __restrict__ in, std::int64_t in
     vec_store(out, row, column, in[column * in_column_stride + row]);
 }
 
-// Block (row, part): the row's values [256 part, 256 part + 256).
+// Block (row, part): the row's values [256 part, 256 part + 256). Without `ids` the rows are the
+// table's own, in order.
 template <typename T>
 __global__ void bf16_rows_kernel(const __nv_bfloat16* __restrict__ table, int k,
                                  const std::int32_t* __restrict__ ids, T* __restrict__ out,
@@ -539,7 +540,7 @@ __global__ void bf16_rows_kernel(const __nv_bfloat16* __restrict__ table, int k,
     const int i = int(blockIdx.y) * blockDim.x + int(threadIdx.x);
     if (i >= k) { return; }
     const std::int64_t r = blockIdx.x;
-    const __nv_bfloat16 v = table[std::int64_t(ids[r]) * k + i];
+    const __nv_bfloat16 v = table[(ids != nullptr ? std::int64_t(ids[r]) : r) * k + i];
     if constexpr (std::is_same_v<T, float>) {
         out[r * out_stride + i] = __bfloat162float(v);
     } else {
