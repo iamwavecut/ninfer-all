@@ -2353,6 +2353,28 @@ bool moe_shares(const MoeVecArgs& args) {
            (kRows || args.weighted != nullptr);
 }
 
+// The dynamic shared memory that a device leaves one kernel's blocks beside the kernel's own shared
+// variables, whose size only the compiled kernel tells: read once a device.
+class SharedRoom {
+public:
+    std::size_t of(const void* kernel) {
+        int device = 0;
+        check(cudaGetDevice(&device), "device");
+        std::call_once(once_.at(std::size_t(device)), [&] {
+            cudaFuncAttributes attributes{};
+            check(cudaFuncGetAttributes(&attributes, kernel), "kernel attributes");
+            const std::size_t limit = device_facts().shared_per_block_optin,
+                              own   = std::size_t(attributes.sharedSizeBytes);
+            room_[std::size_t(device)] = limit > own ? limit - own : 0;
+        });
+        return room_[std::size_t(device)];
+    }
+
+private:
+    std::array<std::size_t, 16> room_{};
+    std::array<std::once_flag, 16> once_;
+};
+
 // NVFP4's rows go through the ring of moe_shares_kernel (Staged): its 36-byte blocks leave a lane's
 // words unaligned for wide loads, and 16-byte cp.async copies of whole units are not. On an RTX 3090
 // Inkling 2's down products took 22.4 us instead of 24.4 at one token (moe_rows1_kernel before),
@@ -2368,22 +2390,12 @@ std::size_t moe_shares_ring(const MoeVecArgs& args) {
     const DeviceFacts& facts = device_facts();
     const std::size_t span   = std::size_t(kMoeRows) * args.row_bytes;
     if (facts.cc < 800 || args.rows % kMoeRows != 0 || span % 16 != 0) { return 0; }
-    static std::array<std::size_t, 16> room{};
-    static std::array<std::once_flag, 16> once;
-    int device = 0;
-    check(cudaGetDevice(&device), "device");
-    std::call_once(once[std::size_t(device)], [&] {
-        cudaFuncAttributes attributes{};
-        check(cudaFuncGetAttributes(&attributes, moe_shares_kernel<type, T, true>),
-              "moe staged attributes");
-        const std::size_t limit = facts.shared_per_block_optin - attributes.sharedSizeBytes;
-        check(cudaFuncSetAttribute(moe_shares_kernel<type, T, true>,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize, int(limit)),
-              "moe staged shared memory");
-        room[std::size_t(device)] = limit;
-    });
+    static SharedRoom room;
+    const auto kernel       = reinterpret_cast<const void*>(moe_shares_kernel<type, T, true>);
     const std::size_t bytes = std::size_t(kShareWarps) * 2 * span;
-    return bytes <= room[std::size_t(device)] ? bytes : 0;
+    if (bytes > room.of(kernel)) { return 0; }
+    ninfer::raise_dynamic_shared_memory(kernel, int(bytes));
+    return bytes;
 }
 
 template <ggml_type type, int T>
@@ -3246,14 +3258,15 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
         // A pair's quantized middle, its slices' scales and sums.
         constexpr std::size_t kPlanes =
             W + W / 32 * (sizeof(half2) + (transposed<Decoder<type>>::value ? sizeof(int) : 0));
-        constexpr std::size_t kStatic = 16384; // at least the kernel's own shared variables
-        const std::size_t middles     = args.slots * kPlanes;
-        const auto& facts             = device_facts();
-        // Turing's 64 KiB do not hold the middles of Qwen3.8-Flash-Next's widest calls.
-        if (middles + kStatic <= facts.shared_per_block_optin) {
-            const auto kernel = moe_decode_down_rows_kernel<type, T, W>;
+        const std::size_t middles = args.slots * kPlanes;
+        // Pascal's 48 KiB and Turing's 64 KiB do not hold the middles of the widest calls beside the
+        // kernel's own variables, of which a format's table alone may take 8 KiB.
+        static SharedRoom room;
+        const auto kernel = moe_decode_down_rows_kernel<type, T, W>;
+        if (middles <= room.of(reinterpret_cast<const void*>(kernel))) {
             ninfer::raise_dynamic_shared_memory(reinterpret_cast<const void*>(kernel), int(middles));
-            ninfer::pdl::launch_arch(facts.sm_count, kDownWarps * 32, middles, stream, kernel, args);
+            ninfer::pdl::launch_arch(device_facts().sm_count, kDownWarps * 32, middles, stream,
+                                     kernel, args);
             check(cudaGetLastError(), "moe decode down launch");
             return;
         }
