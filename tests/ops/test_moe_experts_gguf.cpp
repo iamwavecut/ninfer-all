@@ -1453,6 +1453,28 @@ int main() {
              {1, 3, 8, 9, 65},
              30,
              true},
+            // The down kernel copies these grids' 8 KiB to shared memory: beside them Pascal's
+            // 48 KiB hold the quantized middles of 48 pairs and not of 56.
+            {"a3b iq3_s/iq2_s",
+             Q::GGUF_IQ3_S,
+             Q::GGUF_IQ3_S,
+             Q::GGUF_IQ2_S,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 6, 7, 8},
+             kExperts},
+            {"a3b iq1_m",
+             Q::GGUF_IQ1_M,
+             Q::GGUF_IQ1_M,
+             Q::GGUF_IQ1_M,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {6, 7},
+             kExperts},
         };
         {
             ops::DeviceRouteForce prepared("gguf_shared_middle/q8_0/2048", "prepared");
