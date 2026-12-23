@@ -830,9 +830,11 @@ void calibrate_q8_vector_fused(ops::DeviceRouteProfile& profile, Timer& timer,
 }
 
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
-                           const CalibrationOptions& options) {
+                           const CalibrationOptions& options, bool pre_hopper) {
     using ops::gguf::GgmlType;
-    for (const auto& format : {std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
+    for (const auto& format : {std::pair{QType::GGUF_Q4_0, std::string("q4_0")},
+                               std::pair{QType::GGUF_Q5_0, std::string("q5_0")},
+                               std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
                                std::pair{QType::GGUF_Q5_K, std::string("q5_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")},
                                std::pair{QType::GGUF_PTQ1_0, std::string("ptq1_0")}}) {
@@ -840,8 +842,12 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
         if (!key.starts_with(options.only)) { continue; }
         const bool ptq = format.first == QType::GGUF_PTQ1_0;
         const bool q5  = format.first == QType::GGUF_Q5_K;
+        const bool w1  = format.first == QType::GGUF_Q4_0 || format.first == QType::GGUF_Q5_0;
+        if (w1 && !pre_hopper) { continue; }
         if (ptq && (ops::current_device_pre_turing() || ops::turing_shapes_here())) { continue; }
         const auto type = ptq                                ? GgmlType::PTQ1_0
+                          : format.first == QType::GGUF_Q4_0 ? GgmlType::Q4_0
+                          : format.first == QType::GGUF_Q5_0 ? GgmlType::Q5_0
                           : format.first == QType::GGUF_Q4_K ? GgmlType::Q4_K
                           : q5                               ? GgmlType::Q5_K
                                                              : GgmlType::Q6_K;
@@ -909,7 +915,7 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
         auto bands = q5 ? sweep(family, timer, options)
                         : common_bands(widths, sweep(family, timer, options),
                                        sweep(fused_family, timer, options),
-                                       ptq ? "staged" : "cooperative");
+                                       ptq ? "staged" : w1 ? "w1" : "cooperative");
         if (!bands.empty()) {
             profile.routes[family.key] = std::move(bands);
             ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
@@ -2903,11 +2909,13 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             calibrate_gguf_projection(profile, timer, options, QType::GGUF_Q8_0, shape.rows,
                                       shape.k);
         }
-        if (properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell) {
+        const bool pre_hopper =
+            properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell;
+        if (pre_hopper) {
             calibrate_q8_vector(profile, timer, options);
             calibrate_q8_vector_fused(profile, timer, options);
         }
-        calibrate_gguf_vector(profile, timer, options);
+        calibrate_gguf_vector(profile, timer, options, pre_hopper);
         calibrate_gguf_moe_vector(profile, timer, options);
         calibrate_gguf_moe_up(profile, timer, options);
         for (const MoeColumnsFormat& format : kMoeColumnsFormats) {
