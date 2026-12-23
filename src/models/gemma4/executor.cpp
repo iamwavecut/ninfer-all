@@ -2291,6 +2291,14 @@ struct Executor::Impl {
             workspace->alloc_bytes(std::size_t(width_pairs) * 2).data);
         void* middle_q = nullptr;
         unsigned long long* fixed = nullptr;
+        // The call's q8_1 activation: a wide vector call quantizes its BF16 rows here, or under
+        // expert parallelism in expert_part on every rank.
+        void* act           = nullptr;
+        const bool quantize = vector && (narrow ? xq == nullptr : !model.expert_parallel());
+        if (vector && narrow && xq != nullptr) { act = xq->base; }
+        if (quantize) {
+            act = workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data;
+        }
         if (vector) {
             middle_q = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
             fixed = static_cast<unsigned long long*>(
@@ -2329,16 +2337,7 @@ struct Executor::Impl {
         // A decode or verification call may leave misses to the CPU, which reads the quantized
         // activation and the route weights.
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
-        void* act = nullptr;
-        // A wide vector call quantizes its BF16 rows here, or under expert parallelism in
-        // expert_part on every rank.
-        if (vector && (narrow || !model.expert_parallel())) {
-            act = narrow && xq != nullptr ? xq->base : nullptr;
-            if (act == nullptr) {
-                act = workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data;
-                gguf::quantize_vector_activation(x, hidden, t, nullptr, act, stream);
-            }
-        }
+        if (quantize) { gguf::quantize_vector_activation(x, hidden, t, nullptr, act, stream); }
         if (model.expert_parallel()) {
             experts_parallel(p, x, act, ids, weights, t, combine, mlp);
             return;

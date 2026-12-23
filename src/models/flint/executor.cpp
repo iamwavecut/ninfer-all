@@ -2120,6 +2120,14 @@ struct Executor::Impl {
             fixed = static_cast<unsigned long long*>(
                 workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
         }
+        // The call's q8_1 activation: a wide vector call, or one of a model with BF16 matrices,
+        // quantizes its BF16 rows here (expert_part does a wide one's on every rank).
+        const void* act = narrow && xq != nullptr ? xq->base : nullptr;
+        void* own       = nullptr;
+        if (vector && act == nullptr && (narrow || !model.expert_parallel())) {
+            own = workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data;
+            act = own;
+        }
         // A decode call of device experts runs the shared expert on branch_stream while the router
         // and the routed experts run here: both read only the normalized residual's rows, the
         // shared expert adds its down rows to h, and the routed experts write their own sum, which
@@ -2154,14 +2162,7 @@ struct Executor::Impl {
         // A decode or verification call may leave misses to the CPU, which reads the quantized
         // activation and the route weights.
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
-        const void* act = narrow && xq != nullptr ? xq->base : nullptr;
-        if (vector && act == nullptr && (narrow || !model.expert_parallel())) {
-            // A wide vector call, or one of a model with BF16 matrices, quantizes its BF16 rows here
-            // (expert_part does a wide one's on every rank).
-            void* own = workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data;
-            gguf::quantize_vector_activation(x, hidden, t, nullptr, own, stream);
-            act = own;
-        }
+        if (own != nullptr) { gguf::quantize_vector_activation(x, hidden, t, nullptr, own, stream); }
         if (model.expert_parallel()) {
             experts_parallel(p, x, act, ids, weights, t, combine, shared);
             return;

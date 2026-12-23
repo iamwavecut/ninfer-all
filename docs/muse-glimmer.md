@@ -72,8 +72,9 @@ tokens (`configs/muse-glimmer.ini`) 1.98 GiB, and `--kv-dtype sk4v4` at 131,072 
   gives it, a format of its own for each of a block's eight matrices. Most products quantize their
   activation to ggml's int8 `q8_1` numbers; the IQ1_M matrices, 13 of the 417, dequantize for more than 64 columns ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)):
   a block's query, key, value and gate share one quantized input, as do its MLP's gate and up. The
-  token table keeps its BF16 words, or its blocks where the GGUF stores blocks. An NVFP4 GGUF (Unsloth's) becomes the
-  NVFP4 weights of the previous item, its factors their multipliers. `--nvfp4-w4a16`, `--nvfp4-w4a8-int`, `--fast-prefill` and
+  token table keeps its BF16 words, or its blocks where the GGUF stores blocks. Unsloth's NVFP4 GGUF
+  converts to the NVFP4 weights of the previous item, byte for byte, its factors as their
+  multipliers; its Q8_0 token table stays in Q8_0. `--nvfp4-w4a16`, `--nvfp4-w4a8-int`, `--fast-prefill` and
   `--draft-gemv-order` do not apply to these matrices.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
