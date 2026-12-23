@@ -1322,7 +1322,10 @@ std::size_t TensorParallelExchange::device_bytes(std::size_t slot_bytes, std::si
     if (rounded_partials != TensorParallelPartials::Fp32) {
         bytes += kSlots * rounded_bytes(values);
     }
-    if (stage_pieces && ranks > 1 && (!peer || transport == TensorParallelTransport::Host)) {
+    // A measured choice may keep a peer transport's buffers and copies from the host's as well.
+    if (stage_pieces && ranks > 1 &&
+        (!peer || transport == TensorParallelTransport::Host ||
+         transport == TensorParallelTransport::Auto)) {
         bytes += (ranks - 1) *
                  partial_bytes(rounded_partials, static_cast<std::int64_t>(values));
     }
@@ -1467,11 +1470,14 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             }
             measure(transports);
         }
-        // Pieces reduce whole or scatter, so the routes of a peer transport never stage.
+        // Only a partial that waits in host memory whole is staged: a peer transport's lies on a
+        // device, and low-latency words and flags take a pass's small exchanges.
         const auto& prompt = rounded_bands();
         if (options.stage_pieces &&
             std::any_of(prompt.begin(), prompt.end(), [](const TensorParallelBand& band) {
-                return band.route.transport == TensorParallelTransport::Host;
+                return band.route.transport == TensorParallelTransport::Host &&
+                       (band.route.form == TensorParallelForm::Whole ||
+                        band.route.form == TensorParallelForm::Scatter);
             })) {
             for (Rank& rank : ranks_) {
                 DeviceBinding bind(rank.device);
