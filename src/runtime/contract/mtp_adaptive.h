@@ -115,16 +115,43 @@ private:
 
 // Round cost by batch size and verification width, in seconds once measured. A width without
 // enough rounds is priced from the relative shape below, scaled by the most-run width of its batch
-// size; with nothing measured every width is priced in the shape's own units.
+// size; with nothing measured every width is priced in the shape's own units. A width's first
+// kWarmRounds rounds are left out of its cost: they run without a CUDA Graph or capture one.
 class MtpRoundCostModel final {
 public:
     void observe(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
         if (!valid(batch_size, window) || !(seconds > 0.0)) { return; }
-        float& cost           = seconds_[batch_size - 1U][window - 1U];
-        std::uint16_t& counts = samples_[batch_size - 1U][window - 1U];
-        const auto sample     = static_cast<float>(seconds);
-        cost                  = counts == 0 ? sample : cost + kAlpha * (sample - cost);
+        const std::size_t batch = batch_size - 1U;
+        const std::size_t width = window - 1U;
+        float& cost             = seconds_[batch][width];
+        std::uint16_t& counts   = samples_[batch][width];
+        const auto sample       = static_cast<float>(seconds);
+        if (drift_rounds_[batch] != 0 && counts >= kMeasuredRounds && !current_[batch][width]) {
+            auto& drift                   = drift_[batch];
+            drift[--drift_rounds_[batch]] = sample / cost;
+            if (drift_rounds_[batch] == 0) {
+                std::sort(drift.begin(), drift.end());
+                for (std::size_t other = 0; other < kAdaptiveMtpMaximumDrafts; ++other) {
+                    if (!current_[batch][other]) { seconds_[batch][other] *= drift[kDriftRounds / 2]; }
+                    current_[batch][other] = true;
+                }
+            }
+            return;
+        }
+        if (counts >= kWarmRounds) {
+            cost = counts == kWarmRounds ? sample : cost + kAlpha * (sample - cost);
+        }
         if (counts != UINT16_MAX) { ++counts; }
+        if (counts == kWarmRounds + 1U) { current_[batch][width] = true; }
+    }
+
+    // Other requests run from here on, with contexts of other lengths: the median of the first
+    // kDriftRounds rounds of measured widths against their costs rescales every cost measured
+    // before (a request's first round and single interruptions are slow at any length).
+    void requests_changed() noexcept {
+        drift_ = {};
+        drift_rounds_.fill(kDriftRounds);
+        current_ = {};
     }
 
     [[nodiscard]] float cost(std::size_t batch_size, std::uint32_t window) const noexcept {
@@ -152,6 +179,8 @@ private:
 
     static constexpr float kAlpha                  = 0.125F;
     static constexpr std::uint16_t kMeasuredRounds = 4;
+    static constexpr std::uint16_t kWarmRounds     = 2;
+    static constexpr std::uint8_t kDriftRounds     = 3;
     // Verification cost of 1..15 drafts relative to one, from the upstream adaptive-MTP baseline.
     static constexpr std::array<float, kAdaptiveMtpMaximumDrafts> kRelativeCost{
         1.000F, 1.075F, 1.064F, 1.125F, 1.177F, 1.227F, 1.281F, 1.334F,
@@ -160,6 +189,10 @@ private:
     std::array<std::array<float, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> seconds_{};
     std::array<std::array<std::uint16_t, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch>
         samples_{};
+    std::array<std::array<float, kDriftRounds>, kAdaptiveMtpMaximumBatch> drift_{};
+    std::array<std::uint8_t, kAdaptiveMtpMaximumBatch> drift_rounds_{};
+    // Costs in the time scale of the requests that run now.
+    std::array<std::array<bool, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> current_{};
 };
 
 class MtpAdaptiveBatchController final {
@@ -224,6 +257,7 @@ public:
             last_width_execution_round_ = {};
             execution_round_            = 0;
             selection_cohort_key_       = cohort_key;
+            costs_.requests_changed();
         }
         const std::uint32_t round_window = selected_window_;
 
