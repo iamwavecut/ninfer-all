@@ -1298,9 +1298,10 @@ Disable thinking by default.
 
 #### `--preserve-thinking`
 
-**Default** off
+**Default** the model's template
 
-Preserve closed-turn assistant reasoning by default.
+Keep the reasoning of closed assistant turns in later prompts; `--no-preserve-thinking` removes it.
+Without either, the template decides: Qwen3.8 and Mistral 5 keep it, Qwen3.6 removes it.
 
 #### `--graft`
 

@@ -37,6 +37,7 @@
 #include <limits>
 #include <span>
 #include <sstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -279,11 +280,12 @@ void test_prompt() {
             input.messages.insert(input.messages.begin() + 2,
                                   text_message(ninfer::ChatRole::Assistant, "intro"));
         }
-        for (const bool keep : {false, true}) {
-            input.options.preserve_thinking = keep;
-            const auto prompt = frontend.prepare(input);
+        for (const std::optional<bool> preserve :
+             {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            input.options.preserve_thinking = preserve;
+            const auto prompt               = frontend.prepare(input);
             expect((decoded(prompt.token_ids()).find("[THINK]old plan[/THINK]") !=
-                    std::string::npos) == keep,
+                    std::string::npos) == preserve.value_or(true),
                    "closed reasoning follows preserve_thinking");
         }
     }
@@ -300,18 +302,31 @@ void test_prompt() {
             {.role = ninfer::ChatRole::Tool,
              .parts = {fi::ChatPart::text_part("result")},
              .tool_call_id = "aaaaaaaaa"}};
-        const auto embedded = fi::CompiledChatTemplate::resolve(
-            "{% for m in messages %}{{ m.reasoning_content | default('') }}{{ m.content }}{% endfor %}");
         auto closed = messages;
         closed.push_back(messages.front());
-        fi::ChatRenderOptions legacy;
-        legacy.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
-        expect(embedded.render(closed, legacy).text.find("ongoing") == std::string::npos,
-               "embedded templates omit prior reasoning by default");
-        for (const bool keep : {false, true}) {
+        // The two rules that published artifacts embed: print always, drop when undefined.
+        for (const char* source :
+             {"{% for m in messages %}{{ m.reasoning_content | default('') }}{{ m.content }}"
+              "{% endfor %}",
+              "{% for m in messages %}{% if preserve_thinking is defined and preserve_thinking %}"
+              "{{ m.reasoning_content | default('') }}{% endif %}{{ m.content }}{% endfor %}"}) {
+            const auto embedded = fi::CompiledChatTemplate::resolve(source);
+            for (const std::optional<bool> preserve :
+                 {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                fi::ChatRenderOptions options;
+                options.tool_call_syntax  = fi::ToolCallSyntax::Mistral5;
+                options.preserve_thinking = preserve;
+                expect((embedded.render(closed, options).text.find("ongoing") !=
+                        std::string::npos) == preserve.value_or(true),
+                       "embedded templates keep prior reasoning unless a request drops it");
+            }
+        }
+        for (const std::optional<bool> preserve :
+             {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            const bool keep = preserve.value_or(true);
             fi::ChatRenderOptions options;
-            options.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
-            options.preserve_thinking = keep;
+            options.tool_call_syntax  = fi::ToolCallSyntax::Mistral5;
+            options.preserve_thinking = preserve;
             const auto open = chat.render(messages, options);
             expect(open.text.find("[THINK]ongoing[/THINK]") != std::string::npos,
                    "keep reasoning through tool results");
