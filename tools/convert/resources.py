@@ -111,6 +111,27 @@ def _normalize_qwen_split(tokenizer: dict) -> bool:
     return True
 
 
+def _restore_ignore_merges(tokenizer: dict) -> bool:
+    """Restore Qwen4's `model.ignore_merges` where a re-saved tokenizer.json lacks it.
+
+    Qwen4's vocabulary equals Qwen3.8's, but the release sets the flag: a word that the
+    vocabulary holds whole is that token, also where no merge makes it (201 tokens, mostly
+    Chinese words). Libraries older than the flag drop it on saving, and its absence reads as
+    false, which is right for Qwen3.5-3.8. Qwen4 is told by its special <think> token. Returns
+    True if the flag was set.
+    """
+    model = tokenizer.get("model")
+    if not isinstance(model, dict) or model.get("ignore_merges") is not None:
+        return False
+    if not any(
+        token.get("content") == "<think>" and token.get("special") is True
+        for token in tokenizer.get("added_tokens", [])
+    ):
+        return False
+    model["ignore_merges"] = True
+    return True
+
+
 def _normalize_added_decoder(tokenizer: dict, config: dict) -> bool:
     """Ensure tokenizer_config.json carries an added_tokens_decoder object.
 
@@ -210,12 +231,18 @@ def load_resources(
             payloads[object_id] = data
     tokenizer_json = parsed["tokenizer.json"]
     tokenizer_config = parsed["tokenizer_config.json"]
+    tokenizer_changed = False
     if _normalize_qwen_split(tokenizer_json):
-        payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
         print(
             "normalized tokenizer.json split pattern to the standard Qwen pattern",
             flush=True,
         )
+        tokenizer_changed = True
+    if _restore_ignore_merges(tokenizer_json):
+        print("set tokenizer.json model.ignore_merges, which Qwen4's release has", flush=True)
+        tokenizer_changed = True
+    if tokenizer_changed:
+        payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
     config_changed = False
     if _normalize_added_decoder(tokenizer_json, tokenizer_config):
         print(

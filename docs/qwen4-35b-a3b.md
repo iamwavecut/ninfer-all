@@ -193,7 +193,9 @@ Repeated images and videos reuse the tower's
 The tokenizer at the release's root is a tiktoken vocabulary that a remote-code `Qwen4Tokenizer`
 renders in Python. The release's `tokenizer-compat` folder holds a regular tokenizer and its chat
 template; where the root has no `tokenizer.json`, the converter takes the tokenizer, its config and
-the chat template from that folder.
+the chat template from that folder. The compatibility tokenizer sets `model.ignore_merges`: a word
+that the vocabulary holds whole is that token, also where no merge makes it. The converter restores
+the flag in a `tokenizer.json` that was saved without it.
 
 ### Chat template
 
