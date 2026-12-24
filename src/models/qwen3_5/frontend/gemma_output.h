@@ -65,6 +65,8 @@ public:
     [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
+    // Reads region_ as a call into calls_. `ended`: the model ended it, or its message, there.
+    [[nodiscard]] bool read_call(bool ended);
     // Reads the held call again: no string quotes a closing marker, the first one ends its call.
     void read_without_quotes();
 
@@ -84,7 +86,11 @@ private:
 };
 
 // `call:NAME{...}` (the text between the call markers) as a structured call; false when unreadable.
-[[nodiscard]] bool parse_gemma_call(std::string_view region, GeneratedToolCall& out);
+// With `repaired`, the model ended the call, or its message, with `region`: the brackets that it
+// left out behind a whole array or object at the end are supplied, and `repaired` says whether any
+// were.
+[[nodiscard]] bool parse_gemma_call(std::string_view region, GeneratedToolCall& out,
+                                    bool* repaired = nullptr);
 
 // The calls a structured final response may give instead (an XGrammar structural tag), or the rest
 // of the call the prompt opened and any further calls: declared names, the arguments as free text.

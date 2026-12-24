@@ -23,7 +23,7 @@ void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Respo
         const ModelRegistry::Lease lease = lease_model(anthropic_model(request.model), req);
         const int input_tokens           = lease.service().count_prompt_tokens(
             request.generation, [&req] { return client_disconnected(req); });
-        res.set_content(make_anthropic_count_tokens_response(input_tokens), "application/json");
+        res.set_content(make_anthropic_count_tokens_response(input_tokens), kJsonType);
     } catch (const ApiException& exception) {
         write_anthropic_error(res, exception.error(), request_id);
     } catch (const std::exception& exception) {

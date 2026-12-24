@@ -1,5 +1,6 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 
+#include "text/exact_json.h"
 #include "text/schema_normalization.h"
 #include "text/structured_output.h"
 
@@ -42,11 +43,16 @@ constexpr std::size_t kMaxMarkerAttempts = 16;
 struct RawParameter {
     std::string_view name;
     std::string_view value;
+    bool json = false; // a whole JSON value of its declared types, none of which is a string
 };
 
 struct RawToolCall {
     std::string_view name;
     std::vector<RawParameter> parameters;
+    bool json_last = true; // the parameter that was read last is `json`, or there is none yet
+    // Whether the syntax puts a line break before and after each value (Qwen's). In the others a
+    // line break there is the value's own.
+    bool framed = true;
 };
 
 enum class JsonValueKind : std::uint8_t {
@@ -449,19 +455,20 @@ Contract::Tool compile_tool_contract(const Json& definition) {
     }
     if (schema == function->end() || !schema->is_object()) { return contract; }
     Parameters parameters = SchemaReader(*schema).parameters();
-    const auto required = schema->find("required");
-    contract.requires_arguments =
-        required != schema->end() && required->is_array() &&
-        std::any_of(required->begin(), required->end(), [&](const auto& name) {
-            return name.is_string() &&
-                   std::ranges::find(parameters, name.template get_ref<const std::string&>(),
-                                     &Parameters::value_type::first) != parameters.end();
-        });
+    const auto required    = schema->find("required");
+    const auto is_required = [&](const std::string& name) {
+        return required != schema->end() && required->is_array() &&
+               std::any_of(required->begin(), required->end(), [&](const auto& entry) {
+                   return entry.is_string() && entry.template get_ref<const std::string&>() == name;
+               });
+    };
 
     contract.parameters.reserve(parameters.size());
     for (auto& [name, admitted] : parameters) {
         Contract::Parameter parameter;
-        parameter.name = std::move(name);
+        parameter.name              = std::move(name);
+        parameter.required          = is_required(parameter.name);
+        contract.requires_arguments = contract.requires_arguments || parameter.required;
         // A schema that admits every type, or none, says nothing about how to read a value.
         if (admitted.types.bits != 0 && admitted.types.bits != Admitted::kEvery) {
             parameter.policy  = NormalizationPolicy::DeclaredTypes;
@@ -499,9 +506,14 @@ void append_tool_contract(Contract& contracts, const Json& definition) {
         contracts.tools.push_back(std::move(compiled));
         return;
     }
-    if (existing->unambiguous && !same_contract(*existing, compiled)) {
+    if (!existing->unambiguous) { return; }
+    if (!same_contract(*existing, compiled)) {
         existing->parameters.clear();
         existing->unambiguous = false;
+        return;
+    }
+    for (std::size_t i = 0; i < compiled.parameters.size(); ++i) {
+        existing->parameters[i].required |= compiled.parameters[i].required;
     }
 }
 
@@ -608,8 +620,14 @@ bool json_number_is_integer(std::string_view number) {
     return fraction_digits <= trailing_zeros - exponent_value;
 }
 
+// Whether an argument's text is JSON that the arguments' own object can hold.
+bool is_json_value(std::string_view value) {
+    return Json::accept(value.begin(), value.end()) &&
+           !text::nests_too_deep(value, text::kMaxJsonNesting - 1);
+}
+
 bool classify_json_value(std::string_view value, JsonValueKind& kind) {
-    if (value.empty() || !Json::accept(value.begin(), value.end())) { return false; }
+    if (value.empty() || !is_json_value(value)) { return false; }
     switch (value.front()) {
     case 'n':
         kind = JsonValueKind::Null;
@@ -656,10 +674,16 @@ bool admits_value(TypeSet types, JsonValueKind kind) {
     return false;
 }
 
+constexpr bool admits_container_or_boolean(TypeSet types) {
+    return admits_type(types, SchemaType::Array) || admits_type(types, SchemaType::Object) ||
+           admits_type(types, SchemaType::Boolean);
+}
+
 std::string encode_json_string(std::string_view value) { return Json(std::string(value)).dump(); }
 
 NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
-                                                 const Contract::Parameter& parameter) {
+                                                 const Contract::Parameter& parameter,
+                                                 bool syntax_frames) {
     const TypeSet types           = parameter.types;
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
     if (admits_type(types, SchemaType::String)) {
@@ -672,10 +696,25 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
             std::ranges::find(*parameter.strings, framed) == parameter.strings->end()) {
             Contract::Parameter other = parameter;
             other.types.bits &= static_cast<std::uint8_t>(~type_bit(SchemaType::String));
-            NormalizedParameter value = normalize_declared_parameter(encoded_value, other);
+            NormalizedParameter value =
+                normalize_declared_parameter(encoded_value, other, syntax_frames);
             if (value.disposition == ParameterNormalization::Emitted) { return value; }
+        } else if (parameter.strings) {
+            return {.json_value = encode_json_string(framed)};
         }
-        return {.json_value = encode_json_string(framed)};
+        // The templates write a string and the JSON of any other value the same way. A whole array,
+        // object, `true` or `false` is read as the value the schema admits beside the string. A
+        // number may be an identifier or a version, whose digits a client's number would change, so
+        // it stays text.
+        const std::string_view value = trim_format_whitespace(framed);
+        JsonValueKind kind;
+        if (admits_container_or_boolean(types) && classify_json_value(value, kind) &&
+            (kind == JsonValueKind::Array || kind == JsonValueKind::Object ||
+             kind == JsonValueKind::Boolean) &&
+            admits_value(types, kind)) {
+            return {.json_value = std::string(value)};
+        }
+        return {.json_value = encode_json_string(syntax_frames ? framed : encoded_value)};
     }
 
     const std::string_view value = trim_format_whitespace(framed);
@@ -693,29 +732,88 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
         if (ascii_case_equal(value, "false")) { return {.json_value = "false"}; }
     }
     return {.disposition = ParameterNormalization::SchemaMismatch,
-            .json_value  = encode_json_string(framed)};
+            .json_value  = encode_json_string(syntax_frames ? framed : encoded_value)};
 }
 
 NormalizedParameter normalize_parameter(std::string_view encoded_value,
-                                        const Contract::Parameter* parameter) {
+                                        const Contract::Parameter* parameter, bool syntax_frames) {
     if (parameter != nullptr && parameter->policy == NormalizationPolicy::DeclaredTypes) {
-        return normalize_declared_parameter(encoded_value, *parameter);
+        return normalize_declared_parameter(encoded_value, *parameter, syntax_frames);
     }
 
     const std::string_view value = trim_format_whitespace(encoded_value);
-    if (Json::accept(value.begin(), value.end())) { return {.json_value = std::string(value)}; }
-    return {.json_value = encode_json_string(value)};
+    if (is_json_value(value)) { return {.json_value = std::string(value)}; }
+    return {.json_value = encode_json_string(
+                syntax_frames ? remove_parameter_framing_newlines(encoded_value) : encoded_value)};
+}
+
+// The JSON array or object at `at`, behind white space, that one of `brackets` opens.
+struct JsonContainer {
+    // Where it ends; npos for none and for one that is no JSON.
+    std::size_t end = std::string_view::npos;
+    bool open       = false; // the text ends inside it, and it is JSON up to there
+};
+
+// Whether `text` is the beginning of a JSON value.
+bool begins_json(std::string_view text) {
+    try {
+        (void)Json::parse(text.begin(), text.end());
+        return false;
+    } catch (const Json::parse_error& error) {
+        // One past the last byte: the text ended too early.
+        return error.byte > text.size();
+    }
+}
+
+JsonContainer json_container(std::string_view text, std::size_t at, std::string_view brackets) {
+    skip_format_whitespace(text, at);
+    if (at == text.size() || brackets.find(text[at]) == std::string_view::npos) { return {}; }
+    std::size_t depth = 0;
+    bool in_string    = false;
+    for (std::size_t end = at; end < text.size(); ++end) {
+        const char byte = text[end];
+        if (in_string) {
+            if (byte == '\\') {
+                ++end;
+            } else if (byte == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (byte == '"') {
+            in_string = true;
+        } else if (byte == '[' || byte == '{') {
+            ++depth;
+        } else if ((byte == ']' || byte == '}') && --depth == 0) {
+            const std::string_view value = text.substr(at, end + 1 - at);
+            if (!is_json_value(value)) { return {}; }
+            return {.end = end + 1};
+        }
+    }
+    return {.open = begins_json(text.substr(at))};
+}
+
+// Whether `text` is a JSON number, `true`, `false` or `null` between white space.
+bool is_json_scalar(std::string_view text) {
+    text = trim_format_whitespace(text);
+    // No number that a model writes is longer.
+    return !text.empty() && text.size() <= 64 && text.front() != '"' && text.front() != '[' &&
+           text.front() != '{' && Json::accept(text.begin(), text.end());
 }
 
 // The strict reader accepts only complete, declared calls. The lenient one, used by the recovery
 // pass on a call the strict reader rejected, also takes an undeclared name (the client answers
 // with its own unknown-tool error), a parameter whose close tag is missing right before its
-// function closes, and a call missing only its outer close tag.
+// function closes, a call missing only its outer close tag, and, of a call that has every argument
+// its tool requires, a missing function close behind a whole JSON value or at the end of the
+// message, and that of an array or object before it. `ended`: the model ended its message with the
+// text.
 class QwenToolRegionParser {
 public:
     QwenToolRegionParser(std::string_view text, std::size_t max_name_length,
-                         const Contract& contract, bool lenient = false)
-        : text_(text), max_name_length_(max_name_length), contract_(contract), lenient_(lenient) {}
+                         const Contract& contract, bool lenient = false, bool ended = false)
+        : text_(text), max_name_length_(max_name_length), contract_(contract), lenient_(lenient),
+          ended_(ended) {}
 
     // One call starting at pos: a <tool_call> or a bare function. On failure pos is left inside
     // the call.
@@ -801,6 +899,14 @@ private:
         for (;;) {
             skip_format_whitespace(text_, pos);
             if (consume(pos, form->close)) { return FallbackReason::None; }
+            if (lenient_ && ends_call(pos, call) &&
+                has_required_arguments(
+                    find_tool_contract(contract_, call.name), [&](std::string_view name) {
+                        return std::ranges::find(call.parameters, name, &RawParameter::name) !=
+                               call.parameters.end();
+                    })) {
+                return FallbackReason::None;
+            }
             const FallbackReason failure = parse_parameter(pos, form->close, call);
             if (failure != FallbackReason::None) { return failure; }
         }
@@ -819,7 +925,19 @@ private:
         const std::size_t value_begin = tag_end + 1;
         std::size_t value_end         = 0;
         std::size_t next              = 0;
-        if (lenient_ && find_unclosed_parameter_end(value_begin, function_close, value_end)) {
+        const JsonForms forms = declared_json_forms(find_tool_contract(contract_, call.name), name);
+        const JsonContainer json = json_container(text_, value_begin, forms.brackets);
+        const ContainerClose close =
+            json.end == std::string_view::npos
+                ? ContainerClose::None
+                : close_container(json.end, *form, function_close, value_end, next);
+        if (close == ContainerClose::Missing && !lenient_) {
+            return FallbackReason::MalformedStructure;
+        }
+        if (close != ContainerClose::None) {
+            // Both ends are set.
+        } else if (lenient_ &&
+                   find_unclosed_parameter_end(value_begin, function_close, value_end)) {
             next = value_end;
         } else if (find_parameter_close(value_begin, *form, function_close, value_end)) {
             next = value_end + form->close.size();
@@ -827,18 +945,58 @@ private:
             return FallbackReason::MalformedStructure;
         }
         const std::string_view value = text_.substr(value_begin, value_end - value_begin);
+        const bool whole = close != ContainerClose::None || (forms.scalar && is_json_scalar(value));
         // A repeated parameter keeps its last value, as JSON object syntax would, rather than
         // discarding an otherwise well-formed call.
         const auto existing = std::find_if(call.parameters.begin(), call.parameters.end(),
                                            [&](const RawParameter& p) { return p.name == name; });
         if (existing != call.parameters.end()) {
             existing->value = value;
+            existing->json  = whole;
             ++duplicate_parameters_repaired_;
         } else {
-            call.parameters.push_back(RawParameter{.name = name, .value = value});
+            call.parameters.push_back(RawParameter{.name = name, .value = value, .json = whole});
         }
+        call.json_last = whole;
         pos = next;
         return FallbackReason::None;
+    }
+
+    // Whether a call without its function's close tag ends at `pos`. A string may quote a close tag
+    // and the markup after it, so behind one only the end of the message ends the call.
+    bool ends_call(std::size_t pos, const RawToolCall& call) const {
+        if (ended_ && pos == text_.size()) { return true; }
+        const bool closed = starts_with_at(text_, pos, kToolClose);
+        if (call.json_last) { return closed || starts_with_at(text_, pos, kToolOpen); }
+        if (!closed || !ended_) { return false; }
+        pos += kToolClose.size();
+        skip_format_whitespace(text_, pos);
+        return pos == text_.size();
+    }
+
+    // What follows a whole JSON array or object: its close tag; none, but the next parameter or the
+    // end of the function or the call; or text that makes it no JSON value.
+    enum class ContainerClose : std::uint8_t { None, Found, Missing };
+
+    // A declared JSON array or object ends at `json_end`, with its last bracket, whatever its
+    // strings quote.
+    ContainerClose close_container(std::size_t json_end, const TagForm& form,
+                                   std::string_view function_close, std::size_t& value_end,
+                                   std::size_t& next) const {
+        std::size_t pos = json_end;
+        skip_format_whitespace(text_, pos);
+        if (starts_with_at(text_, pos, form.close)) {
+            value_end = pos;
+            next      = pos + form.close.size();
+            return ContainerClose::Found;
+        }
+        if ((ended_ && pos == text_.size()) || starts_with_at(text_, pos, kToolClose) ||
+            starts_with_at(text_, pos, kToolOpen) || starts_with_at(text_, pos, function_close) ||
+            tag_form_at(text_, pos, kParameterForms) != nullptr) {
+            value_end = next = json_end;
+            return ContainerClose::Missing;
+        }
+        return ContainerClose::None;
     }
 
     // A value that runs straight into its function's close tag, with no parameter tag of any
@@ -926,6 +1084,7 @@ private:
     std::size_t max_name_length_;
     const Contract& contract_;
     bool lenient_;
+    bool ended_;
     mutable std::uint32_t duplicate_parameters_repaired_ = 0;
 };
 
@@ -940,7 +1099,8 @@ GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract
     for (const RawParameter& raw_parameter : raw.parameters) {
         const Contract::Parameter* parameter =
             tool == nullptr ? nullptr : find_parameter_contract(*tool, raw_parameter.name);
-        NormalizedParameter normalized = normalize_parameter(raw_parameter.value, parameter);
+        NormalizedParameter normalized =
+            normalize_parameter(raw_parameter.value, parameter, raw.framed);
         if (tool != nullptr && parameter == nullptr) {
             normalized.disposition = ParameterNormalization::SchemaMismatch;
         }
@@ -1021,9 +1181,9 @@ std::string malformed_call_arguments(std::string_view call_text, std::size_t max
 // after that point is trusted. Text after the last call is a tool result the model went on to
 // imagine, and it is dropped.
 void recover_tool_calls(std::string_view region, std::size_t max_name_length,
-                        const Contract& contract, ParsedToolCallOutput& out) {
+                        const Contract& contract, bool ended_by_model, ParsedToolCallOutput& out) {
     const QwenToolRegionParser strict(region, max_name_length, contract);
-    const QwenToolRegionParser lenient(region, max_name_length, contract, true);
+    const QwenToolRegionParser lenient(region, max_name_length, contract, true, ended_by_model);
     std::size_t pos = 0;
     for (;;) {
         skip_format_whitespace(region, pos);
@@ -1084,7 +1244,7 @@ std::string_view declared_tool_name(std::string_view name, const ToolCallOutputC
 GeneratedToolCall normalize_untyped_tool_call(
     std::string_view name, std::span<const std::pair<std::string_view, std::string_view>> arguments,
     const ToolCallOutputContract& contract, ToolCallParseDiagnostics& diagnostics) {
-    RawToolCall raw{.name = name};
+    RawToolCall raw{.name = name, .framed = false};
     raw.parameters.reserve(arguments.size());
     for (const auto& [key, value] : arguments) {
         // A repeated argument keeps its last value, as Qwen's do.
@@ -1221,11 +1381,11 @@ void CallText::publish(std::string_view text, Output out) {
     out.content.append(text);
 }
 
-void CallText::hold(std::string_view text) {
+void CallText::hold(std::string_view text, bool markdown) {
     if (held_.empty()) { shown_ = code_; }
     const std::size_t call = std::min(text.find_first_not_of(" \t\r\n"), text.size());
     shown_.feed(text.substr(0, call));
-    if (call != text.size()) { shown_.feed(kCallWord); }
+    if (call != text.size()) { shown_.feed(markdown ? text.substr(call) : kCallWord); }
     held_.append(text);
 }
 
@@ -1272,6 +1432,17 @@ bool CallText::holds_opener(std::string_view body) const {
     inner.feed(opener_);
     inner.feed(body.substr(0, at));
     return !inner.in_code();
+}
+
+bool CallText::cuts_value(std::string_view body, std::string_view rest,
+                          std::span<const std::string_view> closers) const {
+    if (holds_opener(body)) { return true; }
+    for (const std::string_view tag : tags_) {
+        if (!tag.empty()) { rest = rest.substr(0, rest.find(tag)); }
+    }
+    return std::ranges::any_of(closers, [&](std::string_view closer) {
+        return rest.find(closer) != std::string_view::npos;
+    });
 }
 
 std::string_view CallText::take_opener(std::string& pending, std::span<const std::string_view> tags,
@@ -1358,7 +1529,10 @@ void CallText::close_call(bool read, std::string_view body, std::string_view clo
     if (read && !in_code_) { return; }
     if (read && names_functions(out)) {
         unread_ = 0;
-        hold(std::string(opener_).append(body).append(close));
+        // An example that breaks off in a value takes the text up to the next example's end for it,
+        // with the end of its own code.
+        hold(std::string(opener_).append(body).append(close),
+             last_opener(body) != std::string_view::npos);
         return;
     }
     if (in_code_ || !held_.empty()) { release(out); }
@@ -1629,9 +1803,10 @@ std::string strict_tool_parameters_schema(const ToolCallOutputContract::Tool& to
     return parameters.dump();
 }
 
-std::optional<std::pair<std::size_t, std::size_t>>
-find_argument_value_end(std::string_view text, std::size_t at, const ArgumentValueTags& tags,
-                        bool quotes) {
+std::optional<ArgumentValueEnd> find_argument_value_end(std::string_view text, std::size_t at,
+                                                        const ArgumentValueTags& tags,
+                                                        CallReading reading,
+                                                        const JsonForms& forms) {
     // The tag of `any` that `text` has at `pos`; empty for none.
     const auto tag_at = [&](std::size_t pos, std::span<const std::string_view> any) {
         for (const std::string_view tag : any) {
@@ -1639,6 +1814,23 @@ find_argument_value_end(std::string_view text, std::size_t at, const ArgumentVal
         }
         return std::string_view{};
     };
+    if (!forms.brackets.empty()) {
+        const JsonContainer json = json_container(text, at, forms.brackets);
+        if (json.open && reading.values == ValueReading::Json) { return std::nullopt; }
+        if (json.end != std::string_view::npos) {
+            std::size_t pos = json.end;
+            skip_format_whitespace(text, pos);
+            if (const std::size_t size = tag_at(pos, tags.close).size(); size != 0) {
+                return ArgumentValueEnd{.at = pos, .closer = size, .json = true};
+            }
+            if ((pos == text.size() && reading.end != CallTextEnd::Cut) ||
+                !tag_at(pos, tags.next).empty() || !tag_at(pos, tags.call_close).empty() ||
+                !tag_at(pos, tags.call_open).empty()) {
+                return ArgumentValueEnd{.at = json.end, .closer = 0, .json = true};
+            }
+        }
+    }
+    const bool quotes = reading.values != ValueReading::First;
 
     // The positions of any of `tags` from `at` on, in order. The next one of each tag is kept, so
     // a tag that the text lacks is looked for once.
@@ -1680,10 +1872,17 @@ find_argument_value_end(std::string_view text, std::size_t at, const ArgumentVal
             ++pos;
         }
     };
+    const auto opens_next_call = [&](std::size_t pos) {
+        skip_format_whitespace(text, pos);
+        return !tag_at(pos, tags.call_open).empty();
+    };
     const auto ends_value = [&](std::size_t pos) {
         skip_format_whitespace(text, pos);
         if (!tag_at(pos, tags.next).empty()) { return true; }
-        if (tags.call_close.empty()) { return pos == text.size(); }
+        if (pos == text.size() &&
+            (tags.call_close.empty() || reading.end == CallTextEnd::Message)) {
+            return true;
+        }
         const std::string_view call_close = tag_at(pos, tags.call_close);
         if (call_close.empty()) { return false; }
         pos += call_close.size();
@@ -1693,22 +1892,60 @@ find_argument_value_end(std::string_view text, std::size_t at, const ArgumentVal
     std::size_t depth = 1;
     std::size_t open  = quotes ? next_open(at) : std::string_view::npos;
     Positions closes  = positions(tags.close);
-    std::optional<std::pair<std::size_t, std::size_t>> first;
-    for (std::size_t close = closes.from(at); close != std::string_view::npos;) {
+    std::size_t close = closes.from(at);
+    if (forms.scalar && close != std::string_view::npos &&
+        is_json_scalar(text.substr(at, close - at))) {
+        return ArgumentValueEnd{
+            .at = close, .closer = tag_at(close, tags.close).size(), .json = true};
+    }
+    std::optional<ArgumentValueEnd> first;
+    while (close != std::string_view::npos) {
         while (open < close) {
             ++depth;
             open = next_open(open + 1);
         }
         const std::size_t size = tag_at(close, tags.close).size();
-        if (!first) { first = {close, size}; }
+        if (!first) { first = {.at = close, .closer = size}; }
         if (depth != 1) {
             --depth;
         } else if (ends_value(close + size)) {
-            return std::pair{close, size};
+            return ArgumentValueEnd{.at = close, .closer = size};
+        } else if (!quotes && opens_next_call(close + size)) {
+            return std::nullopt;
         }
         close = closes.from(close + size);
     }
     return quotes ? std::nullopt : first;
+}
+
+bool ends_without_tag(std::string_view text, std::size_t at, const ArgumentValueTags& tags,
+                      CallReading reading, bool json) {
+    if (at == text.size()) {
+        return reading.end == CallTextEnd::Message || (json && reading.end == CallTextEnd::Block);
+    }
+    return json && std::any_of(tags.call_open.begin(), tags.call_open.end(),
+                               [&](std::string_view tag) { return starts_with_at(text, at, tag); });
+}
+
+void count_repaired_call(ToolCallParseDiagnostics& diagnostics) {
+    diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+    diagnostics.recovered       = true;
+    ++diagnostics.recovered_call_count;
+}
+
+JsonForms declared_json_forms(const ToolCallOutputContract::Tool* tool,
+                              std::string_view parameter) noexcept {
+    if (tool == nullptr || !tool->unambiguous) { return {}; }
+    const auto* declared = find_parameter_contract(*tool, parameter);
+    if (declared == nullptr || declared->policy != NormalizationPolicy::DeclaredTypes ||
+        admits_type(declared->types, SchemaType::String)) {
+        return {};
+    }
+    const auto admits = [&](SchemaType type) { return admits_type(declared->types, type); };
+    const bool array  = admits(SchemaType::Array);
+    return {.brackets = admits(SchemaType::Object) ? (array ? "[{" : "{") : (array ? "[" : ""),
+            .scalar   = admits(SchemaType::Null) || admits(SchemaType::Boolean) ||
+                        admits(SchemaType::Integer) || admits(SchemaType::Number)};
 }
 
 const ToolCallOutputContract::Tool& forced_tool(const ToolCallOutputContract& contract) {
@@ -1845,13 +2082,30 @@ TemplateCall opens_template_call(std::string_view text, std::size_t max_name_len
     return close != TemplateCall::No ? close : read(kParamOpen);
 }
 
+// Whether `text`, a region that the strict reader rejects, is declared calls that lack no more than
+// closing tags, none of which took in the call after it.
+bool lacks_only_tags(std::string_view text, std::size_t max_name_length, const Contract& contract,
+                     bool ended_by_model) {
+    std::vector<RawToolCall> calls;
+    return QwenToolRegionParser(text, max_name_length, contract, true, ended_by_model)
+                   .parse(calls) == FallbackReason::None &&
+           std::all_of(calls.begin(), calls.end(), [&](const RawToolCall& call) {
+               return find_tool_contract(contract, call.name) != nullptr &&
+                      std::all_of(call.parameters.begin(), call.parameters.end(),
+                                  [](const RawParameter& parameter) {
+                                      return parameter.json || parameter.value.find(kToolOpen) ==
+                                                                   std::string_view::npos;
+                                  });
+           });
+}
+
 // Generated prose can quote a tool-call marker before the real turn. Each marker is tried in order
 // and the first region that consumes the text to its end is accepted; earlier markers stay
 // ordinary content. Every attempt can scan to the end of the text, so an output that keeps
 // repeating the marker is tried only up to a bound. The bound counts from the first marker, not
 // the last, so no call of a multi-call turn is ever left behind as text. With
-// `stop_after_complete_call`, a first region that opens with a complete call is the real turn,
-// broken later on, and no later marker is tried.
+// `stop_after_complete_call`, a first region that opens with a complete call, or that lacks only
+// closing tags, is the real turn, and no later marker is tried.
 //
 // A marker inside a code fence is a quoted example, never a call. So is one behind an unpaired
 // backtick, unless calls in the template's form run from it to the end of a turn the model ended:
@@ -1905,7 +2159,12 @@ AcceptedRegion find_accepted_region(std::string_view text, std::size_t max_tool_
         } else if (certain && region.first == std::string_view::npos) {
             region.first         = candidate;
             region.first_failure = failure;
-            if (stop_after_complete_call && !calls.empty()) { break; }
+            if (stop_after_complete_call &&
+                (!calls.empty() || (failure == FallbackReason::MalformedStructure &&
+                                    lacks_only_tags(text.substr(candidate), max_tool_name_length,
+                                                    contract, ended_by_model)))) {
+                break;
+            }
         }
         candidate = next_marker(next);
     }
@@ -1962,7 +2221,7 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
         const std::string_view tool_region = source.substr(region.first);
         if (!region_opens_function(tool_region)) { return fallback(text, out.diagnostics); }
         out.content = rtrim_format_whitespace(source.substr(0, region.first));
-        recover_tool_calls(tool_region, max_tool_name_length, contract, out);
+        recover_tool_calls(tool_region, max_tool_name_length, contract, ended_by_model, out);
     } else {
         out.content = rtrim_format_whitespace(source.substr(0, region.begin));
         publish_region_calls(region, contract, out);

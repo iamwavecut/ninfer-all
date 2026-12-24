@@ -14,7 +14,10 @@
 // messages of every role and with images between text blocks; a thinking prompt opens
 // reasoning, and a forced call opens its DSML invoke after a closed reasoning block. A developer
 // message renders as the system message in its place, also by the text without a branch for other
-// roles that artifacts store.
+// roles that artifacts store. A turn opens behind every last message, and a reply stands behind its
+// header after a leading system message too, where the release's encoder writes none. An artifact
+// that stores an earlier text (tests/fixtures/deepseek_v41/chat_template_2026-10.jinja) renders
+// with the current one; an edited text and one given by the user render themselves.
 //
 // Prompt and output: a Frontend over a byte vocabulary with DeepSeek's marker tokens tokenizes the
 // prompt with those tokens, routes the text before the model's </think> token to reasoning and
@@ -89,6 +92,9 @@ std::string read_fixture(const std::string& name) {
 std::string chat_template() {
     return read_file("tools/convert/templates/deepseek_v41/chat_template.jinja");
 }
+
+// The text that artifacts of October to December 2026 store.
+constexpr const char* kStoredTemplate = "chat_template_2026-10.jinja";
 
 constexpr std::string_view kBos = "<｜begin▁of▁sentence｜>";
 constexpr std::string_view kEos = "<｜end▁of▁sentence｜>";
@@ -328,6 +334,8 @@ fi::ChatRenderOptions options_of(const OrderedJson& item) {
     options.enable_thinking   = item.at("thinking").get<bool>();
     options.reasoning_effort  = effort(item);
     options.preserve_thinking = item.value("preserve_thinking", false);
+    // The release's encoder opens no turn behind a final answer (test_turn_headers).
+    options.add_generation_prompt = item.at("messages").back().at("role") != "assistant";
     for (const OrderedJson& tool : item.value("tools", OrderedJson::array())) {
         options.tool_jsons.push_back(tool.dump());
     }
@@ -360,13 +368,8 @@ void test_chat_template() {
 // Every system message of the fixture's conversations, alone and with the others, sent as a
 // developer message: in front, after another instruction, after an answer, and last.
 void test_developer_messages() {
-    constexpr std::string_view kUnknownRole =
-        "    {%- else -%}\n        {{- raise_exception('Unknown role: ' ~ message.role) -}}\n";
     const std::string current = chat_template();
-    std::string stored        = current;
-    const std::size_t branch  = stored.find(kUnknownRole);
-    expect(branch != std::string::npos, "the template refuses an unknown role");
-    if (branch != std::string::npos) { stored.erase(branch, kUnknownRole.size()); }
+    const std::string stored  = read_fixture(kStoredTemplate);
     const OrderedJson cases = OrderedJson::parse(read_fixture("chat_cases.json"));
     std::size_t rendered    = 0;
     for (const std::string& source : {current, stored}) {
@@ -399,6 +402,69 @@ void test_developer_messages() {
         }
     }
     expect(rendered >= 40, "the fixture's conversations hold system messages");
+}
+
+// A turn opens behind the last message whatever its role, and a reply stands behind its header
+// whatever message it follows.
+void test_turn_headers() {
+    using enum ninfer::ChatRole;
+    const auto turn = [](ninfer::ChatRole role, const std::string& text) {
+        fi::ChatMessage message;
+        message.role  = role;
+        message.parts = {fi::ChatPart::text_part(text)};
+        return message;
+    };
+    const std::vector<fi::ChatMessage> system = {turn(System, "policy")};
+    std::vector<fi::ChatMessage> greeted      = system;
+    greeted.push_back(turn(Assistant, "hello"));
+    std::vector<fi::ChatMessage> asked = greeted;
+    asked.push_back(turn(User, "question"));
+    const std::vector<fi::ChatMessage> answered = {turn(User, "question"),
+                                                   turn(Assistant, "hello")};
+
+    const std::string bos(kBos), eos(kEos), reply = "<｜Assistant｜></think>",
+                                            think = "<｜Assistant｜><think>";
+    const std::string effort = "Reasoning Effort: 75 (range 1-100, the higher the value, the more "
+                               "thorough the reasoning)\n\n";
+    const std::string plain  = bos + "<｜System｜>policy";
+    const std::string deep   = bos + "<｜System｜>" + effort + "policy";
+
+    struct Case {
+        const char* name;
+        const std::vector<fi::ChatMessage>& messages;
+        bool thinking, open;
+        std::string expected;
+    };
+
+    const auto compiled = compiled_template();
+    for (const Case& item : std::vector<Case>{
+             {"system", system, false, true, plain + reply},
+             {"system", system, true, true, deep + think},
+             {"system", system, false, false, plain},
+             {"greeting", greeted, false, false, plain + reply + "hello" + eos},
+             {"greeting", greeted, false, true, plain + reply + "hello" + eos + reply},
+             {"greeting", greeted, true, true, deep + think + "</think>hello" + eos + think},
+             {"greeting asked", asked, false, true,
+              plain + reply + "hello" + eos + "<｜User｜>question" + reply},
+             {"greeting asked", asked, true, true,
+              deep + reply + "hello" + eos + "<｜User｜>question" + think},
+             {"answer", answered, false, true,
+              bos + "<｜User｜>question" + reply + "hello" + eos + reply},
+         }) {
+        fi::ChatRenderOptions options;
+        options.tool_call_syntax      = fi::ToolCallSyntax::DeepSeek;
+        options.enable_thinking       = item.thinking;
+        options.add_generation_prompt = item.open;
+        const auto rendered           = compiled.render(item.messages, options);
+        const std::string label = std::string(item.name) + (item.thinking ? " thinking" : "") +
+                                  (item.open ? " opened" : "");
+        expect(rendered.text == item.expected,
+               label + " renders\n" + rendered.text + "\ninstead of\n" + item.expected);
+        expect(rendered.starts_in_reasoning == (item.thinking && item.open),
+               label + ": starts_in_reasoning");
+        expect(rendered.message_boundaries.size() == item.messages.size() + 1,
+               label + ": message boundaries");
+    }
 }
 
 // The blank line stands between the parts of a message, not before a part that continues the one
@@ -598,10 +664,14 @@ const std::string kProcessorConfig =
     R"("max_image_tokens":1024,"max_wh_ratio":null,"resample":3,"pad_color":[127,127,127],)"
     R"("image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"image_token":"<｜deepseek_image｜>"}})";
 
-ninfer::models::qwen3_5::Frontend deepseek_frontend(bool vision = false) {
+ninfer::models::qwen3_5::Frontend
+deepseek_frontend(bool vision = false, const std::string& stored = chat_template(),
+                  const std::string& given                      = {},
+                  const ninfer::DiagnosticObserver* diagnostics = nullptr) {
     // The resources are views the Frontend may keep.
     static const TokenizerFiles files = byte_tokenizer_files(true);
-    static const std::string chat     = chat_template();
+    static std::set<std::string> texts;
+    const std::string& chat = *texts.insert(stored).first;
     ninfer::models::qwen3_5::FrontendResources resources{
         .tokenizer_json         = files.tokenizer_json,
         .tokenizer_config_json  = files.tokenizer_config_json,
@@ -612,9 +682,11 @@ ninfer::models::qwen3_5::Frontend deepseek_frontend(bool vision = false) {
         files.tokenizer_json, files.tokenizer_config_json, files.generation_config_json});
     resources.public_token_count = static_cast<std::uint32_t>(resources.tokenizer->vocab_size());
     ninfer::models::qwen3_5::FrontendOptions options;
-    options.architecture   = ninfer::models::Architecture::DeepSeekV41;
-    options.vision_enabled = vision;
-    options.max_context    = std::numeric_limits<std::uint32_t>::max();
+    options.architecture       = ninfer::models::Architecture::DeepSeekV41;
+    options.vision_enabled     = vision;
+    options.max_context        = std::numeric_limits<std::uint32_t>::max();
+    options.chat_template_path = given;
+    options.diagnostics        = diagnostics;
     return ninfer::models::qwen3_5::make_frontend(resources, options);
 }
 
@@ -635,6 +707,47 @@ struct Turn {
     std::string reasoning, content;
     std::vector<ninfer::GeneratedToolCall> calls;
 };
+
+// The current text renders for an artifact that stores an earlier one, in one line of the log. The
+// two write a greeting behind the leading system message differently.
+void test_stored_template() {
+    const std::string stored = read_fixture(kStoredTemplate);
+    std::vector<ninfer::Diagnostic> lines;
+    const ninfer::DiagnosticObserver observer{
+        [&](const ninfer::Diagnostic& line) { lines.push_back(line); }};
+    const auto tokens = [](const ninfer::models::qwen3_5::Frontend& frontend) {
+        ninfer::PromptInput input;
+        for (const auto& [role, text] : {std::pair{ninfer::ChatRole::System, "policy"},
+                                         {ninfer::ChatRole::Assistant, "hello"},
+                                         {ninfer::ChatRole::User, "question"}}) {
+            input.messages.push_back(
+                {.role = role, .parts = {{.kind = ninfer::MessagePartKind::Text, .text = text}}});
+        }
+        input.options.enable_thinking = false;
+        return ninfer::models::qwen3_5::FrontendTestAccess::inspect(
+                   frontend.prepare(std::move(input)))
+            .token_ids;
+    };
+    const std::vector<ninfer::TokenId> reply = {kAssistantId, kThinkCloseId};
+    const auto policy                        = joined({{kBosId, kSystemId}, bytes("policy")});
+    const auto rest     = joined({bytes("hello"), {kEosId, kUserId}, bytes("question"), reply});
+    const auto headless = joined({policy, rest});
+    const auto headed   = joined({policy, reply, rest});
+    expect(tokens(deepseek_frontend(false, chat_template(), {}, &observer)) == headed &&
+               lines.empty(),
+           "the current template renders without a line");
+    expect(tokens(deepseek_frontend(false, stored, {}, &observer)) == headed && lines.size() == 1 &&
+               lines[0].level == ninfer::DiagnosticLevel::Info &&
+               lines[0].message.find("DeepSeek-V4.1") != std::string::npos,
+           "the current template renders for an earlier one, in one line");
+    expect(tokens(deepseek_frontend(false, stored + "\n", {}, &observer)) == headless &&
+               tokens(deepseek_frontend(false, "{{ messages[0].content }}",
+                                        std::string(NINFER_SOURCE_DIR) +
+                                            "/tests/fixtures/deepseek_v41/" + kStoredTemplate,
+                                        &observer)) == headless &&
+               lines.size() == 1,
+           "an edited text and one given by the user render themselves");
+}
 
 // Generates `tokens` and EOS, one round or one token per round.
 Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
@@ -1130,6 +1243,8 @@ int main() {
         test_run_reuse();
         test_chat_template();
         test_developer_messages();
+        test_turn_headers();
+        test_stored_template();
         test_text_parts();
         test_image_processing();
         test_image_prompt();
