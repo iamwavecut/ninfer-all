@@ -66,3 +66,9 @@ the `muse_atem_xml` style frames each parameter as Muse Glimmer's chat template 
 the template's newline, and escapes the names as the template's attributes (`&`, `"`, `'`, `<`,
 `>`). Strict Muse Glimmer tool arguments depend on it; coverage is in
 tests/models/muse_glimmer/test_muse_frontend.cpp.
+
+Reference level supplement (cpp/json_schema_converter.h, .cc and _ext.h): the XML styles write a
+string parameter raw and a string inside a JSON value quoted, so a `$ref` has one rule at each level
+(the parameter list, a parameter's value, inside a JSON value) instead of the rule of its first use.
+Strict tool arguments with shared or recursive definitions depend on it; coverage is in
+tests/test_tool_call_parser.cpp.
