@@ -3333,6 +3333,9 @@ struct Executor::Impl {
             tokens.push_back(2);
             for (int pass = 0; pass < 2; ++pass) { // eagerly, then captured
                 decode(sequences, tokens);
+                // The next step backs its sequence's rows and loads its kernels. With host or disk
+                // experts neither may start while a captured graph waits for the experts' service.
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
                 for (const std::uint32_t s : sequences) { positions[s] = 0; }
             }
         }
@@ -3341,6 +3344,7 @@ struct Executor::Impl {
             std::vector<std::int32_t> row(verify_drafts + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
                 const std::uint32_t one = 1;
                 commit({&s, 1}, {&one, 1});
                 positions[0] = 0;
