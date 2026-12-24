@@ -136,8 +136,8 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
                                .index     = text.compact_layer_indices[layer]});
     }
     hybrid_ = std::make_unique<HybridPrefixCache>(
-        config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images, host,
-        std::move(layers), phase ? &*phase : nullptr);
+        device, config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images,
+        host, std::move(layers), phase ? &*phase : nullptr);
     if (phase) { phase->complete(host_bytes, host_bytes); }
 }
 
@@ -455,7 +455,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
             if (backend_pool != nullptr) { backend_pages = backend_pool->reserve(wanted); }
         }
         if (text_pages && (backend_pool == nullptr || backend_pages)) {
-            hybrid_->open_restore(device.stream);
+            hybrid_->open_restore(compute_streams);
             for (const pc::NodeRef node : path) {
                 if (started == wanted) { break; }
                 if (index.node(node).device != pc::CopyState::Absent) { continue; }
@@ -679,7 +679,7 @@ ProgramImpl::progress_hybrid_materialization(runtime::CancellationFlagView cance
         // queues behind the copies, activation behind the restore's prelude and each layer of
         // its first prefill pass behind that layer's copies (§6.5).
         if (hybrid_->restore_pending()) {
-            transaction.restore_ticket = hybrid_->land_restore(device.stream);
+            transaction.restore_ticket = hybrid_->land_restore(compute_streams);
         }
         out.diagnostics.cached_prefix_tokens = transaction.quote->cached_prefix_tokens;
         out.diagnostics.restored_host_bytes  = transaction.restore_bytes;
@@ -688,7 +688,7 @@ ProgramImpl::progress_hybrid_materialization(runtime::CancellationFlagView cance
         // The abort returns the state slot a landing restore may still be writing.
         if (transaction.restore_ticket != 0) {
             try {
-                hybrid_->order_after_restore(transaction.restore_ticket, device.stream);
+                hybrid_->order_after_restore(transaction.restore_ticket, compute_streams);
             } catch (...) {}
         }
         hybrid_abort_materialization(transaction);
@@ -797,7 +797,7 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
     transaction.restore_bytes =
         static_cast<std::uint64_t>(restored) * block_bytes +
         (image_restore ? static_cast<std::uint64_t>(hybrid_->host_layout().image_bytes) : 0U);
-    hybrid_->open_restore(device.stream);
+    hybrid_->open_restore(compute_streams);
     const auto destination = [&](std::uint32_t columns) {
         HybridBlockPages pages{.text = text_kv_pages->materialize_transfer_destination(
                                    *transaction.text_pages, columns)};
@@ -1360,7 +1360,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             lane.tap_frontier = tap.frontier;
         }
         (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
-                                                 device.stream, device.transfer_stream);
+                                                 compute_streams, device.transfer_stream);
     }
 }
 
@@ -1683,7 +1683,7 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
         // end before its first prefill pass waits for the copies), so later Device work waits
         // for whatever of the restore is still landing.
         if (state.restore_ticket != 0) {
-            hybrid_->order_after_restore(state.restore_ticket, device.stream);
+            hybrid_->order_after_restore(state.restore_ticket, compute_streams);
         }
         pc::PrefixCacheIndex& index = hybrid_->index();
         for (const HybridPendingTap& tap : state.pending) {
@@ -1698,7 +1698,7 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
             try {
                 hybrid_->start_block_host_writes(state.path, state.superseded_tap,
                                                  index.retained_priority(state.published),
-                                                 device.stream, device.transfer_stream);
+                                                 compute_streams, device.transfer_stream);
             } catch (...) {}
             index.release_path(state.path);
         }
@@ -1800,7 +1800,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
                         (void)hybrid_->start_snapshot_host_write(
-                            published.snapshot, lane_state.superseded_tap, device.stream,
+                            published.snapshot, lane_state.superseded_tap, compute_streams,
                             device.transfer_stream);
                     } else {
                         state_store->thaw(image);

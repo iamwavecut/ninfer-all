@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/device.h"
 #include "core/host_pages.h"
 #include "core/startup.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
@@ -34,7 +35,7 @@ namespace ninfer::models::qwen3_5::detail {
 // - A snapshot owns one immutable StateImage while its image is on the Device (the index reports a
 //   device slot). Its Host copy lives in index-owned slabs, so dropping the Device copy releases
 //   the StateImage and restoring it copies the slabs into a caller-reserved Device slot.
-// - Host writes run on the transfer stream after the producer's queued work. Host restores run
+// - Host writes run on the transfer stream after every rank's queued work. Host restores run
 //   on a dedicated restore stream so they overlap write-through traffic and compute.
 
 struct HybridBlockPages {
@@ -91,7 +92,8 @@ struct HybridPersistResult {
 
 class HybridPrefixCache final : public runtime::prefix_cache::PrefixIndexBackend {
 public:
-    HybridPrefixCache(const runtime::prefix_cache::PrefixIndexConfig& config,
+    HybridPrefixCache(const DeviceContext& device,
+                      const runtime::prefix_cache::PrefixIndexConfig& config,
                       runtime::prefix_cache::TapPlannerConfig taps, LogicalKVPageStore& text_pages,
                       LogicalKVPageStore* backend_pages, StateImageStore& states,
                       qwen3_5::StateImageDevicePool& state_pool, const HybridHostLayout& host,
@@ -153,7 +155,7 @@ public:
     // there is no Host tier, no slabs could be freed or the driver refused the copy
     // (HostCopyRefused). The snapshot is pinned until the copy completes.
     bool start_snapshot_host_write(runtime::prefix_cache::SnapshotRef snapshot,
-                                   runtime::prefix_cache::SnapshotRef keep, cudaStream_t producer,
+                                   runtime::prefix_cache::SnapshotRef keep, RankStreams producers,
                                    cudaStream_t transfer);
     // Copies every Device-only node of `nodes` to a Host slab in one batch, evicting anything but
     // `keep` (the lane's newest superseded tap, §9.3) and no retained snapshot with a GDSF
@@ -162,7 +164,7 @@ public:
     // copies none when the driver refuses the batch.
     void start_block_host_writes(std::span<const runtime::prefix_cache::NodeRef> nodes,
                                  runtime::prefix_cache::SnapshotRef keep, double claim,
-                                 cudaStream_t producer, cudaStream_t transfer);
+                                 RankStreams producers, cudaStream_t transfer);
     // Publishes every completed Host write. Non-blocking.
     void poll();
 
@@ -177,11 +179,11 @@ public:
     void drain();
 
     // ---- Host restores (one admission staged at a time) --------------------------------------
-    // Opens a restore batch ordered after the producer's queued work (Device destinations may have
+    // Opens a restore batch ordered after every rank's queued work (Device destinations may have
     // been read by earlier kernels). Destination pages are materialized transfer destinations; the
     // cache publishes them as its own references immediately and the index keeps their nodes
     // Filling until the batch lands.
-    void open_restore(cudaStream_t producer);
+    void open_restore(RankStreams producers);
     void restore_block(runtime::prefix_cache::NodeRef node, HybridBlockPages destination);
     void restore_tail(runtime::prefix_cache::SnapshotRef snapshot, HybridBlockPages destination);
     void restore_image(runtime::prefix_cache::SnapshotRef snapshot, std::int32_t device_slot);
@@ -197,16 +199,17 @@ public:
     [[nodiscard]] bool restore_pending() const noexcept { return restore_.submitted; }
 
     // Hands the submitted batch to the admission that staged it without waiting for the copies:
-    // `consumer` waits for the prelude (activation's own Device work reads it), and the returned
-    // ticket names the per-layer events the lane's first prefill pass waits on. The batch keeps
-    // its nodes and snapshot pinned, and its nodes Filling, until poll() or drain() sees it land.
-    [[nodiscard]] std::uint64_t land_restore(cudaStream_t consumer);
+    // every rank's stream waits for the prelude (activation's own Device work reads it), and the
+    // returned ticket names the per-layer events the lane's first prefill pass waits on. The batch
+    // keeps its nodes and snapshot pinned, and its nodes Filling, until poll() or drain() sees it
+    // land.
+    [[nodiscard]] std::uint64_t land_restore(RankStreams consumers);
     // Per-layer events of a landing batch, in model layer order; empty once it has landed.
     [[nodiscard]] std::span<const cudaEvent_t>
     restore_layer_events(std::uint64_t ticket) const noexcept;
-    // Orders `consumer` after every copy of a landing batch (a lane released before its first
-    // prefill pass returns a state slot the batch may still be writing).
-    void order_after_restore(std::uint64_t ticket, cudaStream_t consumer) const;
+    // Orders every rank's stream after every copy of a landing batch (a lane released before its
+    // first prefill pass returns a state slot the batch may still be writing).
+    void order_after_restore(std::uint64_t ticket, RankStreams consumers) const;
     // Waits for any submitted copies of the staged batch and returns every destination.
     void abort_restore() noexcept;
 
@@ -302,7 +305,7 @@ private:
     void enqueue_to_host(const PageCopies& copies, cudaStream_t stream) const;
     void enqueue_from_host(const PageCopies& copies, cudaStream_t stream) const;
     [[nodiscard]] cudaEvent_t take_event();
-    void order_after(cudaStream_t producer, cudaStream_t consumer);
+    void order_after(RankStreams producers, cudaStream_t consumer);
     void publish_write(PendingWrite& write);
     void recycle_events(RestoreBatch& batch) noexcept;
     void reset_restore() noexcept;
@@ -329,6 +332,8 @@ private:
     std::deque<PendingWrite> pending_;
     // Restore order within one forward pass, and the text KV planes each attention layer owns.
     std::vector<HybridRestoreLayer> layers_;
+    // Marks what each rank has queued before a Host write or a restore starts.
+    RankFenceSet produced_;
     std::size_t planes_per_attention_layer_ = 0;
     RestoreBatch restore_;
     // Batches handed to their lanes whose copies may still be in flight, in submission order (one

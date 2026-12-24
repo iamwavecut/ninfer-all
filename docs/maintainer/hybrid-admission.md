@@ -324,6 +324,8 @@ the order a forward pass reads it, recording an event after each part:
 MTP bridge reads the backend pages and hidden) and hands the lane a ticket for the per-layer
 events. The lane's first prefill pass waits for each layer's event just before that layer
 (`TextContext::run_layers`), so it computes the early layers while later ones are still arriving;
+with several GPUs the waits, and the fence before a restore or a Host write, cover every rank's
+compute stream, because one stream copies every rank's share;
 later passes are stream-ordered behind it. The chunk function itself looks the events up by
 ticket (`PrefillContext::take_layer_ready`) just before its pass, because `poll()` retires a
 landed batch and recycles its events, and program code between chunks polls: a batch already
