@@ -250,6 +250,22 @@ did not change. The defaults' configurations (with and without lent buffers, 30 
 streamed or resident KV) give each other's answers token for token with equal log probabilities, and
 the 40 KB perplexity slice scores 1.980071 on both builds.
 
+### Coder IQ1_M with disk experts on one RTX 5090
+
+The [Coder IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) artifact with the FP8 n-gram table and `--expert-residency disk` on a
+GeForce RTX 5090 (32 GB, 600 W, PCIe 5.0 x16, 259 GB of RAM, Linux, driver 620.70.06), NInfer-all
+2026-12-24.5, one greedy request, 256 tokens an answer, one server a row, December 24, 2026. The cold
+row drops the model from the page cache before each request:
+
+| File in RAM | Drafts | Code, tok/s | Prose | 4K | 64K | First token, 4K | First token, 64K |
+|---|---|---:|---:|---:|---:|---:|---:|
+| cold | none (the default) | 110.0 | 120.1 | 86.8 | 106.5 | 1.60 s | 7.9 s |
+| 76% | none | 169.1 | 171.5 | 152.6 | 121.7 | 0.58 s | 7.0 s |
+| 76% | DFlash2, four, floor 0.7 | 127.5 | 134.7 | 112.4 | 97.3 | 0.59 s | 7.0 s |
+
+The answers are the same in every row. DFlash2 kept 35% of its drafts and slowed every prompt down, by
+20% to 26%.
+
 ### The CPU share on one RTX 4090
 
 The RTX 4090 host of the previous section, servers pinned to the GPU's NUMA node, the IQ3_S release

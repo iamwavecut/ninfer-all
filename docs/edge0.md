@@ -214,7 +214,23 @@ GeForce RTX 4090 (24 GB, 500 W, PCIe 4.0 x16) in a container with 30.7 CPUs of a
 | Edge0-120B-q3k | host | 4,096 | 1.0 s | 119.6 | 71.0 |
 | Edge0-120B-q3k | host | 64,000 | 12.1 s | 116.9 | 72.5 |
 
-These two files were not timed with their experts on disk.
+The same files with their experts on disk, one GeForce RTX 5090 (32 GB, 600 W, PCIe 5.0 x16, 259 GB of
+RAM, Linux, driver 620.70.06), NInfer-all 2026-12-24.5, prompts of 30 to 40 tokens for code and prose and
+of about 4,096 and 64,000, one server a row, December 24, 2026. A cold row drops the model from the page
+cache before each request; the others give the share of the file that the cache held. A card of 32 GB
+decodes without drafts by default, and MTP here ran with three drafts and the floor 0.5:
+
+| Release | File in RAM | Drafts | Code, tok/s | Prose | 4K | 64K | First token, 4K | First token, 64K |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Edge0-120B-q3k | cold | none | 65.7 | 85.1 | 104.5 | 90.8 | 2.2 s | 14.2 s |
+| | all | none | 100.0 | 108.6 | 109.7 | 88.6 | 1.1 s | 11.6 s |
+| | all | MTP | 99.6 | 95.4 | 162.9 | 93.6 | 1.3 s | 12.0 s |
+| Edge0-120B-NVFP4 | cold | none | 57.0 | 80.1 | 84.4 | 76.1 | 2.6 s | 12.3 s |
+| | 76% | none | 101.0 | 112.8 | 109.6 | 87.3 | 0.9 s | 9.1 s |
+| | 79% | MTP | 87.8 | 93.0 | 133.8 | 88.6 | 1.1 s | 9.1 s |
+
+Every answer is the same in all rows of a release. The drive's speed was not measured, so the cold rows
+hold for that host alone.
 
 ### Perplexity
 
