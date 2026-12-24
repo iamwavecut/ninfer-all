@@ -204,6 +204,7 @@ inline __m256i live_ints(const std::int32_t* from, int live) {
     return _mm256_maskload_epi32(reinterpret_cast<const int*>(from), live_mask(live));
 }
 
+// The tokens whose sums one pass over the rows holds.
 constexpr int kMaxTokens = 16;
 
 // A slice's product from its dots (decode_slice's factors f0, f1 and the activation's scale a):
@@ -278,21 +279,29 @@ void rows_in_lane_order(const GgufCpuMatrix& w, const GgufCpuActivation& x, int 
             return;
         }
     }
+    // Wider calls take kMaxTokens tokens at a time, each block over every row.
     __m256 acc[kMaxTokens][4];
-    for (int row = row_begin; row < row_end; ++row) {
-        const std::uint8_t* r = w.data + std::size_t(row) * w.row_bytes;
-        for (int t = 0; t < tokens; ++t) {
-            for (__m256& v : acc[t]) { v = _mm256_setzero_ps(); }
-        }
-        for (int g = 0; g < groups; ++g) {
-            const int live = slices - 8 * g < 8 ? slices - 8 * g : 8;
-            decode(r, g, live, group);
-            for (int t = 0; t < tokens; ++t) {
-                acc[t][g & 3] =
-                    _mm256_add_ps(acc[t][g & 3], slice_products<kForm>(x, t, g, live, group, dot(t, g, live, group)));
+    for (int first = 0; first < tokens; first += kMaxTokens) {
+        const int count = tokens - first < kMaxTokens ? tokens - first : kMaxTokens;
+        for (int row = row_begin; row < row_end; ++row) {
+            const std::uint8_t* r = w.data + std::size_t(row) * w.row_bytes;
+            for (int t = 0; t < count; ++t) {
+                for (__m256& v : acc[t]) { v = _mm256_setzero_ps(); }
+            }
+            for (int g = 0; g < groups; ++g) {
+                const int live = slices - 8 * g < 8 ? slices - 8 * g : 8;
+                decode(r, g, live, group);
+                for (int t = 0; t < count; ++t) {
+                    const int token = first + t;
+                    acc[t][g & 3]   = _mm256_add_ps(
+                        acc[t][g & 3],
+                        slice_products<kForm>(x, token, g, live, group, dot(token, g, live, group)));
+                }
+            }
+            for (int t = 0; t < count; ++t) {
+                y[std::size_t(first + t) * y_stride + row] = butterfly8(acc[t]);
             }
         }
-        for (int t = 0; t < tokens; ++t) { y[std::size_t(t) * y_stride + row] = butterfly8(acc[t]); }
     }
 }
 
@@ -962,10 +971,9 @@ void nvfp4_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begi
     rows_in_lane_order<Form::SixK>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
 
-// Every format's rows, from rows_scalar past kMaxTokens tokens or for a format without vector rows.
+// Every format's rows, from rows_scalar for a format without vector rows.
 inline void rows_x86(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                      float* y, std::size_t y_stride) {
-    if (x.tokens() > kMaxTokens) { return rows_scalar(w, x, row_begin, row_end, y, y_stride); }
     switch (w.format) {
     case QType::GGUF_IQ1_S: return iq_rows<QType::GGUF_IQ1_S>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_IQ1_M: return iq_rows<QType::GGUF_IQ1_M>(w, x, row_begin, row_end, y, y_stride);

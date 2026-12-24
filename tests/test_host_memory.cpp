@@ -146,8 +146,27 @@ int check_budget() {
 
 } // namespace
 
+int check_zfs_cache() {
+    using ninfer::zfs_cache_reclaimable_bytes;
+    const std::string stats = "13 1 0x01 147 39984 8412398131 1234567890123\n"
+                              "name                            type data\n"
+                              "hits                            4    9184412\n"
+                              "c                               4    68719476736\n"
+                              "c_min                           4    4294967296\n"
+                              "c_max                           4    137438953472\n"
+                              "size                            4    64424509440\n"
+                              "compressed_size                 4    51539607552\n";
+    int failures = check(zfs_cache_reclaimable_bytes(stats) == 56 * kGiB,
+                         "the ZFS cache past its floor was not counted");
+    failures += check(zfs_cache_reclaimable_bytes("size 4 1024\nc_min 4 4096\n") == 0,
+                      "a ZFS cache below its floor gave memory");
+    failures += check(zfs_cache_reclaimable_bytes("") == 0, "a host without ZFS gave memory");
+    return failures;
+}
+
 int main() {
-    const int failures = check_cgroup_probe() + check_budget() + check_registration_budget();
+    const int failures =
+        check_cgroup_probe() + check_budget() + check_registration_budget() + check_zfs_cache();
     if (failures == 0) { std::cout << "host memory tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }
