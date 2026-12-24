@@ -810,6 +810,7 @@ struct ExpertDelivery::Impl {
         std::vector<std::uint32_t> widths, layer_pools;
         for (const auto& layer : layers) {
             widths.push_back(std::uint32_t(layer.source.experts.size()));
+            allocation.experts += widths.back();
             layer_pools.push_back(layer.pool);
         }
         tier = std::make_unique<ExpertTier>(widths, layer_pools, options.tier);

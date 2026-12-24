@@ -94,7 +94,7 @@ struct ExecutorOptions {
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
     // Drafts a drafter (DSpine or DSpark) proposes per sequence a round (0: no drafter); a
-    // verification's rows, the anchors and drafts of all its sequences, are at most 8.
+    // verification holds at most Executor::kMaximumVerifiedRows rows.
     std::uint32_t draft_tokens = 0;
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
@@ -235,6 +235,8 @@ class Executor {
 public:
     // Logit rows forward() may leave at once.
     static constexpr std::uint32_t kMaxLogitRows = 256;
+    // The rows of a verification at most, the anchors and drafts of all its sequences.
+    static constexpr std::uint32_t kMaximumVerifiedRows = 8;
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();

@@ -79,9 +79,23 @@ double seconds(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double>(to - from).count();
 }
 
-// A DSpark round verifies the drafts while each one's confidence is at least this (Strata's
-// default for the release's drafter), unless --draft-confidence sets another floor.
-constexpr float kDSparkConfidenceFloor = 0.5F;
+// The decoding requests DSpark drafts for at most: four at once decoded 206.7 tok/s together on an
+// RTX PRO 6000 with rounds for all of them and 203.9 with the plain steps they take past two.
+constexpr std::size_t kDSparkRequests = 2;
+
+// A DSpark round verifies the drafts while each one's confidence is at least this, unless
+// --draft-confidence sets another floor: Strata's default for the release's drafter, or a higher
+// one where most routed experts are read from the artifact's files, whose reads a failed draft adds.
+// Seven greedy answers of the 1214 GSQ-RCO IQ1_M: with host experts an RTX PRO 6000 decoded 1.6 to
+// 17.6% and an RTX 5090 1.6 to 22.8% faster with 0.5 than with 0.7, and an RTX 4090 as fast (-6.8 to
+// 7.8%); with disk experts the RTX PRO 6000, whose cache held 72% of them, up to 16.9% faster (-0.4%
+// once) and the RTX 5090, whose cache held 13%, 3.0 to 10.6% slower.
+float dspark_confidence_floor(const EngineOptions& options, const ExpertDeliveryMemory& experts) {
+    constexpr float kFloor = 0.5F, kReadingFloor = 0.7F;
+    const bool reads = options.expert_residency == ExpertResidency::Disk &&
+                       2ULL * experts.cache_slots < experts.experts;
+    return options.speculative.draft_confidence.value_or(reads ? kReadingFloor : kFloor);
+}
 
 bool request_error(const std::exception_ptr& error) {
     try {
@@ -141,8 +155,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     }
     // A speculative round verifies what the release's DSpark drafter proposes (--spec dspark, an
     // artifact converted with it), what a standalone DSpine drafter does (--spec dspine
-    // --draft-model, where no context lookup matches) or what a context lookup does
-    // (--lookup-ngram).
+    // --draft-model) or what a context lookup does (--lookup-ngram), which proposes first where it
+    // matches beside a drafter.
     const SpeculativeOptions& speculative = options.speculative;
     const bool dspark = speculative.backend == SpeculativeBackend::DSpark;
     const bool dspine = speculative.backend == SpeculativeBackend::DSpine;
@@ -150,9 +164,6 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         throw std::invalid_argument("DeepSeek-V4.1 drafts with its DSpark drafter (--spec dspark), a "
                                     "DSpine drafter (--spec dspine --draft-model) or by context "
                                     "lookup (--lookup-ngram)");
-    }
-    if (dspark && speculative.lookup_ngram != 0) {
-        throw std::invalid_argument("DeepSeek-V4.1: --spec dspark and --lookup-ngram exclude each other");
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts. Three by default, the width measured on it.
@@ -641,6 +652,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                            "to %u drafts a round for a copy and %u for a table's rows",
                            speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
+    const char* const where = lookups.copies != 0 ? " where no context lookup matches" : "";
     if (dspark) {
         const auto& kept = model->dspark_kept();
         const std::string experts =
@@ -651,20 +663,19 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                std::to_string(instance->executor->memory().drafter_expert_bytes >> 20) +
                                " MiB), the rest in pinned memory";
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "DeepSeek-V4.1: DSpark speculative decoding, up to %u drafts a round "
-                           "while their confidence is at least %.2f, one decoding request at a "
-                           "time, %s",
-                           drafts,
-                           double(speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
-                           experts.c_str());
+                           "DeepSeek-V4.1: DSpark speculative decoding%s, up to %u drafts a round "
+                           "while their confidence is at least %.2f, for up to %u decoding "
+                           "requests, %s",
+                           where, drafts,
+                           double(dspark_confidence_floor(options, memory.experts)),
+                           unsigned(kDSparkRequests), experts.c_str());
     }
     if (dspine) {
         const auto& drafter = *model->dspine();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: DSpine drafter %s, up to %u drafts a round%s, ring of "
                            "%u positions; weights %.0f MiB, ring, table and workspace %.0f MiB",
-                           drafter.name().c_str(), drafts,
-                           lookups.copies != 0 ? " where no context lookup matches" : "",
+                           drafter.name().c_str(), drafts, where,
                            models::dspine::ring_capacity(drafter.config(), options.max_context + 1),
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().dspine_bytes) / 1048576.0);
@@ -1042,7 +1053,7 @@ struct DeepSeekV41Core::Impl {
           copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
                                            SpeculativeOptions::kNarrowLookupDraftTokens)),
           drafter_drafts(i.executor->draft_tokens()), dspark_block(i.executor->dspark_block()),
-          dspark_floor(options.speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
+          dspark_floor(dspark_confidence_floor(options, i.executor->memory().experts)),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
           diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
@@ -3139,10 +3150,18 @@ struct DeepSeekV41Core::Impl {
     // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
     // more as requests join; Gemma 4's measurement of this on an RTX 3090 (two requests gain with
     // one draft each and lose with three, four lose with one) sets the same bounds here, for context
-    // lookups and DSpine proposals alike. The DSpark drafter drafts for one request at a time.
+    // lookups and DSpine proposals alike. The DSpark drafter drafts for up to two requests, as many
+    // as their share of a verification's rows holds, while the batch gate finds their rounds faster
+    // than plain steps.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding,
                                              std::uint32_t widest) const noexcept {
-        if (dspark_block != 0) { return decoding == 1 ? widest : 0U; }
+        if (dspark_block != 0) {
+            return decoding == 0 || decoding > kDSparkRequests
+                       ? 0U
+                       : std::min(widest, models::deepseek_v41::Executor::kMaximumVerifiedRows /
+                                                  static_cast<std::uint32_t>(decoding) -
+                                              1U);
+        }
         return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
@@ -3159,32 +3178,36 @@ struct DeepSeekV41Core::Impl {
         return found;
     }
 
-    // The drafter's drafts after the request's anchor while their confidence holds (the floor
-    // Strata's DSpark rounds use), at most `steps`; or a context lookup's. The count proposed.
-    // The chain draws them with the keys the verification columns draw the target's tokens with
+    // DSpark's drafts after the request's anchor while their confidence holds (the floor Strata's
+    // DSpark rounds use), at most `steps` and as many as the context has room for. The chain draws
+    // them with the keys the verification columns draw the target's tokens with
     // (runtime::draft_sampling).
-    std::uint32_t propose(Request& r, std::uint32_t steps, TokenId* out) {
-        if (dspark_block == 0) { return lookup(r, steps, out); }
-        if (r.position + dspark_block > max_context) { return 0; }
+    std::vector<TokenId> confident_drafts(Request& r, std::uint32_t steps) {
         std::vector<std::int32_t> drafted(dspark_block);
         std::vector<float> confidence(dspark_block);
         const ops::SamplingConfig sampler = runtime::draft_sampling(*sample_row(r).params);
         instance.executor->draft(r.slot, r.feed.front(), drafted, confidence, &sampler,
                                  static_cast<std::int32_t>(r.position));
         NINFER_CUDA_STAGE("draft");
-        std::uint32_t kept = 0;
-        while (kept < steps && confidence[kept] >= dspark_floor &&
-               drafted[kept] >= 0 && std::uint32_t(drafted[kept]) < domain) {
-            out[kept] = drafted[kept];
-            ++kept;
+        const std::uint32_t room = std::min(steps, max_context - r.position - 1);
+        std::vector<TokenId> out;
+        while (out.size() < room && confidence[out.size()] >= dspark_floor &&
+               drafted[out.size()] >= 0 && std::uint32_t(drafted[out.size()]) < domain) {
+            out.push_back(drafted[out.size()]);
         }
-        return kept;
+        return out;
     }
 
-    // DSpine proposals of `steps` drafts for each request of `rows` at once, each cut after its
-    // first draft at or below the floor.
+    // The drafter's proposals of at most `steps` drafts for each request of `rows`: DSpark's one
+    // request after another, DSpine's at once, each cut after its first draft at or below the
+    // floor.
     std::vector<std::vector<TokenId>> drafter_proposals(
         const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps) {
+        if (dspark_block != 0) {
+            std::vector<std::vector<TokenId>> out;
+            for (const auto& request : rows) { out.push_back(confident_drafts(*request, steps)); }
+            return out;
+        }
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> anchors;
         for (const auto& request : rows) {
@@ -3249,24 +3272,22 @@ struct DeepSeekV41Core::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
-                // DSpark proposes alone, a context lookup otherwise; the lookup keeps to the
-                // context's room.
-                const std::uint32_t room =
-                    dspark_block != 0
-                        ? std::min<std::uint32_t>(steps, max_context - request->position - 1)
-                        : std::min<std::uint32_t>(lookup_steps,
-                                                  max_context - request->position - 1);
+                // A context lookup proposes first, where it runs, within the context's room.
+                const std::uint32_t room = std::min<std::uint32_t>(
+                    lookup_steps, max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found =
-                    room != 0 ? propose(*request, room, proposal.data()) : 0;
+                    room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
-                    looked_up.push_back(dspark_block == 0 ? 1 : 0);
+                    looked_up.push_back(1);
                     continue;
                 }
-                if (steps > 0 && dspine && request->position + steps + 1 <= max_context) {
+                if (steps > 0 &&
+                    request->position + (dspark_block != 0 ? dspark_block : steps + 1) <=
+                        max_context) {
                     drafting.push_back(request);
                     continue;
                 }
@@ -3301,7 +3322,16 @@ struct DeepSeekV41Core::Impl {
         const auto start = Clock::now();
         if (!drafting.empty()) {
             auto drafted = drafter_proposals(drafting, steps);
+            // A request whose first draft DSpark does not trust verifies its next token alone in
+            // the others' round; without any draft the step is a plain one.
+            const bool proposed =
+                !speculative.empty() ||
+                std::ranges::any_of(drafted, [](const auto& drafts) { return !drafts.empty(); });
             for (std::size_t j = 0; j < drafting.size(); ++j) {
+                if (!proposed) {
+                    batch.push_back(drafting[j]);
+                    continue;
+                }
                 proposals.push_back(std::move(drafted[j]));
                 speculative.push_back(drafting[j]);
                 looked_up.push_back(0);

@@ -484,9 +484,8 @@ ninfer-serve --config configs/dexter-1.ini
 
 Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-OpenUncensored-LoRA-NInfer-all) with an unedited DeepSeek-V4.1-Flash 1214 base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
-The model and its Engram table, published in the one row format the engine reads (IQ4_NL), are two
-artifacts; the routed experts (106.7 GiB) never fit one card, so they live in pinned host memory or
-stay in the file ([DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html)).
+The model and its Engram table, published in IQ4_NL, are two artifacts; the routed experts (106.7
+GiB) never fit one card, so they live in pinned host memory or stay in the file ([DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html)).
 
 ```bash
 hf download WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all \
@@ -523,9 +522,9 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-iq1_m-host.ini
 ninfer-serve --config configs/deepseek-v4.1-flash-1214-iq1_m-disk.ini
 ```
 
-The host file serves two requests at once and does not draft. For one request at a time add
-`--max-concurrency 1`: the engine then drafts with DSpark, which decoded 5 to 84% faster in the
-[measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m).
+Both files draft with DSpark by themselves, the disk one on a card of 30 GiB or more
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#drafting-by-default)). The host file serves two
+requests at once.
 
 Atomic Chat's GSQ-RCO IQ2_XXS build takes 123.0 GiB for them:
 
