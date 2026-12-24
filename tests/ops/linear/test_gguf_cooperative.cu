@@ -458,6 +458,10 @@ void moe_schedules() {
                         throw std::runtime_error("a route of one product over routed experts "
                                                  "changed another, or missed its own");
                     }
+                    // A rank of --tensor-parallel that holds fewer experts than the call has pairs.
+                    if (schedule_of<Type>(product, k, chunk, 43).columns != want) {
+                        throw std::runtime_error("a rank's part of a sparse call lost its route");
+                    }
                     // Tokens that share experts, as a shared expert's do, share their rows.
                     if (schedule_of<Type>(product, k, chunk, 8).columns != chunk) {
                         throw std::runtime_error("a route of sparse calls split a dense one");
@@ -474,10 +478,10 @@ void moe_schedules() {
             const float gate = 0;
             MoeVecArgs apart{};
             apart.k         = k;
-            apart.per_token = 1;
-            apart.pairs     = 1;
+            apart.per_token = 8;
+            apart.pairs     = 32;
             apart.gate      = &gate;
-            if (vec::moe_schedule<Type>(apart, 1, false, 4).columns !=
+            if (vec::moe_schedule<Type>(apart, 32, false, 4).columns !=
                 (routed == vec::MoeProduct::Fused ? 1 : 4)) {
                 throw std::runtime_error("a gated up product left the fused product's route");
             }
