@@ -22,7 +22,7 @@ not change the method; `--sampling greedy` selects exact argmax.
 
 | Report label | Runner mode | Server options |
 |---|---|---|
-| MTP0 (no speculation) | `mtp0` | No `--spec` |
+| MTP0 (no speculation) | `mtp0` | `--spec none` |
 | MTP3 | `mtp3` | `--spec mtp --draft-tokens 3 --lm-head-draft` |
 | DFlash, block=8 | `dflash7` | `--spec dflash --draft-tokens 7 --lm-head-draft` |
 | DFlash2, block=8 | `dflash2_7` | `--spec dflash2 --draft-tokens 7 --lm-head-draft` |

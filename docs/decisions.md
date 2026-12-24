@@ -99,7 +99,7 @@ own visibility threshold. `/v1/decisions` keeps its existing choice/predicate/sc
 
 ### Read configuration and responses
 
-Five settings change how the questions are asked, in both endpoints:
+Six settings change how the questions are asked, in both endpoints:
 
 - `conversation`: an OpenAI chat completion request body (`messages`, and `tools` and
   `chat_template_kwargs` as the agent sent them). Its messages come first, rendered as that

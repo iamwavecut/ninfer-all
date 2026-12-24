@@ -295,7 +295,7 @@ below: a verification of more than eight tokens ran other GGUF kernels than plai
 decode kernels take at most eight columns), whose sums can round differently, and fifteen lookup
 drafts changed the text on 9 of 11 prompts and decoded no faster, as MTP chains of eight and
 fifteen drafts without a floor changed the text where seven did not. That still holds with host
-experts, several requests at once, several devices or a loop adapter, where
+or disk experts, several devices or a loop adapter, where
 `--lookup-draft-tokens` takes up to 15. With a DFlash2 drafter, the target can verify one anchor
 and 15 lookup tokens while the drafter proposes at most seven.
 
@@ -315,7 +315,8 @@ On one device with device-resident GGUF experts and no loop adapter, a round ver
 columns, of one request or of several, with decoding's bits: the mixture of experts, its router, the
 hyper-connections and the sparse attention take the columns in groups of eight on the kernels a
 decode step runs, and the GGUF projections run every column with the vector kernel's arithmetic, so
-each column of a round equals the decode step at its position. The lookup there proposes up to 31
+each column of a round equals the decode step at its position. With NVFP4 experts this holds for one
+request, and a round of several stays within eight columns. The lookup there proposes up to 31
 tokens by default, and the requests of a round share its 64 columns.
 
 The 2,048-wide Q6 output head multiplies up to 32 columns in one call, each with a decode step's
@@ -385,12 +386,12 @@ rounds of 13.9 ms). Every kernel's time grows with the columns: the routed exper
 most of the rest.
 
 With host experts (`--expert-residency host`, the CPU computing a share of the cache's misses) on
-the same card and prompts, the automatic three-draft MTP decoded the copy at 243.3-245.4 tok/s and
+the same card and prompts, the then automatic three-draft MTP decoded the copy at 243.3-245.4 tok/s and
 with the lookup at 452.7-453.3 (1.85x); the other prompts stayed within the spread of MTP alone,
 which the CPU share widens to 3.3% (prose 170.3-176.0 against 171.2-171.7 with the lookup, the six
 prompts 220.6-222.5 against 224.7-224.9). Without drafts the prompts decode at 136.6-146.5. Every
-text equals decoding without drafts; the lookup's verify graphs take 56 MiB more. A lookup with
-several requests at once, over several devices or with disk experts (which run without drafts by
+text equals decoding without drafts; the lookup's verify graphs take 56 MiB more. A lookup for
+several requests with host experts, over several devices or with disk experts (which run without drafts by
 default) is not measured, so the default adds none there.
 
 ### Prompt length
@@ -530,7 +531,7 @@ Decoding without drafts slows from 133 to 65,130 tokens by 6.8% on the RTX 5090,
 6000).
 At 65,130 tokens host experts decode 15%, 18% and 15% slower than device experts. With them the
 1,048,098-token prompt took 118 seconds on the RTX 5090, 184 on the RTX 4090 and 362 on the RTX
-3090, and decoding ran at 157.6, 111.4 and 91.0 tok/s without drafts; MTP, which drafts three
+3090, and decoding ran at 157.6, 111.4 and 91.0 tok/s without drafts; MTP, which then drafted three
 tokens a round with host experts (two with device experts), gained 31%, 11% and 18%, DFlash2 50%,
 11% and 13%. Each card's device profile chooses its own kernel routes, so the cards wrote different
 tokens after the same prompt and kept different numbers of tokens a round. On every card each run

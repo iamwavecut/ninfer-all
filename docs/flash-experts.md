@@ -377,9 +377,10 @@ for the same layer predicted none of the next misses at 8,192 MiB. At 512 MiB on
 reads on experts the next request for that layer did not need. This trace counts only
 single-token requests with at least one miss.
 
-With `--expert-residency disk`, the GPU computes every expert. This also applies to Qwen4-35B-A3B
-and Edge0. The disk path does not split the arithmetic with the CPU or apply a routing bias. Changing
-`--expert-dma-share` or `--expert-cpu-threads` has no effect on that split.
+With `--expert-residency disk`, the CPU shares only calls of up to eight tokens, and it computes its
+experts from the bytes read from the file. Wider calls run every expert on the GPU, and so do
+row-scaled FP8 experts. This also applies to Qwen4-35B-A3B and Edge0. `--expert-dma-share`,
+`--expert-cpu-threads` and `--expert-route-bias` act on those narrow calls as with host experts.
 
 With GGUF host experts, CPU threads compute part of a call's missing experts from their stored
 blocks while the GPU copies and runs the rest (`--expert-dma-share auto`, the default, or a fixed

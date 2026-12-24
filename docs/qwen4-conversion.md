@@ -20,9 +20,9 @@ constants, they must equal those the config derives.
 
 ```bash
 hf download Qwen/Qwen4-35B-A3B --local-dir models/Qwen4-35B-A3B \
-  --include '*.json' 'tokenizer-compat/*'
+  --include '*.json' --include 'tokenizer-compat/*'
 hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir models/Qwen4-35B-A3B-GGUF \
-  --include 'UD-Q4_K_M/*' mmproj-BF16.gguf
+  --include 'UD-Q4_K_M/*' --include mmproj-BF16.gguf
 hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
   --local-dir models/Qwen4-35B-A3B-GSQ-RCO-GGUF
 
@@ -63,10 +63,11 @@ then names, and `--source vision=` Unsloth's `mmproj-BF16.gguf` or the repositor
 `mmproj-Qwen4-35B-A3B-BF16.gguf`. The Q2_K_XL, Q3_K_XXS and Q3_K_XL builds were not converted,
 and IQ3_XXS only as [IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored).
 
-A fine-tune without PLE converts the same way and needs no table: gr0010's
-[Qwen4-35B-A3B-TableFree](https://huggingface.co/gr0010/Qwen4-35B-A3B-TableFree) with `--model` its
-release files, `--components text,mtp --proposal` and `--source gguf=` its
-`wolle-one-checkpoint-Q3_K_XL.gguf` (a 15,060 MiB artifact; the startup line reads `n-gram table
+A fine-tune without PLE converts the same way and needs no table: wolledotai's
+[Qwen4-35B-A3B-TableFree](https://huggingface.co/wolledotai/Qwen4-35B-A3B-TableFree) with `--model` its
+release files, `--components text,mtp --proposal` and `--source gguf=` the
+`wolle-one-checkpoint-Q3_K_XL.gguf` of its
+[GGUF repository](https://huggingface.co/wolledotai/Qwen4-35B-A3B-TableFree-GGUF) (a 15,060 MiB artifact; the startup line reads `n-gram table
 not used (no PLE layers)`). On an RTX 4090 (450 W, driver 595.112.07, 2026-12-12), INT8 KV, a
 context of 262,144, greedy, 384 tokens, two runs each, the automatic drafting decoded a code prompt
 at 346.3 and 351.1 tok/s, an explanation at 345.9 and 345.7 and a short story at 295.5 and 294.0,

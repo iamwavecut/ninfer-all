@@ -75,9 +75,9 @@ The converter currently writes these formats:
 |---|---|---|
 | `bf16`, `fp32`, `int32`, `fp16`, `uint16` | `cast_direct` (`fp16` only from values it represents exactly, `uint16` only from unsigned 16-bit words) | Direct words through the source reader |
 | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | `grouped_absmax`, `grouped_search` | Supply a custom method/source if needed |
-| `fp8_e4m3fn_row_bf16` | `fp8_row_maxabs` | `import_encoded` |
-| `nvfp4` | Supply a custom quantizer | `import_encoded` |
-| `mxfp8` | None: it stores exact values only | `import_encoded` (Inkling 2's exact BF16 expert banks) |
+| `fp8_e4m3fn_row_bf16`, `fp8_e4m3fn_row_fp16` | `fp8_row_maxabs` | `import_encoded` |
+| `nvfp4` | `nvfp4_absmax`, passed as the function from `tools.convert.methods` | `import_encoded` |
+| `mxfp8` | `mxfp8_absmax`, passed as the function from `tools.convert.methods` | `import_encoded` (Inkling 2's exact BF16 expert banks) |
 
 `grouped_absmax` stores one FP16 scale per group and signed integer codes. `grouped_search` stores
 the same words but picks each group's scale from about seventy candidates by the rounding error

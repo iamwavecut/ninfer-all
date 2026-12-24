@@ -80,7 +80,8 @@ The endpoint supports:
 Options whose observable behavior the Engine cannot provide are rejected when they request that
 behavior. This includes constrained output on a server without `--structured-output` (unless
 it runs with `--unconstrained-response-format`), nonzero `logit_bias`, audio/file input or audio
-output, `required` tool choice over several callable tools, web search, moderation, low/high verbosity, stored Chat Completions, and non-empty legacy `functions`.
+output, `required` tool choice over several callable tools, `web_search_options`, moderation, low/high verbosity, stored Chat Completions, and non-empty legacy `functions`.
+Hosted entries in `tools` (`web_search`, `mcp` and the like) are dropped, and the request runs without them.
 Each capability rejection identifies the affected field and the guarantee NInfer cannot provide.
 
 Semantically neutral fields do not make an otherwise executable request fail. All-zero
@@ -188,7 +189,8 @@ their original positions. With `--assistant-prefill` a final assistant
 message is an assistant prefill, as on `/v1/messages`: generation continues that turn in place
 instead of opening a new assistant turn after it. The prefill must be text only, and a prefill whose
 thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
-`reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`.
+`reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`, unless the server's
+default is thinking off (`--no-thinking`, or Gemma 4).
 
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
 rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments
@@ -200,9 +202,9 @@ does not match the model-held endpoint and can reuse only an earlier exact check
 `--chat-template FILE` selects a local Jinja template; by default, the server uses the template
 stored in the artifact. See the [CLI guide](https://iamwavecut.github.io/ninfer-all/docs/cli.html#text-input) for an example.
 
-Clients send a wider effort vocabulary than the maintained Qwen templates accept (`low`, `medium`,
-`xhigh`). This fork collapses `minimal` onto `low` and `high`/`max` onto `xhigh` before rendering,
-so OpenAI and Claude Code requests that send `high` do not fail inside the template.
+Clients send a wider effort vocabulary than the maintained Qwen3.8 template accepts (`low`,
+`medium`, `xhigh`). A value that the selected template rejects renders as the nearest value it
+accepts, so OpenAI and Claude Code requests that send `high` do not fail inside the template.
 
 Control-token spellings quoted in message content, tool data or ordinary template kwargs are
 encoded as text. Media placeholders come from the template and bind to actual image/video inputs.

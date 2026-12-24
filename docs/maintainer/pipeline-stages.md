@@ -140,8 +140,8 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
   copied layer by layer as the host sees each layer's routes, so a Qwen3.5-core model's step with
   such experts stays one chunk. Scoring (`ninfer-perplexity`) reads a window at a time.
 
-Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Dexter-1 have no pipeline stages, so there is
-nothing to overlap.
+Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Dexter-1 have
+no pipeline stages, so there is nothing to overlap.
 
 ## Vision, drafters and the context cache
 

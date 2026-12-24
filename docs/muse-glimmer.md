@@ -68,7 +68,7 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   matrices on the int8 tensor cores with int8 activations (W4A8), the head W4A16
   ([measurements](#measurements)); `--fast-prefill` does so in prompt passes on Ada cards
   ([fast prefill](#fast-prefill)).
-- **GGUF blocks.** In the GSQ-RCO artifact every text matrix keeps the ggml block format its GGUF
+- **GGUF blocks.** In a GSQ-RCO artifact every text matrix keeps the ggml block format its GGUF
   gives it, a format of its own for each of a block's eight matrices. Most products quantize their
   activation to ggml's int8 `q8_1` numbers; the IQ1_M matrices, 13 of the 417, dequantize for more than 64 columns ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)):
   a block's query, key, value and gate share one quantized input, as do its MLP's gate and up. The
@@ -78,7 +78,7 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   `--draft-gemv-order` do not apply to these matrices.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
-  its own with the gate in its merge. On an RTX 3090 or RTX 5090, long INT8 verifications can
+  its own with the gate in its merge. With `int8` KV on one GPU, long verifications of one sequence
   [share a key split across two query rows](#paired-int8-verification).
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
@@ -756,7 +756,7 @@ requested number of simultaneous decode slots. These rates apply to short reques
 The [server data](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/requests.csv) include elapsed seconds, aggregate rate, rate per client,
 median, p95 and maximum first-token latency in seconds, and peak active and decode-ready counts.
 The sum of individual decode rates excludes prefill and uses different time intervals.
-Of 504 requests repeated in larger groups, 350 returned identical message objects.
+Of 504 requests repeated in larger groups, 357 returned identical message objects.
 
 #### Raw completions
 
@@ -1047,7 +1047,8 @@ builds of 22 and 23 December 2026:
 
 Without drafts the IQ3_XXS blocks decode 13–34% faster, and 2.6–2.7 times as fast on the V100. With drafts they
 are 23–53% faster there and from 11% faster to 20% slower on the other cards. They
-read a prompt 34–37% faster on the RTX 4090 and RTX 3090, at about 70% of the NVFP4 rate on the A100, at 85–89% on
+read a prompt 34–37% faster on the RTX 4090 and RTX 3090 (22–29% against the later NVFP4 rows of
+[matrix formats](#matrix-formats)), at about 70% of the NVFP4 rate on the A100, at 85–89% on
 the V100 and at about half or less on the Blackwell cards, whose tensor cores multiply NVFP4 directly. On the P40 the NVFP4 artifact
 is the faster one for replies, 22.0 and 19.6 tok/s with 7 drafts in the [document summaries](#document-summaries) against 12.6 and
 13.3 here with 4 (releases of 19 and 22 December), and the IQ3_XXS blocks read the prompt about twice as fast. On the WikiText passage below the NVFP4 artifact's mean NLL is 1.7407, against 1.9545.
@@ -1273,9 +1274,9 @@ python3.11 -m tools.convert --model Muse-Glimmer-1.5-30B-NVFP4 --recipe muse_gli
 
 llama.cpp's exporter interleaves the halves of each head's query and key rows for its rotation; the
 recipe moves those whole rows back to the release's order, which changes no block. The four centered
-norms of a layer are FP32 gains 1 + w in the GGUF already. The head and the BF16 token table gain 64
+norms of a layer are FP32 gains 1 + w in the GGUF already. The head and the token table gain 64
 zero rows. The recipe checks the GGUF's metadata against the release's config and refuses a GGUF
-with learned query or key norms, a token table in a block format, or tensors it would leave out.
+with learned query or key norms or with tensors it would leave out.
 
 ### BF16 checkpoints
 

@@ -203,7 +203,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   reasoning block arrives as `reasoning_content`. The chat template states a thinking effort level
   in a system block: `reasoning_effort` `none`, `minimal`, `low`, `medium`, `high` or `xhigh` (0,
   0.1, 0.2, 0.7, 0.9, 0.99; `high` without one). `enable_thinking: false` sets `none`, the
-  model's own lowest level, which the release notes do not fully disable reasoning. A thinking
+  model's own lowest level, which by the release notes does not fully disable reasoning. A thinking
   budget (`--thinking-budget`, `--default-thinking-budget`, a request's) counts the tokens of the
   thinking blocks the model opens, at `none` too (which a forced tool call also sets); once
   reached, the engine closes the open block with Qwen's early-close guidance and `<|end_message|>`,
@@ -261,8 +261,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   and DSpark drafts there by default too ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#measurements)).
 
 Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `--draft-confidence`,
-rotation scaling (the attention has no rotation), video, pipeline stages, and of
-the context cache the shared paged KV pool; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
+rotation scaling (the attention has no rotation), video and
+pipeline stages; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
 `--kv-dtype` formats, all but `bf16p` are built ([KV cache](#kv-cache)): its packing keeps BF16
 values, and the cache holds F16 ones. DSpark drafts for one request at a
 time; with several requests decoding, each decodes a token a step.
@@ -309,7 +309,7 @@ is refused, and the Engine refuses an artifact converted from it; convert again 
 current artifact (`--spec none` runs such an artifact without the drafter).
 
 IsValorum's APEX-I MiniPlus V2.1 converts the same way with its own Q8_0 mmproj and Unsloth's
-drafter, which its repository does not carry:
+drafter, which its repository carries as the same file:
 
 ```bash
 hf download IsValorum/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-GGUF \

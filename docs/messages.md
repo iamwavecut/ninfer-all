@@ -28,8 +28,8 @@ one excluded position is between an Assistant `tool_use` and the User message ca
 `tool_result`, which is rejected as invalid tool history. A final text-only Assistant message
 is an Assistant prefill: generation continues its existing text instead of opening another turn.
 Assistant prefill cannot contain media, Thinking, or tool calls and cannot start with Thinking
-enabled; Thinking left to the server default counts as enabled, so a prefill needs it disabled
-explicitly.
+enabled. A request that does not set Thinking takes the server's default, which is enabled except
+with `--no-thinking` or on Gemma 4, so elsewhere a prefill needs it disabled explicitly.
 
 `max_tokens` is optional for local clients and otherwise uses the
 [default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit); a positive
@@ -97,7 +97,9 @@ valid as a truncated or imported conversation.
 Ephemeral `cache_control` on the request, tools, System blocks, and User text/image frontiers is a
 best-effort retention hint. NInfer maps representable breakpoints to exact prompt frontiers, keeps
 the latest markers allowed by the Engine configuration, and ignores TTL and unrepresentable cache
-hints rather than rejecting generation. The Engine's own discovery of repeated prefixes (published
+hints rather than rejecting generation. More than four breakpoints, a separate request-level one
+included, fail with HTTP 400 `too_many_cache_breakpoints`, and a `ttl` other than `5m` or `1h` with
+`invalid_cache_control`. The Engine's own discovery of repeated prefixes (published
 after their second sighting) stays on beside the request-level automatic `cache_control` boundary,
 as on the OpenAI endpoints. Reuse still requires exact rendered-token compatibility;
 aggregate usage reports verified reused tokens in `cache_read_input_tokens` and leaves cache

@@ -93,11 +93,9 @@ The workspace took 2.38-2.39 GiB. The llama.cpp windows compare one or three win
 targets; NInfer's own window 0 scores 4,095 targets and llama.cpp's first chunk 2,047, so they are
 left out.
 
-Not checked on the release: video; the FP8 release
-([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)); the safetensors recipes'
-output; pipeline stages, tensor parallelism, the CPU share, the context cache and the KV formats
-other than BF16 and INT8 (the [synthetic checks](#checks-on-a-synthetic-checkpoint) cover them);
-speed with disk experts and on cards other than the RTX A6000 and the RTX 3090.
+Not checked on the release: video, and the output of the `qwen3_8_flash_next` and
+`qwen3_8_flash_next_q8` recipes (the [synthetic checks](#checks-on-a-synthetic-checkpoint) cover
+them).
 
 ### The GSQ-RCO builds
 
@@ -714,7 +712,7 @@ integer kernels one bank pass at a time:
 
 The drafted rounds with device experts kept 151-154 of 202-206 drafts in the first turn and 138-147
 of 219-224 in the second (master: 151-153 of 203-205, 133-141 of 223-226); with host experts, which
-draft three tokens a round, 155 of 253 and 148 of 271. In an earlier series against the
+then drafted three tokens a round, 155 of 253 and 148 of 271. In an earlier series against the
 checkpoint's table an HC8 conversion with a proposal head of 32,768 rows (`--proposal-rows`)
 drafted at 532.5 and 493.8 tok/s against 513.4 and 478.7 with the default 131,072 rows, the one
 [measured on the RTX 3090](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-an-rtx-3090), and the BF16 conversion without a proposal head

@@ -94,11 +94,13 @@ ninfer_bench --weights <artifact.ninfer>
           [-pg, --prompt-gen <P,G;P,G...>]
           [-r, --repetitions <n>] [--warmup <n>]
           [--max-ctx <tokens>] [--prefill-chunk <tokens>]
-          [--kv-dtype <bf16|int8|fp8|nvfp4|k8v4>] [--fast-prefill-kernel]
+          [--kv-dtype <bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|
+                       sk4v4|sk4v2|sk2v2|mxfp8>] [--fast-prefill-kernel]
           [--expert-residency <device|host|disk>] [--expert-cache-mib <N|auto>]
           [--embedding-residency <device|host>]
           [--expert-dma-share <F|auto>] [--expert-cpu-threads <n>]
-          [--spec <mtp|dflash|dflash2> --draft-tokens <n>] [--lm-head-draft|--full-draft-head]
+          [--spec <mtp|dmtp|dflash|dflash2|dspine> --draft-tokens <n>] [--draft-model <path>]
+          [--lm-head-draft|--full-draft-head]
           [--device <id>] [--no-cuda-graph] [--profile-measured]
           [-o, --output <table|json|csv>] [--output-file <path>]
           [--config <file>]...

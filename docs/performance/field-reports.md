@@ -951,7 +951,7 @@ Reported by @yugarbar in
   --prompt "Write a thread-safe bounded ring buffer in C++20 and explain its memory ordering."
 ```
 
-| | DFlash2 7 (the default) | `--spec none` |
+| | DFlash2 7 (that release's default) | `--spec none` |
 |---|---:|---:|
 | Decode | 66.2 tok/s | 56.0 tok/s |
 | Prefill, 169 tokens | 288.1 tok/s | 295.8 tok/s |
@@ -1079,6 +1079,28 @@ DSpark's acceptance was 68-71% on average over 16 maths prompts in every column,
 16 questions. Tool calls, a JSON schema and an image input worked. Since `2026-12-22.7` a profile recorded
 on the base model works with `--loop-adapter`, and `--loop-scope thinking` runs one pass outside the
 reasoning; this report predates both.
+
+### Loops inside the reasoning only
+
+Reported by @Dave3991 in [#1222](https://github.com/iamwavecut/ninfer-all/issues/1222#issuecomment-8027282468),
+24 December 2026: one RTX 3090, release `2026-12-23.1`, the Q2_K-Fast conversion with every expert in host
+memory, DSpark drafts and two contexts of 524,288 tokens, Jason Titus's adapter with
+`--loop-scope thinking`. One answer a question at temperature 0, high reasoning effort and a thinking
+budget of 16,384 tokens:
+
+| | No adapter | Jason Titus |
+|---|---:|---:|
+| SuperGPQA, hard science, 98 questions | 64 | 63 |
+| LiveCodeBench, hard, 49 questions | 39 | 38 |
+| Output | 806,149 tokens | 671,793 tokens |
+| Time | 282 min | 302 min |
+| Decode over these answers | 49.4 tok/s | 38.7 tok/s |
+| Decode of code without thinking | 58.5 tok/s | 56.1 tok/s |
+| Prompt of 9,642 tokens | 587 tok/s | 460 tok/s |
+
+Six of the 147 questions differ, two in favour of the adapter and four against it: −1.4 points with a 95%
+interval of −4.6 to +1.9. In three of those four both columns used the whole thinking budget. The 294 long
+answers ran without errors.
 
 ## Send a report
 

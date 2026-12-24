@@ -81,6 +81,7 @@ From an extracted **single-CUDA** Debian 13 archive (the universal archive has n
 
 ```bash
 docker build -t ninfer:local .
+docker run --rm -v ninfer-models:/models ninfer:local download qwen38-27b
 docker run --rm --gpus all -p 8080:8080 -v ninfer-models:/models ninfer:local
 ```
 

@@ -104,7 +104,7 @@ an empty cell, or of another variant, calibrates once at its first start.
 | ✅ | RTX 5080 | 16 GB | GeForce | ✓ | [Four models on Linux](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), IQ3_S under WSL2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5080-wsl2)), Inkling 2 Mini (experts in host memory, also under WSL2 in that report) |
 | ✅ | RTX 5070 Ti | 16 GB | GeForce | ✓ | IQ3_S, Swift 1.5 IQ3_S ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-ti-windows-11)), Bonsai 2.5 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-ti-ternary-bonsai-25)) |
 | ✅ | RTX 5070 | 12 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory; under Windows in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-and-rtx-5060-ti-windows)); Qwen4-35B-A3B GSQ-RCO IQ3_S (experts in host memory, [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-qwen4-35b-a3b-with-host-experts)) |
-| ✅ | RTX 5060 Ti | 16 / 8 GB | GeForce | ✓ | Qwen3.8-27B NVFP4 with tensor parallelism over two and four cards ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5060-ti-two-and-four-cards)); Qwen4-35B-A3B UD-Q4_K_XL over two cards ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5060-ti-qwen4-35b-a3b-on-two-cards)); on the 16 GB card [Gemma 4 26B-A4B](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#gemma-4-26b-a4b) and Inkling 2 Mini (experts in host memory; under Windows in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-and-rtx-5060-ti-windows)) |
+| ✅ | RTX 5060 Ti | 16 / 8 GB | GeForce | ✓ | Qwen3.8-27B NVFP4 with tensor parallelism over two and four cards ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5060-ti-two-and-four-cards)); Qwen4-35B-A3B UD-Q4_K_XL over two cards ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5060-ti-qwen4-35b-a3b-on-two-cards)); on the 16 GB card [Gemma 4 26B-A4B](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#gemma-4-26b-a4b) and Inkling 2 Mini (experts in host memory; under Windows in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-and-rtx-5060-ti-windows)); [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer) over two cards |
 | ✅ | RTX 5060 | 8 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory, on disk) |
 | ⬜ | RTX 5050 | 8 GB | GeForce | | |
 | ✅ | RTX PRO 6000 Blackwell Workstation Edition | 96 GB | Workstation | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash (experts in host memory, on disk; DSpark drafts), Inkling 2 Mini, [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) ([paired CUDA graphs under WSL2](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#mistral-5-nano-on-rtx-pro-6000)), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
@@ -130,7 +130,7 @@ an empty cell, or of another variant, calibrates once at its first start.
 | ⬜ | RTX 4070 Super | 12 GB | GeForce | ✓ | |
 | ⬜ | RTX 4070 | 12 GB | GeForce | ✓ | |
 | ✅ | RTX 4060 Ti | 16 / 8 GB | GeForce | ✓ | Inkling 2 Mini on the 16 GB card (experts in host memory) |
-| ⬜ | RTX 4060 | 8 GB | GeForce | ✓ | Gemma 4 26B with a GTX 1080 Ti in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4060-and-gtx-1080-ti-gemma-4) |
+| ✅ | RTX 4060 | 8 GB | GeForce | ✓ | Gemma 4 26B with a GTX 1080 Ti in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4060-and-gtx-1080-ti-gemma-4) |
 | ⬜ | RTX 4080 Laptop GPU | 12 GB | GeForce laptop | ✓ | |
 | ✅ | RTX 6000 Ada | 48 GB | Workstation | ✓ | Inkling 2 Mini |
 | ⬜ | RTX 5880 Ada | 48 GB | Workstation | ✓ | |
@@ -163,7 +163,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ⬜ | RTX 3050 | 8 / 6 GB | GeForce | 6 GB (18 SMs) | |
 | ✅ | RTX A6000 | 48 GB | Workstation | ✓ | Flash-Next (experts on the GPU, in host memory, on disk), Inkling 2 Mini, [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#checks-on-the-release) |
 | ⬜ | RTX A5500 | 24 GB | Workstation | | |
-| ✅ | RTX A5000 | 24 GB | Workstation | ✓ | Inkling 2 Mini |
+| ✅ | RTX A5000 | 24 GB | Workstation | ✓ | Inkling 2 Mini, [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#nvfp4-prompts-through-cublas) |
 | ✅ | RTX A4500 | 20 GB | Workstation | ✓ | Inkling 2 Mini |
 | ✅ | RTX A4000 | 16 GB | Workstation | ✓ | Qwen3.8-27B NVFP4 and groupwise, with tensor parallelism over two and four cards; Inkling 2 Mini (experts in host memory) |
 | ⬜ | RTX A2000 | 12 GB | Workstation | ✓ | |

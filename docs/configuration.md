@@ -63,8 +63,8 @@ position of `--config` on the command line. A later layer overrides an earlier o
   a file's `draft-tokens` and `adaptive-mtp`, `--spec mtp` its `draft-model`, `--no-thinking` drops
   `thinking-budget`, and `--no-vision` drops `vision-residency`. The same contradiction inside one
   layer is an error.
-- Two choices stay errors across layers: `--device` with `--devices` inside one layer, and in
-  `ninfer-serve` a hybrid prefix cache option (`--device-snapshot-slots`, `--cache-taps-per-request`,
+- `--device` with `--devices` is an error only inside one layer. One choice stays an error across
+  layers: in `ninfer-serve` a hybrid prefix cache option (`--device-snapshot-slots`, `--cache-taps-per-request`,
   `--cache-tap-ladder`, `--cache-tap-min-gap`) together with an option that selects the checkpoint
   catalog (`--use-original-prefix-caching`, `--no-prefix-reuse`, `--devices` with several devices,
   `--graft`). `--prefix-cache-file` beside such an option is refused at startup, except by the

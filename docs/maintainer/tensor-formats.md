@@ -187,10 +187,12 @@ among other things:
 
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
-`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
-`block_scale_k16_m128x4_v1` for `nvfp4`, and `row_scale_v1` for
-`fp8_e4m3fn_row_bf16`. Their byte order, plane packing, padding, swizzle, divisor placement, and
-alignment rules belong to the layout registry, not to these nine numeric formats.
+`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped integer formats and `mxfp8`,
+`block_scale_k16_m128x4_v1` for `nvfp4`, `row_scale_v1` for `fp8_e4m3fn_row_bf16`,
+`row_interleaved_v1` for `fp8_e4m3fn_row_fp16`, `gguf_blocks_v1` for the `gguf_*` formats,
+`row_blocks_v1` for `bf16_c12_*` and `fractional_q4_*`, and `column_tiles_m64_v1` for `gguf_mxfp4`.
+Their byte order, plane packing, padding, swizzle, divisor placement, and
+alignment rules belong to the layout registry, not to these numeric formats.
 
 ### 2.7 Compute profile and kernel support
 

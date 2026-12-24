@@ -48,8 +48,10 @@ Choose generation or offline causal scoring at startup. For [scoring](https://ia
 `CausalScoreCore` runs windows serially with temporary empty state and main KV.
 It bypasses requests, scheduling, continuations and cache replicas. Only scoring allocates scoring staging.
 
-Flash-Next and Qwen4, Gemma 4, Flint, Mistral 5 Nano, Hy4-Flash, DeepSeek and Inkling use specialized cores.
-Flint and [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html) share
+Flash-Next and Qwen4, Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, Hy4-Flash, DeepSeek and Inkling use
+specialized cores.
+Flint, [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html) and
+[Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html) share
 `SequenceCore` for scheduling, prefix storage, scoring and generation. Each has a separate
 constructor, weight loader and executor. The executor owns the model state and draft operations.
 Check [their caches](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) before applying Qwen3.5 rules.

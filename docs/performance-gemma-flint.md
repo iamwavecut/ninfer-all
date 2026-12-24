@@ -28,7 +28,7 @@ Prompt and decode in tok/s; llama.cpp on the same GGUF with flash attention:
 | Tesla V100 | llama.cpp | 1,608 | 1,514 | | 120.0 | 108.7 |
 
 The MTP assistant with 2 drafts decodes 435.2 tok/s on the RTX 3090 and 290.7 on the TITAN RTX
-(engine, 512-token prompt; 0.95, 2.91 on both).
+(engine, 512-token prompt; acceptance 0.95, 2.91 tokens a round on both).
 
 ### KV formats on Gemma 4
 
@@ -89,7 +89,7 @@ with one draft, 201.6 with two and 195.2 with three. Parallel streams, total tok
 | 4 | 397.2 | 387.6 with one draft each, so four or more decode plainly |
 
 On the Tesla V100 (window 28,672 tokens), short chat decodes 164.3 tok/s without a drafter and
-226.3 with MTP 2 (0.70, 2.40); after 1,024 and 8,192 tokens 155.6 and 149.5, with MTP 2 187.7 and
+226.3 with MTP 2 (acceptance 0.70, 2.40 tokens a round); after 1,024 and 8,192 tokens 155.6 and 149.5, with MTP 2 187.7 and
 167.0. Prompt time is 0.36 s at 1,024 tokens and 2.9 s at 8,192.
 
 ### Up to 64 requests at once
@@ -128,7 +128,8 @@ A40. Current is the default: the vector kernels with the CPU share
 | Gemma 4 26B-A4B, QAT Q4_0 | RTX 3090 | `5d2358f4` | 92.61 | 138.73 | 183.87 |
 | | | current | 204.45 | 261.75 | 321.92 |
 
-The A40 and the RTX 3090 are the hosts of the Qwen3.6-35B-A3B table above. The matrix kernel's
+The A40 and the RTX 3090 are the hosts of the
+[Qwen3.6-35B-A3B table](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#up-to-64-requests-with-host-experts). The matrix kernel's
 first run of Inkling 2 at 64 requests failed one request, whose prompt had waited 120 s for its
 turn; with the watchdog measuring only decoding requests, a second run served all 64 (79.76, the
 median first token after 45.3 s). The current rows were

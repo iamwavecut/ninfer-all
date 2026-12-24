@@ -66,8 +66,8 @@ MTP block follows every token the model takes in (prompt chunks too), with a KV 
 size of one sparse-attention layer's (2 KiB a position in BF16), so a request can draft as soon as
 its prompt is in, a prefix the context cache restores included. Following a token runs the block's
 attention, which leaves its KV and indexer state, and its router, whose routes the expert cache
-counts, but not its experts: only a draft reads the stack they leave. Up to eight requests run their
-rounds together, one MTP pass for all of them per draft and one verification pass. A request decodes
+counts, but not its experts: only a draft reads the stack they leave. Up to eight requests, or 32 with
+device experts, run their rounds together, one MTP pass for all of them per draft and one verification pass. A request decodes
 without drafts when its prompt ends with a media token, near the end of its context, with one token
 left in its output or thinking budget, and while a `--post-thinking` request still reasons. N-gram
 copy proposals (`--ngram-draft-tokens`) are not available for this model; a nonzero

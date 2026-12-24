@@ -111,7 +111,7 @@ NVFP4 weight divisor belongs to its parent; an activation divisor belongs to a m
 
 ### Ada FP8 prefill
 
-On an [sm_89 build with FP8 enabled](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#ada-fp8-89), `--ada-fp8` keeps the
+On a [build that lists `89`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#ada-fp8-89), `--ada-fp8` keeps the
 artifact's A8 activation permissions on Ada ranks. It applies to registered
 `FP8_E4M3FN_ROW_BF16` projections in the Qwen3.5 family. The projection uses A16 below its
 measured token widths. Unregistered tensor-parallel shapes use A16 on Ada. A Blackwell
@@ -385,7 +385,7 @@ stored rotated is converted back to the primal basis by the converter.
 An artifact converted with `qwen3_8_27b_gguf` stores its text projections, token table, output head
 and MTP head in `gguf_*` formats, one ggml type per tensor, so the parts of a fused projection can
 differ in type. The execution layer keeps each GGUF part as its own weight
-(`ops::GgufProjectionWeights`): the GDN input projection lands q/k/v (output 0) and z (output 1)
+(`ops::PartProjectionWeights`): the GDN input projection lands q/k/v (output 0) and z (output 1)
 rows, the attention projection query, gate, key and value, and parts that are contiguous rows of one
 parent run as one product. FFN gate and up run as one `[gate; up]` product when they are one
 parent, otherwise the gate writes an FP32 plane that the up product's epilogue multiplies by

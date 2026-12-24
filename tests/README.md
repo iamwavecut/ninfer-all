@@ -253,11 +253,11 @@ uses native Program storage and the production prefill route; select the draft c
 the artifact:
 
 ```bash
-cmake --build build -j --target ninfer_qwen3_5_dflash_prefill_real_test
+cmake --build build -j --target ninfer_tests
 NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
-  build/tests/ninfer_qwen3_5_dflash_prefill_real_test dflash2
+  build/tests/ninfer_tests ninfer_qwen3_5_dflash_prefill_real_test dflash2
 NINFER_TEST_ARTIFACT=$PWD/out/qwen3_6_35b_a3b.ninfer \
-  build/tests/ninfer_qwen3_5_dflash_prefill_real_test dflash
+  build/tests/ninfer_tests ninfer_qwen3_5_dflash_prefill_real_test dflash
 ```
 
 The Engine test uses an artifact containing DFlash2 and checks output budgets, speculative activity,
@@ -381,7 +381,7 @@ an optional JSON list of `{name, schema}` application schemas; these are compile
 No model or inference HTTP server is used by these tools.
 
 ```bash
-cmake --build build --target ninfer_structured_output_test ninfer_unicode_scalar_output_test ninfer_native_schema_probe --parallel 2
+cmake --build build --target ninfer_tests ninfer_native_schema_probe --parallel 2
 ctest --test-dir build -R '^ninfer_(structured_output|unicode_scalar_output)_test$' --output-on-failure
 python3 tests/text/native_schema_oracle.py --emit-corpus corpus.jsonl --report oracle.json
 build/tests/ninfer_native_schema_probe < corpus.jsonl > native.jsonl

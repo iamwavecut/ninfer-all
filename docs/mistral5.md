@@ -2,7 +2,7 @@
 
 [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 is Mistral and NVIDIA's 95.2B model with 6.7B active parameters. NInfer runs this Nano geometry
-on one CUDA GPU, or with its host or disk experts divided over several
+on one CUDA GPU, or with its routed experts divided over several
 ([expert parallelism](#expert-parallelism)). The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
 contains the language model, Tekken v15 tokenizer, chat template, Pixtral image encoder and
 one multi-token prediction (MTP) block. The [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
@@ -480,7 +480,7 @@ synthetic experts from RAM, rows → column tiles, medians of 1,500 calls (300 o
 A processor with AVX-512 takes its products, also where it has AVX-VNNI (Zen 5, Xeon since Sapphire
 Rapids).
 
-Releases before 2026-12-24 refuse an artifact in this layout. The [repacker](#convert) turns it back
+Releases before 2026-12-24.3 refuse an artifact in this layout. The [repacker](#convert) turns it back
 into rows, which every release reads. Flash's experts stay in rows.
 
 ### AVX2 host experts
@@ -558,8 +558,7 @@ so a narrower `--prefill-chunk` can change the answer to a prompt longer than it
 same chunk, a 64,000-token prompt got the same greedy answer from device and host experts (RTX PRO
 6000, chunks of 2048) and from host and disk experts (RTX 5090 and RTX 3090, chunks of 8192).
 
-Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
-answer is the same:
+
 
 | Experts | Input tokens | GPUs | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---:|---:|---:|---:|---:|---:|

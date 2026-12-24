@@ -379,7 +379,7 @@ Short chat with `rk8v4` over a 32,768-token window, each card on its built-in de
 | Quadro RTX 6000 | `75`, CUDA 13.4 | 250 W | 68.1 | 84.7 (0.48, 2.43) | 54.9 | 115.5 (0.51, 2.52) | 6.6700 |
 | A100-SXM4-40GB | `80`, CUDA 13.4 | 400 W | 114.1 | 149.6 (0.50, 2.49) | 106.5 | 219.7 (0.51, 2.51) | 6.6658 |
 
-The Tesla V100's acceptance and perplexity were not pulled before its rental stopped, and its PQ2_0
+The Tesla V100's acceptance and perplexity were not recorded, and its PQ2_0
 rate, a third of Bonsai 2's on a Tesla V100-SXM2-16GB, is not diagnosed
 ([older cards](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html#older-cards)).
 

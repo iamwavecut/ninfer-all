@@ -239,7 +239,8 @@ The wider step left 438 MiB of device memory free instead of 968, and the server
 instead of 6.6. A step of another width rounds differently, as `--prefill-chunk` does, so an answer
 can take other words.
 
-Steps stay at 1,024 tokens:
+Steps stay at 1,024 tokens in the cases below. `--tensor-parallel` takes 2,048 where every device has
+the room, and streamed KV that leaves the device too little memory takes 128 to 512.
 
 - for several sequences, since a wider one holds the decoding ones back for longer
   ([below](#prompt-steps-beside-decoding-requests));

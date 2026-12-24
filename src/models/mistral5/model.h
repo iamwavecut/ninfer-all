@@ -33,6 +33,8 @@ struct Model {
     // Values of the largest encoded matrix but the head, which a wide call decodes whole.
     std::int64_t coded_values = 0;
 
+    // Vision and Drafter name their constructors: with a default one clang cannot use the initializers
+    // of a nested class's members before Model ends, and std::optional asks for them.
     struct Vision {
         Vision() {}
         struct Block {

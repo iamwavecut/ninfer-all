@@ -193,8 +193,7 @@ expect_flags '27B NINFER_SPEC=mtp' "$recorded" \
   '--vision --vision-residency overlay' '--max-context 262144' '--max-concurrency 2'
 
 recorded="$(record none NINFER_SPEC=none -- qwen38-27b)"
-expect_flags '27B NINFER_SPEC=none' "$recorded" '--prefill-cublas --prefill-chunk 2048' '--embedding-q4'
-refuse_flag '27B NINFER_SPEC=none' "$recorded" '--spec'
+expect_flags '27B NINFER_SPEC=none' "$recorded" '--spec none' '--prefill-cublas --prefill-chunk 2048' '--embedding-q4'
 refuse_flag '27B NINFER_SPEC=none' "$recorded" '--lm-head-q6'
 
 # An explicit override beats the profile's default; vision can be turned off.
@@ -259,7 +258,7 @@ expect_flags '35B default' "$recorded" \
 refuse_flag '35B default' "$recorded" '--prefill-cublas'
 refuse_flag '35B default' "$recorded" '--embedding-q4'
 recorded="$(record 35bnone NINFER_SPEC=none -- qwen36-35b-a3b)"
-refuse_flag '35B NINFER_SPEC=none' "$recorded" '--spec'
+expect_flags '35B NINFER_SPEC=none' "$recorded" '--spec none'
 
 # Bad input is refused rather than falling through to a profile: no model, an unknown model, a
 # profile the model does not have, an unknown speculation setting -- and --help succeeds.

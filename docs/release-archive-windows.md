@@ -35,7 +35,7 @@ they are redistributed under the terms of the NVIDIA CUDA Toolkit EULA (`backend
 Attachment A), for use only with the NInfer executables in this folder, and they are not covered by the
 Apache licence.
 
-Model artifacts are **not** included — they are 17–21 GB each. The downloaders below fetch them.
+Model artifacts are **not** included — they take from about 1 GB to over 250 GB each. The downloaders below fetch them.
 
 ## Backend selection
 
