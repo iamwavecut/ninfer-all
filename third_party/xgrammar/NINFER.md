@@ -72,3 +72,8 @@ string parameter raw and a string inside a JSON value quoted, so a `$ref` has on
 (the parameter list, a parameter's value, inside a JSON value) instead of the rule of its first use.
 Strict tool arguments with shared or recursive definitions depend on it; coverage is in
 tests/test_tool_call_parser.cpp.
+
+Escape supplement (cpp/support/encoding.h): the grammar printer writes a codepoint as `\uXXXX` or
+`\UXXXXXXXX`, never as `\xXX`, because the parser reads every hexadecimal digit after `\x`. A
+schema's grammar behind a reasoning phase is printed and parsed again, so `España` stays `España`.
+Regression: tests/text/test_structured_output.cpp.
