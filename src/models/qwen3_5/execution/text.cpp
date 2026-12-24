@@ -3645,11 +3645,11 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         if (multimodal->vision == nullptr) {
             throw std::invalid_argument("multimodal prefill requires a Vision session");
         }
-        rope_delta_ = multimodal->rope_delta;
-    } else if (text_kv_base_ == 0) {
-        rope_delta_ = 0;
     }
-    ops::set_i32_scalar(io_.rope_delta, rope_delta_, s);
+    const std::int32_t rope_delta = multimodal != nullptr     ? multimodal->rope_delta
+                                    : text_prefill != nullptr ? text_prefill->rope_delta
+                                                              : 0;
+    ops::set_i32_scalar(io_.rope_delta, rope_delta, s);
 
     // Prefix-append prefill continues an existing cache: positions are absolute (start at the
     // resident length) and KV/GDN state is not reset. For a reset prefill base == 0.
@@ -3694,7 +3694,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     };
 
     const auto bind_roots = [&](Pass& pass) {
-        const std::int32_t rope_axes = multimodal != nullptr ? 3 : (rope_delta_ != 0 ? 1 : 0);
+        const std::int32_t rope_axes = multimodal != nullptr ? 3 : (rope_delta != 0 ? 1 : 0);
         pass.roots =
             workspace::text_prefill_roots(work_, config_, pass.len, rope_axes,
                                           static_cast<std::int32_t>(pass.scatter_indices.size()),
@@ -3713,7 +3713,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                             rope_positions_host.data() + static_cast<std::size_t>(axis) * pass.len);
             }
             copy_i32(rope_positions_host.data(), pass.rope_positions, s);
-        } else if (rope_delta_ != 0) {
+        } else if (rope_delta != 0) {
             pass.rope_positions = pass.roots.rope_positions;
             ops::offset_i32_positions(pass.positions, io_.rope_delta, pass.rope_positions, s);
         }
@@ -3840,7 +3840,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             // the sampler RNG is keyed by it (prefill purpose keeps it distinct from the first
             // decode step, which reuses the same io_.pos).
             ops::set_i32_scalar(io_.pos, base_i + T, s);
-            ops::set_i32_scalar(io_.rope_pos, base_i + T + rope_delta_, s);
+            ops::set_i32_scalar(io_.rope_pos, base_i + T + rope_delta, s);
             if (sampling_config_ != nullptr) {
                 ops::sample(logits, io_.token,
                             dimension(parameters_.model.resources().public_token_count),
@@ -4179,7 +4179,6 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
     work_.reset();
     nvtx::ScopedRange chunk_range(nvtx::Name::PrefillChunk, nvtx::Category::Prefill,
                                   static_cast<std::uint64_t>(columns));
-    rope_delta_ = 0;
     ops::set_i32_scalar(io_.rope_delta, 0, s);
     const auto roots = workspace::text_prefill_roots(work_, config_, columns, 0, 0);
     Tensor ids_device = roots.ids;
@@ -4331,25 +4330,26 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
 }
 
 PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
-                                              std::uint32_t nominal_length, bool finalize_at_end) {
+                                              std::uint32_t nominal_length, std::int32_t rope_delta,
+                                              bool finalize_at_end) {
     if (begin >= full_ids.size() || nominal_length == 0 ||
         nominal_length > full_ids.size() - begin) {
         throw std::invalid_argument("text prefill chunk is outside the prompt");
     }
-    const TextPrefill text_prefill{full_ids, begin};
+    const TextPrefill text_prefill{full_ids, begin, rope_delta};
     NullTap tap;
     return prefill_impl(full_ids.subspan(begin, nominal_length), &text_prefill, nullptr, tap,
                         finalize_at_end);
 }
 
 PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
-                                              std::uint32_t nominal_length, bool finalize_at_end,
-                                              DFlashFeatureSink& sink) {
+                                              std::uint32_t nominal_length, std::int32_t rope_delta,
+                                              bool finalize_at_end, DFlashFeatureSink& sink) {
     if (begin >= full_ids.size() || nominal_length == 0 ||
         nominal_length > full_ids.size() - begin) {
         throw std::invalid_argument("text prefill chunk is outside the prompt");
     }
-    const TextPrefill text_prefill{full_ids, begin};
+    const TextPrefill text_prefill{full_ids, begin, rope_delta};
     return prefill_impl(full_ids.subspan(begin, nominal_length), &text_prefill, nullptr, sink,
                         finalize_at_end);
 }
