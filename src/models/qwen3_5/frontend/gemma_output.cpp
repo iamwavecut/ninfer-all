@@ -26,6 +26,14 @@ std::int32_t single_token(const Tokenizer& tokenizer, std::string_view text) {
 struct Reader {
     std::string_view text;
     std::size_t at = 0;
+    // Whether the model ended the call, or its message, with `text`, and whether close() supplied a
+    // bracket there.
+    bool ended    = false;
+    bool supplied = false;
+    // Whether a string's end is a guess: the brackets read behind it may be its own.
+    bool guessed = false;
+    // Arrays and objects open at `at`: value() and object() call each other for each of them.
+    std::size_t depth = 0;
 
     void skip() {
         while (at < text.size() && std::isspace(static_cast<unsigned char>(text[at])) != 0) { ++at; }
@@ -41,6 +49,16 @@ struct Reader {
     [[nodiscard]] bool peek(std::string_view token) {
         skip();
         return text.substr(at).starts_with(token);
+    }
+
+    // The bracket that ends an array or object behind its item `last`. The model leaves out the
+    // brackets at a call's end; behind an array or object nothing else can be missing, unless a
+    // string that is still open lent it its bracket.
+    [[nodiscard]] bool close(std::string_view bracket, const Json& last) {
+        if (take(bracket)) { return true; }
+        if (!ended || guessed || at != text.size() || !last.is_structured()) { return false; }
+        supplied = true;
+        return true;
     }
 
     // Whether a value that ends at `end` is followed by a separator or the end of the region.
@@ -110,7 +128,8 @@ struct Reader {
         } else {
             return std::nullopt;
         }
-        at = next;
+        at      = next;
+        guessed = true;
         return std::string(body);
     }
 
@@ -127,6 +146,7 @@ struct Reader {
             at                           = close + 1;
             const Json parsed            = Json::parse(whole, nullptr, false);
             if (parsed.is_string()) { return parsed.get<std::string>(); }
+            guessed = true;
             return std::string(whole.substr(1, whole.size() - 2));
         }
         return std::nullopt;
@@ -169,16 +189,22 @@ struct Reader {
         }
         if (text[at] == '{') { return object(); }
         if (text[at] == '[') {
+            if (depth == text::kMaxJsonNesting) { return std::nullopt; }
             ++at;
+            ++depth;
             Json array = Json::array();
-            if (take("]")) { return array; }
+            if (take("]")) {
+                --depth;
+                return array;
+            }
             for (;;) {
                 auto item = value();
                 if (!item) { return std::nullopt; }
                 array.push_back(std::move(*item));
                 if (take(",")) { continue; }
-                if (take("]")) { return array; }
-                return std::nullopt;
+                if (!close("]", array.back())) { return std::nullopt; }
+                --depth;
+                return array;
             }
         }
         // A bare scalar up to the next separator.
@@ -209,22 +235,28 @@ struct Reader {
             const double read = std::stod(std::string(raw), &used);
             if (used == raw.size() && !raw.empty() && std::isfinite(read)) { return Json(read); }
         } catch (const std::exception&) {}
+        guessed = true;
         return Json(std::string(raw));
     }
 
     std::optional<Json> object() {
-        if (!take("{")) { return std::nullopt; }
+        if (depth == text::kMaxJsonNesting || !take("{")) { return std::nullopt; }
+        ++depth;
         Json out = Json::object();
-        if (take("}")) { return out; }
+        if (take("}")) {
+            --depth;
+            return out;
+        }
         for (;;) {
             auto k = key();
             if (!k || !take(":")) { return std::nullopt; }
             auto v = value();
             if (!v) { return std::nullopt; }
-            out[*k] = std::move(*v);
+            const Json& last = out[*k] = std::move(*v);
             if (take(",")) { continue; }
-            if (take("}")) { return out; }
-            return std::nullopt;
+            if (!close("}", last)) { return std::nullopt; }
+            --depth;
+            return out;
         }
     }
 };
@@ -275,8 +307,9 @@ GemmaMarkers GemmaMarkers::from(const Tokenizer& tokenizer) {
     return out;
 }
 
-bool parse_gemma_call(std::string_view region, GeneratedToolCall& out) {
+bool parse_gemma_call(std::string_view region, GeneratedToolCall& out, bool* repaired) {
     Reader reader{region};
+    reader.ended = repaired != nullptr;
     if (!reader.take(kGemmaCallHead)) { return false; }
     const std::size_t brace = region.find('{', reader.at);
     if (brace == std::string_view::npos) { return false; }
@@ -292,6 +325,7 @@ bool parse_gemma_call(std::string_view region, GeneratedToolCall& out) {
     if (reader.at != region.size()) { return false; }
     out.name           = std::string(name);
     out.arguments_json = text::dump_exact_json(*arguments);
+    if (repaired != nullptr) { *repaired = reader.supplied; }
     return true;
 }
 
@@ -330,8 +364,7 @@ std::string GemmaToolCallDecoder::feed(std::string_view text) {
         }
         region_.append(pending_, 0, close);
         pending_.erase(0, close + kGemmaCallClose.size());
-        GeneratedToolCall call;
-        const bool read = parse_gemma_call(region_, call);
+        const bool read = read_call(true);
         if (!read && quotes_ && in_string(region_)) {
             region_.append(kGemmaCallClose);
             holds_close_ = true;
@@ -344,10 +377,6 @@ std::string GemmaToolCallDecoder::feed(std::string_view text) {
         }
         in_call_     = false;
         holds_close_ = false;
-        if (read) {
-            calls_.push_back(std::move(call));
-            ++diagnostics_.structured_call_count;
-        }
         // A marker pair with nothing in it is dropped: it names no call and holds no text.
         if (seeded_bytes_ != 0 || text_.in_code() ||
             region_.find_first_not_of(" \t\r\n") != std::string::npos) {
@@ -357,6 +386,16 @@ std::string GemmaToolCallDecoder::feed(std::string_view text) {
         region_.clear();
         seeded_bytes_ = 0;
     }
+}
+
+bool GemmaToolCallDecoder::read_call(bool ended) {
+    GeneratedToolCall call;
+    bool repaired = false;
+    if (!parse_gemma_call(region_, call, ended ? &repaired : nullptr)) { return false; }
+    calls_.push_back(std::move(call));
+    ++diagnostics_.structured_call_count;
+    if (repaired) { count_repaired_call(diagnostics_); }
+    return true;
 }
 
 void GemmaToolCallDecoder::read_without_quotes() {
@@ -370,19 +409,14 @@ GemmaToolCallDecoder::Terminal GemmaToolCallDecoder::finish(bool ended_by_model)
     Terminal out;
     if (in_call_) {
         region_.append(std::exchange(pending_, {}));
-        GeneratedToolCall call;
-        bool read = parse_gemma_call(region_, call);
+        bool read = read_call(ended_by_model);
         if (!read && holds_close_ && ended_by_model) {
             read_without_quotes();
             out.content = feed({});
             if (in_call_) {
                 region_.append(std::exchange(pending_, {}));
-                read = parse_gemma_call(region_, call);
+                read = read_call(ended_by_model);
             }
-        }
-        if (in_call_ && read) {
-            calls_.push_back(std::move(call));
-            ++diagnostics_.structured_call_count;
         }
         // A forced turn that ends after the arguments closed is a complete call missing only its
         // closing marker. Supplying that marker invents no argument byte; anything less complete
