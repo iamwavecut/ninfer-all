@@ -275,7 +275,7 @@ expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
 # `--` go to the server as they are.
 a3b='Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer'
 a3b_table='Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer'
-a3b_adapter='Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer'
+a3b_adapter='Looped-Qwen4-35B-A3B-adapter-ninferall-v4.ninfer'
 touch "$tmp/$a3b" "$tmp/$a3b_table" "$tmp/$a3b_adapter" \
   "$tmp/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-ninfer-v3.ninfer"
 configs="$(cd -- "$root/../configs" && pwd)"

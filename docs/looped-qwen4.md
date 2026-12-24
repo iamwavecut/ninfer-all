@@ -7,15 +7,19 @@ Match the adapter to Qwen4-35B-A3B and compare pass counts.
 ## Looped Qwen4-35B-A3B
 
 Jason Titus's [Looped Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
-(revision `7b08957d`, MIT) runs layers 12-27 of Qwen4-35B-A3B's 40 three times a token. Its
-`ckpt_best.safetensors` (26,133,120 FP32 parameters) is the release's step-40 checkpoint, in which
-every low-rank update of a layer's projections has a zero `B` matrix: the adapter that runs is the
-entry and four cross-pass mixers (12,812,288 parameters). NInfer runs it as the `loop` component
+(v2.2, revision `bdabe89e`, MIT) runs layers 12-27 of Qwen4-35B-A3B's 40 three times a token. Its
+`ckpt_best.safetensors` holds the entry and four cross-pass mixers, 12,812,288 FP32 parameters, and no
+update of the layers' own projections. NInfer runs it as the `loop` component
 of a [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html) artifact, with the Flash-Next adapter's code and one new
 rule, the adapter's deltas scaled to the streams they update. The transcription follows the
 release's code ([jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next) at
 `8288d80`). The converter also reads the release's `ckpt_best_alesha_v3.safetensors` and writes the
 same tensors from it.
+
+In the release's tests, with up to 28,672 tokens of reasoning, three passes answer as accurately as the
+base model (82.57% against 81.98% over eight sets, p = 0.795) after 49% less reasoning in planning and
+46% less in bug fixing. In open-ended mathematics and competition coding they save no tokens on average
+and take about 1.8 times as long: `--loop-passes 1`, the base model, suits those.
 
 ### The A3B adapter's mathematics
 
@@ -48,18 +52,17 @@ kernels on that layer's weights, and device, host and disk experts, the expert c
 share serve the passes as they serve the base model. The adapter's matrices stay FP32, and the
 stack they update is FP32.
 
-The checkpoint also stores rank-16 updates of the core's and the first eight coda layers'
-projections, routers and shared experts: 684 tensors, 13,320,832 parameters. Each update's `B`
-matrix is zero, so it adds exact zeros, and the converter leaves such an update out, as the
-release's own exports for Sushi and MLX do. A checkpoint of this layout with a nonzero update
-converts with it and runs it as the Flash-Next adapter's updates run
+A checkpoint of this layout can also hold rank-16 updates of the core's and the first eight coda
+layers' projections, routers and shared experts. The converter leaves out an update whose `B` matrix is
+zero, as the release's own exports for Sushi and MLX do, and the others run as the Flash-Next adapter's
 ([mathematics](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#the-flash-next-adapters-mathematics)).
 
 ### The published A3B overlay
 
 [WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-all](https://huggingface.co/WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-all)
-holds `ckpt_best` as an overlay, `Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer` (51,261,440 bytes,
-0.05 GiB): the entry's and the mixers' 46 tensors, FP32 as published, `passes: 3`, LoopCD off.
+holds `ckpt_best` as an overlay, `Looped-Qwen4-35B-A3B-adapter-ninferall-v4.ninfer` (51,261,440
+bytes, 0.05 GiB), for release `2026-12-17.1` or newer: the entry's and the mixers' 46 tensors, FP32 as
+published, `passes: 3`, LoopCD off.
 `--loop-adapter` attaches it to any [published Qwen4-35B-A3B
 artifact](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts), which keeps its MTP block, proposal head
 and Vision tower. The measurements [below](#a3b-measurements) ran UD-IQ4_XS. A Flash-Next artifact
@@ -69,12 +72,12 @@ refuses the overlay by its hyper-connection stack (4 × 2560 values, the adapter
 
 ```bash
 hf download sliderforthewin/Looped-Qwen4-35B-A3B ckpt_best.safetensors ckpt_best.json \
-  --revision 7b08957d --local-dir loop-a3b
+  --revision bdabe89eb9e7092e92821529d646ede5bf5c368d --local-dir loop-a3b
 hf download Qwen/Qwen4-35B-A3B config.json --revision 849378c8 --local-dir Qwen4-35B-A3B
 python3 -m tools.convert --model Qwen4-35B-A3B --recipe loop_adapter --components loop \
   --source loop=loop-a3b/ckpt_best.safetensors --device cpu \
-  --name Looped-Qwen4-35B-A3B-adapter-ninfer-v3 \
-  --out models/Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer
+  --name Looped-Qwen4-35B-A3B-adapter-ninferall-v4 \
+  --out models/Looped-Qwen4-35B-A3B-adapter-ninferall-v4.ninfer
 ```
 
 `--components ...,loop` beside `text` bakes the adapter into a model's artifact instead; the
@@ -91,7 +94,8 @@ hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all \
   Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
 ninfer WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-all \
   --ngram-table models/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer \
-  --loop-adapter WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-all --expert-residency host \
+  --loop-adapter WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-all:Looped-Qwen4-35B-A3B-adapter-ninferall-v4.ninfer \
+  --expert-residency host \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
 
@@ -105,9 +109,9 @@ LoopCD whole on every device. [A3B measurements](#a3b-measurements) lists what w
 
 Two NVIDIA GeForce RTX 3090 (24 GB, 390 W, their default limit; driver 580.178.04; Ryzen 9 9900X;
 the second card on a PCIe 3.0 x4 link), a CUDA 13.4.3 build of this line, the UD-IQ4_XS artifact
-with the IQ4_NL n-gram table and the published overlay, December 5, 2026. The overlay converted on
-that host holds the published file's payload byte for byte, and the engine loaded the published
-file by its repository name with the same answer.
+with the IQ4_NL n-gram table and the release's first checkpoint (revision `7b08957d`), whose entry and
+mixers have the shapes of the published ones, December 5, 2026. The published overlay's perplexity is
+[at the end](#the-published-overlay-on-wikitext).
 
 **Op tests.** `ninfer_loop_test` compares the entry and a pass's four mixers with matched deltas
 against FP64 oracles at this adapter's shapes (four streams of 2,048, rank 128) on 1, 9, 64 and 70
@@ -239,3 +243,18 @@ from 82 to 152 MiB, and the expert cache gives up 50 MiB (17,227 to 17,177 MiB).
 Not run with the adapter: answer quality (AIME and the like), speed over two devices, images and
 video, a context lookup past that one prompt, rounds of more than a few requests, the UD-IQ1_S,
 UD-Q4_K_M and Q8_0 artifacts, and cards other than the RTX 3090 (`sm_86`).
+
+#### The published overlay on WikiText
+
+v2.2 on UD-IQ4_XS with the IQ4_NL table and host experts, one RTX 3090 (350 W), December 24, 2026,
+release `2026-12-24.4`; the text and the windows of the perplexity above:
+
+| Run | Mean NLL | Against the base |
+|---|---:|---:|
+| Base model | 1.881415 | |
+| `T = 1` | 1.881415 (identical) | 0 |
+| `T = 2` | 1.872801 | -0.46% |
+| `T = 3`, the default | 1.873588 | -0.42% |
+
+At `T = 1` the greedy answer to a code prompt is the base model's, and at `T = 3` with MTP drafts it is
+the answer without drafts, byte for byte.

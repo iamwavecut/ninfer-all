@@ -152,7 +152,8 @@ RTX 5090:
 Every greedy run with drafts wrote the tokens of the same run without them. As on UD-IQ4_XS,
 six DFlash2 drafts against the automatic MTP, over both artifacts and cards: AIME 1.41-1.57 times
 as fast, code 1.11-1.22, code with thinking 1.07-1.13, prose with thinking 0.99-1.04, greedy prose
-0.89-0.97 and sampled prose 0.89-0.96, so the block keeps the default. With the [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#looped-qwen4-35b-a3b) the code prompt decoded
+0.89-0.97 and sampled prose 0.89-0.96, so the block keeps the default. With the first checkpoint
+of the [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#a3b-measurements) the code prompt decoded
 at 100.6 and 97.4 tok/s without drafts and 155.2 and 146.0 with automatic MTP on the RTX 3090
 (IQ2_S, IQ3_S), 168.8 and 161.9, 270.5 and 275.1 on the RTX 5090.
 
@@ -481,7 +482,8 @@ RTX 5090 (575 W, its default limit; driver 595.99.02, Ryzen 7 9800X3D, PCIe 5.0 
 On this RTX 3090 host decoding waited for the table's disk reads: 170-196 ms in each run without
 drafts, against under 1 ms on the host of the IQ3_S card, so 512 tokens at 170.2 tok/s would be
 about 181 without the wait. Every run with drafts wrote the text of the same run without them. With
-the [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#looped-qwen4-35b-a3b) the code prompt decoded at 86.9 tok/s
+the first checkpoint of the [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#a3b-measurements) the code
+prompt decoded at 86.9 tok/s
 without drafts and 147.1 with automatic MTP on the RTX 3090, 205.9 tok/s without drafts and 307.2
 with automatic MTP on the RTX 5090.
 

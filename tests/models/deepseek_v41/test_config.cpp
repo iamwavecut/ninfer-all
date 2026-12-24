@@ -1,7 +1,8 @@
-// apply_loop on the loop configs the converter writes for DeepSeek-V4.1-Flash's published loop
-// adapters: the 1017 release's (sliderforthewin/Looped-DeepSeek-V4.1-Flash, r5a-000300) and the
-// 1214 release's two (0xMagnus's and sliderforthewin's Looped-DeepSeek-V4.1-Flash-1214). Their
-// visits in run order, the horizon rows and passes they run, the run options and the refusals.
+// apply_loop on the loop configs the converter writes for DeepSeek-V4.1-Flash's loop adapters: the
+// 1017 release's (sliderforthewin/Looped-DeepSeek-V4.1-Flash, its v41-000060, and r5a-000300 with
+// updates in the whole coda) and the 1214 release's two (0xMagnus's and sliderforthewin's
+// Looped-DeepSeek-V4.1-Flash-1214). Their visits in run order, the horizon rows and passes they run,
+// the run options and the refusals.
 #include "models/deepseek_v41/config.h"
 
 #include <cstdint>
@@ -58,6 +59,12 @@ Json adapter(int rank, bool grouped_output, int passes, double omega) {
 
 Json r5a_1017() { return adapter(16, true, 2, 0.0); }
 
+Json v41_1017() {
+    Json out                = r5a_1017();
+    out["coda_lora_layers"] = 2;
+    return out;
+}
+
 Json magnus_1214() {
     Json out       = adapter(24, false, 3, 0.3);
     out["horizon"] = true;
@@ -110,6 +117,11 @@ void check_first_version() {
                 "the core repeats before the coda");
     }
     require(looped(r5a_1017(), with_passes(1)).visits.size() == 40, "one pass runs each block once");
+    require(loop.coda(39) && !loop.coda(35), "r5a: updates in blocks 36 to 39");
+    const LoopConfig partial = looped(v41_1017(), with_passes(3));
+    require(partial.visits.size() == 64 && partial.visits[63].layer == 39 && partial.coda(36) &&
+                partial.coda(37) && !partial.coda(38) && !partial.coda(39),
+            "v41: the coda runs whole, its last two blocks without updates");
     refuses(r5a_1017(), with_threshold(0.5F), "a threshold without a halting head");
     (void)looped(r5a_1017(), with_threshold(0.0F));
 }
