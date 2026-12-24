@@ -49,6 +49,9 @@ struct RawToolCall {
     std::string_view name;
     std::vector<RawParameter> parameters;
     bool json_last = true; // the parameter that was read last is `json`, or there is none yet
+    // Whether the syntax puts a line break before and after each value (Qwen's). In the others a
+    // line break there is the value's own.
+    bool framed = true;
 };
 
 enum class JsonValueKind : std::uint8_t {
@@ -667,7 +670,8 @@ bool admits_value(TypeSet types, JsonValueKind kind) {
 std::string encode_json_string(std::string_view value) { return Json(std::string(value)).dump(); }
 
 NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
-                                                 const Contract::Parameter& parameter) {
+                                                 const Contract::Parameter& parameter,
+                                                 bool syntax_frames) {
     const TypeSet types           = parameter.types;
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
     if (admits_type(types, SchemaType::String)) {
@@ -680,10 +684,13 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
             std::ranges::find(*parameter.strings, framed) == parameter.strings->end()) {
             Contract::Parameter other = parameter;
             other.types.bits &= static_cast<std::uint8_t>(~type_bit(SchemaType::String));
-            NormalizedParameter value = normalize_declared_parameter(encoded_value, other);
+            NormalizedParameter value =
+                normalize_declared_parameter(encoded_value, other, syntax_frames);
             if (value.disposition == ParameterNormalization::Emitted) { return value; }
+        } else if (parameter.strings) {
+            return {.json_value = encode_json_string(framed)};
         }
-        return {.json_value = encode_json_string(framed)};
+        return {.json_value = encode_json_string(syntax_frames ? framed : encoded_value)};
     }
 
     const std::string_view value = trim_format_whitespace(framed);
@@ -705,14 +712,14 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
 }
 
 NormalizedParameter normalize_parameter(std::string_view encoded_value,
-                                        const Contract::Parameter* parameter) {
+                                        const Contract::Parameter* parameter, bool syntax_frames) {
     if (parameter != nullptr && parameter->policy == NormalizationPolicy::DeclaredTypes) {
-        return normalize_declared_parameter(encoded_value, *parameter);
+        return normalize_declared_parameter(encoded_value, *parameter, syntax_frames);
     }
 
     const std::string_view value = trim_format_whitespace(encoded_value);
     if (Json::accept(value.begin(), value.end())) { return {.json_value = std::string(value)}; }
-    return {.json_value = encode_json_string(value)};
+    return {.json_value = encode_json_string(syntax_frames ? value : encoded_value)};
 }
 
 // The JSON array or object at `at`, behind white space, that one of `brackets` opens.
@@ -1067,7 +1074,8 @@ GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract
     for (const RawParameter& raw_parameter : raw.parameters) {
         const Contract::Parameter* parameter =
             tool == nullptr ? nullptr : find_parameter_contract(*tool, raw_parameter.name);
-        NormalizedParameter normalized = normalize_parameter(raw_parameter.value, parameter);
+        NormalizedParameter normalized =
+            normalize_parameter(raw_parameter.value, parameter, raw.framed);
         if (tool != nullptr && parameter == nullptr) {
             normalized.disposition = ParameterNormalization::SchemaMismatch;
         }
@@ -1211,7 +1219,7 @@ std::string_view declared_tool_name(std::string_view name, const ToolCallOutputC
 GeneratedToolCall normalize_untyped_tool_call(
     std::string_view name, std::span<const std::pair<std::string_view, std::string_view>> arguments,
     const ToolCallOutputContract& contract, ToolCallParseDiagnostics& diagnostics) {
-    RawToolCall raw{.name = name};
+    RawToolCall raw{.name = name, .framed = false};
     raw.parameters.reserve(arguments.size());
     for (const auto& [key, value] : arguments) {
         // A repeated argument keeps its last value, as Qwen's do.
