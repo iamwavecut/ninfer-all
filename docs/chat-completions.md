@@ -133,8 +133,8 @@ value stays a string, but a whole JSON array, object, `true` or `false` is read 
 schema admits that type too. Numbers stay text there, since they may be identifiers. Where the
 schema lists its strings (`enum`, `const`) beside another type, text that is none of them is read as
 that type. Other declared types are decoded as JSON without coercion, and a parameter without one
-takes JSON where the text is JSON. NInfer does not validate generated arguments against the full
-JSON Schema.
+takes JSON where the text is JSON. Other text is a string with its white space as written. NInfer
+does not validate generated arguments against the full JSON Schema.
 
 Tool calls are read in the Qwen form (`<tool_call>` around `<function=NAME>` with
 `<parameter=NAME>` values) and in the forms agent harnesses write: `<function name="NAME">`,
