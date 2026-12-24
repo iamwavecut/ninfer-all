@@ -1,6 +1,8 @@
 #include "models/qwen3_5/frontend/deepseek_output.h"
 #include "models/qwen3_5/frontend/flint_output.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
+#include "models/qwen3_5/frontend/inkling_output.h"
+#include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "text/structured_output.h"
@@ -8,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -2021,6 +2024,174 @@ int test_strict_tool_arguments() {
     return failures;
 }
 
+// A strict schema's references hold in every family's form of a call: a definition that a parameter
+// and an element inside a value share, and a schema that refers to itself.
+int test_strict_references_of_every_dialect() {
+    std::vector<std::string> vocab(257);
+    for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
+    ninfer::text::StructuredCompiler compiler(vocab, {256});
+
+    // A parameter's value as the XML forms write it: a string raw, anything else as JSON.
+    struct Argument {
+        std::string name;
+        Json value;
+
+        [[nodiscard]] std::string raw() const {
+            return value.is_string() ? value.get<std::string>() : value.dump();
+        }
+    };
+
+    struct Dialect {
+        const char* name;
+        std::string (*format)(const fi::ToolCallOutputContract&);
+        std::function<std::string(const std::vector<Argument>&)> call;
+    };
+
+    const auto json = [](const std::vector<Argument>& arguments) {
+        std::string out;
+        for (const auto& [name, value] : arguments) {
+            out += (out.empty() ? "{" : ", ") + Json(name).dump() + ": " + value.dump();
+        }
+        return out + "}";
+    };
+    const auto tagged = [](std::string head, const std::vector<Argument>& arguments,
+                           const std::function<std::string(const Argument&)>& parameter,
+                           std::string_view tail) {
+        for (const Argument& argument : arguments) { head += parameter(argument) + "\n"; }
+        return head + std::string(tail);
+    };
+    const std::vector<Dialect> dialects{
+        {"Qwen", fi::tool_call_text_format,
+         [&](const auto& arguments) {
+             return tagged(
+                 "<tool_call>\n<function=f>\n", arguments,
+                 [](const Argument& argument) {
+                     return "<parameter=" + argument.name + ">\n" + argument.raw() +
+                            "\n</parameter>";
+                 },
+                 "</function>\n</tool_call>");
+         }},
+        {"Muse", fi::muse_tool_call_text_format,
+         [&](const auto& arguments) {
+             return tagged(
+                 std::string(fi::kMuseCallsOpen) + "\n<atem:invoke name=\"f\">\n", arguments,
+                 [](const Argument& argument) {
+                     return std::string(fi::kMuseParameterOpen) + argument.name + "\">" +
+                            argument.raw() + std::string(fi::kMuseParameterClose);
+                 },
+                 std::string(fi::kMuseInvokeClose) + "\n" + std::string(fi::kMuseCallsClose));
+         }},
+        {"DeepSeek", fi::deepseek_tool_call_text_format,
+         [&](const auto& arguments) {
+             return tagged(
+                 std::string(fi::kDeepSeekCallsOpen) + "\n" + std::string(fi::kDeepSeekInvokeOpen) +
+                     "f\">\n",
+                 arguments,
+                 [](const Argument& argument) {
+                     return std::string(fi::kDeepSeekParameterOpen) + argument.name +
+                            "\" string=\"" + (argument.value.is_string() ? "true" : "false") +
+                            "\">" + argument.raw() + std::string(fi::kDeepSeekParameterClose);
+                 },
+                 std::string(fi::kDeepSeekInvokeClose) + "\n" +
+                     std::string(fi::kDeepSeekCallsClose));
+         }},
+        {"Mistral 5", fi::mistral5_tool_call_text_format,
+         [&](const auto& arguments) { return "[TOOL_CALLS]f[ARGS]" + json(arguments); }},
+        {"Inkling", fi::inkling_tool_call_text_format, [&](const auto& arguments) {
+             return std::string(fi::kInklingCallOpen) +
+                    "{\"name\": \"f\", \"args\": " + json(arguments) + "}" +
+                    std::string(fi::kInklingEnd);
+         }}};
+
+    struct Case {
+        const char* name;
+        const char* parameters;
+        std::vector<Argument> good;
+        std::vector<Argument> bad;
+    };
+
+    const std::vector<Case> cases{
+        {"a definition shared by a parameter and a list",
+         R"({"type":"object","$defs":{"Id":{"type":"string"},"Day":{"type":"object","properties":{"id":{"$ref":"#/$defs/Id"}},"required":["id"],"additionalProperties":false}},"properties":{"a":{"$ref":"#/$defs/Id"},"b":{"type":"array","items":{"$ref":"#/$defs/Id"}},"c":{"$ref":"#/$defs/Day"}},"required":["a","b","c"],"additionalProperties":false})",
+         {{"a", "x y"}, {"b", Json::array({"p", "q"})}, {"c", Json{{"id", "z"}}}},
+         {{"a", "x y"}, {"b", Json::array({1})}, {"c", Json{{"id", "z"}}}}},
+        {"a list before the parameter",
+         R"({"type":"object","$defs":{"Id":{"type":"string"}},"properties":{"a":{"type":"array","items":{"$ref":"#/$defs/Id"}},"b":{"anyOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["a","b"],"additionalProperties":false})",
+         {{"a", Json::array({"p", "q"})}, {"b", "x y"}},
+         {{"a", Json::array({true})}, {"b", "x y"}}},
+        {"a schema that refers to its root",
+         R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"$ref":"#"}}},"required":["a"],"additionalProperties":false})",
+         {{"a", "x"}, {"b", Json::array({Json{{"a", "y"}, {"b", Json::array()}}})}},
+         {{"a", "x"}, {"b", Json::array({Json{{"c", "y"}}})}}},
+        {"a root that is a reference to a recursive definition",
+         R"({"$ref":"#/$defs/Node","$defs":{"Node":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"$ref":"#/$defs/Node"}}},"required":["a"],"additionalProperties":false}}})",
+         {{"a", "x"}, {"b", Json::array({Json{{"a", "y"}, {"b", Json::array()}}})}},
+         {{"a", "x"}, {"b", Json::array({Json{{"c", "y"}}})}}},
+        {"a parameter that is the whole schema",
+         R"({"type":"object","properties":{"a":{"type":"string"},"b":{"$ref":"#"}},"required":["a"],"additionalProperties":false})",
+         {{"a", "x"}, {"b", Json{{"a", "y"}, {"b", Json{{"a", "z"}}}}}},
+         {{"a", "x"}, {"b", Json{{"a", 1}}}}},
+        {"a reference to another parameter",
+         R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"$ref":"#/properties/a"}},"c":{"$ref":"#/properties/a"}},"required":["a","b","c"],"additionalProperties":false})",
+         {{"a", "x"}, {"b", Json::array({"y"})}, {"c", "z"}},
+         {{"a", "x"}, {"b", Json::array({2})}, {"c", "z"}}}};
+
+    int failures = 0;
+    for (const Case& item : cases) {
+        const std::vector<std::string> tools{
+            R"J({"type":"function","function":{"name":"f","strict":true,"parameters":)J" +
+            std::string(item.parameters) + "}}"};
+        const auto contract = contract_from_definitions(tools);
+        for (const Dialect& dialect : dialects) {
+            const std::string what = std::string(dialect.name) + ", " + item.name + ": ";
+            std::shared_ptr<ninfer::text::GrammarState> grammar;
+            try {
+                grammar = compiler.compile_format(dialect.format(*contract));
+            } catch (const std::invalid_argument& error) {
+                failures += fail(what + error.what());
+                continue;
+            }
+            // How many bytes of `call` the grammar follows; one more for its end.
+            const auto followed = [&](const std::string& call) {
+                auto state        = grammar->fork();
+                std::size_t count = 0;
+                try {
+                    for (const unsigned char ch : call) {
+                        state->accept(std::vector<ninfer::TokenId>{ch});
+                        ++count;
+                    }
+                    state->accept(std::vector<ninfer::TokenId>{256});
+                    ++count;
+                } catch (const std::logic_error&) {}
+                return count;
+            };
+            const std::string good = dialect.call(item.good);
+            const std::size_t end  = followed(good);
+            failures +=
+                check(end == good.size() + 1, what + "refused after " + good.substr(0, end));
+            const std::string bad = dialect.call(item.bad);
+            failures += check(followed(bad) < bad.size(), what + "accepted " + bad);
+        }
+    }
+
+    // Inkling's template writes a call's keys sorted, so a strict call has them in that order: the
+    // next prompt then repeats the call's tokens.
+    const std::vector<std::string> unsorted{
+        R"J({"type":"function","function":{"name":"f","strict":true,"parameters":{"type":"object","properties":{"b":{"type":"object","properties":{"z":{"type":"integer"},"y":{"type":"integer"}},"required":["z","y"]},"a":{"type":"integer"}},"required":["b","a"]}}})J"};
+    const auto grammar = compiler.compile_format(
+        fi::inkling_tool_call_text_format(*contract_from_definitions(unsorted)));
+    const std::string sorted = std::string(fi::kInklingCallOpen) +
+                               R"({"name": "f", "args": {"a": 1, "b": {"y": 2, "z": 3}}})" +
+                               std::string(fi::kInklingEnd);
+    try {
+        auto state = grammar->fork();
+        for (const unsigned char ch : sorted) { state->accept(std::vector<ninfer::TokenId>{ch}); }
+    } catch (const std::logic_error&) {
+        failures += fail("Inkling's strict call does not have its keys in the template's order");
+    }
+    return failures;
+}
+
 // A syntax that writes argument values raw between tags: a call to `write` inside its block.
 struct TaggedSyntax {
     std::string name, block_open, call_open, name_end, key_open, key_end, value_open, value_close,
@@ -2181,6 +2352,7 @@ int main() {
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_constrained_tool_envelope();
     failures += test_strict_tool_arguments();
+    failures += test_strict_references_of_every_dialect();
     failures += test_basic_legacy_parsing();
     failures += test_forced_call_decoder();
     failures += test_multiple_calls();

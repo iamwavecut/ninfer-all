@@ -31,11 +31,38 @@ std::size_t partial_suffix(std::string_view text, std::string_view marker) {
 
 using Json = nlohmann::ordered_json;
 
+// Where a call's schema holds the parameters' own.
+constexpr std::string_view kArgumentsPath = "/properties/args";
+
+// A strict tool's parameters' schema as a part of its call's: its references start at that part,
+// and its properties stand in the order in which the chat template writes a call's keys, sorted, so
+// that the next prompt repeats the call's tokens.
+void place_arguments_schema(Json& schema) {
+    if (!schema.is_object()) { return; }
+    for (auto& [key, value] : schema.items()) {
+        if (key == "$ref" && value.is_string()) {
+            value =
+                "#" + std::string(kArgumentsPath) + value.get_ref<const std::string&>().substr(1);
+        } else if (key == "properties" || key == "$defs" || key == "definitions") {
+            if (!value.is_object()) { continue; }
+            if (key == "properties") { value = nlohmann::json(value); }
+            for (Json& part : value) { place_arguments_schema(part); }
+        } else if (key == "anyOf" || key == "oneOf" || key == "allOf" || key == "prefixItems") {
+            for (Json& part : value) { place_arguments_schema(part); }
+        } else if (key == "items" || key == "additionalProperties") {
+            place_arguments_schema(value);
+        }
+    }
+}
+
 // A call's JSON for `tool`: its name, then its arguments, under the parameters' schema when the
 // tool is strict and any object otherwise.
 Json call_json(const ToolCallOutputContract::Tool& tool) {
-    Json arguments = tool.strict ? Json::parse(strict_tool_parameters_schema(tool))
-                                 : Json{{"type", "object"}};
+    Json arguments{{"type", "object"}};
+    if (tool.strict) {
+        arguments = Json::parse(strict_tool_parameters_schema(tool));
+        place_arguments_schema(arguments);
+    }
     Json schema{{"type", "object"},
                 {"properties",
                  Json{{"name", Json{{"const", tool.name}}}, {"args", std::move(arguments)}}},
