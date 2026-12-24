@@ -54,6 +54,7 @@ struct HybridCacheCounters {
     std::uint64_t endpoints_created   = 0;
     std::uint64_t host_image_writes   = 0;
     std::uint64_t host_block_writes   = 0;
+    std::uint64_t host_writes_refused = 0; // copies to the Host tier the driver had no memory for
     std::uint64_t host_image_restores = 0;
     std::uint64_t host_block_restores = 0; // prefetched blocks included
     std::uint64_t prefetched_blocks   = 0;
@@ -149,15 +150,16 @@ public:
     // ---- Host write-through (§9.3) --------------------------------------------------------------
     // Copies a Device-resident snapshot (image and tail) to Host slabs, evicting nothing worth
     // more than it and never `keep` (the lane's newest superseded tap, §9.3). Returns false when
-    // there is no Host tier or no slabs could be freed. The snapshot is pinned until the copy
-    // completes.
+    // there is no Host tier, no slabs could be freed or the driver refused the copy
+    // (HostCopyRefused). The snapshot is pinned until the copy completes.
     bool start_snapshot_host_write(runtime::prefix_cache::SnapshotRef snapshot,
                                    runtime::prefix_cache::SnapshotRef keep, cudaStream_t producer,
                                    cudaStream_t transfer);
     // Copies every Device-only node of `nodes` to a Host slab in one batch, evicting anything but
     // `keep` (the lane's newest superseded tap, §9.3) and no retained snapshot with a GDSF
     // priority above `claim` (the lane's snapshots, PrefixCacheIndex::retained_priority). Nodes
-    // are pinned until the copy completes. Stops early when the Host tier cannot free a slab.
+    // are pinned until the copy completes. Stops early when the Host tier cannot free a slab, and
+    // copies none when the driver refuses the batch.
     void start_block_host_writes(std::span<const runtime::prefix_cache::NodeRef> nodes,
                                  runtime::prefix_cache::SnapshotRef keep, double claim,
                                  cudaStream_t producer, cudaStream_t transfer);

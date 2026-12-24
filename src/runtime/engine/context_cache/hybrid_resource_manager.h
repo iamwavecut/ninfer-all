@@ -361,6 +361,7 @@ public:
         out.hybrid_endpoints_created       = hybrid.endpoints_created;
         out.hybrid_host_image_writes       = hybrid.host_image_writes;
         out.hybrid_host_block_writes       = hybrid.host_block_writes;
+        out.hybrid_host_writes_refused     = hybrid.host_writes_refused;
         out.hybrid_host_image_restores     = hybrid.host_image_restores;
         out.hybrid_host_block_restores     = hybrid.host_block_restores;
         out.hybrid_host_write_bytes        = hybrid.host_write_bytes;

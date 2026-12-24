@@ -1591,13 +1591,12 @@ struct Qwen4ExpCore::Impl {
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
-                context_image_store_options(cache, budget, reserve, profile, device,
+                context_image_store_options(cache, budget, reserve, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
                 profile,
-                [executor](std::uint32_t position) { return executor->image_bytes(position); },
-                {});
+                [executor](std::uint32_t position) { return executor->image_bytes(position); }, {});
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
             if (pin_images_ahead) {
@@ -2462,7 +2461,13 @@ struct Qwen4ExpCore::Impl {
                 const PrefixReusePath path         = store.images()[image].path;
                 const auto guard = store.protect(image);
                 retire(s);
-                if (restore_stored(s, tokens, media, r.lora_key)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens, media, r.lora_key);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     forget(slot);
                     slot.fed     = tokens;
                     slot.media   = media;

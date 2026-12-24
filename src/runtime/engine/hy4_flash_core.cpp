@@ -655,7 +655,7 @@ struct Hy4FlashCore::Impl {
                 "hy4-flash", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
                 executor->image_bytes(1), std::string(), cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1401,7 +1401,13 @@ struct Hy4FlashCore::Impl {
                 // move it: restore_stored finds it again.
                 const auto guard = store.protect(image);
                 retire(s);
-                if (restore_stored(s, tokens)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     slot.fed = std::move(tokens);
                     slot.anchor.clear();
                     reused       = from_store;

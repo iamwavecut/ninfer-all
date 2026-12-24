@@ -423,7 +423,7 @@ struct SequenceCore<Instance>::Impl {
                 i.draft_identity(),
                 cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device,
+                context_image_store_options(cache, budget, budget, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1289,7 +1289,13 @@ struct SequenceCore<Instance>::Impl {
                 // move it: restore_stored finds it again.
                 const auto guard = store.protect(image);
                 retire(s);
-                if (restore_stored(s, tokens, media, r.lora_key)) {
+                bool restored = false;
+                try {
+                    restored = restore_stored(s, tokens, media, r.lora_key);
+                } catch (const RequestError&) {
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
                     forget(slot);
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);

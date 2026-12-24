@@ -10,6 +10,7 @@
 #include "core/device_wait.h"
 #include "core/elastic_buffer.h"
 #include "core/gdn_replay_records.h"
+#include "core/host_copy.h"
 #include "core/host_worker_pool.h"
 #include "core/image_blocks.h"
 #include "core/layout.h"
@@ -13998,43 +13999,56 @@ struct Executor::Impl {
     }
 
     // Copies between a sequence image's regions and host pages (to the host when `save`), from
-    // page `first_page` on, on the regions' streams, and waits for the copies. The image runs
-    // through the pages in order, each holding `page_bytes` of it.
+    // page `first_page` on, on the regions' streams, and waits for the copies, also where the
+    // driver refuses one (HostCopyRefused). The image runs through the pages in order, each
+    // holding `page_bytes` of it.
     std::uint64_t copy_image(const std::vector<ImageRegion>& regions, std::span<std::byte* const> pages,
                     std::size_t page_bytes, bool save, std::size_t first_page = 0) {
         const std::uint64_t total = region_bytes(regions);
         if (page_bytes == 0 || pages.size() < (total + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("qwen4_exp image: the pages do not hold the image");
         }
+        const auto settle = [&] {
+            for (auto& rank : ranks) {
+                RankBinding bind(device, rank.rank);
+                CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            }
+        };
         const std::uint64_t begin = std::uint64_t(first_page) * page_bytes;
         std::uint64_t at = 0, skipped = 0;
-        for (const ImageRegion& region : regions) {
+        const auto copy_region = [&](const ImageRegion& region) {
             if (!region.device) {
                 at += region.bytes;
                 skipped += region.bytes;
-                continue;
+                return;
             }
             const auto held = static_cast<std::size_t>(
                 std::min<std::uint64_t>(region.bytes, begin > at ? begin - at : 0));
             at += held;
-            if (held == region.bytes) { continue; }
+            if (held == region.bytes) { return; }
             RankBinding bind(device, region.rank);
-            auto* device_bytes = static_cast<std::byte*>(region.device) + held;
+            const cudaStream_t stream = ranks[region.rank].stream;
+            auto* state               = static_cast<std::byte*>(region.device) + held;
             for (std::size_t left = region.bytes - held; left > 0;) {
                 const std::size_t in_page = std::min<std::size_t>(left, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                CUDA_CHECK(cudaMemcpyAsync(save ? static_cast<void*>(host) : device_bytes,
-                                           save ? static_cast<void*>(device_bytes) : host, in_page,
-                                           cudaMemcpyDefault, ranks[region.rank].stream));
-                device_bytes += in_page;
+                // The state itself may lie in host memory (--kv-resident).
+                queue_optional_host_copy(stream, [&] {
+                    return cudaMemcpyAsync(save ? host : state, save ? state : host, in_page,
+                                           cudaMemcpyDefault, stream);
+                });
+                state += in_page;
                 left -= in_page;
                 at += in_page;
             }
+        };
+        try {
+            for (const ImageRegion& region : regions) { copy_region(region); }
+        } catch (const HostCopyRefused&) {
+            settle();
+            throw;
         }
-        for (auto& rank : ranks) {
-            RankBinding bind(device, rank.rank);
-            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
-        }
+        settle();
         return total - skipped;
     }
 

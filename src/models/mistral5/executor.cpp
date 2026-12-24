@@ -12,6 +12,7 @@
 #include "core/tensor_parallel.h"
 #include "core/tensor_split.h"
 #include "core/cpu_spin_pool.h"
+#include "core/host_copy.h"
 #include "core/vmm.h"
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
@@ -2326,10 +2327,8 @@ struct Core {
                 const auto n    = std::min(bytes, page_bytes - off % page_bytes);
                 if (off / page_bytes < first_page) {
                     // held already
-                } else if (load) {
-                    CUDA_CHECK(cudaMemcpyAsync(data, host, n, cudaMemcpyHostToDevice, stream));
                 } else {
-                    CUDA_CHECK(cudaMemcpyAsync(host, data, n, cudaMemcpyDeviceToHost, stream));
+                    copy_image_run(data, host, n, !load, stream);
                 }
                 off += n;
                 data += n;

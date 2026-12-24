@@ -1852,6 +1852,7 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.endpoints_created               = counters.endpoints_created;
     out.host_image_writes               = counters.host_image_writes;
     out.host_block_writes               = counters.host_block_writes;
+    out.host_writes_refused             = counters.host_writes_refused;
     out.host_image_restores             = counters.host_image_restores;
     out.host_block_restores             = counters.host_block_restores;
     out.host_tail_restores              = counters.host_tail_restores;

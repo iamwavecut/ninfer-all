@@ -4,6 +4,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/host_copy.h"
 #include "core/image_blocks.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -1441,12 +1442,8 @@ struct Executor::Impl {
                 std::byte* host         = pages[at / page_bytes] + at % page_bytes;
                 if (at / page_bytes < first_page) {
                     // held already
-                } else if (save) {
-                    check_cuda(cudaMemcpyAsync(host, state, piece, cudaMemcpyDeviceToHost, stream),
-                               "save_image d2h");
                 } else {
-                    check_cuda(cudaMemcpyAsync(state, host, piece, cudaMemcpyHostToDevice, stream),
-                               "load_image h2d");
+                    copy_image_run(state, host, piece, save, stream);
                 }
                 state += piece;
                 at += piece;

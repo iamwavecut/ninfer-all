@@ -263,6 +263,8 @@ public:
                         RankStreams streams = {});
     // Segmented host images: the packed host image byte o lives at
     // segments[o / segment_bytes] + o % segment_bytes (fixed-size slabs of a shared pinned pool).
+    // The slabs are a cache's, so copy_to_host_segments throws HostCopyRefused (core/host_copy.h)
+    // where the driver has no memory for a copy; every other copy here is needed.
     void copy_to_host_segments(std::int32_t source, std::span<std::byte* const> segments,
                                std::size_t segment_bytes, RankStreams streams = {}) const;
     // The bytes [begin, begin + bytes) of the packed host image.

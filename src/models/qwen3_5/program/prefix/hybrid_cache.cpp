@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_wait.h"
+#include "core/host_copy.h"
 #include "core/paged_kv_view.h"
 
 #include <algorithm>
@@ -372,6 +373,16 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         index_->unpin_snapshot(snapshot);
         return false;
     }
+    const auto abandon = [&]() noexcept {
+        // Copies may be in flight into the slabs; they return to the index only once idle.
+        (void)ninfer::wait_for_stream(transfer);
+        if (!pending_.empty() && pending_.back().snapshot == snapshot) {
+            if (pending_.back().done != nullptr) { spare_events_.push_back(pending_.back().done); }
+            pending_.pop_back();
+        }
+        index_->abort_snapshot_host_fill(snapshot);
+        index_->unpin_snapshot(snapshot);
+    };
     try {
         const SnapshotView view = index_->snapshot(snapshot);
         std::vector<std::byte*> segments;
@@ -398,15 +409,13 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         CUDA_CHECK(cudaEventRecord(pending_.back().done, transfer));
         ++counters_.host_image_writes;
         counters_.host_write_bytes += bytes;
+    } catch (const HostCopyRefused&) {
+        // The snapshot stays on the Device alone.
+        abandon();
+        ++counters_.host_writes_refused;
+        return false;
     } catch (...) {
-        // Copies may be in flight into the slabs; they return to the index only once idle.
-        (void)ninfer::wait_for_stream(transfer);
-        if (!pending_.empty() && pending_.back().snapshot == snapshot) {
-            if (pending_.back().done != nullptr) { spare_events_.push_back(pending_.back().done); }
-            pending_.pop_back();
-        }
-        index_->abort_snapshot_host_fill(snapshot);
-        index_->unpin_snapshot(snapshot);
+        abandon();
         throw;
     }
     return true;
@@ -444,15 +453,22 @@ void HybridPrefixCache::start_block_host_writes(std::span<const NodeRef> nodes, 
         throw;
     }
     if (write.nodes.empty()) { return; }
+    const auto abandon = [&]() noexcept {
+        (void)ninfer::wait_for_stream(transfer);
+        if (write.done != nullptr) { spare_events_.push_back(write.done); }
+        abort_batch();
+    };
     try {
         order_after(producer, transfer);
         enqueue_to_host(write_scratch_, transfer);
         write.done = take_event();
         CUDA_CHECK(cudaEventRecord(write.done, transfer));
+    } catch (const HostCopyRefused&) {
+        abandon();
+        ++counters_.host_writes_refused;
+        return;
     } catch (...) {
-        (void)ninfer::wait_for_stream(transfer);
-        if (write.done != nullptr) { spare_events_.push_back(write.done); }
-        abort_batch();
+        abandon();
         throw;
     }
     counters_.host_block_writes += write.nodes.size();

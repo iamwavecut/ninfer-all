@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_wait.h"
+#include "core/host_copy.h"
 #include "core/host_kv_arena.h"
 #include "ninfer/request.h"
 
@@ -905,7 +906,8 @@ void DeviceKVPagePool::copy_residue_page(std::size_t first_sibling, std::int32_t
 void DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t plane_begin,
                                      std::size_t plane_end, std::int32_t first, std::size_t count,
                                      std::byte* host_base, std::size_t host_pitch,
-                                     const HostKVPageLayout& host, RankStreams streams) const {
+                                     const HostKVPageLayout& host, RankStreams streams,
+                                     HostCopyNeed need) const {
     const bool to_host = kind == cudaMemcpyDeviceToHost;
     for (std::size_t plane_index = plane_begin; plane_index < plane_end; ++plane_index) {
         const Tensor& plane                 = planes_[plane_index];
@@ -926,6 +928,13 @@ void DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t plane_begi
         const std::int64_t local     = residue_pages_below(geometry, first);
         std::byte* host_plane_base   = host_base + skip * host_pitch + host_plane.offset;
         const std::size_t row_pitch  = host_pitch * stride;
+        const auto queue             = [&](const auto& call) {
+            if (need == HostCopyNeed::Optional) {
+                queue_optional_host_copy(stream, call);
+            } else {
+                CUDA_CHECK(queue_host_copy(stream, call));
+            }
+        };
         const auto copy = [&](std::byte* host_ptr, unsigned char* device_ptr,
                               std::size_t device_pitch, std::size_t width) {
             if (rows > 1 && stride > 1 && row_pitch > device_max_copy_pitch()) {
@@ -933,19 +942,20 @@ void DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t plane_begi
                 for (std::size_t row = 0; row < rows; ++row) {
                     std::byte* h       = host_ptr + row * row_pitch;
                     unsigned char* d   = device_ptr + row * device_pitch;
-                    CUDA_CHECK(cudaMemcpyAsync(to_host ? static_cast<void*>(h) : d,
+                    queue([&] {
+                        return cudaMemcpyAsync(to_host ? static_cast<void*>(h) : d,
                                                to_host ? static_cast<const void*>(d) : h, width,
-                                               kind, stream));
+                                               kind, stream);
+                    });
                 }
                 return;
             }
-            if (to_host) {
-                CUDA_CHECK(cudaMemcpy2DAsync(host_ptr, row_pitch, device_ptr, device_pitch, width,
-                                             rows, cudaMemcpyDeviceToHost, stream));
-            } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(device_ptr, device_pitch, host_ptr, row_pitch, width,
-                                             rows, cudaMemcpyHostToDevice, stream));
-            }
+            queue([&] {
+                return to_host ? cudaMemcpy2DAsync(host_ptr, row_pitch, device_ptr, device_pitch,
+                                                   width, rows, cudaMemcpyDeviceToHost, stream)
+                               : cudaMemcpy2DAsync(device_ptr, device_pitch, host_ptr, row_pitch,
+                                                   width, rows, cudaMemcpyHostToDevice, stream);
+            });
         };
         if (this->geometry().device_plane_order == PagedKVPlaneOrder::PageMajor) {
             copy(host_plane_base, device_base + local * plane.nb[3], plane.nb[3],
@@ -1084,7 +1094,7 @@ void DeviceKVPagePool::copy_to_host_records(std::span<const DeviceKVPageHandle> 
         const std::size_t end = host_record_run_end(source, addresses, record_groups, begin,
                                                     layout.page_stride, max_pitch, pitch);
         copy_host_run(cudaMemcpyDeviceToHost, 0, planes_.size(), source[begin].index_, end - begin,
-                      records[begin], pitch, layout, streams);
+                      records[begin], pitch, layout, streams, HostCopyNeed::Optional);
         begin = end;
     }
 }

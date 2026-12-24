@@ -324,7 +324,9 @@ public:
     // pitch are copied as one strided transfer per plane. A strided transfer must stay inside one
     // pinned allocation and within the device's maximum copy pitch: `record_groups` (empty, or
     // one id per record) names the allocation each record lies in, and records of different
-    // groups, or further apart than the maximum pitch, are never joined into one run.
+    // groups, or further apart than the maximum pitch, are never joined into one run. The records
+    // are a cache's, so copy_to_host_records throws HostCopyRefused (core/host_copy.h) where the
+    // driver has no memory for a copy; every other copy here is needed, and ends the process.
     void copy_to_host_records(std::span<const DeviceKVPageHandle> source,
                               std::span<std::byte* const> records,
                               std::span<const std::uint32_t> record_groups,
@@ -358,10 +360,12 @@ private:
     // One page from the residue sibling holding `source` to the one holding `destination`.
     void copy_residue_page(std::size_t first_sibling, std::int32_t source,
                            std::int32_t destination, RankStreams streams) const;
+    // Whether the run can do without a copy the driver refuses (core/host_copy.h).
+    enum class HostCopyNeed : std::uint8_t { Required, Optional };
     void copy_host_run(cudaMemcpyKind kind, std::size_t plane_begin, std::size_t plane_end,
                        std::int32_t first, std::size_t count, std::byte* host_base,
-                       std::size_t host_pitch, const HostKVPageLayout& host,
-                       RankStreams streams) const;
+                       std::size_t host_pitch, const HostKVPageLayout& host, RankStreams streams,
+                       HostCopyNeed need = HostCopyNeed::Required) const;
     [[nodiscard]] static std::size_t host_record_run_end(std::span<const DeviceKVPageHandle> pages,
                                                          std::span<const std::byte* const> records,
                                                          std::span<const std::uint32_t> groups,
