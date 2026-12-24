@@ -16,6 +16,7 @@
 #include "core/cpu_spin_pool.h"
 #include "core/host_copy.h"
 #include "models/deepseek_v41/cpu_experts.h"
+#include "models/deepseek_v41/first_token_experts.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/deepseek_v41/vision.h"
 #include "models/kv_page_pool.h"
@@ -39,6 +40,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -245,6 +247,8 @@ struct LayerPlan : models::ExpertBankFormats {
                 *index_weights = nullptr;
     const float *router = nullptr, *router_bias = nullptr;
     const float* image_bias = nullptr; // with the vision tower: the router's bias of image tokens
+    // The biases of every token but the first (plan_route_guard), null without a guarded expert.
+    const float *guard_bias = nullptr, *guard_image_bias = nullptr;
     DeviceBuffer tables; // device experts: [E] gate, [E] up, [E] gate_up, [E] down
     // A drafter block under --draft-experts: its kept experts' weights, router rows and biases.
     DeviceBuffer kept_experts, kept_router;
@@ -529,6 +533,10 @@ struct Executor::Impl {
     std::vector<ImageRows> step_images;
     std::vector<std::uint8_t> step_dead;
     const std::uint8_t* image_mask = nullptr;
+    // ExecutorOptions::first_token_expert_guard: the guarded blocks' biases, and the tokens of the
+    // current pass's rows.
+    DeviceBuffer d_guard;
+    const std::int32_t* row_tokens = nullptr;
     // Decode attention splits: one count for every row count, so a row sums its keys in the same
     // order however many rows its pass decodes (a verified draft's values are plain decoding's).
     int decode_splits = 1;
@@ -914,6 +922,7 @@ struct Executor::Impl {
             engram_scratch.resize(engram_rows);
         }
         if (options.vision_max_patches > 0) { plan_vision(rows); }
+        if (options.first_token_expert_guard) { plan_route_guard(); }
         span_borrow_bytes = growing && span_tokens != 0 ? span_buffers(span_tokens) : 0;
         workspace_bytes   = plan_workspace(growing ? 0 : span_tokens);
         if (tower) { workspace_bytes = std::max(workspace_bytes, tower->workspace_bytes()); }
@@ -1522,6 +1531,51 @@ struct Executor::Impl {
         const auto row_values   = std::size_t(vc.max_image_tokens) * hidden;
         const auto patch_values = std::size_t(options.vision_max_patches) * vc.patch_features();
         d_media                 = DeviceBuffer(std::max(row_values, patch_values) * 2);
+    }
+
+    // Each guarded block's router biases with its first-token experts ranked last. Startup only.
+    void plan_route_guard() {
+        // Below any score plus a stored bias.
+        constexpr float kLast   = -1.0e4F;
+        const std::size_t kinds = tower ? 2 : 1;
+        std::vector<std::size_t> blocks;
+        for (const FirstTokenExpert& f : kFirstTokenExperts) {
+            std::array<float, 4> row{};
+            const bool stored = f.layer < layers.size() && f.expert < experts;
+            if (stored) {
+                CUDA_CHECK(cudaMemcpy(row.data(),
+                                      layers[f.layer].router + std::size_t(f.expert) * hidden,
+                                      sizeof(row), cudaMemcpyDeviceToHost));
+            }
+            for (std::size_t i = 0; i < row.size(); ++i) {
+                if (!stored || std::bit_cast<std::uint32_t>(row[i]) != std::uint32_t(f.router[i])
+                                                                           << 16U) {
+                    throw std::invalid_argument(
+                        "--bos-expert-guard needs the routers of DeepSeek-V4.1-Flash-1214: this "
+                        "model routes block " +
+                        std::to_string(f.layer) + "'s expert " + std::to_string(f.expert) +
+                        " by another row");
+                }
+            }
+            if (blocks.empty() || blocks.back() != f.layer) { blocks.push_back(f.layer); }
+        }
+        const std::size_t row = std::size_t(experts);
+        std::vector<float> biases(blocks.size() * kinds * row);
+        d_guard = DeviceBuffer(biases.size() * sizeof(float));
+        for (std::size_t b = 0; b < blocks.size(); ++b) {
+            LayerPlan& p = layers[blocks[b]];
+            for (std::size_t kind = 0; kind < kinds; ++kind) {
+                const std::size_t at = (b * kinds + kind) * row;
+                CUDA_CHECK(cudaMemcpy(biases.data() + at, kind == 0 ? p.router_bias : p.image_bias,
+                                      row * sizeof(float), cudaMemcpyDeviceToHost));
+                for (const FirstTokenExpert& f : kFirstTokenExperts) {
+                    if (f.layer == blocks[b]) { biases[at + f.expert] = kLast; }
+                }
+                (kind == 0 ? p.guard_bias : p.guard_image_bias) =
+                    static_cast<const float*>(d_guard.p) + at;
+            }
+        }
+        d_guard.copy_from_host(biases.data(), biases.size() * sizeof(float));
     }
 
     [[nodiscard]] std::uint64_t vision_owned_bytes() const noexcept {
@@ -4080,7 +4134,8 @@ struct Executor::Impl {
                 ? delivery->route_bias(std::size_t(p.delivery_layer), options.expert_route_bias)
                 : ExpertRouteBias{};
         kernels::route(logits, p.router_bias, t, e, k, config.routed_scaling_factor, ids, weights,
-                       stream, p.image_bias, p.image_bias != nullptr ? image_mask : nullptr, held);
+                       stream, p.image_bias, p.image_bias != nullptr ? image_mask : nullptr, held,
+                       {p.guard_bias, p.guard_image_bias, row_tokens, kFirstToken});
         const auto* xb   = static_cast<const __nv_bfloat16*>(x.data);
         if (p.stq) {
             // An STQ drafter block's resident experts: a pair per routed expert of a row through its
@@ -4459,6 +4514,7 @@ struct Executor::Impl {
                                                                            : steps.size();
         prompt_pass = s.chunk;
         image_mask  = step_images.empty() ? nullptr : static_cast<const std::uint8_t*>(d_image.p) + s.row;
+        row_tokens  = static_cast<const std::int32_t*>(d_tokens.p) + s.row;
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = alloc<float>(std::size_t(t) * streams * hidden);
@@ -4495,6 +4551,7 @@ struct Executor::Impl {
                                 co.comb + std::size_t(row) * streams * streams};
         };
         const std::uint8_t* const images = image_mask;
+        const std::int32_t* const tokens = row_tokens;
         // A DSpine drafter's taps: a prompt call's rows it keeps, a decode or verification pass's
         // every row.
         const int spine_row = !spine ? t : s.chunk ? s.spine_row : 0;
@@ -4569,6 +4626,7 @@ struct Executor::Impl {
             float* hr            = h + std::size_t(r) * streams * hidden;
             const Coefficients a = rows_of(attention_site, r), f = rows_of(ffn_site, r);
             image_mask           = images == nullptr ? nullptr : images + r;
+            row_tokens            = tokens + r;
             const LoopPlanes rows = loop_rows(planes, r);
             const float* entered =
                 loop_enter(visit, hr, part.t, rows,
@@ -4597,6 +4655,7 @@ struct Executor::Impl {
             fast_guard.active  = false;
         }
         image_mask = images;
+        row_tokens = tokens;
         if (span.end < steps.size()) { return; }
         if (!s.kv_only) {
             spine_tap(std::size_t(steps.back().layer), h, spine_row, t, spine_row);
@@ -4638,6 +4697,7 @@ struct Executor::Impl {
                     std::span<const int> spine_at, int t, int logit_rows) {
         prompt_pass = true;
         image_mask  = nullptr;
+        row_tokens  = static_cast<const std::int32_t*>(d_tokens.p);
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = alloc<float>(std::size_t(t) * streams * hidden);
@@ -4987,6 +5047,7 @@ struct Executor::Impl {
                 image_mask = step_images.empty()
                                  ? nullptr
                                  : static_cast<const std::uint8_t*>(d_image.p) + lo;
+                row_tokens = static_cast<const std::int32_t*>(d_tokens.p) + lo;
                 // The first block reads stream 0; a later one the previous visit's ffn site, a
                 // later pass's first the anchor's.
                 const LoopPlanes rows = loop_rows(planes, lo);

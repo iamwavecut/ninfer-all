@@ -406,6 +406,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.prefill_tail       = options.prefill_tail;
     executor.prefill_tail_rows  = options.prefill_tail_rows;
     executor.iq1m_matrix        = options.iq1m_expert_matrix;
+    executor.first_token_expert_guard = options.first_token_expert_guard;
     // A span of `budget` positions holds rows x (columns + 1) + 2 of them, so its rows x columns
     // aligner cells, of r x r patches each, are at most budget - 3.
     if (vision_budget >= 4) {
@@ -1098,6 +1099,7 @@ struct DeepSeekV41Core::Impl {
                 }
                 if (options.loop_depth.scope == LoopScope::Thinking) { loop += "-think"; }
             }
+            if (options.first_token_expert_guard) { loop += "-bosguard"; }
             const std::string profile = context_image_profile(
                 "deepseek_v41", i.model->info().artifact_id, options.kv_cache,
                 executor->image_bytes(0),
