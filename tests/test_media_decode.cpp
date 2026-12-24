@@ -5,6 +5,7 @@
 #include "png_fixtures_generated.h"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstddef>
