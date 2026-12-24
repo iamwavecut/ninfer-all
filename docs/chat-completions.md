@@ -145,12 +145,14 @@ value text, while `<` or the end of the output, after optional whitespace, makes
 value. A value therefore cannot contain a closing parameter tag followed by markup, nor an unmatched
 nested parameter opener; either makes the call malformed.
 
-The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escape either. A value of
-theirs may quote whole calls; a closing tag inside a value ends it only when the next argument or the
-end of the call follows. A string of a Gemma 4 call may quote calls that hold no strings. When a call
-breaks off inside a value, the text after it arrives at the end of the turn, and the call stays text
-when the output was cut there. A repeated argument keeps its last value. A number keeps the digits
-the model wrote, also an integer past 64 bits.
+The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escape either. A string
+there is all that stands between its tags, its first and last line breaks included; Qwen's syntax
+puts a line break of its own on each side, which is not part of the value. A value of theirs may
+quote whole calls; a closing tag inside a value ends it only when the next argument or the end of the
+call follows. A string of a Gemma 4 call may quote calls that hold no strings. When a call breaks off
+inside a value, the text after it arrives at the end of the turn, and the call stays text when the
+output was cut there. A repeated argument keeps its last value. A number keeps the digits the model
+wrote, also an integer past 64 bits.
 
 A value of a parameter declared as an array or an object, and not as a string, ends with its last
 bracket, whatever its strings quote. A model may leave out the closing tags or brackets behind such a

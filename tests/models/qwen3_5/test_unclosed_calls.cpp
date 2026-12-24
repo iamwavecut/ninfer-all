@@ -96,12 +96,16 @@ constexpr const char* kPing =
     R"({"type":"function","function":{"name":"ping","parameters":{"type":"object",)"
     R"("properties":{}}}})";
 
+constexpr const char* kKeep =
+    R"({"type":"function","function":{"name":"keep","parameters":{"type":"object","properties":{)"
+    R"("text":{"type":"string"},"any":{}}}}})";
+
 constexpr const char* kList =
     R"({"type":"function","function":{"name":"list","parameters":{"type":"object",)"
     R"("properties":{"path":{"type":"string"}}}}})";
 
 std::shared_ptr<const fi::ToolCallOutputContract> contract(std::string_view forced = {}) {
-    const std::vector<std::string> tools = {kEdit, kSay, kPing, kList};
+    const std::vector<std::string> tools = {kEdit, kSay, kPing, kList, kKeep};
     return fi::build_tool_call_output_contract(tools, true, forced);
 }
 
@@ -399,6 +403,25 @@ void test_quoted_tags(const Family& family) {
 }
 
 // A forced call at the output limit lacks no more than its closing tag.
+// A string is what stands between its tags, a file's last line break included. Only Qwen's syntax
+// puts line breaks of its own there.
+void test_string_ends(const Family& family) {
+    for (const std::string value : {"a\n", "\na\n\n", "\n", "\r\n", "  a ", " null\n"}) {
+        expect_calls(
+            family, family.block_open + family.call("keep", {{"text", value}}) + family.block_close,
+            Json::array({Json::array({"keep", {{"text", value}}})}), "a string's own line breaks");
+        if (family.name != "Qwen" && family.name != "DeepSeek") {
+            // A parameter without a type: text that is no JSON is a string.
+            const Json any = value == " null\n" ? Json(nullptr) : Json(value);
+            expect_calls(family,
+                         family.block_open + family.call("keep", {{"any", value}}) +
+                             family.block_close,
+                         Json::array({Json::array({"keep", {{"any", any}}})}),
+                         "the line breaks of a value without a type");
+        }
+    }
+}
+
 void test_forced_calls() {
     const auto read = family_reader<fi::Hy4ToolCallDecoder>("edit");
     const std::string key(fi::kHy4KeyClose), value(fi::kHy4ValueOpen), end(fi::kHy4ValueClose),
@@ -495,6 +518,7 @@ int main() {
     for (const Family& family : tag_families()) {
         test_tags(family);
         test_quoted_tags(family);
+        test_string_ends(family);
     }
     test_forced_calls();
     test_declared_twice();
