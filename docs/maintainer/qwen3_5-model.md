@@ -576,7 +576,10 @@ rows are not assumed zero and do not become public tokens.
 Token spelling, special-token roles and EOS are derived from loaded resources. The frontend checks
 the tokenizer's supported BPE/normalization semantics and token-domain agreement. The chat
 template runs in NInfer's Jinja engine (`third_party/llama-jinja`), compiled once when the model
-loads. Mode sampling presets are architecture-owned, with explicit application/request overrides.
+loads. An official Qwen3.6 or Qwen3.8 text, recognized by its SHA-256, has the maintained text
+compiled beside it (`frontend/maintained_template.cpp.in`), which renders only the conversations that
+the official one refuses. Mode sampling presets are architecture-owned, with explicit
+application/request overrides.
 Resource loading does not infer execution identity from tokenizer filenames, release names or
 sampling values.
 

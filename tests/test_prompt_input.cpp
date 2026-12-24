@@ -102,7 +102,10 @@ int main() {
          .leading_instruction_bytes = 3});
     ninfer::product::apply_structured_output_instruction(
         leading, {ninfer::StructuredOutputKind::JsonObject, {}});
-    if (leading.messages.size() != 1 || leading.messages[0].parts[0].text != "answer" ||
+    if (leading.messages.size() != 1 || leading.messages[0].parts.size() != 2 ||
+        leading.messages[0].parts[0].text != "answer" ||
+        !leading.messages[0].parts[1].text.starts_with("\n\n") ||
+        !leading.messages[0].parts[1].continues_previous ||
         leading.context_cache.markers[0].leading_instruction_bytes != 3) {
         std::cerr << "structured instruction moved caller instruction boundary\n";
         return 1;

@@ -1,31 +1,7 @@
 # The measured device route profiles ship inside the binary: device_profiles.json (ninfer-calibrate
 # --print output of each part, merged) becomes a string in the generated source.
-set(NINFER_DEVICE_PROFILES_FILE ${CMAKE_CURRENT_SOURCE_DIR}/engine/device_profiles.json)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${NINFER_DEVICE_PROFILES_FILE})
-file(READ ${NINFER_DEVICE_PROFILES_FILE} _ninfer_profiles_rest)
-# MSVC rejects a string literal over 16,380 bytes (C2026) and adjacent literals that join to over
-# 65,535 (C1091), so the JSON goes in as an array of raw literals of at most 8 KiB, each ending on a
-# line boundary, which the generated function joins once. Each part is an `sv` literal, whose
-# length the compiler already knows: with libstdc++, Clang measures a plain literal's characters one
-# step at a time and exceeds its constexpr step budget over the whole array.
-set(NINFER_DEVICE_PROFILES_PARTS "")
-string(LENGTH "${_ninfer_profiles_rest}" _ninfer_profiles_length)
-while(_ninfer_profiles_length GREATER 0)
-  set(_ninfer_profiles_cut ${_ninfer_profiles_length})
-  if(_ninfer_profiles_length GREATER 8192)
-    string(SUBSTRING "${_ninfer_profiles_rest}" 0 8192 _ninfer_profiles_head)
-    string(FIND "${_ninfer_profiles_head}" "\n" _ninfer_profiles_cut REVERSE)
-    if(_ninfer_profiles_cut LESS 0)
-      message(FATAL_ERROR "device_profiles.json has a line longer than 8 KiB")
-    endif()
-    math(EXPR _ninfer_profiles_cut "${_ninfer_profiles_cut} + 1")
-  endif()
-  string(SUBSTRING "${_ninfer_profiles_rest}" 0 ${_ninfer_profiles_cut} _ninfer_profiles_part)
-  string(SUBSTRING "${_ninfer_profiles_rest}" ${_ninfer_profiles_cut} -1 _ninfer_profiles_rest)
-  string(APPEND NINFER_DEVICE_PROFILES_PARTS
-         "            R\"ninfer_json(${_ninfer_profiles_part})ninfer_json\"sv,\n")
-  string(LENGTH "${_ninfer_profiles_rest}" _ninfer_profiles_length)
-endwhile()
+ninfer_text_literals(NINFER_DEVICE_PROFILES_PARTS
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine/device_profiles.json)
 configure_file(engine/device_profiles_builtin.cpp.in
                ${CMAKE_CURRENT_BINARY_DIR}/engine/device_profiles_builtin.cpp @ONLY)
 

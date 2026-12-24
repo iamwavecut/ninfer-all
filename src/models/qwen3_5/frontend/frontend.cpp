@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/gemma_output.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
+#include "models/qwen3_5/frontend/maintained_template.h"
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
@@ -19,6 +20,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
+#include "runtime/engine/diagnostics.h"
 #include "text/unicode.h"
 #include "text/bad_words.h"
 #include "text/banned_scripts.h"
@@ -389,7 +391,7 @@ void validate_tokenizer_config(const FrontendResources& resources) {
 
 fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resources,
                                                const std::filesystem::path& override_path,
-                                               bool qwen = true) {
+                                               const DiagnosticObserver* diagnostics, bool qwen) {
     if (qwen) { validate_tokenizer_config(resources); }
     nlohmann::ordered_json tokens = nlohmann::ordered_json::object();
     const auto config             = nlohmann::ordered_json::parse(resources.tokenizer_config_json);
@@ -421,7 +423,21 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
             throw std::invalid_argument("cannot read chat template: " + name);
         }
     }
-    return fi::CompiledChatTemplate::resolve(source, std::move(name), std::move(tokens));
+    auto compiled         = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
+    const auto maintained = qwen && override_path.empty() ? fi::maintained_template(source)
+                                                          : std::nullopt;
+    if (maintained) {
+        compiled.set_fallback(fi::CompiledChatTemplate::resolve(
+            maintained->source, std::string(maintained->name), std::move(tokens)));
+        runtime::publish_diagnostic(
+            diagnostics ? *diagnostics : DiagnosticObserver{}, DiagnosticLevel::Info,
+            "chat template: %.*s's official text; NInfer's %.*s renders the conversations it "
+            "refuses (a system or developer message after the first message, tool results without "
+            "their user message)",
+            static_cast<int>(maintained->release.size()), maintained->release.data(),
+            static_cast<int>(maintained->name.size()), maintained->name.data());
+    }
+    return compiled;
 }
 
 [[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
@@ -461,6 +477,7 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
             switch (part.kind) {
             case MessagePartKind::Text:
                 target.parts.push_back(fi::ChatPart::text_part(std::move(part.text)));
+                target.parts.back().continues_previous = part.continues_previous;
                 break;
             case MessagePartKind::Media: {
                 if (part.media.bytes.empty()) {
@@ -1188,7 +1205,7 @@ class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, FrontendOptions options)
         : chat_template(
-              compile_chat_template(resources, options.chat_template_path,
+              compile_chat_template(resources, options.chat_template_path, options.diagnostics,
                                     options.architecture != Architecture::Gemma4 &&
                                         options.architecture != Architecture::Mistral5 &&
                                         options.architecture != Architecture::Flint &&

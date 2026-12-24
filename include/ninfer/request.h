@@ -393,6 +393,10 @@ struct MessagePart {
     MessagePartKind kind = MessagePartKind::Text;
     std::string text;
     OwnedMedia media;
+    // The text goes on where the previous part's text ended: in a message without media nothing
+    // comes between the two, also in a format that separates parts (DeepSeek-V4.1, by a blank
+    // line).
+    bool continues_previous = false;
 };
 
 struct ChatMessage {
@@ -529,7 +533,7 @@ struct PromptCacheMarker {
     PromptCacheMarkerKind kind         = PromptCacheMarkerKind::SharedStablePrefix;
     SharedCandidateEvidence evidence   = SharedCandidateEvidence::ExplicitBoundary;
     PromptCacheMarkerLocation location = PromptCacheMarkerLocation::MessageBoundary;
-    // Byte count within the untrimmed leading System/Developer message.
+    // Byte count within the untrimmed text of the leading System/Developer message's parts.
     std::uint32_t leading_instruction_bytes = 0;
     std::uint32_t after_tool_count          = 0;
     // For MessagePartBoundary, after_message_count identifies the containing message using a

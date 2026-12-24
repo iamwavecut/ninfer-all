@@ -1148,6 +1148,18 @@ int test_previous_response_call_graph() {
                       }) == "invalid_tool_history",
                       "non-prefix partial tool results are rejected");
 
+    Json repeated = reordered_body;
+    repeated["input"].push_back(repeated["input"].front());
+    const OpenAIResponsesCreateRequest repeated_request =
+        parse_openai_responses_create_request(repeated, limits());
+    const ApiError repeated_error = api_error([&] {
+        (void)resolve_openai_responses_prompt(repeated_request.prompt, store, "resp_repeated",
+                                              true);
+    });
+    failures += check(repeated_error.code == "invalid_tool_history" &&
+                          repeated_error.message.starts_with("duplicate function_call_output"),
+                      "a second result of one call is rejected");
+
     Json unknown     = reordered_body;
     unknown["input"] = Json::array(
         {Json{{"type", "function_call_output"}, {"call_id", "call_unknown"}, {"output", "x"}}});

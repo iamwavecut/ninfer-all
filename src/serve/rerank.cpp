@@ -98,7 +98,8 @@ GenerationRequest make_rerank_judgement(const RerankRequest& request, const std:
     ChatTurn user = text_turn(ChatRole::User, "<Instruct>: " + request.instruction +
                                                   "\n<Query>: " + request.query + "\n<Document>: ");
     user.content.front().cache_boundary_after = CacheBoundary{};
-    user.content.push_back(ContentPart{.kind = ContentKind::Text, .text = document});
+    user.content.push_back(
+        ContentPart{.kind = ContentKind::Text, .text = document, .continues_previous = true});
     out.messages.push_back(std::move(user));
     out.enable_thinking      = false;
     out.max_tokens           = 1;

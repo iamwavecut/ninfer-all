@@ -23,7 +23,8 @@ The endpoint supports:
 
 - `system`, `developer`, `user`, `assistant`, and `tool` history, plus legacy `function` history;
 - string content and ordered text/refusal parts; adjacent parts are preserved without inserted
-  separators, and empty wire content remains an empty turn;
+  separators, except on DeepSeek-V4.1, whose format puts a blank line between the parts of a
+  message, and empty wire content remains an empty turn;
 - User `image_url` parts, tool-result `image_url` parts used by compatible clients, and the User
   `video_url` extension using data URIs, or HTTP(S) URLs on a server started with
   [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls); image `detail` `auto`, `high` or `low` (see
@@ -182,10 +183,15 @@ the reasoning there, as the close marker would, and is read as a call: Gemma 4 c
 Each of these models opens a call with one token. DeepSeek-V4.1 opens a calls block with several
 tokens of text, so a block inside its reasoning stays reasoning.
 
-Messages enter the selected template in their input order, except that a Gemma 4 assistant message
-with both text and tool calls enters it as two messages of one turn, so that its text renders before
-the calls ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
-their original positions. With `--assistant-prefill` a final assistant
+Messages enter the selected template in their input order, except for the results of parallel tool
+calls. The templates print no call id, so the tool messages that directly follow an assistant
+message take the order of its `tool_calls`; if one of them names no call of that message, or two
+name the same one, they stay in input order. A Gemma 4 assistant message with both text and tool
+calls enters the template as two messages of one turn, so that its text renders before the calls
+([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
+their original positions. A template without the `developer` role, one that raises on it or leaves
+the message out (DeepSeek-V4.1's, Inkling 2's, Mistral 5's), gets the message as a system message in
+the same place. With `--assistant-prefill` a final assistant
 message is an assistant prefill, as on `/v1/messages`: generation continues that turn in place
 instead of opening a new assistant turn after it. The prefill must be text only, and a prefill whose
 thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
@@ -201,6 +207,14 @@ does not match the model-held endpoint and can reuse only an earlier exact check
 
 `--chat-template FILE` selects a local Jinja template; by default, the server uses the template
 stored in the artifact. See the [CLI guide](https://iamwavecut.github.io/ninfer-all/docs/cli.html#text-input) for an example.
+
+Qwen's official Qwen3.6 and Qwen3.8 templates raise an error for a system or developer message after
+the first message and for a history whose tool results have lost their user message. When an artifact
+stores one of these templates unmodified, NInfer renders such a conversation with its
+[maintained text](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#resources-files-and-inspection) of the same release, which is part of the binary, and every other
+conversation with the stored one; a line of the startup log says so. Both texts write the same bytes
+for the messages before a late instruction, so the earlier prompt stays reusable. An edited template
+and one given with `--chat-template` render everything themselves.
 
 Clients send a wider effort vocabulary than the maintained Qwen3.8 template accepts (`low`,
 `medium`, `xhigh`). A value that the selected template rejects renders as the nearest value it
@@ -362,6 +376,8 @@ anything but `low`, `medium` and `xhigh`. NInfer renders each value once when th
 and a request for a value the template rejects renders with the nearest accepted value, a tie
 rounding up: on Qwen3.8, `high` and `max` render as `xhigh` and `minimal` as `low`, so clients such
 as Claude Code that send `high` work against it, while a template that accepts `high` receives it.
+DeepSeek-V4.1 accepts `low`, `high` and `max` and renders `xhigh` as `high`, as its release's chat
+template does.
 This applies to every endpoint, `chat_template_kwargs.reasoning_effort`,
 `--default-reasoning-effort` and the CLI's `--reasoning-effort`. `off` is accepted as an alias for
 `none` (disabling thinking), and both map to whichever disable keyword the template accepts (`none`,

@@ -118,8 +118,9 @@ client order. Input Item IDs are preserved when supplied and generated otherwise
 fail.
 
 System and developer message Items retain their positions in the input array. Top-level
-`instructions` is represented as a leading developer turn for the current request; target-specific
-role lowering occurs only in the Qwen family frontend.
+`instructions` is represented as a leading developer turn for the current request. A template
+without the `developer` role gets developer turns as
+[system turns](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
 
 An `input_text`, `input_image`, or tool-result part may carry
 `prompt_cache_breakpoint:{"mode":"explicit"}`. Up to four such values become shared stable-prefix

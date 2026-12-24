@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "ninfer/engine_options.h"
 #include "text/unicode.h"
 #include "text/structured_output.h"
 
@@ -1129,6 +1130,53 @@ int test_developer_role_without_template_support() {
     return failures;
 }
 
+// A template may leave a developer message out without raising, everywhere or only after the first
+// message; the instruction then renders as the system message in its place. What the template does
+// with the text of a role it prints is its own matter.
+int test_developer_role_left_out() {
+    const auto compiled = [](std::string_view printed) {
+        return fi::CompiledChatTemplate::resolve(
+            "{% for m in messages %}{% if " + std::string(printed) +
+            " %}<|im_start|>{{ m.role }}\n{{ m.content|replace('<x>', '') }}<|im_end|>\n"
+            "{% endif %}{% endfor %}");
+    };
+    constexpr std::string_view kKnown = "m.role in ('system', 'user', 'assistant')";
+    const auto nowhere                = compiled(kKnown);
+    const auto in_front =
+        compiled(std::string(kKnown) + " or (m.role == 'developer' and loop.first)");
+    const auto everywhere = compiled("true");
+    const auto text       = [](const fi::CompiledChatTemplate& chat,
+                         std::initializer_list<std::pair<ninfer::ChatRole, const char*>> turns) {
+        std::vector<fi::ChatMessage> messages;
+        for (const auto& [role, content] : turns) messages.push_back(chat_message(role, content));
+        return chat.render(messages, {.add_generation_prompt = false}).text;
+    };
+    using enum ninfer::ChatRole;
+    int failures = 0;
+    for (const auto* chat : {&nowhere, &in_front}) {
+        failures += check(
+            text(*chat, {{System, "s"}, {Developer, "d"}, {User, "q"}}) ==
+                    text(*chat, {{System, "s"}, {System, "d"}, {User, "q"}}) &&
+                text(*chat, {{User, "q"}, {Assistant, "a"}, {Developer, "d"}, {User, "r"}}) ==
+                    text(*chat, {{User, "q"}, {Assistant, "a"}, {System, "d"}, {User, "r"}}) &&
+                text(*chat, {{Developer, "d"}, {User, "q"}, {Developer, "e"}}) ==
+                    text(*chat, {{System, "d"}, {User, "q"}, {System, "e"}}),
+            "a developer message that the template leaves out did not render as a system one");
+    }
+    failures += check(text(nowhere, {{Developer, "d"}, {User, "q"}}) ==
+                              text(nowhere, {{System, "d"}, {User, "q"}}) &&
+                          text(in_front, {{Developer, "d"}, {User, "q"}})
+                              .starts_with("<|im_start|>developer\nd"),
+                      "a leading developer message changed its role where the template prints it");
+    failures += check(text(in_front, {{Developer, "d"}, {User, "q"}, {Developer, " "}}) ==
+                          text(in_front, {{Developer, "d"}, {User, "q"}}),
+                      "an empty developer message that the template leaves out counted as lost");
+    failures += check(text(everywhere, {{User, "q"}, {Developer, "<x>"}})
+                          .ends_with("<|im_start|>developer\n<|im_end|>\n"),
+                      "a developer message whose text the template removes changed its role");
+    return failures;
+}
+
 int test_repeated_special_tokens_scan_linearly() {
     constexpr std::string_view token = "<|image_pad|>";
     std::string text;
@@ -1866,6 +1914,108 @@ int test_template_file_execution() {
     }
     failures += check(throws_invalid_argument([&] { (void)make_frontend(resources(), options); }),
                       "malformed external template passed startup parsing");
+    return failures;
+}
+
+// An artifact that stores an official Qwen text renders with it everything the text accepts. The
+// conversations it refuses render with the maintained text in the binary. A template given by the
+// user, and any edit of an official text, keep their own refusals.
+int test_official_qwen_templates() {
+    using enum ninfer::ChatRole;
+    using Turns           = std::vector<ninfer::ChatMessage>;
+    const auto turn       = [](ninfer::ChatRole role, std::string text) {
+        ninfer::ChatMessage message;
+        message.role = role;
+        message.parts.push_back({.text = std::move(text)});
+        return message;
+    };
+    const auto call = [&](std::string text) {
+        ninfer::ChatMessage message = turn(Assistant, std::move(text));
+        message.reasoning_content   = "look first";
+        message.tool_calls          = {
+            {.id = "a", .name = "read", .arguments_json = R"({"path":"x","all":true})"},
+            {.id = "b", .name = "read", .arguments_json = R"({"path":"y","limit":null})"}};
+        return message;
+    };
+    const auto input = [](Turns turns, bool thinking = true) {
+        ninfer::PromptInput result;
+        result.messages                = std::move(turns);
+        result.options.enable_thinking = thinking;
+        result.options.tool_jsons      = {R"({"type":"function","function":{"name":"read"}})"};
+        return result;
+    };
+    const Turns turns = {turn(System, "policy"), turn(User, "question"), call("Reading."),
+                         turn(Tool, "X"),        turn(Tool, "Y"),        turn(Assistant, "answer")};
+    const auto with   = [&](std::initializer_list<ninfer::ChatMessage> more) {
+        Turns result = turns;
+        result.insert(result.end(), more);
+        return result;
+    };
+    auto prefill = input(turns, false);
+    prefill.options.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+    // The two texts write the third and the last of these differently.
+    const std::vector<ninfer::PromptInput> accepted = {
+        input({turn(Developer, "policy"), turn(User, "question")}),
+        input(with({turn(User, "next")})),
+        input({turn(Tool, "X"), turn(User, "question")}),
+        input(with({turn(User, "next")}), false),
+        prefill,
+    };
+    const std::vector<ninfer::PromptInput> refused = {
+        input(with({turn(System, "reminder"), turn(User, "next")})),
+        input(with({turn(User, "next"), turn(Developer, "reminder")}), false),
+        input({turn(System, "policy"), turn(Developer, "more policy"), turn(User, "question")}),
+        input({turn(System, "policy"), call(""), turn(Tool, "X"), turn(Tool, "Y")}),
+    };
+
+    int failures = 0;
+    for (const auto& [release, revision, maintained] :
+         {std::tuple<const char*, const char*, const std::string&>{
+              "Qwen3.6", "qwen3_6_2026-04", thinking_toggle_template_source()},
+          {"Qwen3.6", "qwen3_6_2026-11", thinking_toggle_template_source()},
+          {"Qwen3.8", "qwen3_8_2026-08", reasoning_effort_template_source()},
+          {"Qwen3.8", "qwen3_8_2026-11", reasoning_effort_template_source()}}) {
+        const std::string path = std::string(NINFER_SOURCE_DIR "/tests/fixtures/qwen_official/") +
+                                 revision + ".jinja";
+        const std::string official = read_template_fixture(path.c_str());
+        std::vector<ninfer::Diagnostic> lines;
+        const ninfer::DiagnosticObserver observer{
+            [&](const ninfer::Diagnostic& line) { lines.push_back(line); }};
+        const auto frontend = [&](const std::string& stored, const std::string& given = {}) {
+            ninfer::models::qwen3_5::FrontendOptions options;
+            options.vision_enabled     = false;
+            options.max_context        = std::numeric_limits<std::uint32_t>::max();
+            options.chat_template_path = given;
+            options.diagnostics        = &observer;
+            return make_frontend(resources(stored), options);
+        };
+        const Frontend stored = frontend(official);
+        failures += check(lines.size() == 1 && lines[0].level == ninfer::DiagnosticLevel::Info &&
+                              lines[0].message.find(release) != std::string::npos,
+                          "the maintained text of an official one was not announced in one line");
+        const Frontend own    = frontend(maintained);
+        const Frontend given  = frontend("{{ messages[0].content }}", path);
+        const Frontend edited = frontend(official + "\n");
+        failures += check(lines.size() == 1, "another template announced a maintained text");
+
+        const auto tokens = [](const Frontend& frontend, const ninfer::PromptInput& prompt) {
+            return FrontendFactory::inspect(frontend.prepare(prompt)).token_ids;
+        };
+        for (const ninfer::PromptInput& prompt : accepted) {
+            failures += check(tokens(stored, prompt) == tokens(given, prompt),
+                              "an official text did not render a conversation that it accepts");
+        }
+        for (const ninfer::PromptInput& prompt : refused) {
+            failures += check(tokens(stored, prompt) == tokens(own, prompt) &&
+                                  stored.count_tokens(prompt) == tokens(own, prompt).size(),
+                              "a conversation that an official text refuses did not render with "
+                              "the maintained one");
+            for (const Frontend* chosen : {&given, &edited}) {
+                failures += check(throws_invalid_argument([&] { (void)chosen->prepare(prompt); }),
+                                  "the maintained text rendered for a template of the user's");
+            }
+        }
+    }
     return failures;
 }
 
@@ -6089,6 +6239,7 @@ int main() {
     failures += test_shared_vocabulary();
     failures += test_rendered_special_tokens();
     failures += test_developer_role_without_template_support();
+    failures += test_developer_role_left_out();
     failures += test_repeated_special_tokens_scan_linearly();
     failures += test_bounded_tokenizer_prefix();
     failures += test_context_capacity_guard();
@@ -6103,6 +6254,7 @@ int main() {
     failures += test_selected_template_recovery_boundary();
     failures += test_official_resource_guards();
     failures += test_template_file_execution();
+    failures += test_official_qwen_templates();
     failures += test_invalid_public_part_enums(frontend);
     failures += test_text_and_image_prepare(frontend);
     failures += test_prompt_graft();

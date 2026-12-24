@@ -560,6 +560,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         .frontend = models::qwen3_5::make_frontend(
             model->resources(),
             {.chat_template_path = options.chat_template_path,
+             .diagnostics        = &options.diagnostic_observer,
              .architecture =
                  text.dense() ? models::Architecture::Qwen4 : models::Architecture::Qwen4Exp,
              .vision_enabled           = options.enable_vision,

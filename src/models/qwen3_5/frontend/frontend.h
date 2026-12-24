@@ -3,6 +3,7 @@
 #include "ninfer/base.h"
 #include "ninfer/observability/resources.h"
 #include "ninfer/request.h"
+#include "ninfer/types_fwd.h"
 #include "models/qwen3_5/ngram.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/frontend/output_session.h"
@@ -30,6 +31,8 @@ struct Steering;
 
 struct FrontendOptions {
     std::filesystem::path chat_template_path;
+    // Receives the startup diagnostics of the frontend; read only while it is constructed.
+    const DiagnosticObserver* diagnostics = nullptr;
     Architecture architecture              = Architecture::Qwen3_5;
     bool vision_enabled                    = true;
     std::uint32_t max_context              = 2'048;

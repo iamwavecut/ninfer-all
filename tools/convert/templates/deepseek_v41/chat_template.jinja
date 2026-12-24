@@ -111,6 +111,8 @@
             {{- '\n</｜DSML｜ calls>' -}}
         {%- endif -%}
         {{- '<｜end▁of▁sentence｜>' -}}
+    {%- else -%}
+        {{- raise_exception('Unknown role: ' ~ message.role) -}}
     {%- endif -%}
     {#- The assistant header after a turn's last message: before the assistant's reply, or as the
         generation prompt. -#}
