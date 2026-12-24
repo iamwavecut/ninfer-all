@@ -2264,9 +2264,14 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.tool_calls  = std::move(muse.tool_calls);
             terminal.diagnostics = muse.diagnostics;
         } else {
-            // The collected thinking survives only when the turn ended without closing it.
-            terminal =
-                impl_->tool_call_output.finish(impl_->preview_finish_reason, impl_->open_reasoning);
+            // The collected thinking survives only when the turn ended without closing it. A
+            // caller's stop token ends the output as a stop string does: the model had not ended
+            // it.
+            const bool caller_stop =
+                impl_->preview_finish_reason == FinishReason::StopToken && !impl_->model_ended_turn;
+            terminal = impl_->tool_call_output.finish(caller_stop ? FinishReason::StopString
+                                                                  : impl_->preview_finish_reason,
+                                                      impl_->open_reasoning);
         }
         impl_->tool_calls                            = std::move(terminal.tool_calls);
         if (impl_->tool_call_output_contract) {

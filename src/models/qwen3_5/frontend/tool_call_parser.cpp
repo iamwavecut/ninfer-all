@@ -581,7 +581,9 @@ public:
         return duplicate_parameters_repaired_;
     }
 
-    FallbackReason parse(std::vector<RawToolCall>& calls) const {
+    // Calls from the start to the end of the text. `first_end` receives the end of a complete call
+    // that opens it.
+    FallbackReason parse(std::vector<RawToolCall>& calls, std::size_t* first_end = nullptr) const {
         std::size_t pos = 0;
         for (;;) {
             skip_format_whitespace(text_, pos);
@@ -609,6 +611,7 @@ public:
             RawToolCall call;
             const FallbackReason failure = parse_one(pos, call);
             if (failure != FallbackReason::None) { return failure; }
+            if (calls.empty() && first_end != nullptr) { *first_end = pos; }
             calls.push_back(std::move(call));
         }
     }
@@ -950,15 +953,32 @@ void MarkdownCodeTracker::feed(std::string_view text) {
     }
 }
 
-void MarkdownCodeTracker::end_line() {
-    std::string_view line(line_);
+namespace {
+
+// `line` without its indentation.
+std::string_view unindented(std::string_view line) {
     const std::size_t first = line.find_first_not_of(" \t\r\f\v");
-    line = first == std::string_view::npos ? std::string_view{} : line.substr(first);
-    // Length of the leading run of `fence` characters.
-    const auto run_length = [](std::string_view text, char fence) {
-        const std::size_t end = text.find_first_not_of(fence);
-        return end == std::string_view::npos ? text.size() : end;
-    };
+    return first == std::string_view::npos ? std::string_view{} : line.substr(first);
+}
+
+// Length of the leading run of `fence` characters.
+std::size_t run_length(std::string_view text, char fence) {
+    const std::size_t end = text.find_first_not_of(fence);
+    return end == std::string_view::npos ? text.size() : end;
+}
+
+// Whether an unindented line opens a fence: three or more backticks or tildes, and an info string
+// that does not close them on the same line (that is inline code).
+bool opens_fence(std::string_view line) {
+    return !line.empty() && (line[0] == '`' || line[0] == '~') && run_length(line, line[0]) >= 3 &&
+           line.substr(run_length(line, line[0])).find(std::string(3, line[0])) ==
+               std::string_view::npos;
+}
+
+} // namespace
+
+void MarkdownCodeTracker::end_line() {
+    const std::string_view line = unindented(line_);
     if (fence_ != '\0') {
         // A closing fence is a run of the opener's character at least as long as the opener's,
         // followed only by whitespace, so a content line such as `~~~shell` or a shorter `~~~`
@@ -968,13 +988,9 @@ void MarkdownCodeTracker::end_line() {
             line.find_first_not_of(" \t\r\f\v", run) == std::string_view::npos) {
             fence_ = '\0';
         }
-    } else if (!line.empty() && (line[0] == '`' || line[0] == '~') &&
-               run_length(line, line[0]) >= 3 &&
-               line.substr(run_length(line, line[0])).find(std::string(3, line[0])) ==
-                   std::string_view::npos) {
-        // A fence opener whose info string does not close it on the same line (that is inline
-        // code). The fence ends the paragraph, so a backtick left unmatched before it opens
-        // nothing after it.
+    } else if (opens_fence(line)) {
+        // The fence ends the paragraph, so a backtick left unmatched before it opens nothing after
+        // it.
         fence_     = line[0];
         fence_len_ = static_cast<std::uint32_t>(run_length(line, line[0]));
         ticks_     = 0;
@@ -990,6 +1006,10 @@ bool MarkdownCodeTracker::in_code() const noexcept {
     return fence_ != '\0' ||
            (ticks_ + static_cast<std::uint32_t>(std::count(line_.begin(), line_.end(), '`'))) % 2 ==
                1;
+}
+
+bool MarkdownCodeTracker::in_fence() const noexcept {
+    return fence_ != '\0' || opens_fence(unindented(line_));
 }
 
 std::optional<std::string> close_trailing_containers(std::string_view json) {
@@ -1217,9 +1237,9 @@ std::string calls_ending_reasoning_format(const std::string& reasoning, const st
 
 namespace {
 
-// The region a terminal parse accepts: the first one, from a marker outside Markdown code, that the
-// strict reader parses to the end of the text. `first` is the first such marker and
-// `first_failure` its region's failure; `begin` stays npos when no region parses.
+// The region a terminal parse accepts: the first one that the strict reader parses to the end of
+// the text. `first` is the first marker outside Markdown code whose region recovery may read, and
+// `first_failure` that region's failure; `begin` stays npos when no region parses.
 struct AcceptedRegion {
     std::size_t first = std::string_view::npos;
     std::size_t begin = std::string_view::npos;
@@ -1228,6 +1248,47 @@ struct AcceptedRegion {
     FallbackReason first_failure                = FallbackReason::MalformedStructure;
 };
 
+// Whether `text`, from a marker on, opens a call as the chat templates write it: <tool_call>, a
+// line break, then <function=NAME> and a parameter or the function's close.
+enum class TemplateCall : std::uint8_t {
+    No,
+    Unfinished, // the text ends before it is settled
+    Yes,
+};
+
+TemplateCall opens_template_call(std::string_view text, std::size_t max_name_length) {
+    std::size_t pos = 0;
+    // Reads `token` at pos: Unfinished when the text ends inside it.
+    const auto read = [&](std::string_view token) {
+        const std::string_view rest = text.substr(pos, token.size());
+        if (rest == token) {
+            pos += token.size();
+            return TemplateCall::Yes;
+        }
+        return token.starts_with(rest) ? TemplateCall::Unfinished : TemplateCall::No;
+    };
+    if (const TemplateCall wrapper = read(kToolOpen); wrapper != TemplateCall::Yes) {
+        return wrapper;
+    }
+    const std::size_t gap = pos;
+    skip_format_whitespace(text, pos);
+    if (pos == text.size()) { return TemplateCall::Unfinished; }
+    const std::string_view breaks = text.substr(gap, pos - gap);
+    if (std::count(breaks.begin(), breaks.end(), '\n') != 1) { return TemplateCall::No; }
+    if (const TemplateCall opener = read(kFunctionOpen); opener != TemplateCall::Yes) {
+        return opener;
+    }
+    const std::size_t name_end = text.find_first_of(">`\n", pos);
+    if (name_end == std::string_view::npos) {
+        return text.size() - pos <= max_name_length ? TemplateCall::Unfinished : TemplateCall::No;
+    }
+    if (text[name_end] != '>') { return TemplateCall::No; }
+    pos = name_end + 1;
+    skip_format_whitespace(text, pos);
+    const TemplateCall close = read(kFunctionClose);
+    return close != TemplateCall::No ? close : read(kParamOpen);
+}
+
 // Generated prose can quote a tool-call marker before the real turn. Each marker is tried in order
 // and the first region that consumes the text to its end is accepted; earlier markers stay
 // ordinary content. Every attempt can scan to the end of the text, so an output that keeps
@@ -1235,41 +1296,62 @@ struct AcceptedRegion {
 // the last, so no call of a multi-call turn is ever left behind as text. With
 // `stop_after_complete_call`, a first region that opens with a complete call is the real turn,
 // broken later on, and no later marker is tried.
+//
+// A marker inside a code fence is a quoted example, never a call. So is one behind an unpaired
+// backtick, unless calls in the template's form run from it to the end of a turn the model ended:
+// inline code would have been closed after them.
 AcceptedRegion find_accepted_region(std::string_view text, std::size_t max_tool_name_length,
                                     const Contract& contract, MarkdownCodeTracker code,
-                                    bool stop_after_complete_call) {
-    // A marker inside Markdown code is a quoted example, never a call. Candidates only move
-    // forward, so the tracker reads each byte once.
+                                    bool stop_after_complete_call, bool ended_by_model) {
+    // Candidates only move forward, so the tracker reads each byte once.
     std::size_t tracked    = 0;
     const auto next_marker = [&](std::size_t from) {
         std::size_t found = find_tool_marker(text, from);
         while (found != std::string_view::npos) {
             code.feed(text.substr(tracked, found - tracked));
             tracked = found;
-            if (!code.in_code()) { break; }
+            if (!code.in_code() || (!code.in_fence() &&
+                                    opens_template_call(text.substr(found), max_tool_name_length) ==
+                                        TemplateCall::Yes)) {
+                break;
+            }
             found = find_tool_marker(text, found + 1);
         }
         return found;
     };
     AcceptedRegion region;
+    // A later marker can lie in the value of a broken call behind an unpaired backtick, where a cut
+    // or recovery must not run what the value quotes.
+    bool in_broken_call   = false;
     std::size_t candidate = next_marker(0);
-    region.first          = candidate;
     for (std::size_t attempt = 0;
          candidate != std::string_view::npos && attempt < kMaxMarkerAttempts; ++attempt) {
+        const bool open_code  = code.in_code();
+        const bool certain    = !open_code && !in_broken_call;
+        std::size_t first_end = 0;
         std::vector<RawToolCall> calls;
         const QwenToolRegionParser parser(text.substr(candidate), max_tool_name_length, contract);
-        const FallbackReason failure = parser.parse(calls);
-        if (failure == FallbackReason::None) {
+        const FallbackReason failure = parser.parse(calls, &first_end);
+        if (failure == FallbackReason::None && (certain || ended_by_model)) {
             region.begin                         = candidate;
             region.calls                         = std::move(calls);
             region.duplicate_parameters_repaired = parser.duplicate_parameters_repaired();
             return region;
         }
-        if (attempt == 0) {
+        std::size_t next = candidate + 1;
+        if (open_code) {
+            // A complete call is read whole, with what its values quote.
+            if (calls.empty()) {
+                in_broken_call = true;
+            } else {
+                next = candidate + first_end;
+            }
+        } else if (certain && region.first == std::string_view::npos) {
+            region.first         = candidate;
             region.first_failure = failure;
             if (stop_after_complete_call && !calls.empty()) { break; }
         }
-        candidate = next_marker(candidate + 1);
+        candidate = next_marker(next);
     }
     return region;
 }
@@ -1284,15 +1366,15 @@ void publish_region_calls(const AcceptedRegion& region, const Contract& contract
 }
 
 // A turn that ended inside its thinking can hold the calls it meant to make. The same region
-// search as the answer applies, without its recovery: from a marker outside Markdown code, the
-// rest of the thinking must be nothing but complete, declared calls. Prose after a call, a quoted
+// search as the answer applies, without its recovery: from a marker it does not quote, the rest of
+// the thinking must be nothing but complete, declared calls. Prose after a call, a quoted
 // marker or a cut call leaves the thinking as reasoning, and the thinking before the accepted
 // region is never returned.
 ParsedToolCallOutput parse_open_reasoning_calls(std::string_view reasoning,
                                                 std::size_t max_tool_name_length,
                                                 const Contract& contract) {
     const AcceptedRegion region =
-        find_accepted_region(reasoning, max_tool_name_length, contract, {}, false);
+        find_accepted_region(reasoning, max_tool_name_length, contract, {}, false, true);
     ParsedToolCallOutput out;
     if (region.begin == std::string_view::npos) { return out; }
     publish_region_calls(region, contract, out);
@@ -1308,11 +1390,13 @@ ParsedToolCallOutput parse_open_reasoning_calls(std::string_view reasoning,
 ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
                                                  std::size_t max_tool_name_length,
                                                  const ToolCallOutputContract& contract,
-                                                 MarkdownCodeTracker code) {
+                                                 MarkdownCodeTracker code, bool ended_by_model) {
     const std::string_view source(text);
-    const AcceptedRegion region =
-        find_accepted_region(source, max_tool_name_length, contract, std::move(code), true);
-    if (region.first == std::string_view::npos) { return fallback(text); }
+    const AcceptedRegion region = find_accepted_region(source, max_tool_name_length, contract,
+                                                       std::move(code), true, ended_by_model);
+    if (region.first == std::string_view::npos && region.begin == std::string_view::npos) {
+        return fallback(text);
+    }
 
     ParsedToolCallOutput out;
     out.diagnostics.marker_seen = true;
@@ -1350,23 +1434,81 @@ ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutpu
     forced_              = true;
 }
 
+namespace {
+
+// Bytes of `held`, a call behind an unpaired backtick that starts at `marker`, which are settled as
+// quoted: its opener, or its first call when other text follows the calls. 0 while they may still
+// be the turn's calls. In the call, `checked` bytes hold every </tool_call> whose following text
+// was read.
+std::size_t quoted_call_bytes(std::string_view held, std::size_t marker,
+                              std::size_t max_name_length, const Contract& contract,
+                              std::size_t& checked) {
+    const std::string_view region = held.substr(marker);
+    switch (opens_template_call(region, max_name_length)) {
+    case TemplateCall::No:
+        return marker + kToolOpen.size();
+    case TemplateCall::Unfinished:
+        return 0;
+    case TemplateCall::Yes:
+        break;
+    }
+    const std::size_t checked_before = checked;
+    for (;;) {
+        const std::size_t close = region.find(kToolClose, checked);
+        if (close == std::string_view::npos) { break; }
+        std::size_t after = close + kToolClose.size();
+        skip_format_whitespace(region, after);
+        if (after == region.size() || could_open_marker(region.substr(after))) { break; }
+        checked = close + kToolClose.size();
+    }
+    if (checked == checked_before) { return 0; }
+    std::vector<RawToolCall> calls;
+    std::size_t first_end = 0;
+    const QwenToolRegionParser parser(region, max_name_length, contract);
+    return parser.parse(calls, &first_end) == FallbackReason::TrailingContent ? marker + first_end
+                                                                              : 0;
+}
+
+} // namespace
+
+// Every published byte also feeds the code tracker; held whitespace joins it when published, so the
+// tracker always describes the text before the held bytes.
+void ToolCallOutputDecoder::publish(std::string_view bytes, std::string& visible) {
+    visible.append(bytes);
+    code_.feed(bytes);
+}
+
 std::string ToolCallOutputDecoder::feed(std::string_view text) {
     if (finished_) { throw std::logic_error("tool-call output decoder is already finished"); }
     if (text.empty()) { return {}; }
     if (!contract_) { return std::string(text); }
     fed_content_ = true;
-    if (saw_tool_marker_) {
-        tool_region_.append(text);
-        return {};
-    }
 
     std::string visible;
-    // Every published byte also feeds the code tracker; held whitespace joins it when published,
-    // so the tracker always describes the text before the held bytes.
-    const auto publish = [&](std::string_view bytes) {
-        visible.append(bytes);
-        code_.feed(bytes);
-    };
+    std::string settled; // a quoted call's bytes that are read again as ordinary text
+    while (!text.empty()) {
+        if (saw_tool_marker_) {
+            tool_region_.append(text);
+            break;
+        }
+        if (open_code_call_.empty()) {
+            text.remove_prefix(scan(text, visible));
+            if (open_code_call_.empty()) { continue; }
+        }
+        open_code_call_.append(text);
+        const std::size_t quoted =
+            quoted_call_bytes(open_code_call_, open_code_call_.find(kToolOpen),
+                              max_tool_name_length_, *contract_, open_code_checked_);
+        if (quoted == 0) { break; }
+        publish(std::string_view(open_code_call_).substr(0, quoted), visible);
+        settled = open_code_call_.substr(quoted);
+        text    = settled;
+        open_code_call_.clear();
+    }
+    return visible;
+}
+
+std::size_t ToolCallOutputDecoder::scan(std::string_view text, std::string& visible) {
     for (std::size_t index = 0; index < text.size(); ++index) {
         const char byte = text[index];
         if (!pending_marker_.empty()) {
@@ -1374,29 +1516,31 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
             if (opens_marker(pending_marker_)) {
                 MarkdownCodeTracker before_marker = code_;
                 before_marker.feed(trailing_whitespace_);
-                if (before_marker.in_code()) {
+                const bool in_code = before_marker.in_code();
+                if (in_code && (pending_marker_ != kToolOpen || before_marker.in_fence())) {
                     // A quoted example inside Markdown code: the marker is text.
-                    publish(trailing_whitespace_);
+                    publish(trailing_whitespace_, visible);
                     trailing_whitespace_.clear();
-                    publish(pending_marker_);
+                    publish(pending_marker_, visible);
                     pending_marker_.clear();
                     continue;
                 }
-                region_code_ = code_;
-                tool_region_ = std::move(trailing_whitespace_);
+                region_code_      = code_;
+                std::string& held = in_code ? open_code_call_ : tool_region_;
+                held              = std::move(trailing_whitespace_);
                 trailing_whitespace_.clear();
-                tool_region_.append(pending_marker_);
-                tool_region_.append(text.substr(index + 1));
+                held.append(pending_marker_);
                 pending_marker_.clear();
-                saw_tool_marker_ = true;
-                break;
+                saw_tool_marker_   = !in_code;
+                open_code_checked_ = 0;
+                return index + 1;
             }
             if (could_open_marker(pending_marker_)) { continue; }
             // The byte that ended the candidate can start the next one, so it is read again.
             pending_marker_.pop_back();
-            publish(trailing_whitespace_);
+            publish(trailing_whitespace_, visible);
             trailing_whitespace_.clear();
-            publish(pending_marker_);
+            publish(pending_marker_, visible);
             pending_marker_.clear();
         }
 
@@ -1405,12 +1549,12 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
         } else if (is_format_whitespace(byte)) {
             trailing_whitespace_.push_back(byte);
         } else {
-            publish(trailing_whitespace_);
+            publish(trailing_whitespace_, visible);
             trailing_whitespace_.clear();
-            publish(std::string_view(&byte, 1));
+            publish(std::string_view(&byte, 1), visible);
         }
     }
-    return visible;
+    return text.size();
 }
 
 ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reason,
@@ -1432,8 +1576,14 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
         }
     }
 
+    if (!open_code_call_.empty()) {
+        tool_region_     = std::move(open_code_call_);
+        saw_tool_marker_ = true;
+        open_code_call_.clear();
+    }
     ParsedToolCallOutput parsed =
-        parse_qwen_tool_call_output(tool_region_, max_tool_name_length_, *contract_, region_code_);
+        parse_qwen_tool_call_output(tool_region_, max_tool_name_length_, *contract_, region_code_,
+                                    reason == FinishReason::StopToken);
     if (forced_ && parsed.diagnostics.fallback_reason != FallbackReason::None) {
         // A turn that ends after the function closed is a complete call missing only its outer
         // tag. Supplying that tag invents no argument byte; anything less complete keeps what

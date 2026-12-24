@@ -74,13 +74,15 @@ struct ToolCallOutputContract {
 // Markdown code state of a text read so far: an open fence (a run of three or more backticks or
 // tildes; a run of the same character at least as long, alone on its line, closes it) or an odd
 // count of backticks in the current paragraph (inline code). A tool-call marker of free output
-// inside code is a quoted example and stays text. Only the text before a marker decides, so
-// streamed and whole outputs agree.
+// inside a fence is a quoted example and stays text. Inline code exists only where its closing
+// backtick follows, so a call behind an unpaired backtick is settled by what comes after it.
 class MarkdownCodeTracker {
 public:
     void feed(std::string_view text);
-    // Whether the next byte lies inside a code fence or inline code.
+    // Whether the next byte lies inside a code fence or behind an unpaired backtick.
     [[nodiscard]] bool in_code() const noexcept;
+    // Whether it lies inside a code fence, or on the line that opens one.
+    [[nodiscard]] bool in_fence() const noexcept;
 
 private:
     void end_line();
@@ -157,13 +159,18 @@ forced_tool(const ToolCallOutputContract& contract);
 [[nodiscard]] std::string calls_ending_reasoning_format(const std::string& reasoning,
                                                         const std::string& calls);
 
-// `code` is the Markdown code state of the text before `text`: a marker inside code is skipped.
+// `code` is the Markdown code state of the text before `text`: a marker inside a fence is skipped.
+// Behind an unpaired backtick, calls in the template's form are the turn when they take the text to
+// its end and `ended_by_model`; a closing backtick or other text after them makes them a quoted
+// example, and a cut leaves them text.
 [[nodiscard]] ParsedToolCallOutput
 parse_qwen_tool_call_output(const std::string& text, std::size_t max_tool_name_length,
-                            const ToolCallOutputContract& contract, MarkdownCodeTracker code = {});
+                            const ToolCallOutputContract& contract, MarkdownCodeTracker code = {},
+                            bool ended_by_model = true);
 
 // Incrementally publishes bytes that are provably outside a possible terminal Qwen tool-call
-// suffix; a marker inside Markdown code is published as text. At terminal time, valid calls are
+// suffix; a marker inside a code fence is published as text, and a call behind an unpaired backtick
+// is held until what follows it settles whether it is quoted. At terminal time, valid calls are
 // retained structurally. A region that opens a function but fails the strict reader goes through
 // recovery: readable calls are kept and an unreadable one becomes a call to the reserved error
 // tool. Only markup that never opens a function is restored verbatim. When the prompt already
@@ -188,12 +195,22 @@ public:
                                   std::string_view open_reasoning = {});
 
 private:
+    // Reads `text` outside a held region: publishes to `visible` and returns the bytes read, fewer
+    // than given when a call behind an unpaired backtick begins (open_code_call_ then holds it).
+    std::size_t scan(std::string_view text, std::string& visible);
+    void publish(std::string_view bytes, std::string& visible);
+
     std::shared_ptr<const ToolCallOutputContract> contract_;
     std::string trailing_whitespace_;
     std::string tool_region_;
+    // A call behind an unpaired backtick, from the whitespace before its marker on, while it may
+    // still be the turn's call.
+    std::string open_code_call_;
+    // Its bytes up to the last </tool_call> whose following text was read.
+    std::size_t open_code_checked_ = 0;
     // A '<' and what follows while it can still grow into a tool-call region opener.
     std::string pending_marker_;
-    // Markdown code state of the published text, and of the text before the held region.
+    // Markdown code state of the published text, and of the text before the held region or call.
     MarkdownCodeTracker code_;
     MarkdownCodeTracker region_code_;
     // Bytes of tool_region_ that came from the prompt's opener rather than from the model. The
