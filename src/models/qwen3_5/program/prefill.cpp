@@ -119,10 +119,11 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     const std::span<const int> prompt(ids.data(), ids.size());
     if (state.dflash != nullptr && state.drafter) {
         DFlashFeatureSink sink = make_dflash_prefill_sink(state);
-        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
-                                  sink);
+        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, state.rope_delta,
+                                  finalize_at_end, sink);
     }
-    return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end);
+    return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, state.rope_delta,
+                              finalize_at_end);
 }
 
 PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
@@ -1401,6 +1402,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             schedule_state.draft_sampling = static_cast<const ops::SamplingConfig*>(
                 draft_sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1).data);
         }
+        schedule_state.rope_delta = sequence.rope_delta;
         // The first pass after a Host restore waits for each layer's copies (hybrid spec §6.5).
         // The chunk function takes the events itself: they are a view into the landing batch, and
         // the KV commits between chunks (the MTP bridge's among them) poll the cache, which frees
