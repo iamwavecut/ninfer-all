@@ -7,6 +7,7 @@
 
 #include <cublas_v2.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,10 +19,15 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// From this width a runtime-shape product takes cuBLAS's tensor-core BF16 GEMM (FP32 accumulator)
-// instead of the SIMT tile below; narrower ones, the widths decode graphs capture, keep the kernels
-// of this file.
-constexpr std::int32_t kCublasMinTokens = 64;
+// From this width a runtime-shape product takes cuBLAS's BF16 GEMM (FP32 accumulator) instead of the
+// kernels of this file: every width the GEMV form leaves on the cards with BF16 tensor cores (a
+// [1664, 6656] matrix by 32 columns: 16 us on an RTX 5090, 19 on an RTX 4090, 44 on an RTX 3090 and
+// 20 on an A100, against 71, 68, 168 and 83 in the GEMV form). cuBLAS has none for earlier cards,
+// where the same product takes it 951 us at any width up to 128 on a Quadro RTX 6000.
+std::int32_t cublas_min_tokens() {
+    const DeviceTier tier = current_device_tier();
+    return tier == DeviceTier::Ampere || tier == DeviceTier::Blackwell ? kGemvMaxTokens + 1 : 64;
+}
 
 // out[T, N] = x[T, K] * weight[N, K]^T: column-major, the weight is a K x N matrix read
 // transposed, x a K x T one and out an N x T one, BF16 or FP32.
@@ -94,16 +100,26 @@ bool aligned16(const void* pointer) { return reinterpret_cast<std::uintptr_t>(po
 
 // Runtime-shape bf16 GEMM used for every linear projection the specialised bf16 kernels do not
 // tile and every FP32 result. x is [tokens, k], weight is [n, k] row-major, and out is [tokens, n]
-// token-major, matching the contiguous layout the specialised kernels produce.
+// token-major, matching the contiguous layout the specialised kernels produce. The GEMV form takes
+// kGemvMaxTokens tokens a launch, more of them where cuBLAS does not run: launches that read the
+// weights again still take a fraction of the SIMT tile's time, which stays for rows of other sizes.
 template <class Out>
 void bf16_general_gemm_as(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const std::int32_t N = weight.n;
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
-    // cuBLAS while a handle exists; without one, fall through to the SIMT tile kernel below.
-    if (T >= kCublasMinTokens && bf16_cublas_gemm(x, weight, out, stream)) { return; }
-    if (T <= kGemvMaxTokens && K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
-        return launch_gemv_width<Out>(T, x, weight, out, stream);
+    // cuBLAS while a handle exists; without one, fall through to the kernels below.
+    if (T >= cublas_min_tokens() && bf16_cublas_gemm(x, weight, out, stream)) { return; }
+    if (K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
+        for (std::int32_t first = 0; first < T; first += kGemvMaxTokens) {
+            const std::int32_t tokens = std::min(kGemvMaxTokens, T - first);
+            const Tensor inputs(static_cast<__nv_bfloat16*>(x.data) + std::size_t(first) * K,
+                                DType::BF16, {K, tokens});
+            Tensor outputs(static_cast<Out*>(out.data) + std::size_t(first) * N, out.dtype,
+                           {N, tokens});
+            launch_gemv_width<Out>(tokens, inputs, weight, outputs, stream);
+        }
+        return;
     }
     const dim3 grid(static_cast<unsigned>((N + kTileN - 1) / kTileN),
                     static_cast<unsigned>((T + kTileT - 1) / kTileT));
@@ -122,13 +138,12 @@ void bf16_general_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaS
 
 bool bf16_general_vector(const Tensor& x, const Weight& weight) {
     const std::int32_t T = x.ne[1];
-    return T < kCublasMinTokens && T <= kGemvMaxTokens && weight.k % 8 == 0 &&
-           aligned16(x.data) && aligned16(weight.qdata);
+    return T <= kGemvMaxTokens && weight.k % 8 == 0 && aligned16(x.data) &&
+           aligned16(weight.qdata);
 }
 
 bool bf16_general_vector_columns(const Weight& weight, std::int32_t columns) {
-    return columns < kCublasMinTokens && columns <= kGemvMaxTokens && weight.k % 8 == 0 &&
-           aligned16(weight.qdata);
+    return columns <= kGemvMaxTokens && weight.k % 8 == 0 && aligned16(weight.qdata);
 }
 
 void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorProduct> products,
