@@ -2078,7 +2078,9 @@ int test_strict_references_of_every_dialect() {
         {"Muse", fi::muse_tool_call_text_format,
          [&](const auto& arguments) {
              return tagged(
-                 std::string(fi::kMuseCallsOpen) + "\n<atem:invoke name=\"f\">\n", arguments,
+                 " to=f" + std::string(fi::kMuseMessage) + std::string(fi::kMuseCallsOpen) +
+                     "\n<atem:invoke name=\"f\">\n",
+                 arguments,
                  [](const Argument& argument) {
                      return std::string(fi::kMuseParameterOpen) + argument.name + "\">" +
                             argument.raw() + std::string(fi::kMuseParameterClose);

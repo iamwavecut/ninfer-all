@@ -87,6 +87,14 @@ bool take_name(std::string_view text, std::size_t& at, const Tag& open, std::str
 
 using Json = nlohmann::ordered_json;
 
+// How a message that calls begins, from the end of its header on. Only there is a block's tag
+// markup: quoted in reasoning or in an answer, it is text. (A trigger for each tool's header would
+// also hold a message to a tool to a call, but the masks of so many trigger states take seconds to
+// build.)
+constexpr std::string_view kCallMessage = "<|message|><atem:function_calls>";
+static_assert(kCallMessage.starts_with(kMuseMessage) && kCallMessage.ends_with(kMuseCallsOpen) &&
+              kCallMessage.size() == kMuseMessage.size() + kMuseCallsOpen.size());
+
 Json literal(std::string_view text) {
     return Json{{"type", "const_string"}, {"value", std::string(text)}};
 }
@@ -149,14 +157,14 @@ Json block_content(const ToolCallOutputContract& contract) {
     return sequence({whitespace(), Json{{"type", "plus"}, {"content", any_invoke(contract)}}});
 }
 
-// Free text in which every `<atem:function_calls>` block holds declared tools' invokes, after the
-// forced call's invoke and its block's close when the prompt opened one. The free text holds none
-// of `excludes`.
-Json calls_in_blocks(const ToolCallOutputContract& contract, Json::array_t excludes) {
+// Free text in which every `<atem:function_calls>` block that opens a message holds declared tools'
+// invokes, after the forced call's invoke and its block's close when the prompt opened one. The
+// free text holds none of `excludes`.
+Json calls_in_messages(const ToolCallOutputContract& contract, Json::array_t excludes) {
     Json blocks{{"type", "triggered_tags"},
-                {"triggers", Json::array({kMuseCallsOpen})},
+                {"triggers", Json::array({kCallMessage})},
                 {"tags", Json::array({Json{{"type", "tag"},
-                                           {"begin", kMuseCallsOpen},
+                                           {"begin", kCallMessage},
                                            {"content", block_content(contract)},
                                            {"end", kMuseCallsClose}}})},
                 {"at_least_one", false},
@@ -190,26 +198,26 @@ std::string muse_escape_attribute(std::string_view value) {
 }
 
 std::string muse_tool_call_text_format(const ToolCallOutputContract& contract) {
-    return calls_in_blocks(contract, {}).dump();
+    return calls_in_messages(contract, {}).dump();
 }
 
 std::string muse_messages_before_response_format(const ToolCallOutputContract& contract) {
-    return calls_in_blocks(contract, {kMuseResponseHeader}).dump();
+    return calls_in_messages(contract, {kMuseResponseHeader}).dump();
 }
 
 std::string muse_calls_turn_format(const ToolCallOutputContract& contract) {
     // A forced call is the turn's first call. Otherwise the messages before the first block, which
     // the triggered tags' at_least_one would not admit, then that block and the messages after it.
     if (!contract.forced_tool_name.empty()) {
-        return calls_in_blocks(contract, {kMuseResponseHeader}).dump();
+        return calls_in_messages(contract, {kMuseResponseHeader}).dump();
     }
     return sequence({Json{{"type", "any_text"},
-                          {"excludes", Json::array({kMuseCallsOpen, kMuseResponseHeader})}},
+                          {"excludes", Json::array({kCallMessage, kMuseResponseHeader})}},
                      Json{{"type", "tag"},
-                          {"begin", kMuseCallsOpen},
+                          {"begin", kCallMessage},
                           {"content", block_content(contract)},
                           {"end", kMuseCallsClose}},
-                     calls_in_blocks(contract, {kMuseResponseHeader})})
+                     calls_in_messages(contract, {kMuseResponseHeader})})
         .dump();
 }
 
