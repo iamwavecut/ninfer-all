@@ -34,6 +34,7 @@ StructuredOutputOptions parse_structured_output(const RequestJson& format, bool 
         for (const auto& [key, value] : spec.items()) {
             if (key == "schema" || (!nested && key == "type")) { continue; }
             if ((key == "name" || key == "description") && value.is_string()) { continue; }
+            if (key == "description" && value.is_null()) { continue; }
             if (key == "strict" && (value.is_boolean() || value.is_null())) { continue; }
             fail("unsupported or invalid schema format member: " + key);
         }

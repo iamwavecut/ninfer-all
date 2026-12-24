@@ -295,6 +295,7 @@ int test_structured_output() {
     {
         auto lenient = body;
         lenient["response_format"]["json_schema"].erase("strict");
+        lenient["response_format"]["json_schema"]["description"] = nullptr;
         failures += check(!parse(lenient).generation.structured_output.strict,
                           "a json_schema without strict:true keeps JSON Schema defaults");
     }
@@ -843,18 +844,18 @@ int test_tools() {
         check(parse(body).generation.tools.empty(), "tool_choice auto is neutral without tools");
 
     Json history = base_request();
-    history["messages"] =
-        Json::array({Json{{"role", "user"}, {"content", "weather?"}},
-                     Json{{"role", "assistant"},
-                          {"content", nullptr},
-                          {"tool_calls",
-                           Json::array({Json{{"id", "call_1"},
-                                             {"type", "function"},
-                                             {"function", Json{{"name", "weather"},
-                                                               {"arguments", "not-json-yet"}}}}})}},
-                     Json{{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "sunny"}}});
+    history["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "weather?"}},
+         Json{{"role", "assistant"},
+              {"content", nullptr},
+              {"tool_calls",
+               Json::array({Json{{"id", "call_1"},
+                                 {"type", "function"},
+                                 {"function", Json{{"name", "weather"},
+                                                   {"arguments", R"({"city": "Oslo"})"}}}}})}},
+         Json{{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "sunny"}}});
     failures += check(parse(history).generation.has_tool_history(),
-                      "tool-call history follows wire types without inventing JSON validation");
+                      "tool-call history lowers to Engine tool history");
 
     Json mixed_assistant        = base_request();
     mixed_assistant["messages"] = Json::array(
@@ -1042,6 +1043,28 @@ int test_messages_and_media() {
                           legacy.messages[1].tool_calls[0].name == "legacy" &&
                           legacy.messages[2].role == ninfer::ChatRole::Tool,
                       "legacy function-call history lowers to Engine tool history");
+    failures += check(!legacy.messages[1].tool_calls[0].id.empty() &&
+                          legacy.messages[2].tool_call_id == legacy.messages[1].tool_calls[0].id,
+                      "a legacy call and its result share a made id");
+
+    // Arguments of the history: none and null are the empty object, and text that is not a JSON
+    // object is a 400 that names its place.
+    for (const char* arguments : {"", " ", "null"}) {
+        body["messages"][1]["function_call"]["arguments"] = arguments;
+        failures += check(parse(body).generation.messages[1].tool_calls[0].arguments_json == "{}",
+                          "a call without arguments keeps the empty object");
+    }
+    for (const char* arguments : {R"({"path": "x)", "[1]", "text"}) {
+        body["messages"][1]["function_call"]["arguments"] = arguments;
+        try {
+            (void)parse(body);
+            failures += check(false, "history arguments that are no JSON object were accepted");
+        } catch (const ApiException& e) {
+            failures += check(e.error().param == "messages[1].function_call.arguments",
+                              "the refused arguments are named");
+        }
+    }
+    body["messages"][1]["function_call"]["arguments"] = "{}";
 
     body["messages"][2]["content"] = nullptr;
     failures += check(parse(body).generation.messages[2].role == ninfer::ChatRole::Tool,

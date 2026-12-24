@@ -748,10 +748,35 @@ int test_thinking_and_count_tokens() {
 
     body["max_tokens"]                        = 0;
     body["temperature"]                       = "ignored for counting";
-    body["output_config"]                     = Json{{"format", Json{{"type", "json_schema"}}}};
+    body["output_config"] =
+        Json{{"format", Json{{"type", "json_schema"}, {"schema", Json::object()}}}};
     const AnthropicCountTokensRequest counted = parse_anthropic_count_tokens_request(body);
     failures += check(counted.generation.enable_thinking == true,
                       "Count Tokens did not share prompt-affecting Thinking parsing");
+    failures +=
+        check(counted.generation.structured_output.kind == ninfer::StructuredOutputKind::JsonSchema,
+              "Count Tokens left out the output format, which a template may print");
+
+    // The history keeps the names a model wrote; definitions keep the charset.
+    body             = base_request();
+    body["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "go"}},
+         Json{{"role", "assistant"},
+              {"content", Json::array({Json{{"type", "tool_use"},
+                                            {"id", "a"},
+                                            {"name", "functions.look up"},
+                                            {"input", Json::object()}}})}},
+         Json{{"role", "user"},
+              {"content",
+               Json::array(
+                   {Json{{"type", "tool_result"}, {"tool_use_id", "a"}, {"content", "done"}}})}}});
+    failures +=
+        check(parse(body).generation.messages[1].tool_calls.at(0).name == "functions.look up",
+              "a replayed tool_use name was refused");
+    body["tools"]            = Json::array({ordinary_tool()});
+    body["tools"][0]["name"] = "functions.look up";
+    failures += check(api_param([&] { (void)parse(body); }) == "tools",
+                      "a tool definition's name lost its charset");
 
     body             = base_request();
     body["thinking"] = Json{{"type", "disabled"}};

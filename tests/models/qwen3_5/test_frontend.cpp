@@ -2438,6 +2438,28 @@ int test_image_resize_merged_token_limit() {
     return failures;
 }
 
+// A conversation whose images take more tokens than the context is counted, as a text is, though it
+// cannot run.
+int test_count_past_the_context() {
+    const auto images = [] {
+        auto input = image_text_input(block_ppm(256, 256, 127), {}, "a.ppm");
+        for (int i = 0; i < 3; ++i) {
+            input.messages.front().parts.push_back(input.messages.front().parts.front());
+        }
+        return input;
+    };
+    const auto wide   = make_frontend(resources());
+    const auto narrow = make_frontend(resources(), FrontendOptions{.max_context = 128});
+    int failures      = check(narrow.count_tokens(images()) == wide.count_tokens(images()),
+                              "images past the context were not counted");
+    bool refused      = false;
+    try {
+        (void)narrow.prepare(images());
+    } catch (const std::exception&) { refused = true; }
+    failures += check(refused, "images past the context were prepared");
+    return failures;
+}
+
 int test_image_resize_rejection_policy() {
     FrontendResources owned = resources();
     owned.preprocessor_config_json =
@@ -6313,6 +6335,7 @@ int main() {
     failures += test_media_token_ids_come_from_tokenizer();
     failures += test_template_media_contract();
     failures += test_image_resize_merged_token_limit();
+    failures += test_count_past_the_context();
     failures += test_image_resize_rejection_policy();
     failures += test_explicit_leading_instruction_cache_boundary();
     failures += test_trimmed_source_cache_boundaries();

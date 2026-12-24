@@ -77,7 +77,8 @@ with Thinking `disabled` or `between_tools`, a valid effort (which Claude Code s
 and dropped, because the templates apply effort only to a thinking turn, and the request runs
 without reasoning. Without a `thinking` field, an effort other than `none` turns thinking on, as a
 Chat Completions `reasoning_effort` does. `output_config.format` accepts
-`{"type":"json_schema","schema":{...}}`, enforced strictly (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)); Count Tokens ignores it.
+`{"type":"json_schema","schema":{...}}`, enforced strictly (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)). Count Tokens
+reads it as Messages does, since a template may print it.
 
 User-defined tools support `name`, `description`, object `input_schema`, `input_examples`, and
 `strict`, which constrains the tool's input to its schema as described under [Structured
@@ -121,7 +122,8 @@ HTTP 504. Streaming owns the full Anthropic block lifecycle for Thinking, text, 
 `POST /v1/messages/count_tokens` uses the artifact's tokenizer, chat template, and media expansion
 without generation. It shares the same prompt normalization, tools, Thinking mode, Assistant
 prefill, media processing, and cache-marker interpretation as Messages; output-only sampling and
-streaming fields do not affect the count:
+streaming fields do not affect the count. A conversation longer than the context is counted too,
+its images included:
 
 ```bash
 curl http://127.0.0.1:8080/v1/messages/count_tokens \

@@ -30,7 +30,9 @@ void require_string_hint(const Json& body, const char* key, std::size_t max_byte
     }
 }
 
-std::string require_function_name(const Json& object, const char* param) {
+// The charset binds definitions and references (`definition`). A call of the history keeps the name
+// the model wrote, which any reply may hold.
+std::string require_function_name(const Json& object, const char* param, bool definition = true) {
     if (!object.contains("name") || !object.at("name").is_string()) {
         bad_request("function name must be a string, got " +
                         std::string(object.contains("name")
@@ -39,7 +41,8 @@ std::string require_function_name(const Json& object, const char* param) {
                     param);
     }
     const std::string name = object.at("name").get<std::string>();
-    if (!valid_tool_name(name, kMaximumToolNameLength)) {
+    if (name.empty()) { bad_request("function name must not be empty", param); }
+    if (definition && !valid_tool_name(name, kMaximumToolNameLength)) {
         bad_request("function name '" + ascii_preview(name) + "' (" +
                         std::to_string(name.size()) + " bytes) must match [A-Za-z0-9_-]{1," +
                         std::to_string(kMaximumToolNameLength) + "}",
@@ -83,19 +86,20 @@ std::string require_namespace_tool_name(const Json& object) {
     return name;
 }
 
-OpenAIResponsesFunctionIdentity function_identity(const Json& object, const char* param) {
-    return OpenAIResponsesFunctionIdentity{.name = require_function_name(object, param),
+OpenAIResponsesFunctionIdentity function_identity(const Json& object, const char* param,
+                                                  bool definition = true) {
+    return OpenAIResponsesFunctionIdentity{.name = require_function_name(object, param, definition),
                                            .wire_namespace =
                                                optional_namespace_name(object, param)};
 }
 
 std::string lower_function_identity(
     const OpenAIResponsesFunctionIdentity& identity,
-    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities,
-    const char* param) {
+    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities, const char* param,
+    bool definition = true) {
     const std::string engine_name =
         identity.wire_namespace ? *identity.wire_namespace + "__" + identity.name : identity.name;
-    if (!valid_tool_name(engine_name, kMaximumToolNameLength)) {
+    if (definition && !valid_tool_name(engine_name, kMaximumToolNameLength)) {
         bad_request("flattened function identity '" + engine_name +
                         "' exceeds the Engine tool-name contract [A-Za-z0-9_-]{1," +
                         std::to_string(kMaximumToolNameLength) + "}",
@@ -460,8 +464,8 @@ ToolCall parse_function_call_item(
         bad_request("function_call must contain a non-empty call_id", "input");
     }
     call.id                                        = item.at("call_id").get<std::string>();
-    const OpenAIResponsesFunctionIdentity identity = function_identity(item, "input");
-    call.name = lower_function_identity(identity, identities, "input");
+    const OpenAIResponsesFunctionIdentity identity = function_identity(item, "input", false);
+    call.name = lower_function_identity(identity, identities, "input", false);
     if (!item.contains("arguments") || !item.at("arguments").is_string()) {
         bad_request("function_call arguments must be a JSON string", "input");
     }
@@ -527,8 +531,9 @@ ChatTurn parse_function_call_output_item(
     }
     std::optional<OpenAIResponsesFunctionIdentity> asserted_identity;
     if (has_name) {
-        asserted_identity     = function_identity(item, "input");
-        turn.tool_result_name = lower_function_identity(*asserted_identity, identities, "input");
+        asserted_identity = function_identity(item, "input", false);
+        turn.tool_result_name =
+            lower_function_identity(*asserted_identity, identities, "input", false);
     }
     if (item.at("output").is_string()) {
         turn.content.push_back(

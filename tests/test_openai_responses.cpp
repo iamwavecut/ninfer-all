@@ -614,6 +614,19 @@ int test_assistant_item_boundaries_and_errors() {
              {"content", Json::array({Json{{"type", "reasoning_text"}, {"text", "thought"}}})}};
     const Json call = Json{
         {"type", "function_call"}, {"call_id", "call_1"}, {"name", "lookup"}, {"arguments", "{}"}};
+    // The history keeps the names a model wrote.
+    Json written                                = call;
+    written["name"]                             = "functions.look up";
+    const OpenAIResponsesCreateRequest replayed = parse_openai_responses_create_request(
+        Json{{"model", "m"},
+             {"input", Json::array({written, Json{{"type", "function_call_output"},
+                                                  {"call_id", "call_1"},
+                                                  {"output", "done"}}})}},
+        limits());
+    failures +=
+        check(replayed.prompt.input_turns.at(0).tool_calls.at(0).name == "functions.look up" &&
+                  replayed.prompt.input_items.at(0).at("name") == "functions.look up",
+              "a replayed function_call name was refused");
     const OpenAIResponsesCreateRequest bare_reasoning = parse_openai_responses_create_request(
         Json{{"model", "m"},
              {"input",

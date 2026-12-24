@@ -172,8 +172,8 @@ NInfer renders a function definition in the Qwen prompt, whichever protocol decl
 and without `strict`, which only selects the server's output contract, and parses model output
 into separate `function_call` output Items. Each output has a protocol Item `id` (`fc_...`) and a distinct
 `call_id` (`call_...`). The client executes the function and sends a `function_call_output` Item in
-a later request. Only functions in the current effective tool set can become structured calls;
-undeclared model output remains ordinary text. `allowed_tools` filters that set without changing
+a later request. A `function_call` Item of the history keeps any non-empty name, since the model may
+have written one that no tool declares; definitions and tool choices require `[A-Za-z0-9_-]`. `allowed_tools` filters that set without changing
 declaration order, while `tool_choice:"none"` disables structured tool output even when the history
 contains earlier calls. A function definition's `async` may be `false`; `async:true` fails with
 `async_tools_not_supported`, because the turn-based tool loop has no non-blocking call protocol.

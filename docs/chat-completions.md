@@ -103,7 +103,9 @@ carry `content:null`.
 Function names replayed in message history (`tool_calls`, `function_call`, `function` messages)
 must be non-empty strings but are not restricted to the definition charset, so history from other
 clients or models round-trips unchanged. Tool definitions and tool choices still require
-`[A-Za-z0-9_-]`. `allowed_tools` entries use the Chat form
+`[A-Za-z0-9_-]`. The arguments of a replayed call must encode a JSON object; an empty string and
+`null` stand for `{}`. A call without an ID, such as a legacy `function_call`, and the results
+without one that follow it are paired in order. `allowed_tools` entries use the Chat form
 `{"type":"function","function":{"name":...}}`; the flat `{"type":"function","name":...}` form is
 also accepted.
 

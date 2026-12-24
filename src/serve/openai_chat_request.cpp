@@ -336,6 +336,23 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
     }
 }
 
+// A history call's arguments as the chat templates take them, a JSON object: none and `null`, how
+// clients replay a call without arguments, are the empty one.
+std::string require_history_arguments(const Json& call, const std::string& param) {
+    if (!call.contains("arguments") || !call.at("arguments").is_string()) {
+        bad_request("function calls of the history must contain string arguments", param);
+    }
+    std::string arguments = call.at("arguments").get<std::string>();
+    if (arguments.find_first_not_of(" \t\r\n") == std::string::npos) { return "{}"; }
+    const Json value = Json::parse(arguments, nullptr, false);
+    if (value.is_null()) { return "{}"; }
+    if (!value.is_object()) {
+        bad_request("the arguments of a function call of the history must encode a JSON object",
+                    param, "invalid_tool_history");
+    }
+    return arguments;
+}
+
 std::vector<ToolCall> parse_assistant_tool_calls(const Json& message, std::size_t index) {
     std::vector<ToolCall> calls;
     if (!message.contains("tool_calls") || message.at("tool_calls").is_null()) { return calls; }
@@ -361,14 +378,10 @@ std::vector<ToolCall> parse_assistant_tool_calls(const Json& message, std::size_
             bad_request("tool_calls entries must contain a function object", prefix + ".function");
         }
         const Json& function = value.at("function");
-        if (!function.contains("arguments") || !function.at("arguments").is_string()) {
-            bad_request("function tool_calls must contain string arguments",
-                        prefix + ".function.arguments");
-        }
-        calls.push_back(
-            ToolCall{.id   = value.at("id").get<std::string>(),
-                     .name = require_function_name(function, prefix + ".function.name", false),
-                     .arguments_json = function.at("arguments").get<std::string>()});
+        calls.push_back(ToolCall{
+            .id             = value.at("id").get<std::string>(),
+            .name           = require_function_name(function, prefix + ".function.name", false),
+            .arguments_json = require_history_arguments(function, prefix + ".function.arguments")});
     }
     return calls;
 }
@@ -384,13 +397,10 @@ std::optional<ToolCall> parse_legacy_assistant_function_call(const Json& message
                         " function_call must be an object",
                     "messages");
     }
-    if (!call.contains("arguments") || !call.at("arguments").is_string()) {
-        bad_request("assistant function_call must contain string arguments", "messages");
-    }
-    return ToolCall{.id   = {},
-                    .name = require_function_name(
-                        call, "messages[" + std::to_string(index) + "].function_call.name", false),
-                    .arguments_json = call.at("arguments").get<std::string>()};
+    const std::string prefix = "messages[" + std::to_string(index) + "].function_call";
+    return ToolCall{.id             = {},
+                    .name           = require_function_name(call, prefix + ".name", false),
+                    .arguments_json = require_history_arguments(call, prefix + ".arguments")};
 }
 
 std::optional<std::string> parse_assistant_reasoning(const Json& message, std::size_t index) {
@@ -555,6 +565,26 @@ ChatTurn parse_message(const Json& item, std::size_t index) {
     return parse_regular_message(item, index, role);
 }
 
+// Calls and results without an id, as the legacy function_call and function messages have none:
+// each call gets one that its place in the history names, and the results after it take the ids of
+// those calls in order. A template may look a result's function up by it.
+void name_calls_without_ids(std::vector<ChatTurn>& turns) {
+    for (std::size_t index = 0; index < turns.size(); ++index) {
+        std::vector<std::string> made;
+        for (ToolCall& call : turns[index].tool_calls) {
+            if (!call.id.empty()) { continue; }
+            call.id = "call_" + std::to_string(index) + "_" + std::to_string(made.size());
+            made.push_back(call.id);
+        }
+        std::size_t next = 0;
+        for (std::size_t result = index + 1;
+             result < turns.size() && turns[result].role == ChatRole::Tool && next < made.size();
+             ++result) {
+            if (turns[result].tool_call_id.empty()) { turns[result].tool_call_id = made[next++]; }
+        }
+    }
+}
+
 void parse_messages(const Json& body, bool assistant_prefill, GenerationRequest& output) {
     if (!body.contains("messages")) { bad_request("missing required field: messages", "messages"); }
     const Json& messages = body.at("messages");
@@ -565,6 +595,7 @@ void parse_messages(const Json& body, bool assistant_prefill, GenerationRequest&
     for (std::size_t index = 0; index < messages.size(); ++index) {
         output.messages.push_back(parse_message(messages.at(index), index));
     }
+    name_calls_without_ids(output.messages);
     order_tool_results(output.messages);
     // A trailing assistant message is an assistant prefill, as on /v1/messages: the client sends
     // back a partial assistant turn and the Engine continues it in place.
