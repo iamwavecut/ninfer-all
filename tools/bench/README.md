@@ -307,6 +307,10 @@ The prompt file is one JSON object per line with a `prompt` string; the RTX 3090
 used the eight thinking-off prompts of syv-ai/qwen38-27b-rtx3090's `bench/prompts_real.jsonl`, which
 is that project's file and is not vendored here.
 
+The server drafts with `--spec mtp --draft-tokens 3 --lm-head-draft`. For a model of another family
+give its options after `--`, which replace these: `-- --spec dflash2 --draft-tokens 7`, or `--` alone
+for the server's own choice.
+
 ## Concurrent serving benchmark
 
 `run_serve_concurrency.py` selects `--suite decode-saturation` or `--suite corpus-makespan`.

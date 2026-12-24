@@ -147,6 +147,10 @@ XGrammar's `muse_atem_xml` style writes them, and a response format applies to t
 ` to=user<|message|>` ([structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)). A
 forced function needs thinking off: its prompt ends inside the call.
 
+The release's template writes today's date into the system message. A session that goes on past
+midnight therefore reads its whole prompt again once. To keep the date, send the day the session began with every
+request: `"chat_template_kwargs": {"current_date": "2026-12-24"}`.
+
 ## Drafting
 
 The artifacts carry Meta's
@@ -1227,9 +1231,15 @@ codes to BF16 in registers and accumulates in FP32, on BF16 tensor cores for mul
 and newer GPUs, and with a warp per dot product for one row or on earlier GPUs. NVFP4 activation
 options do not change these matrices. Different checkpoints can produce different tokens.
 
+On cards before Ampere (`sm_60`, `sm_61`, `sm_70`, `sm_75`) the default multiplies a prompt one token at
+a time, so they need the INT8 activations below. Products of 1,024 tokens ran 11.1 to 11.4 times as fast with
+them on a Tesla P40, 12.4 to 12.9 on a Tesla V100 and 32 to 35 on a Quadro RTX 6000.
+
 Meta trained the release with INT8 activations, one scale a token (`INT4w / INT8a` in its
 `qat_quantization_spec.json`). `--int4-w4a8` computes the text model's blocks and head so, on every
 card. The drafter's own matrices keep BF16 activations, and its proposals go through the model's head.
+The kernels for one token and for several add a row's groups in different orders, so drafted decoding
+can differ from plain decoding in the last bits of a logit.
 Under `--tensor-parallel` each rank scales the part of an input it holds. An artifact converted before
 22 December 2026 stores the plain order (`fractional_q4_g256`), which the option does not run: startup
 says so, and a new conversion applies it. The specification also quantizes the full-attention blocks'

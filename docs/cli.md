@@ -43,7 +43,8 @@ records prefixed `media |`: FFmpeg errors are warnings and everything milder is 
   > answer.txt 2> run.log
 ```
 
-`--chat-template FILE` overrides the artifact's built-in template with a local Jinja file.
+`--chat-template FILE` overrides the artifact's built-in template with a local Jinja file. The template
+must write the images and videos of a message in the order of the input: placeholders bind by position.
 Changes to the file take effect after restarting NInfer:
 
 ```bash

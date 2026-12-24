@@ -1381,7 +1381,7 @@ public:
         }
         if (options.expert_placement != ExpertPlacement::Contiguous) {
             throw std::invalid_argument("--expert-placement applies to the device experts of "
-                                        "Gemma 4, Flint, Hy4-Flash and Inkling 2");
+                                        "Gemma 4, Flint, Hy4-Flash, Inkling 2 and Mistral 5");
         }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);
