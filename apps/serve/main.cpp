@@ -207,6 +207,8 @@ void install_stop_handlers() {
             sigaddset(&only, signal);
             pthread_sigmask(SIG_UNBLOCK, &only, nullptr);
             std::raise(signal);
+            // PID 1 of a container ignores a signal it has no handler for.
+            std::_Exit(128 + signal);
         }
     }).detach();
 }
