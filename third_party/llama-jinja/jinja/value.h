@@ -221,13 +221,24 @@ struct value_int_t : public value_t {
         if (static_cast<int64_t>(val_flt) != v) { val_flt = v < 0 ? -INFINITY : INFINITY; }
     }
 
+    // An integer past 64 bits: `written` has its digits.
+    explicit value_int_t(std::string written) : digits(std::move(written)) {
+        const bool negative = digits.starts_with('-');
+        val_int             = negative ? INT64_MIN : INT64_MAX;
+        val_flt             = negative ? -INFINITY : INFINITY;
+    }
+
+    std::string digits; // empty for an integer that val_int holds
+
     virtual std::string type() const override { return "Integer"; }
 
     virtual int64_t as_int() const override { return val_int; }
 
     virtual double as_float() const override { return val_flt; }
 
-    virtual string as_string() const override { return std::to_string(val_int); }
+    virtual string as_string() const override {
+        return digits.empty() ? std::to_string(val_int) : digits;
+    }
 
     virtual bool as_bool() const override { return val_int != 0; }
 
@@ -240,15 +251,23 @@ struct value_int_t : public value_t {
     virtual hasher unique_hash() const noexcept override {
         return hasher(typeid(*this))
             .update(&val_int, sizeof(val_int))
-            .update(&val_flt, sizeof(val_flt));
+            .update(&val_flt, sizeof(val_flt))
+            .update(digits.data(), digits.size());
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt &&
+               same_digits(other);
     }
 
     virtual bool nonequal(const value_t& other) const override {
-        return !(typeid(*this) == typeid(other) && val_int == other.val_int);
+        return !(typeid(*this) == typeid(other) && val_int == other.val_int && same_digits(other));
+    }
+
+private:
+    bool same_digits(const value_t& other) const {
+        const auto* integer = dynamic_cast<const value_int_t*>(&other);
+        return integer == nullptr ? digits.empty() : digits == integer->digits;
     }
 };
 

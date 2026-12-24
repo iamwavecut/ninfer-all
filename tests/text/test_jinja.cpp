@@ -1,3 +1,4 @@
+#include "text/exact_json.h"
 #include "text/jinja.h"
 
 #include <atomic>
@@ -287,6 +288,34 @@ int trim_boundary_mappings() {
         "JSON encoding of trimmed input lost its origin or retained exact boundaries");
     return failures;
 }
+
+// Integers past 64 bits keep their digits, as Python's do.
+int wide_integers() {
+    const Json context{
+        {"schema", ninfer::text::parse_exact_json(
+                       R"({"maximum":18446744073709551615,"minimum":-98765432109876543210})")},
+        {"id", ninfer::text::parse_exact_json("340282366920938463463374607431768211456")},
+        {"other", ninfer::text::parse_exact_json("340282366920938463463374607431768211457")},
+        {"decimal", ninfer::text::parse_exact_json("0.12345678901234567890123")}};
+    const auto render = [&](const char* source) {
+        return JinjaTemplate(source, "wide-integers").render(context).text;
+    };
+    return check(render("{{ schema|tojson }}") ==
+                     R"({"maximum": 18446744073709551615, "minimum": -98765432109876543210})",
+                 "a schema's wide integers changed") +
+           check(render("{{ id }}|{{ id|string }}|{{ id|int }}|{{ 'n' ~ id }}|{{ [id] }}") ==
+                     "340282366920938463463374607431768211456|"
+                     "340282366920938463463374607431768211456|"
+                     "340282366920938463463374607431768211456|"
+                     "n340282366920938463463374607431768211456|"
+                     "[340282366920938463463374607431768211456]",
+                 "a wide integer lost digits") +
+           check(render("{{ id == id }}|{{ id == other }}|{{ id != other }}|{{ id > 5 }}|"
+                        "{{ schema.minimum < 5 }}|{{ id is integer }}") ==
+                     "True|False|True|True|True|True",
+                 "a wide integer compares wrong") +
+           check(render("{{ decimal }}") == "0.12345678901234568", "a decimal is a double");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -315,7 +344,7 @@ int main(int argc, char** argv) {
     }
     try {
         return language_semantics() + origins_and_requests() + literal_content() +
-                           trim_boundary_mappings() ==
+                           trim_boundary_mappings() + wide_integers() ==
                        0
                    ? 0
                    : 1;

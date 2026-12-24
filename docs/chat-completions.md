@@ -148,7 +148,8 @@ The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escap
 theirs may quote whole calls; a closing tag inside a value ends it only when the next argument or the
 end of the call follows. A string of a Gemma 4 call may quote calls that hold no strings. When a call
 breaks off inside a value, the text after it arrives at the end of the turn, and the call stays text
-when the output was cut there. A repeated argument keeps its last value.
+when the output was cut there. A repeated argument keeps its last value. A number keeps the digits
+the model wrote, also an integer past 64 bits.
 
 A marker inside Markdown code is a quoted example and stays text: inside a fenced block (a run of
 three or more backticks or tildes, closed by a run of the same character at least as long on a line

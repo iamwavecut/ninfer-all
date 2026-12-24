@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 
 #include <nlohmann/json.hpp>
 
@@ -230,8 +231,7 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
             region_.append(pending_, 0, at);
             pending_.erase(0, at);
             if (!closed && !not_object) { return published; }
-            const Json arguments =
-                not_object ? Json(nullptr) : Json::parse(arguments_, nullptr, false);
+            const Json arguments = not_object ? Json(nullptr) : text::parse_exact_json(arguments_);
             const std::string name(trim(name_));
             name_.clear();
             arguments_.clear();
@@ -240,8 +240,8 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
             escaped_   = false;
             const bool read = arguments.is_object() && !name.empty();
             if (read) {
-                calls_.push_back(
-                    GeneratedToolCall{.name = name, .arguments_json = arguments.dump()});
+                calls_.push_back(GeneratedToolCall{
+                    .name = name, .arguments_json = text::dump_exact_json(arguments)});
                 ++diagnostics_.structured_call_count;
             }
             close_call(read, published);
@@ -271,10 +271,11 @@ Mistral5ToolCallDecoder::Terminal Mistral5ToolCallDecoder::finish(bool ended_by_
     case Mode::Arguments: {
         const std::optional<std::string> closed =
             ended_by_model ? close_trailing_containers(arguments_) : std::nullopt;
-        const Json arguments = closed ? Json::parse(*closed, nullptr, false) : Json(nullptr);
+        const Json arguments = closed ? text::parse_exact_json(*closed) : Json(nullptr);
         const std::string name(trim(name_));
         if (arguments.is_object() && !name.empty()) {
-            calls_.push_back(GeneratedToolCall{.name = name, .arguments_json = arguments.dump()});
+            calls_.push_back(GeneratedToolCall{.name           = name,
+                                               .arguments_json = text::dump_exact_json(arguments)});
             ++diagnostics_.structured_call_count;
             diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
             diagnostics_.recovered       = true;

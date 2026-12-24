@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 
 #include <nlohmann/json.hpp>
 
@@ -75,7 +76,7 @@ CallBlockState parse_invoke(std::string_view region, std::size_t& at, bool quote
         if (flag == "true") {
             parsed = std::string(value);
         } else {
-            parsed = nlohmann::ordered_json::parse(value, nullptr, false);
+            parsed = text::parse_exact_json(value);
             if (parsed.is_discarded()) {
                 // Not the JSON the flag promises: kept as the text it is.
                 parsed = std::string(value);
@@ -89,7 +90,8 @@ CallBlockState parse_invoke(std::string_view region, std::size_t& at, bool quote
         }
         arguments[field] = std::move(parsed);
     }
-    out = GeneratedToolCall{.name = std::string(name), .arguments_json = arguments.dump()};
+    out = GeneratedToolCall{.name           = std::string(name),
+                            .arguments_json = text::dump_exact_json(arguments)};
     return CallBlockState::Read;
 }
 

@@ -2,12 +2,14 @@
 
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 
 #include <nlohmann/json.hpp>
 
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <optional>
 #include <utility>
 
@@ -199,10 +201,13 @@ struct Reader {
         if (ierr == std::errc{} && iend == raw.data() + raw.size() && !raw.empty()) {
             return Json(integer);
         }
+        Json number = text::parse_exact_json(raw);
+        if (number.is_number() || text::exact_number(number)) { return number; }
+        // A number in another spelling (`.5`), and no JSON value for `nan`.
         try {
             std::size_t used = 0;
-            const double number = std::stod(std::string(raw), &used);
-            if (used == raw.size() && !raw.empty()) { return Json(number); }
+            const double read = std::stod(std::string(raw), &used);
+            if (used == raw.size() && !raw.empty() && std::isfinite(read)) { return Json(read); }
         } catch (const std::exception&) {}
         return Json(std::string(raw));
     }
@@ -286,7 +291,7 @@ bool parse_gemma_call(std::string_view region, GeneratedToolCall& out) {
     reader.skip();
     if (reader.at != region.size()) { return false; }
     out.name           = std::string(name);
-    out.arguments_json = arguments->dump();
+    out.arguments_json = text::dump_exact_json(*arguments);
     return true;
 }
 

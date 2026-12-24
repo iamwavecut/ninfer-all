@@ -493,7 +493,7 @@ const func_builtins& value_int_t::get_builtins() const {
         {"int",
          [](const func_args& args) -> value {
              args.ensure_vals<value_int>();
-             return mk_val<value_int>(args.get_pos(0)->as_int());
+             return args.get_pos(0);
          }},
         {"float",
          [](const func_args& args) -> value {

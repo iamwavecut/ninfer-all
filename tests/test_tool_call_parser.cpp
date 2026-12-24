@@ -2307,6 +2307,96 @@ int check_quoted_values(const TaggedSyntax& syntax) {
     return failures;
 }
 
+// A number that a 64-bit integer or a double cannot hold keeps its digits in every family's calls.
+template <class Decoder>
+int check_wide_numbers(const char* name, const std::string& call, const std::string& arguments) {
+    const auto contract = output_contract_for(
+        "write", Json{{"id", Json{{"type", "integer"}}}, {"rate", Json{{"type", "number"}}}});
+    auto decoder = [&] {
+        if constexpr (std::is_constructible_v<Decoder, decltype(contract)>) {
+            return Decoder(contract);
+        } else {
+            return Decoder();
+        }
+    }();
+    (void)decoder.feed(call);
+    const auto terminal = [&] {
+        if constexpr (requires { decoder.finish(true); }) {
+            return decoder.finish(true);
+        } else {
+            return decoder.finish();
+        }
+    }();
+    return check(terminal.tool_calls.size() == 1 &&
+                     terminal.tool_calls.front().arguments_json == arguments,
+                 std::string(name) + ": the digits of a number changed: " +
+                     (terminal.tool_calls.empty() ? std::string("no call")
+                                                  : terminal.tool_calls.front().arguments_json));
+}
+
+int test_wide_numbers() {
+    const std::string id        = "340282366920938463463374607431768211456";
+    const std::string rate      = "0.12345678901234567890123";
+    const std::string arguments = "{\"id\":" + id + ",\"rate\":" + rate + "}";
+    const auto text             = [](std::string_view part) { return std::string(part); };
+    const std::string flint_key = text(fi::kFlintValueClose) + text(fi::kFlintKeyOpen);
+    const std::string hy4_mid   = text(fi::kHy4KeyClose) + text(fi::kHy4ValueOpen);
+    int failures                = check_wide_numbers<fi::FlintToolCallDecoder>(
+        "Flint",
+        text(fi::kFlintCallOpen) + "write" + text(fi::kFlintKeyOpen) + "id" +
+            text(fi::kFlintKeyClose) + text(fi::kFlintValueOpen) + id + flint_key + "rate" +
+            text(fi::kFlintKeyClose) + text(fi::kFlintValueOpen) + rate +
+            text(fi::kFlintValueClose) + text(fi::kFlintCallClose),
+        arguments);
+    failures += check_wide_numbers<fi::Hy4ToolCallDecoder>(
+        "Hy4",
+        text(fi::kHy4CallsOpen) + text(fi::kHy4CallOpen) + "write" + text(fi::kHy4KeyOpen) + "id" +
+            hy4_mid + id + text(fi::kHy4ValueClose) + text(fi::kHy4KeyOpen) + "rate" + hy4_mid +
+            rate + text(fi::kHy4ValueClose) + text(fi::kHy4CallClose) + text(fi::kHy4CallsClose),
+        arguments);
+    failures += check_wide_numbers<fi::DeepSeekToolCallDecoder>(
+        "DeepSeek",
+        text(fi::kDeepSeekCallsOpen) + "\n" + text(fi::kDeepSeekInvokeOpen) + "write\">\n" +
+            text(fi::kDeepSeekParameterOpen) + "id\" string=\"false\">" + id +
+            text(fi::kDeepSeekParameterClose) + "\n" + text(fi::kDeepSeekParameterOpen) +
+            "rate\" string=\"false\">" + rate + text(fi::kDeepSeekParameterClose) + "\n" +
+            text(fi::kDeepSeekInvokeClose) + "\n" + text(fi::kDeepSeekCallsClose),
+        arguments);
+    failures += check_wide_numbers<fi::MuseToolCallDecoder>(
+        "Muse",
+        text(fi::kMuseCallsOpen) + "\n" + text(fi::kMuseInvokeOpen) + "write\">\n" +
+            text(fi::kMuseParameterOpen) + "id\">" + id + text(fi::kMuseParameterClose) + "\n" +
+            text(fi::kMuseParameterOpen) + "rate\">" + rate + text(fi::kMuseParameterClose) + "\n" +
+            text(fi::kMuseInvokeClose) + "\n" + text(fi::kMuseCallsClose),
+        arguments);
+    failures += check_wide_numbers<fi::GemmaToolCallDecoder>(
+        "Gemma",
+        text(fi::kGemmaCallOpen) + "call:write{id:" + id + ",rate:" + rate + "}" +
+            text(fi::kGemmaCallClose),
+        arguments);
+    failures += check_wide_numbers<fi::GemmaToolCallDecoder>(
+        "Gemma, other spellings",
+        text(fi::kGemmaCallOpen) + "call:write{id:-7,rate:.5,most:nan,list:[1e2,007]}" +
+            text(fi::kGemmaCallClose),
+        R"({"id":-7,"rate":0.5,"most":"nan","list":[100.0,7]})");
+    failures += check_wide_numbers<fi::InklingToolCallDecoder>(
+        "Inkling",
+        text(fi::kInklingCallOpen) + "{\"name\":\"write\",\"args\":" + arguments + "}" +
+            text(fi::kInklingEnd),
+        arguments);
+    failures += check_wide_numbers<fi::Mistral5ToolCallDecoder>(
+        "Mistral 5",
+        text(fi::kMistral5CallOpen) + "write" + text(fi::kMistral5Arguments) + arguments,
+        arguments);
+    const auto qwen = fi::parse_qwen_tool_call_output(
+        tool_call("write", {{"id", id}, {"rate", rate}}), 64,
+        contract_for("write",
+                     Json{{"id", Json{{"type", "integer"}}}, {"rate", Json{{"type", "number"}}}}));
+    return failures +
+           check(qwen.tool_calls.size() == 1 && qwen.tool_calls.front().arguments_json == arguments,
+                 "Qwen: the digits of a number changed");
+}
+
 int test_quoted_values_of_tagged_syntaxes() {
     return check_quoted_values<fi::FlintToolCallDecoder>(
                {.name        = "Flint",
@@ -2588,6 +2678,7 @@ int main() {
     failures += test_declared_json_types();
     failures += test_boolean_boundary();
     failures += test_exact_integer_boundary();
+    failures += test_wide_numbers();
     failures += test_composed_schema_types();
     failures += test_types_through_references_and_lists();
     failures += test_empty_declared_non_string_is_omitted();
