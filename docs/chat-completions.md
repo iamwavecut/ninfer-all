@@ -152,6 +152,18 @@ breaks off inside a value, the text after it arrives at the end of the turn, and
 when the output was cut there. A repeated argument keeps its last value. A number keeps the digits
 the model wrote, also an integer past 64 bits.
 
+A value of a parameter declared as an array or an object, and not as a string, ends with its last
+bracket, whatever its strings quote. A model may leave out the closing tags or brackets behind such a
+value. The call is still returned when the model ended its message there, wrote the end of the block
+or opened the next call: each call keeps its own arguments, and the operational log notes a recovery.
+The call's own closing tag may also be missing behind a number, `true`, `false` or `null`, and behind
+a closed string that ends the message. In the tags of Qwen, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer
+a call without that tag needs every argument that its tool requires, and one at least where the tool
+has parameters. A value that the output limit or a stop string cut, and a string without its closing
+tag, complete no call. Where the next call's opening tag follows a string's closing tag, the string
+may quote both: unless its own closing tags follow further on, nothing is run, and the calls stay
+text (Qwen's becomes `malformed_tool_call`).
+
 A marker inside Markdown code is a quoted example and stays text: inside a fenced block (a run of
 three or more backticks or tildes, closed by a run of the same character at least as long on a line
 of its own) or inside inline code (behind a run of backticks that no run of the same length has

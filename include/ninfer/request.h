@@ -360,7 +360,8 @@ struct ToolCallParseDiagnostics {
     ToolCallParseFallbackReason fallback_reason = ToolCallParseFallbackReason::None;
     bool recovered                              = false;
     // Calls the recovery pass kept although the strict pass would not: an undeclared name, a
-    // parameter closed by its function, a call missing only its outer tag.
+    // parameter closed by its function, a call missing only its outer tag, or closing tags or
+    // brackets behind a whole array or object.
     std::uint32_t recovered_call_count = 0;
     // A call the recovery pass could not read either was replaced by a call to the reserved error
     // tool, so the client answers with an error and the model gets a turn to retry.
