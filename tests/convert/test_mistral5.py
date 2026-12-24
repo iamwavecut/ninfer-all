@@ -7,11 +7,15 @@ from safetensors.torch import save_file
 
 from tools.convert.coded_bf16 import decode
 from tools.artifact.formats import BF16_C12_G256
+from tools.artifact.pack import repack
+from tools.artifact.reader import Artifact
+from tools.artifact.schema import ArtifactError
 from tools.convert.mistral5 import (configure, draft_head, expert_bank, mxfp8_rows,
                                     mxfp8_source, pack_mxfp4)
 from tools.convert.model import Model, Parameter
+from tools.convert.pipeline import convert
 from tools.convert.recipe import Recipe
-from tools.convert.sources.logical import array_source
+from tools.convert.sources.logical import EncodedRows, LogicalSource, array_source
 from tools.convert.sources.safetensors import SafetensorsSource
 
 
@@ -41,6 +45,110 @@ def test_stored_experts(tmp_path):
         np.testing.assert_array_equal(blocks[..., 0], scales[2:13])
         unpacked = np.concatenate((blocks[..., 1:] % 16, blocks[..., 1:] // 16), axis=-1)
         np.testing.assert_array_equal(unpacked.reshape(11, cols), codes[2:13])
+
+
+def stored_experts(rows, cols, seed):
+    """Rows of MXFP4 blocks: a scale and 16 bytes of codes a 32 columns."""
+    blocks = np.random.default_rng(seed).integers(0, 256, (rows, cols // 32, 17), dtype=np.uint8)
+    blocks[..., 0] %= 255
+    data = torch.from_numpy(blocks.reshape(rows, -1))
+    return LogicalSource((rows, cols), "experts", None, lambda a, b: EncodedRows(
+        "gguf_mxfp4", data[a:b], torch.empty(0, dtype=torch.float16))), blocks
+
+
+def column_tiles(blocks):
+    """column_tiles_m64_v1 of `blocks` [row, block, 17], byte by byte as its document says."""
+    out = bytearray()
+    for first in range(0, len(blocks), 64):
+        for block in range(blocks.shape[1]):
+            tile = blocks[first:first + 64, block].tolist()
+            out += bytes(row[0] for row in tile)
+            for column in range(32):
+                code = [row[1 + column % 16] >> 4 * (column // 16) & 15 for row in tile]
+                out += bytes(code[8 * g + i] | code[8 * g + 4 + i] << 4
+                             for g in range(8) for i in range(4))
+    return bytes(out)
+
+
+@pytest.mark.parametrize("version", (3, 4))
+def test_expert_columns(tmp_path, version):
+    """Nano's w2 is stored in column tiles; the repacker makes the same bytes of its rows, and the
+    rows again."""
+    w1, up = stored_experts(4096, 768, 1)
+    w2, down = stored_experts(192, 4096, 2)
+    head = torch.arange(512, dtype=torch.float32).reshape(2, 256).to(torch.bfloat16)
+    model = Model({"text": {"config": {"architectures": ["Mistral5ForCausalLM"]}, "resources": {}}})
+    for name, source in (("text/layers/5/experts/w1", w1), ("text/layers/5/experts/w2", w2)):
+        model.add(Parameter(name, source.shape, source, direct_format="gguf_mxfp4"))
+    model.add(Parameter("text/gate/weight", (2, 256), array_source(head, "gate"),
+                        direct_format="bf16"))
+    recipe = Recipe(model)
+    configure(model, recipe)
+    # 100 rows a chunk are not whole tiles, and 16 are less than one.
+    paths = [tmp_path / name for name in ("tiles", "small", "rows", "tiled", "again")]
+    for path, rows in zip(paths, (100, 16)):
+        convert(model, recipe, path, device="cpu", rows_per_chunk=rows, artifact_version=version)
+    recipe.assign("text/layers/5/experts/w2", layout="gguf_blocks_v1")
+    convert(model, recipe, paths[2], device="cpu", artifact_version=version)
+    before = paths[2].read_bytes()
+    repack(paths[2], paths[3], version=version, expert_layout="tiles")
+    assert paths[2].read_bytes() == before
+    repack(paths[0], paths[4], version=version, expert_layout="rows")
+    rows, tiles = down.tobytes(), column_tiles(down)
+    assert rows != tiles and len(rows) == len(tiles)
+    for path, layout, expected in zip(
+            paths, ("column_tiles_m64_v1",) * 2 + ("gguf_blocks_v1", "column_tiles_m64_v1",
+                                                   "gguf_blocks_v1"),
+            (tiles, tiles, rows, tiles, rows)):
+        with Artifact(path) as artifact:
+            objects = {name: artifact.by_id[binding["object"]]
+                       for name, binding in artifact.directory.bindings.items()}
+            w1, w2 = (objects[f"text/layers/5/experts/{w}"] for w in ("w1", "w2"))
+            assert (w1.layout, w2.layout, w2.format) == ("gguf_blocks_v1", layout, "gguf_mxfp4")
+            assert artifact.read_object(w2.id) == expected
+            assert artifact.read_object(w1.id) == up.tobytes()
+            gate = artifact.read_object(objects["text/gate/weight"].id)
+            assert gate == head.view(torch.int16).numpy().tobytes()
+    with pytest.raises(ArtifactError, match="already"):
+        repack(paths[0], tmp_path / "bad", version=version, expert_layout="tiles")
+    assert not (tmp_path / "bad").exists()
+
+
+def test_interrupted_repack(tmp_path, monkeypatch):
+    """A repack that stops leaves its source alone and no output."""
+    source, _ = stored_experts(128, 4096, 3)
+    model = Model({"text": {"config": {"architectures": ["Mistral5ForCausalLM"]}, "resources": {}}})
+    model.add(Parameter("mtp/layers/0/experts/w2", source.shape, source,
+                        direct_format="gguf_mxfp4"))
+    recipe = Recipe(model)
+    recipe.assign("mtp/layers/0/experts/w2", method="import_encoded")
+    path = tmp_path / "rows"
+    convert(model, recipe, path, device="cpu")
+    before, files = path.read_bytes(), sorted(tmp_path.iterdir())
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("tools.artifact.codecs.column_tiles.encode_column_tiles", stop)
+    with pytest.raises(KeyboardInterrupt):
+        repack(path, tmp_path / "tiles", expert_layout="tiles")
+    assert path.read_bytes() == before and sorted(tmp_path.iterdir()) == files
+
+
+def test_flash_experts_stay_in_rows(tmp_path):
+    source, blocks = stored_experts(64, 7168, 4)
+    model = Model({"text": {"config": {"architectures": ["Mistral5ForCausalLM"]}, "resources": {}}})
+    model.add(Parameter("text/layers/5/experts/w2", source.shape, source,
+                        direct_format="gguf_mxfp4"))
+    recipe = Recipe(model)
+    configure(model, recipe)
+    convert(model, recipe, tmp_path / "flash", device="cpu")
+    with Artifact(tmp_path / "flash") as artifact:
+        (stored,) = artifact.objects
+        assert stored.layout == "gguf_blocks_v1"
+        assert artifact.read_object(stored.id) == blocks.tobytes()
+    with pytest.raises(ArtifactError, match="Nano"):
+        repack(tmp_path / "flash", tmp_path / "tiles", expert_layout="tiles")
 
 
 def test_draft_head():

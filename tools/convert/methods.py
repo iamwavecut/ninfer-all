@@ -23,6 +23,7 @@ from tools.artifact.formats import (
     get_format,
     valid_positive_fp32_word,
 )
+from tools.artifact.layouts import COLUMN_TILE_ROWS, COLUMN_TILES_M64_V1
 from tools.artifact.schema import TensorSpec
 from tools.artifact.tensor_output import TensorOutput
 
@@ -472,11 +473,15 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
             for parameter, input_name in item.uses:
                 auxiliaries[(parameter, input_name, "input_columns")] = gather
     n = request.target.shape[0]
-    chunk = (
-        max(128, request.rows_per_chunk // 128 * 128)
+    # Rows are written in whole tiles where the layout has them.
+    tile = (
+        128
         if request.target.format == "nvfp4"
-        else request.rows_per_chunk
+        else COLUMN_TILE_ROWS
+        if request.target.layout == COLUMN_TILES_M64_V1.name
+        else 1
     )
+    chunk = max(tile, request.rows_per_chunk // tile * tile)
 
     def produce(output):
         # A stacked plane starts a new run of chunks at every source boundary, because a chunk that

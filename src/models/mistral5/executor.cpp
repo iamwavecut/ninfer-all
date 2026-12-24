@@ -762,7 +762,7 @@ struct Core {
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
             if (dma_share < 1) {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
-                cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes);
+                cpu_experts = std::make_unique<CpuExperts>(latent, width, routes, model.tiled);
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
@@ -778,7 +778,7 @@ struct Core {
                 peer.cpu                   = {};
                 if (dma_share < 1 && threads[r] != 0) {
                     const int most       = (kernels::grouped_pairs - 1) / routes;
-                    peers[r].cpu         = std::make_unique<CpuExperts>(latent, width, routes);
+                    peers[r].cpu = std::make_unique<CpuExperts>(latent, width, routes, model.tiled);
                     peer.cpu.products      = peers[r].cpu.get();
                     peer.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
                     peer.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);

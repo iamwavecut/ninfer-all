@@ -2,7 +2,7 @@
 // experts.cu so that only these kernels take the separate sm_89 image of a build that lists 86 and
 // 89 (ninfer_cuda_fp8_units). The weights' layout is experts.cu's: 17-byte blocks of 32 columns, an
 // E8M0 scale and 32 E2M1 codes, the low nibble of code byte j column j and its high nibble column
-// j + 16.
+// j + 16, or for the down products column tiles (TileBytes).
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
@@ -61,11 +61,36 @@ __device__ __forceinline__ void e4m3_table(int k, unsigned& lo, unsigned& hi) {
     }
 }
 
-// The codes in the low nibbles of four bytes as four E4M3 bytes through the tables.
-__device__ __forceinline__ unsigned e4m3_codes(unsigned nibbles, unsigned lo, unsigned hi) {
+// The magnitudes of the codes in the low nibbles of four bytes as E4M3 bytes, through the tables.
+__device__ __forceinline__ unsigned e4m3_magnitudes(unsigned nibbles, unsigned lo, unsigned hi) {
     const unsigned pick = nibbles & 0x07070707u;
     const unsigned sel  = __byte_perm(pick | (pick >> 4), 0, 0x4420) & 0x7777u;
-    return __byte_perm(lo, hi, sel) | ((nibbles << 4) & 0x80808080u);
+    return __byte_perm(lo, hi, sel);
+}
+
+// The same with the codes' signs.
+__device__ __forceinline__ unsigned e4m3_codes(unsigned nibbles, unsigned lo, unsigned hi) {
+    return e4m3_magnitudes(nibbles, lo, hi) | ((nibbles << 4) & 0x80808080u);
+}
+
+// e4m3_codes of four rows' codes of one column, each row's block `below` its row's largest by a
+// byte of binades.
+__device__ __forceinline__ unsigned e4m3_rows(unsigned nibbles, unsigned below) {
+    unsigned mag;
+    if (((below & 0xF0F0F0F0u) | ((below & 0x0F0F0F0Fu) + 0x04040404u & 0x10101010u)) == 0u) {
+        // Within 11 binades: the magnitudes times 2^6 less `below` exponents, a zero as it is.
+        mag = e4m3_magnitudes(nibbles, 0x6C686000u, 0x7C787470u);
+        mag -= below << 3 & (mag >> 6 & 0x01010101u) * 0xFFu;
+    } else {
+        mag = 0u;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            unsigned lo, hi;
+            e4m3_table(6 - int(below >> 8 * r & 0xFFu), lo, hi);
+            mag |= e4m3_magnitudes(nibbles, lo, hi) & 0xFFu << 8 * r;
+        }
+    }
+    return mag | ((nibbles << 4) & 0x80808080u);
 }
 
 // A token's K up inputs as E4M3 codes of one FP32 scale, a warp a token.
@@ -97,8 +122,9 @@ __global__ void __launch_bounds__(256)
 // Block (row tile, active slot) as grouped_kernel's: Rows rows of one expert against its pairs, 128
 // at a time for 64 rows and 64 for 128; a step takes two blocks of 32 columns, the weights through
 // registers two steps ahead and the inputs' codes in three cp.async stages. The up products write
-// the middle's E4M3 codes, the down products BF16 rows.
-template <int K, int N, bool Up, int Rows>
+// the middle's E4M3 codes, the down products BF16 rows. Tiled, the rows are a column tile
+// (TileBytes).
+template <int K, int N, bool Up, int Rows, bool Tiled = false>
 __global__ void __launch_bounds__(kWarps * 32, 2)
     e4m3_grouped_kernel(Weight base, const void* const* table, int count,
                         const int* __restrict__ bounds, const int* __restrict__ sorted,
@@ -110,6 +136,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     constexpr int kChunks = kF8Cols / 16;
     constexpr int kLoads  = (kTile * kChunks + kWarps * 32 - 1) / (kWarps * 32);
     static_assert(N % Rows == 0 && K % (2 * kF8Cols) == 0 && kRowWarps * kTile / 32 == kWarps);
+    static_assert(!Tiled || (!Up && Rows == kDownTile && kF8Blocks == 2));
     if (int(blockIdx.y) >= *active_count) { return; }
     constexpr int kSteps = K / kF8Cols, kStride = K / 32 * kBlock;
     __shared__ __align__(16) unsigned char ws[2][Rows][kF8Pitch];
@@ -121,12 +148,39 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     const int own = tid >> 2, quarter = tid & 3;
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    w += (row0 + own) * kStride + 1 + 4 * quarter;
+    w += Tiled ? row0 * kStride : (row0 + own) * kStride + 1 + 4 * quarter;
+    const TileBytes part_of(warp, lane); // Tiled
+
+    // Tiled: the largest block exponents of the four rows a lane unpacks, a byte a row, from every
+    // thread's largest over its blocks for four rows.
+    unsigned largest = 0u;
+    if constexpr (Tiled) {
+        __shared__ unsigned found[kWarps * 32];
+        constexpr int kFours = Rows / 4, kSets = kWarps * 32 / kFours;
+        unsigned m           = 0u;
+        for (int b = tid / kFours; b < K / 32; b += kSets) {
+            const auto* scales = w + std::int64_t(b) * TileBytes::kBlockBytes;
+            m = __vmaxu4(m, reinterpret_cast<const unsigned*>(scales)[tid % kFours]);
+        }
+        found[tid] = m;
+        __syncthreads();
+        if (tid < kFours) {
+#    pragma unroll
+            for (int s = 1; s < kSets; ++s) { m = __vmaxu4(m, found[s * kFours + tid]); }
+            found[tid] = m; // no other thread reads it before the barrier
+#    pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                rowf[4 * tid + r] = ldexpf(1.f, int(m >> 8 * r & 0xFFu) - 133);
+            }
+        }
+        __syncthreads();
+        largest = found[part_of.row / 4];
+    }
 
     // The largest block exponent of each of the thread's rows, the four threads of a row sharing it.
     int emax[kRowSets];
 #    pragma unroll
-    for (int r = 0; r < kRowSets; ++r) {
+    for (int r = 0; r < kRowSets && !Tiled; ++r) {
         int m = 0;
         for (int b = quarter; b < K / 32; b += 4) {
             m = max(m, int(w[64 * r * kStride + b * kBlock - 1 - 4 * quarter]));
@@ -139,9 +193,14 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 
     struct Codes {
         unsigned low[kRowSets][kF8Blocks], high[kRowSets][kF8Blocks], scale[kRowSets][kF8Blocks];
+        TileBytes::Codes tile;
     };
     const auto fetch = [&](Codes& c, int step) {
         if (step >= kSteps) { return; }
+        if constexpr (Tiled) {
+            c.tile = part_of.fetch(w, step);
+            return;
+        }
 #    pragma unroll
         for (int r = 0; r < kRowSets; ++r) {
 #    pragma unroll
@@ -156,6 +215,15 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     };
     const auto unpack = [&](const Codes& c, int step) {
         if (step >= kSteps) { return; }
+        if constexpr (Tiled) {
+            unsigned v[4];
+#    pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[i] = e4m3_rows(c.tile.column[i] >> part_of.shift, largest - c.tile.scales);
+            }
+            part_of.put(ws[step & 1], v);
+            return;
+        }
 #    pragma unroll
         for (int r = 0; r < kRowSets; ++r) {
 #    pragma unroll
@@ -298,10 +366,20 @@ void e4m3_experts(const Layer& l, const void* const* table, int count, const int
     e4m3_grouped_kernel<latent, width, true, 128><<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
         l.w1, table, count, bounds, sorted, active, active_count, codes, scales, middle, nullptr,
         routes);
-    e4m3_grouped_kernel<width, latent, false, kRows>
-        <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
-            l.w2, table, count, bounds, sorted, active, active_count, middle, nullptr, nullptr,
-            products, routes);
+    const auto down = [&]<bool Tiled>() {
+        e4m3_grouped_kernel<width, latent, false, kRows, Tiled>
+            <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
+                l.w2, table, count, bounds, sorted, active, active_count, middle, nullptr, nullptr,
+                products, routes);
+    };
+    if constexpr (G::down_tiles) {
+        if (l.tiled) {
+            down.template operator()<true>();
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    down.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/weight.h"
+
 #include <cstdint>
 
 namespace ninfer::models::mistral5 {
@@ -9,6 +11,8 @@ namespace ninfer::models::mistral5 {
 inline constexpr int vocab = 262144, key = 128, value = 64, experts = 512, selected = 10;
 inline constexpr int most_selected = 16;
 inline constexpr int index_top = 2048, context = 1048576;
+// Rows of a tile of w2 in an artifact that stores it in column tiles (QuantLayout::ColumnTiles).
+inline constexpr int kDownTile = kColumnTileRows;
 
 // The two released geometries. The kernels and the executor are compiled for each (G), and a
 // model's hidden size says which one it has (Model::flash). In `pattern` M and * consume one
@@ -28,6 +32,8 @@ struct Nano {
     // The MTP block's routed experts take the shortcut norm of its input (Nano) or the input of its
     // shared expert (Flash).
     static constexpr bool mtp_shortcut = true;
+    // The products can read the routed experts' w2 in column tiles.
+    static constexpr bool down_tiles = true;
     static constexpr char name[] = "Mistral 5 Nano";
     static constexpr char pattern[] =
         "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
@@ -40,6 +46,7 @@ struct Flash {
     static constexpr bool logit_bias = true;
     static constexpr float decay_floor = -20.f;
     static constexpr bool mtp_shortcut = false;
+    static constexpr bool down_tiles   = false;
     static constexpr char name[] = "Mistral 5 Flash";
     static constexpr char pattern[] =
         "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
@@ -80,6 +87,7 @@ struct Layer {
     Matrix router{}, compress{}, expand{};
     Weight shortcut{}, pre_norm{}, bias{}, latent_norm{};
     Weight w1{}, w2{};
+    bool tiled = false; // w2 in column tiles
 };
 
 } // namespace ninfer::models::mistral5

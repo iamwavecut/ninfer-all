@@ -9,6 +9,7 @@ from __future__ import annotations
 import torch
 import numpy as np
 
+from .codecs.column_tiles import encode_column_tiles
 from .codecs.direct import encode_direct
 from .codecs.fp8_row import encode_fp8_row_interleaved, encode_fp8_row_scaled
 from .codecs.nvfp4 import encode_nvfp4
@@ -23,6 +24,8 @@ from .formats import (
     get_format,
 )
 from .layouts import (
+    COLUMN_TILE_ROWS,
+    COLUMN_TILES_M64_V1,
     block_scale_geometry,
     gguf_blocks_geometry,
     row_blocks_geometry,
@@ -170,7 +173,12 @@ class TensorOutput:
                     f"{obj.id}: expected uint8 block rows [{rows}, {g.row_bytes}], "
                     f"got {block.dtype} {tuple(block.shape)}"
                 )
-            self.write_bytes(row_begin * g.row_bytes, block.numpy().tobytes())
+            data = block.numpy().tobytes()
+            if obj.layout == COLUMN_TILES_M64_V1.name:
+                if row_begin % COLUMN_TILE_ROWS or rows % COLUMN_TILE_ROWS:
+                    raise ValueError(f"{obj.id}: column tiles take whole tiles of rows")
+                data = encode_column_tiles(data, (rows, k))
+            self.write_bytes(row_begin * g.row_bytes, data)
         elif isinstance(self.format, Nvfp4Format):
             if row_begin % 128 or rows % 128 or weight_divisor is None:
                 raise ValueError(

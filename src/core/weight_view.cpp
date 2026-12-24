@@ -156,6 +156,17 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes_per_row = mul(k / block.elements, block.bytes);
         out.code_bytes         = mul(n, out.code_bytes_per_row);
         out.scale_offset       = out.code_bytes;
+    } else if (layout == QuantLayout::ColumnTiles) {
+        const auto block = gguf_block_shape(QType::GGUF_MXFP4);
+        if (format != QType::GGUF_MXFP4 || n % kColumnTileRows ||
+            k % std::uint64_t(block.elements)) {
+            throw std::invalid_argument(
+                "ColumnTiles requires MXFP4 blocks over whole tiles of 64 rows");
+        }
+        out.group_size         = block.elements;
+        out.code_bytes_per_row = mul(k / block.elements, block.bytes);
+        out.code_bytes         = mul(n, out.code_bytes_per_row);
+        out.scale_offset       = out.code_bytes;
     } else if (layout == QuantLayout::RowBlocks) {
         const auto block = is_fractional_q4(format) ? RowBlockShape{256, 132}
                                                               : coded_bf16_block_shape(format);
@@ -273,6 +284,9 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
     if (!parent.data || g.shape.size() != 2 || region.begin % g.shape[1] ||
         region.end % g.shape[1]) {
         throw std::invalid_argument("row view requires resident complete logical rows");
+    }
+    if (g.layout == QuantLayout::ColumnTiles) {
+        throw std::invalid_argument("a weight in column tiles has no stored rows to view");
     }
     WeightRowPlanes out;
     out.row_begin       = region.begin / g.shape[1];

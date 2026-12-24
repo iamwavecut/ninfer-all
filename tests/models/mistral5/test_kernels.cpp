@@ -490,11 +490,32 @@ void routing(int routes) {
     }
 }
 
+// One expert's [latent][width] rows of 17-byte blocks in column tiles, code by code from the
+// layout's description (docs/maintainer/storage-layouts.md): a tile's block has 64 scales, then a
+// column after the other, 32 bytes of which byte 4 g + i holds row 8 g + i in its low nibble and
+// row 8 g + 4 + i in its high one.
+void tile_columns(const unsigned char* rows, unsigned char* tiles, int latent, int width) {
+    const std::int64_t stride = std::int64_t(width / 32) * 17;
+    std::fill_n(tiles, latent * stride, static_cast<unsigned char>(0));
+    for (int r = 0; r < latent; ++r) {
+        for (int k = 0; k < width; ++k) {
+            const auto* from   = rows + r * stride + k / 32 * 17;
+            auto* to           = tiles + r / 64 * 64 * stride + k / 32 * 64 * 17;
+            const int row      = r % 64, column = k % 32;
+            const unsigned two = from[1 + column % 16];
+            const unsigned code = column < 16 ? two & 15 : two >> 4;
+            to[row]             = from[0];
+            to[64 + column * 32 + row / 8 * 4 + row % 4] |=
+                static_cast<unsigned char>(row % 8 < 4 ? code : code << 4);
+        }
+    }
+}
+
 // One token runs the pair-at-a-time products, many tokens the ones grouped by expert.
 // The CPU's products of every pair, of every backend this machine has, are the GPU's bit for bit.
 template <class G>
 void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& ids, Array<B>& x,
-              const Array<B>& rows, int routes) {
+              const Array<B>& rows, int routes, bool tiled = false) {
     constexpr int bytes = G::latent * G::width / 32 * 17;
     std::vector<int> used(ids.host);
     std::sort(used.begin(), used.end());
@@ -510,7 +531,7 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
         for (unsigned threads : {1U, 5U, 12U, 16U}) {
             if (threads > 5 && ids.host.size() != std::size_t(routes)) { continue; }
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(G::latent, G::width, routes, backend);
+            CpuExperts cpu(G::latent, G::width, routes, tiled, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),
@@ -540,7 +561,7 @@ void single_expert_scales() {
     const std::int32_t ids[] = {0};
     std::vector<B> x(32, B(0.0F)), y(32);
     x[0] = B(0x1p-30F);
-    CpuExperts cpu(32, 32, 1, Backend::Avx2);
+    CpuExperts cpu(32, 32, 1, false, Backend::Avx2);
     cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
                  reinterpret_cast<std::byte*>(y.data()), nullptr});
     for (int r = 0; r < 32; ++r) {
@@ -763,6 +784,77 @@ void int8_products(const Layer& layer, const void* const* table, Array<unsigned 
     }
 }
 
+// The down weights in column tiles give the rows' products bit for bit, on the GPU and the CPU, and
+// so do --fast-prefill's. Once as the bank stands, where about half of the up products are zero,
+// and once with seven rows in eight of w1 and the first token zero, so that a lane's columns lie
+// far apart and some pairs have none; there one block in eight of w2 also lies up to fourteen
+// binades below the others, where the lossy products round.
+template <class G>
+void column_tiles(Layer layer, const Array<unsigned char>& up, const Array<unsigned char>& stored,
+                  Array<int>& ids, const Array<B>& input, Array<float>& weights,
+                  void* workspace, int n, int used, bool tabled, int routes) {
+    constexpr int latent = G::latent, width = G::width;
+    constexpr std::size_t bytes = std::size_t(latent) * width / 32 * 17;
+    constexpr int row_bytes     = latent / 32 * 17;
+    const int pairs             = n * routes;
+    Array<unsigned char> down(stored.host.size()), tiles(stored.host.size()),
+        sparse(up.host.size());
+    down.host        = stored.host;
+    Array<B> x(n * latent);
+    x.host      = input.host;
+    sparse.host = up.host;
+    std::mt19937 pick(5);
+    for (const bool zeros : {false, true}) {
+        if (zeros) {
+            for (std::int64_t r = 0; r < std::int64_t(used) * width; ++r) {
+                if (pick() % 8 == 0) { continue; }
+                for (int i = 0; i < row_bytes; ++i) {
+                    if (i % 17) { sparse.host[std::size_t(r * row_bytes + i)] = 0; }
+                }
+            }
+            std::fill_n(x.host.begin(), latent, B{});
+        }
+        for (std::size_t i = 0; zeros && i < std::size_t(used) * bytes; i += 17) {
+            if (pick() % 8 == 0) {
+                down.host[i] = static_cast<unsigned char>(down.host[i] - pick() % 15);
+            }
+        }
+        for (int e = 0; e < used; ++e) {
+            tile_columns(down.host.data() + e * bytes, tiles.host.data() + e * bytes, latent,
+                         width);
+        }
+        down.upload();
+        tiles.upload();
+        sparse.upload();
+        x.upload();
+        Array<B> middle(pairs * width), rows(pairs * latent), sums(n * latent);
+        const auto run = [&](Array<unsigned char>& bank, bool tiled, bool fast, Array<B>& out) {
+            Layer l = layer;
+            l.w1    = sparse.p();
+            l.w2    = bank.p();
+            l.tiled = tiled;
+            Array<const void*> own(4 * experts);
+            for (int e = 0; tabled && e < used; ++e) {
+                own[e]               = sparse.p() + e * bytes;
+                own[3 * experts + e] = bank.p() + e * bytes;
+            }
+            own.upload();
+            k::moe<G>(l, tabled ? own.p() : nullptr, ids.p(), weights.p(), x.p(), middle.p(),
+                      out.p(), sums.p(), workspace, n, routes, nullptr, fast);
+            out.load();
+        };
+        for (const bool fast : {true, false}) { // the default rows last, for the CPU's below
+            run(down, false, fast, rows);
+            Array<B> out(pairs * latent);
+            run(tiles, true, fast, out);
+            const auto size = rows.host.size() * sizeof(B);
+            expect(std::memcmp(out.host.data(), rows.host.data(), size) == 0,
+                   "down weights in column tiles give other rows");
+        }
+        if (pairs < k::grouped_pairs) { cpu_rows<G>(sparse, tiles, ids, x, rows, routes, true); }
+    }
+}
+
 // The routed experts of n tokens over the first `used` experts, `routes` of them a token (the
 // trained ten, or --experts-per-token's), from one bank or (`tabled`) through a table of expert
 // pointers, as host and disk placements reach them (on Volta, the GGUF matrix kernel's FP16
@@ -858,6 +950,9 @@ void products(int n, int used, bool tabled = false, int routes = selected, int s
         return rounded(c * c);
     };
     if (n * routes < k::grouped_pairs) { cpu_rows<G>(up, down, ids, x, y, routes); }
+    if constexpr (G::down_tiles) {
+        column_tiles<G>(layer, up, down, ids, x, w, workspace.p, n, used, tabled, routes);
+    }
     // Many pairs: a few rows of each, the down products from the stored up products.
     const int stride = n == 1 ? 1 : 61;
     for (int p = 0; p < pairs; ++p) {
