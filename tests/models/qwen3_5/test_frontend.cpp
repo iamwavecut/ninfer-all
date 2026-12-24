@@ -6050,6 +6050,60 @@ int test_raw_compact_thinking_budget() {
     return failures;
 }
 
+// Qwen4 stores <think> and </think> as special tokens. The prompt opens the reasoning, so either
+// marker in the answer is text.
+int test_qwen4_shown_reasoning_markers() {
+    auto source = resources(qwen4_template_source());
+    auto tokens = nlohmann::json::parse(source.tokenizer_json);
+    for (auto& token : tokens["added_tokens"]) {
+        if (token["id"] == 248068 || token["id"] == 248069) { token["special"] = true; }
+    }
+    auto config = nlohmann::json::parse(source.tokenizer_config_json);
+    config["added_tokens_decoder"]["248068"]["special"] = true;
+    config["added_tokens_decoder"]["248069"]["special"] = true;
+    source.tokenizer_json                               = tokens.dump();
+    source.tokenizer_config_json                        = config.dump();
+    FrontendOptions options;
+    options.architecture    = ninfer::models::Architecture::Qwen4Exp;
+    options.max_context     = 262144;
+    const Frontend frontend = make_frontend(source, options);
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})"};
+    const auto prompt       = frontend.prepare(std::move(input));
+    const std::string value = "{{ r }}: <think>a</think>";
+    const std::string text  = "Plan</think>The <think> tag and `</think>`.\n<tool_call>\n"
+                              "<function=write>\n<parameter=text>\n" +
+                              value + "\n</parameter>\n</function>\n</tool_call>";
+    int failures            = 0;
+    for (const bool streamed : {false, true}) {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        std::vector<ninfer::TokenId> generated = fixture_tokenizer().encode(text);
+        generated.push_back(6);
+        std::string reasoning, content;
+        const std::size_t round = streamed ? 1 : generated.size();
+        for (std::size_t at = 0; at < generated.size(); at += round) {
+            (void)session.preview_model(std::span(generated).subspan(at, round), 4096,
+                                        ninfer::FinishReason::OutputLimit);
+            const PublishedOutput output = session.commit_preview();
+            reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+            content += channel_text(output, ninfer::OutputChannel::Content);
+        }
+        const auto calls = session.take_tool_calls();
+        failures += check(prompt.summary().starts_in_reasoning && reasoning == "Plan" &&
+                              content == "The <think> tag and `</think>`." && calls.size() == 1 &&
+                              nlohmann::json::parse(calls[0].arguments_json) ==
+                                  nlohmann::json({{"text", value}}),
+                          ("Qwen4's shown markers: [" + reasoning + "] [" + content + "] " +
+                           (calls.empty() ? std::string("no call") : calls[0].arguments_json))
+                              .c_str());
+    }
+    return failures;
+}
+
 int test_qwen4_native_video_batches() {
     // The existing 40-frame, 8fps fixture exercises multiple temporal groups.
     // The two execution envelopes must produce identical model inputs and patch bytes.
@@ -6413,6 +6467,7 @@ int main() {
     failures += test_thinking_budget_ignores_quoted_close(frontend);
     failures += test_qwen4_chat_template();
     failures += test_qwen4_reasoning_close();
+    failures += test_qwen4_shown_reasoning_markers();
     failures += test_qwen4_native_video_batches();
     failures += test_held_close_accounting(frontend);
     failures += test_constrained_close_is_exact(frontend);

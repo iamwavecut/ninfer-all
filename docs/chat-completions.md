@@ -299,6 +299,15 @@ writes the answer right after `</think>` ([Qwen4-35B-A3B's](https://iamwavecut.g
 makes the model's `</think>` token the close whatever follows it, as DeepSeek-V4.1's is; the same
 text spelled by other tokens stays reasoning.
 
+Outside the reasoning, a marker of the model's reasoning is text where the answer shows it: in the
+arguments of a call, in a constrained answer (`response_format`), in Markdown code, and as a word of
+a sentence (`the <think> tag`, `"<think>"`, `使用<think>标签`). A close marker that ends such an
+example is text too. Elsewhere, on a line of its own or behind the end of a sentence, an opener
+begins reasoning in the families that open it themselves, and a stray close marker is dropped. In
+Qwen, Hy4-Flash and DeepSeek-V4.1 the prompt opens the reasoning, so an opener in the answer is text.
+Gemma 4's `<|channel>` begins a thought only before a channel's name and a line break. Muse Glimmer's
+`<|eom|>` in such a place is text when what follows begins no other message.
+
 At the cap boundary, Engine first honors a natural `</think>`, stop condition, cancellation, or
 total output/context limit. A `</think>` that is the last licensed thinking token is the model's
 own close: no guidance follows it. If thinking remains open, it commits Qwen's canonical early-close

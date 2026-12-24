@@ -32,6 +32,7 @@ struct GemmaMarkers {
     }
 };
 
+inline constexpr std::string_view kGemmaChannelOpen = "<|channel>";
 inline constexpr std::string_view kGemmaCallOpen  = "<|tool_call>";
 inline constexpr std::string_view kGemmaCallClose = "<tool_call|>";
 inline constexpr std::string_view kGemmaQuote     = "<|\"|>";

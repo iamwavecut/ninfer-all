@@ -27,6 +27,7 @@
 namespace ninfer::models::qwen3_5 {
 namespace {
 namespace fi                                = frontend;
+constexpr std::string_view kThinkOpen       = "<think>";
 constexpr std::string_view kThinkClose      = "</think>";
 constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
 // A close marker and a line break: the reasoning channel closes at once.
@@ -217,12 +218,69 @@ struct HeldLogprob {
     std::uint64_t start = 0; // the token's first byte in content-channel bytes
 };
 
+// The line of the answer being written, as far as it tells whether a marker behind it is named or
+// used.
+class AnswerLine {
+public:
+    void feed(std::string_view text) {
+        for (const char byte : text) {
+            const auto value = static_cast<unsigned char>(byte);
+            if (byte == '\n') {
+                *this = {};
+            } else if (std::isspace(value) != 0) {
+                blank_ = size_ != 0;
+            } else if ((value & 0xC0U) == 0x80U && size_ != 0 && size_ < last_.size()) {
+                last_[size_++] = byte;
+            } else {
+                behind_digit_ = !blank_ && size_ == 1 &&
+                                std::isdigit(static_cast<unsigned char>(last_[0])) != 0;
+                last_[0]      = byte;
+                size_         = 1;
+                blank_        = false;
+            }
+        }
+    }
+
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+
+    // Whether the sentence goes on at a marker written here, which then is a word of it: behind a
+    // blank, an opening quote, bracket or mark-up, or a character of a script without blanks. A
+    // sentence that ended (not a list's `1.`) leaves the marker to its own meaning.
+    [[nodiscard]] bool names_marker() const {
+        if (size_ == 0) { return false; }
+        const std::string_view last(last_.data(), size_);
+        static constexpr std::array<std::string_view, 7> kEnds{
+            ".", "!", "?", "\xe2\x80\xa6", "\xe3\x80\x82", "\xef\xbc\x81", "\xef\xbc\x9f"};
+        if (std::find(kEnds.begin(), kEnds.end(), last) != kEnds.end() &&
+            !(last == "." && behind_digit_)) {
+            return false;
+        }
+        if (blank_) { return true; }
+        if (size_ == 1) {
+            return std::string_view("\"'([{*_=/|").find(last[0]) != std::string_view::npos;
+        }
+        // General punctuation (quotes, dashes), a left guillemet, CJK and full-width forms.
+        const auto lead = static_cast<unsigned char>(last[0]);
+        return last.starts_with("\xe2\x80") || last == "\xc2\xab" ||
+               (lead >= 0xE3 && lead <= 0xE9) || last.starts_with("\xef\xbc") ||
+               last.starts_with("\xef\xbd");
+    }
+
+private:
+    std::array<char, 4> last_{}; // its last character other than a blank
+    std::uint8_t size_ = 0;      // that character's bytes, 0 while the line is blank
+    bool behind_digit_ = false;
+    bool blank_        = false; // a blank follows it
+};
+
 struct DecoderState {
     std::string utf8_pending;
     std::string think_marker_pending;
     // Gemma: inside a channel's header (`thought\n` after <|channel>), and its bytes so far.
     bool gemma_header = false;
     std::string gemma_header_text;
+    bool gemma_named = false; // the text before <|channel> names the marker
+    std::string gemma_shown;  // a header that is none, as text
     // Inkling: the kind of block being read.
     fi::InklingBlock inkling_block = fi::InklingBlock::None;
     // Where in the content channel's bytes its last <|end_message|> stands. Text may still follow
@@ -237,10 +295,15 @@ struct DecoderState {
     // text the output shows in place of a token's own.
     std::string muse_recipient;
     std::string muse_shown;
+    // Muse: the message that a quoted-looking <|eom|> ended, until what follows tells whether it
+    // did (None otherwise).
+    fi::MuseBlock muse_ended = fi::MuseBlock::None;
     std::array<std::string, 2> stop_pending;
     bool in_reasoning              = false;
     // A grammar constrains the output: the first close marker ends the reasoning.
     bool exact_close               = false;
+    // A response format constrains the answer.
+    bool formatted = false;
     // The call opener that grammar lets end the reasoning without a close marker, else empty.
     std::string_view reasoning_call;
     bool strip_content_leading     = false;
@@ -259,11 +322,26 @@ struct DecoderState {
     std::uint64_t content_published = 0;
     // A byte other than white space reached the content channel: the answer has begun.
     bool content_started = false;
+    // The content channel's current line; a call ends it.
+    AnswerLine line;
+    // Reasoning openers that the answer shows and has not closed.
+    std::uint32_t shown_openers = 0;
     // Open tool-call tracking (when tools are declared and output is not raw): suppresses caller
     // stop strings inside an open tool call and exposes `in_tool_call()` for penalty exemption.
     bool in_tool_call = false;
+    // Inkling and Muse: the message that opened the call ended without closing it.
+    bool call_cut = false;
     std::string tool_tag_pending;
-    fi::MarkdownCodeTracker tool_markdown_code;
+    // Where the call stands in an argument's value (ToolCallGuard), which may quote the markup of
+    // calls: in one, or how deep in Mistral 5's JSON; and the bytes that may begin its next tag.
+    bool tracks_values = false; // the family's calls have such tags, or JSON of their own
+    bool value_open    = false;
+    std::string value_pending;
+    std::uint32_t json_depth = 0;
+    bool json_string         = false;
+    bool json_escape         = false;
+    // The content outside calls: whether it stands in Markdown code.
+    fi::MarkdownCodeTracker markdown_code;
     // Inkling and Muse, with tools: where in the content channel's bytes a message ends or begins,
     // until the call decoder has read that far.
     std::vector<std::uint64_t> message_starts;
@@ -279,6 +357,9 @@ struct ToolCallGuard {
     // Another form of each that the call decoder reads as well (Muse's), or empty.
     std::string_view open_slip;
     std::string_view close_slip;
+    // The tags around an argument's value, where a quoted `close_tag` ends no call; or empty.
+    std::string_view value_open;
+    std::string_view value_close;
 
     [[nodiscard]] bool active() const noexcept { return !open_tag.empty(); }
 };
@@ -480,6 +561,43 @@ void emit_content_unguarded(DecoderState& state, std::string_view text, Publishe
     state.content_published = state.content_fed;
 }
 
+// Whether the call's next byte lies in an argument's value, behind `bytes` of the call.
+void track_value(DecoderState& state, const ToolCallGuard& guard, std::string_view bytes) {
+    if (guard.value_open.empty()) { return; }
+    std::string text = std::move(state.value_pending);
+    text.append(bytes);
+    std::size_t at        = 0;
+    std::string_view next = state.value_open ? guard.value_close : guard.value_open;
+    for (std::size_t tag; (tag = text.find(next, at)) != std::string::npos;) {
+        at               = tag + next.size();
+        state.value_open = !state.value_open;
+        next             = state.value_open ? guard.value_close : guard.value_open;
+    }
+    const std::string_view rest = std::string_view(text).substr(at);
+    state.value_pending         = rest.substr(rest.size() - longest_suffix_prefix(rest, next));
+}
+
+// The same for Mistral 5's calls, `[TOOL_CALLS]NAME[ARGS]{...}` up to the end of the turn. A call
+// ends where its JSON does.
+void track_json(DecoderState& state, std::string_view bytes) {
+    for (std::size_t at = 0; at < bytes.size(); ++at) {
+        const char byte = bytes[at];
+        if (state.json_string) {
+            state.json_string = state.json_escape || byte != '"';
+            state.json_escape = !state.json_escape && byte == '\\';
+        } else if (byte == '"') {
+            state.json_string = state.json_depth != 0;
+        } else if (byte == '{' || byte == '[') {
+            ++state.json_depth;
+        } else if ((byte == '}' || byte == ']') && state.json_depth != 0 &&
+                   --state.json_depth == 0) {
+            state.line = {};
+            state.line.feed(bytes.substr(at + 1));
+        }
+    }
+    state.value_open = state.json_depth != 0;
+}
+
 void feed_content(DecoderState& state, std::string text, const StopPolicy& policy,
                   const ToolCallGuard& guard, PublishedOutput& emitted,
                   std::uint32_t committed_tokens, StopMatch* best_match) {
@@ -491,12 +609,14 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
         text.erase(0, begin);
         if (!text.empty()) { state.strip_content_leading = false; }
     }
+    state.line.feed(text);
     if (!state.content_started) {
         state.content_started = std::any_of(text.begin(), text.end(), [](char c) {
             return std::isspace(static_cast<unsigned char>(c)) == 0;
         });
     }
     if (!guard.active()) {
+        state.markdown_code.feed(text);
         feed_channel(state, OutputChannel::Content, text, policy, emitted, committed_tokens,
                      best_match);
         return;
@@ -531,7 +651,7 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
                    open_pos != std::string::npos) {
                 const std::size_t before_new =
                     open_pos > old_pending ? open_pos - old_pending : 0U;
-                fi::MarkdownCodeTracker before = state.tool_markdown_code;
+                fi::MarkdownCodeTracker before = state.markdown_code;
                 before.feed(std::string_view(combined).substr(0, open_pos));
                 if (!before.in_code()) { break; }
                 search = open_pos + 1U;
@@ -541,7 +661,7 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
                 feed_channel(state, OutputChannel::Content, remaining, policy, emitted,
                              committed_tokens, best_match);
                 const std::size_t hold = held_prefix(combined, guard.open_tag, guard.open_slip);
-                state.tool_markdown_code.feed(
+                state.markdown_code.feed(
                     std::string_view(combined).substr(0, combined.size() - hold));
                 state.tool_tag_pending = combined.substr(combined.size() - hold);
                 return;
@@ -553,7 +673,7 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
                              emitted, committed_tokens, best_match);
                 if (best_match != nullptr && best_match->found) { return; }
             }
-            state.tool_markdown_code.feed(std::string_view(combined).substr(0, open_pos));
+            state.markdown_code.feed(std::string_view(combined).substr(0, open_pos));
             // Entering an open tool call: flush any partial stop-string prefix that did not match
             // before the opener, then emit the opener bytes directly without stop matching.
             close_channel(state, OutputChannel::Content, emitted);
@@ -563,10 +683,14 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
                                    emitted);
             state.in_tool_call = true;
             state.tool_tag_pending.clear();
+            state.call_cut   = false;
+            state.value_open = false;
+            state.value_pending.clear();
             remaining.remove_prefix(tag_new);
         } else {
             if (guard.close_tag.empty()) {
                 emit_content_unguarded(state, remaining, emitted);
+                track_json(state, remaining);
                 return;
             }
             const std::size_t old_pending = state.tool_tag_pending.size();
@@ -576,6 +700,7 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
                 find_tag(combined, guard.close_tag, guard.close_slip, 0);
             if (close_pos == std::string::npos) {
                 emit_content_unguarded(state, remaining, emitted);
+                track_value(state, guard, remaining);
                 const std::size_t hold = held_prefix(combined, guard.close_tag, guard.close_slip);
                 state.tool_tag_pending = combined.substr(combined.size() - hold);
                 return;
@@ -583,9 +708,14 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
             const std::size_t close_end    = close_pos + close_tag.size();
             const std::size_t consumed_new = close_end - old_pending;
             emit_content_unguarded(state, remaining.substr(0, consumed_new), emitted);
-            state.in_tool_call = false;
+            track_value(state, guard, remaining.substr(0, consumed_new));
+            state.in_tool_call = state.value_open;
             state.tool_tag_pending.clear();
             remaining.remove_prefix(consumed_new);
+            if (!state.in_tool_call) {
+                state.line = {};
+                state.line.feed(remaining);
+            }
         }
     }
 }
@@ -695,26 +825,82 @@ DecoderState terminal_state(DecoderState state) {
     return state;
 }
 
-// Inkling and Muse, with tools: a message ended or another began.
-void begin_message(DecoderState& decoder) {
-    decoder.tool_markdown_code = {};
-    decoder.message_starts.push_back(decoder.content_fed);
+// Whether the text being written is no prose: a call's argument, or an answer that a response
+// format constrains.
+bool in_data(const DecoderState& state) {
+    const bool in_call =
+        state.in_tool_call && !state.call_cut && (!state.tracks_values || state.value_open);
+    return in_call || (state.formatted && state.content_started);
+}
+
+bool in_code(const DecoderState& state) {
+    return state.markdown_code.in_fence() || (state.markdown_code.in_code() && !state.line.empty());
+}
+
+// Whether a marker of the model's own reasoning that it writes outside the reasoning is text the
+// answer shows: there, in Markdown code, or as a word of a sentence.
+bool shows_marker(const DecoderState& state) {
+    return in_data(state) || in_code(state) || state.line.names_marker();
+}
+
+// The same for the marker that ends the reasoning, which also closes a shown opener. Behind a
+// thinking budget's close (`forced`) the model may still end the thought it was cut from, in its
+// sentence or its code.
+bool shows_close(DecoderState& state, bool forced) {
+    const bool paired = state.shown_openers > 0;
+    if (paired) { --state.shown_openers; }
+    return paired || (forced ? in_data(state) : shows_marker(state));
+}
+
+// Whether `header`, the text behind Gemma's <|channel>, can still be a channel's name and its line
+// break (`thought\n`).
+bool gemma_channel_name(std::string_view header) {
+    const std::string_view name = header.substr(0, header.find('\n'));
+    return name.size() <= 32 && std::all_of(name.begin(), name.end(), [](unsigned char byte) {
+               return std::isalpha(byte) != 0 || byte == '_';
+           });
+}
+
+// A begun header that is none, as the text it is.
+std::string_view gemma_shown_header(DecoderState& state) {
+    state.gemma_header = false;
+    state.gemma_shown  = std::string(fi::kGemmaChannelOpen) + state.gemma_header_text;
+    return state.gemma_shown;
+}
+
+// Inkling and Muse: a message ended or another began.
+void begin_message(DecoderState& decoder, bool tools) {
+    decoder.markdown_code = {};
+    decoder.shown_openers = 0;
+    decoder.line          = {};
+    if (tools) {
+        decoder.call_cut = decoder.in_tool_call;
+        decoder.message_starts.push_back(decoder.content_fed);
+    }
 }
 
 // What an Inkling token puts into the channels, by the block it opens, continues or ends: a
 // header and its name nothing, a thinking block's opener nothing (it opens reasoning) and its end
 // the close that ends the reasoning at once, a text block's markers nothing, a JSON call's opener
 // and end themselves when the request declared tools (the call decoder reads them) and nothing
-// otherwise. A block that opens while reasoning is still open closes the reasoning first.
+// otherwise. A block that opens while reasoning is still open closes the reasoning first. The
+// opener of a thinking or text block is text (`raw`) inside a call, and inside a text block that
+// `shown` says quotes it.
 std::string_view inkling_bytes(const fi::InklingMarkers& markers, DecoderState& decoder,
-                               TokenId token, std::string_view bytes, bool tools) {
+                               TokenId token, std::string_view raw, std::string_view bytes,
+                               bool tools, bool shown) {
     static const std::string kCloseThenCall =
         std::string(kReasoningClose) + std::string(fi::kInklingCallOpen);
     if (token == markers.header) {
-        if (tools) { begin_message(decoder); }
+        begin_message(decoder, tools);
         const bool open      = decoder.in_reasoning;
         decoder.inkling_block = fi::InklingBlock::Header;
         return open ? kReasoningClose : std::string_view{};
+    }
+    if ((token == markers.thinking || token == markers.text) &&
+        ((decoder.inkling_block == fi::InklingBlock::Call && tools) ||
+         (decoder.inkling_block == fi::InklingBlock::Text && shown))) {
+        return raw;
     }
     if (token == markers.thinking) {
         decoder.in_reasoning  = true;
@@ -742,10 +928,18 @@ std::string_view inkling_bytes(const fi::InklingMarkers& markers, DecoderState& 
     return decoder.inkling_block == fi::InklingBlock::Header ? std::string_view{} : bytes;
 }
 
+// The <|eom|> that a message seemed to quote did end it.
+void end_muse_message(DecoderState& decoder, const fi::ToolCallOutputContract* tools) {
+    if (std::exchange(decoder.muse_ended, fi::MuseBlock::None) != fi::MuseBlock::None) {
+        begin_message(decoder, tools != nullptr);
+    }
+}
+
 // What an ending Muse message still puts into the content: the call that one without a body stands
 // for (muse_empty_call), as the call decoder reads it, unless an earlier block is still open and
 // would take it in; or the text after the last message that could have begun a header.
 std::string_view muse_message_end(DecoderState& decoder, const fi::ToolCallOutputContract* tools) {
+    end_muse_message(decoder, tools);
     if (decoder.muse_block == fi::MuseBlock::None && !decoder.in_reasoning) {
         decoder.muse_shown = std::exchange(decoder.muse_header, {});
         return decoder.muse_shown;
@@ -768,13 +962,22 @@ std::string_view muse_message_end(DecoderState& decoder, const fi::ToolCallOutpu
 // reasoning is still open closes the reasoning first. After a message's end the model may write
 // the next one's header without <|start|>: text that can no longer be a header is content. `raw`
 // is the token's text whether or not it is special, `bytes` what the output shows of it, and
-// `tools` the declared functions, or null.
+// `tools` the declared functions, or null. An <|eom|> where the message seems to quote it (`shown`)
+// is text when what follows begins no other message.
 std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decoder, TokenId token,
                             std::string_view raw, std::string_view bytes,
-                            const fi::ToolCallOutputContract* tools) {
+                            const fi::ToolCallOutputContract* tools, bool shown) {
     static constexpr std::string_view kContentBreak = "\n\n";
+    if (token == markers.eom && shown && decoder.muse_recipient.empty() &&
+        (decoder.muse_block == fi::MuseBlock::Content ||
+         decoder.muse_block == fi::MuseBlock::Call)) {
+        decoder.muse_ended = std::exchange(decoder.muse_block, fi::MuseBlock::None);
+        decoder.muse_header.clear();
+        return {};
+    }
+    if (markers.markup(token)) { end_muse_message(decoder, tools); }
     if (token == markers.start) {
-        if (tools != nullptr) { begin_message(decoder); }
+        begin_message(decoder, tools != nullptr);
         decoder.muse_block = fi::MuseBlock::Header;
         decoder.muse_header.clear();
         return decoder.in_reasoning ? kReasoningClose : std::string_view{};
@@ -798,7 +1001,7 @@ std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decode
         return {};
     }
     if (token == markers.eom || token == markers.eot) {
-        if (tools != nullptr) { begin_message(decoder); }
+        begin_message(decoder, tools != nullptr);
         const std::string_view call = muse_message_end(decoder, tools);
         decoder.muse_block          = fi::MuseBlock::None;
         decoder.muse_header.clear();
@@ -811,6 +1014,12 @@ std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decode
     if (decoder.muse_block == fi::MuseBlock::None && !decoder.in_reasoning) {
         decoder.muse_header.append(bytes);
         if (fi::muse_header_begins(decoder.muse_header)) { return {}; }
+        if (decoder.muse_ended != fi::MuseBlock::None) {
+            decoder.muse_block = std::exchange(decoder.muse_ended, fi::MuseBlock::None);
+            decoder.muse_shown = std::string(fi::kMuseEom) + decoder.muse_header;
+            decoder.muse_header.clear();
+            return decoder.muse_shown;
+        }
         decoder.muse_block        = fi::MuseBlock::Content;
         decoder.muse_shown        = std::move(decoder.muse_header);
         decoder.muse_content_seen = true;
@@ -898,8 +1107,10 @@ public:
         if (gemma && tool_call_output_ != nullptr) {
             // A forced call's opener, `<|tool_call>call:NAME{`, is already in the prompt.
             gemma_tools.emplace(tool_call_output_->forced_tool_name);
-            tool_guard =
-                ToolCallGuard{.open_tag = fi::kGemmaCallOpen, .close_tag = fi::kGemmaCallClose};
+            tool_guard = ToolCallGuard{.open_tag    = fi::kGemmaCallOpen,
+                                       .close_tag   = fi::kGemmaCallClose,
+                                       .value_open  = fi::kGemmaQuote,
+                                       .value_close = fi::kGemmaQuote};
         } else if (flint && mistral5 && tool_call_output_ != nullptr) {
             // Mistral 5 reasons as Flint does; its calls are control-token markup to the end of
             // the turn, a forced call's opener already in the prompt.
@@ -907,8 +1118,10 @@ public:
             tool_guard = ToolCallGuard{.open_tag = fi::kMistral5CallOpen, .close_tag = {}};
         } else if (flint && tool_call_output_ != nullptr) {
             flint_tools.emplace(tool_call_output_);
-            tool_guard =
-                ToolCallGuard{.open_tag = fi::kFlintCallOpen, .close_tag = fi::kFlintCallClose};
+            tool_guard = ToolCallGuard{.open_tag    = fi::kFlintCallOpen,
+                                       .close_tag   = fi::kFlintCallClose,
+                                       .value_open  = fi::kFlintValueOpen,
+                                       .value_close = fi::kFlintValueClose};
         } else if (deepseek && tool_call_output_ != nullptr) {
             deepseek_tools.emplace(tool_call_output_);
             tool_guard = ToolCallGuard{.open_tag  = fi::kDeepSeekCallsOpen,
@@ -934,8 +1147,12 @@ public:
                                        .close_slip = fi::kMuseCallsCloseSlip};
         } else if (!output.raw && tool_call_output_ != nullptr) {
             qwen_tools_active = true;
-            tool_guard = ToolCallGuard{.open_tag = fi::kToolOpen, .close_tag = fi::kToolClose};
+            tool_guard = ToolCallGuard{.open_tag    = fi::kToolOpen,
+                                       .close_tag   = fi::kToolClose,
+                                       .value_open  = "<parameter", // also <parameter name="NAME">
+                                       .value_close = "</parameter>"};
         }
+        state.tracks_values = !tool_guard.value_open.empty() || mistral5_tools.has_value();
         if (tool_guard.active() && !tool_call_output_->forced_tool_name.empty()) {
             state.in_tool_call = true;
         } else if (tool_guard.active() && !qwen_tools_active) {
@@ -967,8 +1184,16 @@ public:
         return published += decoder.feed(text);
     }
 
+    // The previewed output ends: a Gemma <|channel> that its last words name is text.
+    void show_named_header(std::uint32_t count) {
+        if (!preview_state.gemma_header || !preview_state.gemma_named) { return; }
+        feed_token_bytes(preview_state, gemma_shown_header(preview_state), policy, tool_guard,
+                         preview_output, count, nullptr);
+    }
+
     // The output ended: a message that ended at its last content byte has no more to feed.
     void end_messages() {
+        end_muse_message(state, muse_contract());
         const bool ended =
             !state.message_starts.empty() && state.message_starts.front() <= content_read;
         if (inkling_tools && (ended || state.inkling_end == content_read)) {
@@ -1380,7 +1605,8 @@ OutputSession::OutputSession(
     std::shared_ptr<const text::BadWordsFilter> bad_words, std::optional<TokenId> compact_close,
     std::shared_ptr<const frontend::Hy4Markers> hy4, std::string_view reasoning_call,
     std::shared_ptr<const frontend::Mistral5Markers> mistral5,
-    std::shared_ptr<const frontend::MuseMarkers> muse, std::optional<frontend::MuseBlock> muse_start)
+    std::shared_ptr<const frontend::MuseMarkers> muse,
+    std::optional<frontend::MuseBlock> muse_start, bool formatted)
     : impl_(std::make_unique<Impl>(
           std::move(tokenizer), std::move(policy), output, starts_in_reasoning, thinking,
           std::move(thinking_control_tokens), std::move(tool_call_output), std::move(gemma),
@@ -1390,6 +1616,7 @@ OutputSession::OutputSession(
     // Banned words alone leave the output's structure as it is without them.
     const bool grammar_constrains = impl_->grammar && impl_->grammar->has_grammar();
     impl_->state.exact_close      = grammar_constrains;
+    impl_->state.formatted         = formatted;
     impl_->semantic.exact_close   = grammar_constrains;
     impl_->state.reasoning_call    = reasoning_call;
     impl_->semantic.reasoning_call = reasoning_call;
@@ -1539,6 +1766,7 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
                 --impl_->preview_state.reasoning_tokens;
             }
         };
+        if (stop_token) { impl_->show_named_header(count); }
         if (stop_token && impl_->muse && (token == impl_->muse->eom || token == impl_->muse->eot)) {
             // The stop token's own bytes stay out of the output, the call it completes does not.
             const std::string_view call =
@@ -1566,19 +1794,46 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
         std::string_view bytes =
             !impl_->preserve_special && decoded.special && !keep_tool_special ? std::string_view{}
                                                                               : decoded.bytes;
+        if (bytes.empty() && decoded.special && !impl_->model_opens_reasoning() &&
+            !impl_->preview_state.in_reasoning) {
+            // Qwen4: the prompt opens the reasoning, so an opener in the answer is always text.
+            DecoderState& decoder = impl_->preview_state;
+            if (decoded.bytes == kThinkOpen && (decoder.content_started || decoder.in_tool_call)) {
+                ++decoder.shown_openers;
+                bytes = decoded.bytes;
+            } else if (decoded.bytes == kThinkClose && shows_close(decoder, thinking.applied)) {
+                bytes = decoded.bytes;
+            }
+        }
         if (impl_->gemma) {
             const fi::GemmaMarkers& markers = *impl_->gemma;
             DecoderState& decoder           = impl_->preview_state;
+            const bool in_header            = decoder.gemma_header;
+            if (token == markers.channel_open || token == markers.channel_close ||
+                markers.markup(token)) {
+                decoder.gemma_header = false;
+            }
             if (token == markers.channel_open) {
-                decoder.gemma_header = true;
-                decoder.gemma_header_text.clear();
-                bytes = {};
+                decoder.gemma_named = !decoder.in_reasoning && decoder.line.names_marker();
+                if (!decoder.in_reasoning && (in_data(decoder) || in_code(decoder))) {
+                    ++decoder.shown_openers;
+                    bytes = decoded.bytes;
+                } else {
+                    decoder.gemma_header = true;
+                    decoder.gemma_header_text.clear();
+                    bytes = {};
+                }
             } else if (decoder.gemma_header) {
                 // The channel's name and its newline; whatever follows in the token is reasoning.
                 decoder.gemma_header_text.append(decoded.bytes);
                 const std::size_t newline = decoder.gemma_header_text.find('\n');
                 bytes                     = {};
-                if (newline != std::string::npos) {
+                if (!gemma_channel_name(decoder.gemma_header_text) ||
+                    (newline == 0 && decoder.gemma_named)) {
+                    // No channel: the text only names the marker.
+                    if (!decoder.in_reasoning) { ++decoder.shown_openers; }
+                    bytes = gemma_shown_header(decoder);
+                } else if (newline != std::string::npos) {
                     decoder.gemma_header = false;
                     decoder.in_reasoning = true;
                     const std::size_t rest =
@@ -1586,7 +1841,14 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
                     bytes = decoded.bytes.substr(decoded.bytes.size() - rest);
                 }
             } else if (token == markers.channel_close) {
-                bytes = decoder.in_reasoning ? std::string_view("</think>\n") : std::string_view{};
+                if (decoder.in_reasoning) {
+                    bytes = "</think>\n";
+                } else {
+                    // An empty channel (<|channel><channel|>) shows nothing.
+                    bytes = !in_header && shows_close(decoder, thinking.applied)
+                                ? decoded.bytes
+                                : std::string_view{};
+                }
             } else if (token == markers.call_open && decoder.in_reasoning &&
                        impl_->gemma_tools.has_value()) {
                 // The model may open a call without closing its thought: the call ends the
@@ -1608,9 +1870,17 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             const fi::FlintMarkers& markers = *impl_->flint;
             DecoderState& decoder           = impl_->preview_state;
             if (token == markers.think_open && !decoder.in_reasoning) {
-                // The model decided to reason: what follows is reasoning, the marker is neither.
-                decoder.in_reasoning = true;
-                bytes                = {};
+                if (shows_marker(decoder)) {
+                    ++decoder.shown_openers;
+                    bytes = decoded.bytes;
+                } else {
+                    // The model decided to reason: what follows is reasoning, the marker is
+                    // neither.
+                    decoder.in_reasoning = true;
+                    bytes                = {};
+                }
+            } else if (token == markers.think_close && !decoder.in_reasoning) {
+                if (shows_close(decoder, thinking.applied)) { bytes = decoded.bytes; }
             } else if (token == markers.think_close && decoder.in_reasoning) {
                 // The close marker followed by a line break closes the channel at once.
                 bytes = std::string_view("</think>\n");
@@ -1628,8 +1898,9 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
                 append_tail(bytes, thinking.loop_tail);
             }
         } else if (impl_->inkling) {
-            bytes = inkling_bytes(*impl_->inkling, impl_->preview_state, token, bytes,
-                                  impl_->inkling_tools.has_value());
+            bytes =
+                inkling_bytes(*impl_->inkling, impl_->preview_state, token, decoded.bytes, bytes,
+                              impl_->inkling_tools.has_value(), shows_marker(impl_->preview_state));
             if (thinking.loop != ReasoningLoopAction::Off && !thinking.loop_detected &&
                 impl_->preview_state.in_reasoning && token != impl_->inkling->end &&
                 token != impl_->inkling->header) {
@@ -1639,7 +1910,7 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
         } else if (impl_->muse) {
             const bool reasoning = impl_->preview_state.in_reasoning;
             bytes = muse_bytes(*impl_->muse, impl_->preview_state, token, decoded.bytes, bytes,
-                               impl_->muse_contract());
+                               impl_->muse_contract(), shows_marker(impl_->preview_state));
             if (thinking.loop != ReasoningLoopAction::Off && !thinking.loop_detected &&
                 reasoning && impl_->thinking_body(token)) {
                 append_words(bytes, thinking.loop_partial, thinking.loop_round);
@@ -1705,6 +1976,7 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
 
     const auto count = static_cast<std::uint32_t>(tokens.size());
     if (tokens.size() == total_budget_remaining) {
+        impl_->show_named_header(count);
         terminalize(impl_->preview_state, impl_->policy, impl_->tool_guard, impl_->preview_output,
                     count);
         release_logprobs(impl_->preview_state, impl_->preview_logprobs);
@@ -2112,9 +2384,9 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
         if (impl_->inkling) {
             const std::string_view raw_bytes =
                 !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
-            const std::string_view presentation_bytes = inkling_bytes(
-                *impl_->inkling, impl_->preview_state, token, raw_bytes,
-                impl_->inkling_tools.has_value());
+            const std::string_view presentation_bytes =
+                inkling_bytes(*impl_->inkling, impl_->preview_state, token, raw_bytes, raw_bytes,
+                              impl_->inkling_tools.has_value(), false);
             feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                              impl_->tool_guard, impl_->preview_output,
                              static_cast<std::uint32_t>(index + 1), nullptr);
@@ -2127,7 +2399,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
                 !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
             const std::string_view presentation_bytes =
                 muse_bytes(*impl_->muse, impl_->preview_state, token, decoded.bytes, shown,
-                           impl_->muse_contract());
+                           impl_->muse_contract(), false);
             feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                              impl_->tool_guard, impl_->preview_output,
                              static_cast<std::uint32_t>(index + 1), nullptr);

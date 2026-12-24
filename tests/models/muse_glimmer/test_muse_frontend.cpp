@@ -553,6 +553,60 @@ void test_prompt_and_output() {
         }
     }
     {
+        // <|eom|> in a call's argument and in inline code is text when no other message follows it.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools = frontend.prepare(std::move(input));
+        const auto open =
+            joined({to("get_weather"),
+                    {kMessageId},
+                    bytes("<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                          "<atem:parameter name=\"city\">a")});
+        const auto close = bytes("b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+        for (const bool streamed : {false, true}) {
+            Turn turn = generate(frontend, tools,
+                                 joined({to("user"),
+                                         {kMessageId},
+                                         bytes("End with `"),
+                                         {kEomId},
+                                         bytes("`."),
+                                         {kEomId},
+                                         next_header(),
+                                         open,
+                                         {kEomId},
+                                         close}),
+                                 streamed);
+            expect(turn.content == "End with `<|eom|>`." && turn.calls.size() == 1 &&
+                       Json::parse(turn.calls[0].arguments_json) == Json({{"city", "a<|eom|>b"}}),
+                   "a shown <|eom|>: [" + turn.content + "] " + std::to_string(turn.calls.size()));
+            // The message did end there: another one follows, with its header or without <|start|>.
+            for (const bool header : {true, false}) {
+                turn = generate(frontend, tools,
+                                joined({to("user"),
+                                        {kMessageId},
+                                        bytes("See `x"),
+                                        {kEomId},
+                                        header ? next_header() : bytes(""),
+                                        to("user"),
+                                        {kMessageId},
+                                        bytes("Done.")}),
+                                streamed);
+                expect(turn.content == "See `x\n\nDone." && turn.calls.empty(),
+                       "an <|eom|> behind an open backtick: [" + turn.content + "]");
+                turn = generate(frontend, tools,
+                                joined({open,
+                                        {kEomId},
+                                        header ? next_header() : bytes(""),
+                                        to("user"),
+                                        {kMessageId},
+                                        bytes("Done.")}),
+                                streamed);
+                expect(turn.content.ends_with("Done.") && turn.calls.empty(),
+                       "an <|eom|> in a call that breaks off: [" + turn.content + "]");
+            }
+        }
+    }
+    {
         // An empty message to a function that requires no parameter is a call without arguments.
         // One that requires some, or that nobody declared, is nothing; so is a message cut at its
         // start.

@@ -267,7 +267,7 @@ std::string gemma_structured_tool_call_format(const ToolCallOutputContract& cont
 
 GemmaMarkers GemmaMarkers::from(const Tokenizer& tokenizer) {
     GemmaMarkers out;
-    out.channel_open  = single_token(tokenizer, "<|channel>");
+    out.channel_open  = single_token(tokenizer, kGemmaChannelOpen);
     out.channel_close = single_token(tokenizer, "<channel|>");
     out.call_open     = single_token(tokenizer, kGemmaCallOpen);
     out.call_close    = single_token(tokenizer, kGemmaCallClose);

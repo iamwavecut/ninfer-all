@@ -651,6 +651,44 @@ void test_prompt_and_output() {
         }
     }
     {
+        // The openers of blocks inside a call and inside inline code are text.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools = frontend.prepare(std::move(input));
+        for (const bool streamed : {false, true}) {
+            const Turn turn = generate(frontend, tools,
+                                       joined({{kModelId, kTextId},
+                                               bytes("Use `"),
+                                               {kThinkingId},
+                                               bytes("` or `"),
+                                               {kTextId},
+                                               bytes("`."),
+                                               {kEndId, kModelId},
+                                               bytes("get_weather"),
+                                               {kCallId},
+                                               bytes(R"({"name":"get_weather","args":{"city":"a)"),
+                                               {kThinkingId},
+                                               bytes("b"),
+                                               {kTextId},
+                                               bytes(R"(c"}})"),
+                                               {kEndId}}),
+                                       streamed);
+            expect(turn.reasoning.empty() &&
+                       turn.content == "Use `<|content_thinking|>` or `<|content_text|>`." &&
+                       turn.calls.size() == 1 &&
+                       Json::parse(turn.calls[0].arguments_json) ==
+                           Json({{"city", "a<|content_thinking|>b<|content_text|>c"}}),
+                   "shown block openers: [" + turn.reasoning + "] [" + turn.content + "] " +
+                       std::to_string(turn.calls.size()));
+        }
+        const Turn plain = generate(
+            frontend, prompt,
+            joined({{kModelId, kTextId}, bytes("Use `"), {kThinkingId}, bytes("`."), {kEndId}}),
+            false);
+        expect(plain.reasoning.empty() && plain.content == "Use `<|content_thinking|>`.",
+               "a shown opener without tools: [" + plain.reasoning + "] [" + plain.content + "]");
+    }
+    {
         // Calls after the reasoning and a text block: the text, the calls structured.
         auto input = user_prompt("Weather in Paris?");
         input.options.tool_jsons.push_back(kTool);
