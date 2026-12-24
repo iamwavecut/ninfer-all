@@ -167,7 +167,14 @@ void test_compiled_table_names_catalog_schedules() {
         for (const auto& [key, bands] : entry.profile.routes) {
             const auto found = std::find_if(catalog.begin(), catalog.end(),
                                             [&](const auto& item) { return item.key == key; });
-            if (found == catalog.end()) { continue; }
+            if (found == catalog.end()) {
+                // Calibration measures every route of the products over routed experts, so one it
+                // does not know would steer nothing.
+                expect(
+                    !key.starts_with("gguf_moe_columns/") && !key.starts_with("gguf_moe_vector/"),
+                    "a compiled route of the products over routed experts is one of the catalog's");
+                continue;
+            }
             for (const auto& band : bands) {
                 const bool known =
                     band.schedule.empty() ||
