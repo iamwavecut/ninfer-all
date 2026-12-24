@@ -34,6 +34,7 @@ struct Model {
     std::int64_t coded_values = 0;
 
     struct Vision {
+        Vision() {}
         struct Block {
             Matrix q{}, k{}, v{}, out{}, gate{}, up{}, down{};
             Weight attention_norm{}, ffn_norm{};
@@ -51,6 +52,7 @@ struct Model {
     std::optional<Vision> vision;
 
     struct Drafter {
+        Drafter() {}
         Layer layer;
         Weight norm_e{}, norm_h{}, norm{};
         Matrix linear{};
