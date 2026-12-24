@@ -667,6 +667,11 @@ bool admits_value(TypeSet types, JsonValueKind kind) {
     return false;
 }
 
+constexpr bool admits_container_or_boolean(TypeSet types) {
+    return admits_type(types, SchemaType::Array) || admits_type(types, SchemaType::Object) ||
+           admits_type(types, SchemaType::Boolean);
+}
+
 std::string encode_json_string(std::string_view value) { return Json(std::string(value)).dump(); }
 
 NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
@@ -689,6 +694,18 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
             if (value.disposition == ParameterNormalization::Emitted) { return value; }
         } else if (parameter.strings) {
             return {.json_value = encode_json_string(framed)};
+        }
+        // The templates write a string and the JSON of any other value the same way. A whole array,
+        // object, `true` or `false` is read as the value the schema admits beside the string. A
+        // number may be an identifier or a version, whose digits a client's number would change, so
+        // it stays text.
+        const std::string_view value = trim_format_whitespace(framed);
+        JsonValueKind kind;
+        if (admits_container_or_boolean(types) && classify_json_value(value, kind) &&
+            (kind == JsonValueKind::Array || kind == JsonValueKind::Object ||
+             kind == JsonValueKind::Boolean) &&
+            admits_value(types, kind)) {
+            return {.json_value = std::string(value)};
         }
         return {.json_value = encode_json_string(syntax_frames ? framed : encoded_value)};
     }
