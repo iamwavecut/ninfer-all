@@ -3497,12 +3497,9 @@ struct Executor::Impl {
                                                projection_workspace(p.down, t, true), updates});
     }
 
-    // Whether the widest prompt chunk runs in pieces (tensor_pieces). They exchange FP32 prompt
-    // partials; BF16 and 8-bit partials cross the bus fast enough that a whole chunk prefilled
-    // faster than its pieces.
+    // Whether the widest prompt chunk runs in pieces (tensor_pieces).
     [[nodiscard]] bool prompt_pieces() const {
-        return tensor() && options.prefill_chunk > std::uint32_t(kTensorPieceColumns) &&
-               options.tensor_parallel_prompt_partials == TensorParallelPartials::Fp32;
+        return tensor() && options.prefill_chunk > std::uint32_t(kTensorPieceColumns);
     }
 
     void allocate_ranks() {
@@ -9197,8 +9194,8 @@ struct Executor::Impl {
 
     // The pieces of a tensor-parallel pass over one prompt chunk of `t` columns: kTensorPieceColumns
     // each from the chunk's first column, the last one the rest. None for a chunk no wider than one
-    // piece, BF16 or 8-bit prompt partials (no mixer_out plane), several parts, a verification, a
-    // branch pass or a media prompt (whose three-axis positions hold the whole chunk).
+    // piece, several parts, a verification, a branch pass or a media prompt (whose three-axis
+    // positions hold the whole chunk).
     [[nodiscard]] std::vector<ColumnRun> tensor_pieces(std::span<const Part> parts,
                                                        std::int32_t t) const {
         if (parts.size() != 1 || verifying || branch_origin != nullptr ||

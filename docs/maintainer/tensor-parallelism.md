@@ -576,9 +576,7 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   route and run its own tokens. A chunk therefore gives what chunks of 1,024 give, and the default
   chunk of 2,048 the tokens of the former default of 1,024. The mixer's exchange stores into a plane
   of its own, which the experts' exchange of the piece before cannot overwrite. A media prompt, a
-  verification, a branch pass and a chunk exchanged in BF16 or 8-bit prompt partials
-  (`--tensor-parallel-prompt-partials`) run whole: those partials cross the bus fast enough that
-  with BF16 the pieces prefilled 1.6-2.0% slower than whole chunks of 2,048. Measured
+  verification and a branch pass run whole. Measured
   (2026-11-04, two RTX 3090s without peer access, GSQ-RCO Q2_0, BF16 KV, two runs each): a
   9,741-token prompt prefilled at 2,618-2,633 tok/s against 2,232-2,254 with whole chunks of 1,024
   and a 31,869-token prompt at 2,564-2,582 against 2,188-2,213 (+17%), with the same tokens,
