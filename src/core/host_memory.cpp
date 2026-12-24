@@ -1,5 +1,6 @@
 #include "core/host_memory.h"
 
+#include "core/cgroup.h"
 #include "core/device.h"
 #include "core/pinned_memory.h"
 
@@ -76,57 +77,12 @@ std::optional<std::uint64_t> measure_under(const std::filesystem::path& dir, boo
     return *limit > charged ? *limit - charged : 0;
 }
 
-std::vector<std::string> path_components(std::string path) {
-    if (const auto deleted = path.find(" (deleted)"); deleted != std::string::npos) {
-        path.erase(deleted);
-    }
-    std::vector<std::string> parts;
-    std::string part;
-    std::istringstream stream(path);
-    while (std::getline(stream, part, '/')) {
-        if (!part.empty()) { parts.push_back(part); }
-    }
-    return parts;
-}
-
-// The tightest value over `base/<path>` and every ancestor up to `base`.
-std::optional<std::uint64_t> tightest(const std::filesystem::path& base,
-                                      const std::vector<std::string>& parts, bool v2,
-                                      CgroupMeasure measure) {
-    std::optional<std::uint64_t> best;
-    for (std::size_t depth = parts.size() + 1; depth-- > 0;) {
-        std::filesystem::path dir = base;
-        for (std::size_t index = 0; index < depth; ++index) { dir /= parts[index]; }
-        if (const auto value = measure_under(dir, v2, measure)) {
-            best = best ? std::min(*best, *value) : *value;
-        }
-    }
-    return best;
-}
-
-std::optional<std::uint64_t> cgroup_tightest(const std::filesystem::path& cgroup_root,
+std::optional<std::uint64_t> memory_tightest(const std::filesystem::path& cgroup_root,
                                              std::string_view proc_self_cgroup,
                                              CgroupMeasure measure) {
-    std::optional<std::uint64_t> best;
-    const auto take = [&](std::optional<std::uint64_t> value) {
-        if (value) { best = best ? std::min(*best, *value) : *value; }
-    };
-    std::istringstream lines{std::string(proc_self_cgroup)};
-    std::string line;
-    while (std::getline(lines, line)) {
-        // "<hierarchy>:<controllers>:<path>"; the path may itself contain colons.
-        const std::size_t first  = line.find(':');
-        const std::size_t second = first == std::string::npos ? first : line.find(':', first + 1);
-        if (second == std::string::npos) { continue; }
-        const std::string controllers        = line.substr(first + 1, second - first - 1);
-        const std::vector<std::string> parts = path_components(line.substr(second + 1));
-        if (line.compare(0, first, "0") == 0 && controllers.empty()) {
-            take(tightest(cgroup_root, parts, true, measure));
-        } else if ((',' + controllers + ',').find(",memory,") != std::string::npos) {
-            take(tightest(cgroup_root / "memory", parts, false, measure));
-        }
-    }
-    return best;
+    return cgroup_tightest(
+        cgroup_root, proc_self_cgroup, "memory",
+        [&](const std::filesystem::path& dir, bool v2) { return measure_under(dir, v2, measure); });
 }
 
 #if defined(__linux__)
@@ -287,12 +243,12 @@ std::optional<DxgiSegmentUsage> dxgi_segment_usage(const void* luid,
 
 std::optional<std::uint64_t> cgroup_remaining_bytes(const std::filesystem::path& cgroup_root,
                                                     std::string_view proc_self_cgroup) {
-    return cgroup_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Remaining);
+    return memory_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Remaining);
 }
 
 std::optional<std::uint64_t> cgroup_limit_bytes(const std::filesystem::path& cgroup_root,
                                                 std::string_view proc_self_cgroup) {
-    return cgroup_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Limit);
+    return memory_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Limit);
 }
 
 std::uint64_t zfs_cache_reclaimable_bytes(std::string_view arcstats) {
