@@ -207,8 +207,7 @@ hf download WaveCut/Edge0-ngram-table-FP8-NInfer-all \
   Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
 
 # Every expert on one GPU of 48 GB or more, 32,768 tokens; the table's rows read from its file.
-ninfer-serve --config configs/qwen3.8-flash-next-device.ini \
-  --ngram-table models/Edge0-ngram-table-FP8-ninfer-v3.ninfer
+ninfer-serve --config configs/qwen3.8-flash-next-device.ini
 
 # Every expert on two 24 GB GPUs that divide each layer, up to four DFlash2 drafts a round.
 ninfer-serve --config configs/qwen3.8-flash-next-two-gpus.ini
@@ -251,9 +250,10 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   ([dividing the layers](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)).
   There the first token after 26,483 tokens came in 5.9 s against 7.5 s, and the same prompts decoded at
   178 to 222 tok/s, on average as fast.
-- **Drafting.** With host experts on one GPU the engine drafts by itself, up to four tokens a round with
-  the DFlash2 drafter of the published artifacts. `--spec dflash2 --draft-tokens 4 --draft-min-p 0.7`
-  asks for the same with every expert on one GPU.
+- **Drafting.** With the experts on the GPU or in host memory the engine drafts by itself, up to four
+  tokens a round with the DFlash2 drafter of the published artifacts
+  ([speeds](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#drafting-with-every-expert-on-the-gpu)). With disk experts it does not:
+  the drafts cost more reads than they save.
 - **Images and video.** `--vision` adds the Vision tower (0.9 GB on the GPU).
 
 ## Qwen4-35B-A3B
@@ -372,9 +372,10 @@ ninfer-serve --config configs/edge0-145b-nvfp4-disk.ini
   Edge0-120B-q3k and 41 GB for -NVFP4 before KV ([run](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#run)).
 - **Vision.** `--vision` (or `vision = true` in a configuration file) adds the Vision tower for
   images and video, 0.9 GB of GPU memory ([measurements](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#vision)).
-- **Drafting.** Host experts, and device experts serving one request at a time, draft three tokens
-  a round with the MTP block; with disk experts `--spec mtp --draft-tokens 3` asks for it. The
-  [measurements](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#measurements) on an A40 show what each placement decodes with and without
+- **Drafting.** Host experts draft three tokens a round with the MTP block, and so do device experts
+  serving one request at a time and disk experts on a card of 40 GiB or more. On a smaller card with
+  disk experts `--spec mtp --draft-tokens 3 --draft-min-p 0.5` asks for it. The
+  [measurements](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#measurements) show what each placement decodes with and without
   drafts.
 
 ## Gemma 4 26B-A4B
@@ -413,10 +414,18 @@ weights need a 24 GB card and run on one GPU.
 hf download WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-all gemma-4-31B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer \
   --local-dir models
 
-# One request over a 56K-token context, two drafts a round, images and video (59,392 tokens
-# is the longest with both on an RTX 3090).
+# One request over a 56K-token context, up to seven drafts a round, images and video.
 ninfer-serve --config configs/gemma4-31b.ini
 ```
+
+On an RTX 3090 (350 W) it takes 23.5 GiB of the card and leaves 0.3 GiB. It decoded 129 tok/s on code,
+94 on prose and 93 after 4,097 tokens, with two drafts a round 98, 88 and 80 (256 greedy tokens each,
+one run, December 24, 2026). [Other cards](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#drafting-by-default) decode 2.0 to 3.0 times as
+fast with the default drafts as without them; a Tesla P40 1.7 times.
+
+The [heretic tune](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all) drafts with its DSpark drafter. The same card
+holds a 64K-token context beside it (`--max-context 65536`) and decoded 98, 69 and, after 30,027 tokens,
+49 tok/s.
 
 ## Mistral 5 Nano
 

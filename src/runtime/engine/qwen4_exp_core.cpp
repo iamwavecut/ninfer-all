@@ -1326,7 +1326,8 @@ struct Qwen4ExpCore::Impl {
     // Nonzero fixes the text prefill grid for this Engine, including requests that bypass reuse.
     const std::uint32_t stable_chunk;
     bool holds_ready = false; // every slot's hold snapshot has its buffers
-    const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
+    const SpeculativeBackend backend; // the drafter whose rounds a request's statistics name
+    const std::uint32_t drafts; // drafts a speculative round proposes; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     const std::uint32_t lookup_drafts; // the most drafts a context lookup proposes a round
     const bool rows_only;              // the lookup proposes a table's rows and no copies
@@ -1456,7 +1457,8 @@ struct Qwen4ExpCore::Impl {
           reuse_prefixes(options.context_cache.enabled),
           stable_chunk(options.context_cache.stable_prefill ? i.executor->options().prefill_chunk
                                                             : 0),
-          drafts(i.executor->draft_tokens()), lookup_ngram(options.speculative.lookup_ngram),
+          backend(options.speculative.backend), drafts(i.executor->draft_tokens()),
+          lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           rows_only(options.speculative.lookup_rows_only &&
                     options.speculative.lookup_draft_tokens == 0),
@@ -2504,8 +2506,7 @@ struct Qwen4ExpCore::Impl {
         skip_drafter(r);
         share_prompt(r);
         if (drafts_for(r)) {
-            r.speculative.backend =
-                instance.model->dmtp() ? SpeculativeBackend::DMtp : SpeculativeBackend::Mtp;
+            r.speculative.backend      = backend;
             r.speculative.enabled      = true;
             r.speculative.draft_window = verify_drafts;
             r.speculative.accepted_per_position.assign(verify_drafts, 0);

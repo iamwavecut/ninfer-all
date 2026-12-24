@@ -223,7 +223,7 @@ of 4,086 tokens. Both together, tok/s with drafts and without:
 
 | Card | Host experts: code and prose | two texts | Disk experts: code and prose | two texts |
 |---|---:|---:|---:|---:|
-| RTX PRO 6000 | 200.4, 132.6 | 189.3, 129.1 | 176.5, 130.9 | 183.5, 125.9 |
+| RTX PRO 6000 | 200.4, 134.6 | 189.3, 135.1 | 176.5, 130.9 | 183.5, 125.9 |
 | RTX 5090 | 96.5, 78.7 | 110.4, 88.2 | 35.9, 35.3 | 43.4, 43.4 |
 | RTX 4090 | 52.7, 43.0 | 55.7, 48.1 | not run | not run |
 
