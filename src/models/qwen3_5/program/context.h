@@ -115,6 +115,9 @@ struct PrefillContext {
     // Across pipeline stages: lets the call run chunk after chunk, overlapping the stages
     // (TextContext::set_prompt_proceed). Empty runs one chunk.
     PromptProceed proceed;
+    // How far the rotary positions of a text chunk's tokens lie past their indices: the request's
+    // offset after its images and videos, which a chunk behind reused ones follows.
+    std::int32_t rope_delta = 0;
 };
 
 struct OrdinaryBatchContext {

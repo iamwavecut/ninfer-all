@@ -227,6 +227,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sa
         }
         __syncthreads();
         if (!is_last) { return; }
+        __threadfence(); // the other groups' keys, not this SM's older copies of their lines
 
         best = 0ull;
         for (int p = tid; p < group_count; p += blockDim.x) {
@@ -261,6 +262,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sa
     }
     __syncthreads();
     if (!is_last) { return; }
+    __threadfence();
 
     sampling_merge_workspace_lists(workspace, col, partial_blocks, group_count, cap,
                                    merge_storage);

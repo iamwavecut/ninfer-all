@@ -224,8 +224,8 @@ model shard of a Qwen3.8-Flash-Next GSQ-RCO release the same way: every matrix k
 the 512-expert banks stay expert-major (one expert is one contiguous byte range), and the exporter's
 conventions are undone by row gathers and exact small-tensor transforms. The release's second
 shard, the n-gram table, is the `ngram` component: the model always records the table's hash
-constants, row format and SHA-256. BF16, IQ4_NL and Q8_0 (Q8PLE) table rows keep their
-stored bytes; the larger formats are the recommended ones
+constants, row format and SHA-256. BF16, IQ4_NL, Q8_0 (Q8PLE) and other block-coded table rows keep
+their stored bytes; the larger formats are the recommended ones
 ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)). `--components` decides where the
 rows go -- `text,ngram` (the default) into the model's artifact, `text` nowhere (the model reads a
 table artifact at run time), `ngram` into a table artifact without a model. The runtime reads only

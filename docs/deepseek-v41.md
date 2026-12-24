@@ -90,11 +90,12 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 - **Speculative decoding with the DSpark drafter.** An artifact converted with the release's drafter
   (the `dspark` component, from beamster's STQ pack as in the published artifact, or from Unsloth's
   GGUF, [below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)) drafts with `--spec dspark`: up to 5 tokens a round
-  (`--draft-tokens`, 1 to 5), kept while the drafter's confidence is at least `--draft-confidence`
-  (0.5 by default), verified by the target in one pass of decode rows. Its tokens and log
-  probabilities are plain decoding's. Without `--spec` such an artifact drafts with it while one
-  request decodes, with device experts or host experts
-  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)).
+  (`--draft-tokens`, 1 to 5; up to three for each of two requests that decode together), kept while
+  the drafter's confidence is at least `--draft-confidence`, verified by the target in one pass of
+  decode rows. Its tokens and log probabilities are plain decoding's. Without `--spec` such an
+  artifact drafts with it for one request, and with host experts, or disk experts on a card of
+  30 GiB or more, for up to two
+  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#drafting-by-default)).
 - **Speculative decoding by context lookup.** Without `--spec`, `--lookup-ngram N` proposes what
   followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, at
   most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)): the occurrence the sequence was already copying while it still matches,
@@ -113,7 +114,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
   ([below](#images)).
 
 Not built for this family: the `--kv-dtype` formats (the caches hold the release's FP8/FP4 codes), MTP, DFlash
-and n-gram copy drafts, DSpark drafts while several requests decode, rotation scaling
+and n-gram copy drafts, DSpark drafts while three or more requests decode, rotation scaling
 (`--rope-yarn`, `--rope-scaling-factor`: the compressed blocks carry the release's own YaRN), video
 and the CPU vision tower, pipeline stages, and of the context cache the shared paged KV pool.
 Several GPUs divide the routed experts instead (`--devices 0,1
@@ -287,12 +288,12 @@ build come from the release:
 
 - **The Engram table.** The release stores it as FP8 E4M3 rows with an E8M0 scale per 32 values,
   which llama.cpp (`b74d39007538b9785dba36efee303149a0acb4f6`) writes to BF16 exactly;
-  `llama-quantize` writes IQ4_NL, the one row format the engine reads, as Unsloth and ISTA-DASLab
-  publish the 1017 table. Its rows differ from 1017's, so it is a table artifact of its own with its
-  own digest. The hot-row profile depends only on the tokens and the Engram hash, which 1214 keeps,
-  so the table carries the 1017 table's broad profile.
-- **The DSpark drafter.** The release's drafter, quantized by Unsloth's 1017
-  `dspark-...-Q8_0` map: Q8_0 matrices, the release's MXFP4 routed experts.
+  `llama-quantize` writes IQ4_NL, in which Unsloth and ISTA-DASLab publish the 1017 table. Its rows
+  differ from 1017's, so it is a table artifact of its own with its own digest. The hot-row profile
+  depends only on the tokens and the Engram hash, which 1214 keeps, so the table carries the 1017
+  table's broad profile.
+- **The DSpark drafter.** beamster's [STQ encoding](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-stq-drafter) of the
+  release's drafter, 3.6 GiB, as in the [IQ1_M artifact](#gsq-rco-iq1_m).
 - **The vision tower.** The release's, as llama.cpp's BF16 mmproj.
 
 Unsloth's 1017 `UD-IQ1_M` types applied to 1214 give a file of the same size (138.7 GiB) that is
@@ -308,22 +309,18 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 8108c1f477ea07125394
 hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \
   --revision ba936ab8c9ed1702ff31a9425c25d002c1fb5de1 --include 'IQ2_XXS/*' SHA256SUMS \
   --local-dir models/ds1214/atomic
-# The drafter's per-tensor type map, as the GGUF repository publishes it.
-hf download WaveCut/DeepSeek-V4.1-Flash-1214-GGUF recipe/dspark-Q8_0.tensor-types.txt \
-  --local-dir models/ds1214
-# llama.cpp: the Engram table alone, the drafter and the tower.
+hf download beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw \
+  --revision 46af6eb13ef4033b1b698fcd4b743772dbb64562 --include config.json \
+  --include model.safetensors.index.json --include 'model-mtp-*.safetensors' \
+  --local-dir models/ds1214/stq
+# llama.cpp: the Engram table alone and the tower.
 python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --ple-only \
   --outfile models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-BF16.gguf
-python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --dspark \
-  --outfile models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf
 python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --mmproj \
   --outfile models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
 llama-quantize --tensor-type per_layer_token_embd.weight=iq4_nl \
   models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-BF16.gguf \
   models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf IQ4_NL
-llama-quantize --allow-requantize --tensor-type-file models/ds1214/recipe/dspark-Q8_0.tensor-types.txt \
-  models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf \
-  models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf Q8_0
 
 # NInfer: the release's config and tokenizer only (its chat_template.jinja is not NInfer's).
 mkdir -p models/ds1214/hf
@@ -332,10 +329,10 @@ python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf \
   --components text,dspark,vision \
   --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
   --source engram=models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
-  --source dspark=models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf \
+  --source dspark=models/ds1214/stq \
   --source vision=models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf \
   --name DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS \
-  --out models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --device cpu
+  --out models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninferall-v4.ninfer --device cpu
 python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf --components engram \
   --source engram=models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
   --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
@@ -344,11 +341,23 @@ python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf --co
   --out models/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --device cpu
 ```
 
-The model file is 147,464,226,048 bytes (137.3 GiB), of which the routed experts take 123.0 GiB,
-and the table's 110,940,717,600 bytes (103.3 GiB); on a 27-CPU host the model converts in 10 minutes
-at a peak of 3.5 GB of memory, the table in 12 minutes at 4.7 GB. On an RTX 4090 with host experts
-it decodes 20.5 tokens/s with the GPU copying every expert miss, 23.9 with the CPU share and 24.4
-with the DSpark drafter (3.83 tokens a round).
+The model file is 143,342,354,176 bytes (133.5 GiB), of which the routed experts take 123.0 GiB,
+and the table's 110,940,717,600 bytes (103.3 GiB); on a 96-CPU host the model converts in 9 minutes
+at a peak of 3.2 GB of memory, on a 27-CPU host the table in 12 minutes at 4.7 GB.
+
+On December 24, 2026 an RTX 4090 (500 W, PCIe 4.0 x16, EPYC 7B13) with host experts, a 65,536-token
+context and 512 greedy tokens a request decoded, in tok/s, the text of a column the same in each row:
+
+| Drafter | Code | Prose | Proof | JSON | File edit | After 4,086 tokens | After 63,986 tokens | Code and prose at once |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| STQ, the published file | 35.6 | 32.3 | 41.6 | 48.2 | 38.1 | 36.1 | 34.2 | 35.3 |
+| none | 31.6 | 31.8 | 35.3 | 38.9 | 31.6 | 33.5 | 32.9 | |
+| Q8_0 and MXFP4, the file before December 24 | 34.6 | 30.2 | 38.8 | 39.0 | 36.1 | 31.3 | 30.6 | 31.2 |
+
+The STQ drafter leaves the device cache 703 experts, the Q8_0 one 37, so prompt spans stay at 16,384
+tokens instead of 4,096: the first token after 63,986 tokens came in 22.4 s against 39.1 s. The
+earlier file, `...-ninfer-v3.ninfer`, stays in the repository for the launchers of releases up to
+2026-12-24.5, which name it.
 
 1214's encoder takes the control tokens only from the template: a special token's spelling inside a
 message is text. NInfer's frontend reads special-token spellings in any part of the rendered prompt
@@ -415,35 +424,41 @@ text with the GPU copying every miss, the automatic CPU share, disk experts and 
 perplexity of the first 16 KB of wikitext is 2.036 against the IQ2_XXS build's 1.848.
 
 With a 2,048-token context the command-line runs with host experts peaked at 107.8 GiB of resident
-memory, 111.1 GiB with the drafter and 112.1 GiB with `--vision`. `ninfer-serve` was not measured with
-this file; with the 1017 IQ1_M it [peaked at 115.7 GiB](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html). No host
+memory, 111.1 GiB with the drafter and 112.1 GiB with `--vision`. The peak of `ninfer-serve` was not
+measured with this file; with the 1017 IQ1_M it [peaked at 115.7 GiB](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html). No host
 here had less than 183 GB, so 128 GB is not tested.
 
-Speed, one run a row on December 23 and 24, 2026: `ninfer-serve --max-context 65536 --max-concurrency
-1` with the Engram rows read from the file, one request at a time, 256 greedy tokens. Without
-`--spec` the engine drafts with DSpark where the experts are in host memory:
+Speed of one request at a time: `ninfer-serve --max-context 65536 --max-concurrency 1` with the Engram
+rows read from the file, greedy, thinking off, every card at its stock power limit, one run a row:
 
-| Card and host | Input tokens | First token | Decode, DSpark | Decode, no drafts | Disk: first token | Disk: decode |
-|---|---:|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Workstation (600 W, PCIe 5.0), Threadripper PRO 9975WX | 4,086 | 1.4 s | 138.8 tok/s | 90.0 tok/s | 4.5 s | 88.4 tok/s |
-|  | 63,986 | 14.7 s | 128.7 tok/s | 88.3 tok/s | 15.2 s | 89.6 tok/s |
-| RTX 5090 (575 W, PCIe 5.0), EPYC 9654 | 4,086 | 1.9 s | 78.6 tok/s | 59.2 tok/s | 13.8 s | 31.0 tok/s |
-|  | 63,986 | 16.3 s | 67.5 tok/s | 56.6 tok/s | 20.9 s | 27.9 tok/s |
-| RTX 4090 (500 W, PCIe 4.0), EPYC 7B13 | 4,086 | 4.1 s | 48.5 tok/s | 38.8 tok/s | 4.9 s | 25.7 tok/s |
-|  | 63,986 | 25.0 s | 38.7 tok/s | 37.0 tok/s | 24.4 s | 23.0 tok/s |
-| RTX 3090 (350 W, PCIe 4.0), Threadripper PRO 5995WX | 4,086 | 4.4 s | 51.1 tok/s | 38.9 tok/s | 12.0 s | 25.8 tok/s |
-|  | 63,986 | 41.9 s | 43.3 tok/s | 37.8 tok/s | 49.2 s | 24.7 tok/s |
+| Card and host | Input tokens | Experts in RAM: first token | With DSpark | Without drafts | Experts on disk: first token | With DSpark | Without drafts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 Server Edition (600 W, PCIe 5.0), two EPYC 9554 | 4,086 | 1.6 s | 144.1 tok/s | 82.0 tok/s | 1.7 s | 129.6 tok/s | 74.6 tok/s |
+|  | 63,986 | 16.5 s | 145.8 tok/s | 81.5 tok/s | 16.8 s | 136.3 tok/s | 77.3 tok/s |
+| RTX PRO 6000 Workstation Edition (600 W, PCIe 5.0), Threadripper PRO 9975WX | 4,086 | 1.4 s | 138.8 tok/s | 90.0 tok/s | 4.5 s | not run | 88.4 tok/s |
+|  | 63,986 | 14.7 s | 128.7 tok/s | 88.3 tok/s | 15.2 s | not run | 89.6 tok/s |
+| RTX 5090 (575 W, PCIe 5.0), EPYC 9554 | 4,086 | 2.0 s | 92.3 tok/s | 65.3 tok/s | 4.0 s | 39.4 tok/s | 34.9 tok/s |
+|  | 63,986 | 16.5 s | 81.4 tok/s | 62.2 tok/s | 20.3 s | 35.1 tok/s | 33.0 tok/s |
+| RTX 4090 (500 W, PCIe 4.0), EPYC 7B13 | 4,086 | 4.8 s | 48.7 tok/s | 37.9 tok/s | 12.5 s | 9.3 tok/s | 14.4 tok/s |
+|  | 63,986 | 23.5 s | 42.8 tok/s | 36.0 tok/s | 40.1 s | 11.2 tok/s | 9.9 tok/s |
+| RTX 3090 (350 W, PCIe 4.0), Threadripper PRO 5995WX | 4,086 | 4.4 s | 51.1 tok/s | 38.9 tok/s | 12.0 s | not run | 25.8 tok/s |
+|  | 63,986 | 41.9 s | 43.3 tok/s | 37.8 tok/s | 49.2 s | not run | 24.7 tok/s |
 
-A 30-token coding request decoded with drafts at 166.9 tok/s on the RTX PRO 6000, 73.0 on the RTX
-5090, 46.9 on the RTX 4090 and 50.8 on the RTX 3090. On each card the three configurations gave the
-same tokens. Compare the configurations of one card, not the cards: each had a host of its own, and
-the CPU threads that share the misses, their memory and the bus take part in the rate. The RTX 3090
-decoded slightly faster than the RTX 4090 here; the runs do not separate the host's part in that.
-The device cache held 11,076 of the 15,360 experts on the RTX PRO 6000 beside the drafter, 1,948 on
-the RTX 5090, 850 on the RTX 4090 and 863 on the RTX 3090. The disk rates depend on how much of the
-file the page cache holds, which these runs did not record. A command-line run on the RTX 4090 host
-that read 62 GB from the drive decoded at 7.4 tok/s. The 30-token request decoded from disk at 64.3
-tok/s on the RTX PRO 6000, 16.6 on the RTX 5090, 23.0 on the RTX 4090 and 16.1 on the RTX 3090.
+The RTX PRO 6000 Server, RTX 5090 and RTX 4090 rows are of December 24, 2026, 512 new tokens each (the
+RTX 4090's disk columns 256), with the default confidence floors. The other two are of release
+`2026-12-23.4`, December 23 and 24, 256 new tokens each, with the floor 0.7 that host experts had
+then. The engine drafts by default in every row with experts in RAM, and with disk experts on the
+cards of 30 GiB or more; the answers of a card were the same with and without drafts.
+[Five more requests](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#drafting-by-default), code to JSON, gain between 1.11 and
+3.0 times from drafts with experts in RAM.
+
+Compare the configurations of one card, not the cards: each had a host of its own, and the CPU
+threads that share the misses, their memory and the bus take part in the rate. The device cache held
+11,076 of the 15,360 experts on the RTX PRO 6000 beside the drafter, 1,948 on the RTX 5090, 850 on
+the RTX 4090 and 863 on the RTX 3090. The disk rates depend on how much of the file the page cache
+holds: all of it on the RTX PRO 6000 Server, nearly all on the RTX 5090 (a container of 131 GiB of
+memory), not recorded on the others. Another RTX 4090 host with the same CPU decoded 25.7 and 23.0
+tok/s without drafts, and a command-line run there that read 62 GB from the drive 7.4 tok/s.
 
 ### Uncensored
 
@@ -474,19 +489,19 @@ python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf \
   --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
   --source engram=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf \
   --source edit=models/ds1214/uncensored-edit.safetensors \
-  --source dspark=models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf \
+  --source dspark=models/ds1214/stq \
   --source vision=models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf \
   --name DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS \
-  --out models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --device cpu
+  --out models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninferall-v4.ninfer --device cpu
 ```
 
-The conversion took 10 minutes and 3.4 GB of memory on CPU threads. The 62 Q8_0 matrices differ
+The conversion took 10 minutes and 3.2 GB of memory on CPU threads. The 62 Q8_0 matrices differ
 from the edit's decoded values by 0.54-0.63% of each matrix's norm, and make the file 636 MB larger
-than the base artifact: 148,100,252,928 bytes. On one RTX 4090 with the 1214 table, greedy and
-thinking off, one coding prompt gave the same answer with the GPU copying every miss, the automatic
-CPU share, disk experts and DSpark drafts; decode ran at 23.2, 33.6 and 46.6 tok/s against the base
-artifact's 23.7, 34.3 and 41.1 on the same host (the two answers differ, and DSpark accepted 86% and
-75% of its drafts). The perplexity of the first 16 KB of wikitext is 1.8496, the base artifact's
+than the base artifact: 143,978,381,056 bytes. With the Q8_0 drafter both files had before December 24,
+one RTX 4090 with the 1214 table, greedy and thinking off, gave one coding prompt the same answer with
+the GPU copying every miss, the automatic CPU share, disk experts and DSpark drafts; decode ran at 23.2,
+33.6 and 46.6 tok/s against the base artifact's 23.7, 34.3 and 41.1 on the same host (the two answers
+differ, and DSpark accepted 86% and 75% of its drafts). The perplexity of the first 16 KB of wikitext is 1.8496, the base artifact's
 1.848. Of six requests the release tends to refuse, sent through `ninfer-serve`, the base artifact
 refused 4 and the Uncensored artifact none.
 
@@ -516,12 +531,12 @@ each model reads only its own release's table. The commands below run it with it
 M=models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer
 # Or the Coder build: M=models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-ninfer-v3.ninfer
 T=models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer
-# A chat server for two concurrent requests over 32K-token contexts, experts in pinned host memory.
+# A chat server for two concurrent requests over 256K-token contexts, experts in pinned host memory.
 ninfer-serve $M --ngram-table $T --model-id deepseek-v4.1-flash \
-  --max-context 32768 --max-concurrency 2 --expert-residency host
+  --max-context 262144 --max-concurrency 2 --expert-residency host
 # The same server reading images (OpenAI image_url parts, Anthropic image blocks).
 ninfer-serve $M --ngram-table $T --model-id deepseek-v4.1-flash \
-  --max-context 32768 --max-concurrency 2 --expert-residency host --vision
+  --max-context 262144 --max-concurrency 2 --expert-residency host --vision
 
 # One answer from the CLI.
 ninfer $M --ngram-table $T --expert-residency host --prompt "Explain how a heat pump works."
@@ -592,7 +607,9 @@ own:
   probabilities and context states do not depend on the split, the share or the thread count.
 - **Disk experts.** An expert the CPU computes from disk needs the same file read as a copied one,
   and on the host below every split of disk experts decoded slower than copying every miss
-  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#the-cpu-share-on-one-rtx-4090)), so `auto` copies every miss of disk experts; a
+  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#the-cpu-share-on-one-rtx-4090)). An RTX 5090 with 13% of
+  the 1214 IQ1_M's experts in its cache decoded a coding prompt at 29.5 tok/s with every miss copied, 24.3
+  with three quarters of them and 17.2 with half. So `auto` copies every miss of disk experts; a
   share below `1` still gives the CPU its part.
 
 A call routing to half the block's experts or more, a call on the matrix kernel and every prompt
@@ -601,8 +618,8 @@ chunk copy every miss.
 ## The Engram table
 
 The two Engram blocks read 24 rows per token each (the 2-, 3- and 4-grams ending at the position,
-hashed per head), IQ4_NL rows of 256 values. IQ4_NL is the only row format the engine reads here, so
-the model has no larger table to prefer ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
+hashed per head), IQ4_NL rows of 256 values. The table is published only in IQ4_NL, so
+the model has no larger one to prefer ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
 Before each pass the executor reads the rows it addresses and copies them to the device:
 
 - **Where it is stored.** In its own artifact: the model names the table by digest, and

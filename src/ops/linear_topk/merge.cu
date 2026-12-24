@@ -63,6 +63,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void linear_topk_merge_kernel(
     if (tid == 0) { is_last = atomicAdd(group_done + column, 1) + 1 == output_groups; }
     __syncthreads();
     if (is_last == 0) { return; }
+    __threadfence(); // the other groups' lists, not this SM's older copies of their lines
 
 #pragma unroll
     for (int item = 0; item < kMergeItemsPerThread; ++item) {

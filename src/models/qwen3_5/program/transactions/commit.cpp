@@ -424,6 +424,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     0,
                     sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend)
                                          : 0};
+                schedule_state.rope_delta = sequence.rope_delta;
                 mark_workspace_usage(speculative_backend == SpeculativeBackend::Mtp
                                          ? workspace_plan.mtp_prefill
                                          : workspace_plan.text_prefill);

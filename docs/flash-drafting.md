@@ -13,10 +13,11 @@ verification window's routes share the layer's missing experts, which the CPU co
 cached ones run; a round of several requests verifies at most 64 tokens,
 [below](#mtp-with-several-requests)), unless it also carries the DFlash2 drafter, which then drafts
 on one device ([DFlash2](#dflash2-speculative-decoding); a Qwen4-35B-A3B artifact keeps its MTP
-block); with disk experts it decodes without
+block). With device experts it drafts the same way when the engine serves one request at a time
+([speeds](#drafting-with-every-expert-on-the-gpu)); with disk experts it decodes without
 drafts ([below](#mtp-with-several-requests)), and `--spec none` decodes without drafts. An
-[Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#drafting) artifact also drafts with device experts when the engine serves one
-request at a time, and a [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#running) artifact drafts up to six tokens a
+[Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#drafting) artifact drafts for one request also with device experts and, on a card with
+at least 40 GiB of memory, with disk experts, and a [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#running) artifact drafts up to six tokens a
 round with host experts and, on one device, with device experts. Decoding
 requests then run rounds: the MTP block (one more sparse-attention layer with its own 512-expert
 MoE, its own final mixer and the model's head, or the artifact's proposal head) drafts N tokens
@@ -177,8 +178,23 @@ speed without drafts at one, two, three, four and eight requests.
 
 With disk experts a layer reads the experts its cache lacks before it runs, and a verification's
 drafts route to experts of their own: three drafts every round gave 0.91, 0.82 and 0.64 times the
-speed without drafts at one, two and eight requests, so the Engine drafts for disk experts only
-under `--spec mtp`.
+speed without drafts at one, two and eight requests. A lone request loses too. An RTX 5090 whose host
+held the whole Q2_0 file in its page cache decoded 256 greedy tokens after a code, an English, a
+Chinese, a proof and a JSON prompt and after documents of 4,097 and 32,026 tokens (December 24,
+2026):
+
+| Disk experts, tok/s | Code | English | Chinese | Proof | JSON | 4K | 32K | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| without drafts | 112.2 | 131.9 | 140.8 | 145.6 | 159.4 | 162.5 | 164.6 | |
+| DFlash2, 4 drafts, floor 0.7 | 102.9 | 99.7 | 102.5 | 142.5 | 226.2 | 105.3 | 158.9 | 0.89 |
+| DFlash2, 4 drafts, floor 0.9 | 74.4 | 81.2 | 80.0 | 116.5 | 186.5 | 104.2 | 165.0 | 0.75 |
+| DFlash2, 2 drafts, floor 0.7 | 98.7 | 106.4 | 104.5 | 127.2 | 189.3 | 104.1 | 160.9 | 0.86 |
+| DFlash2, 4 drafts, adapting | 96.4 | 105.1 | 98.0 | 130.5 | 181.2 | 97.1 | 153.3 | 0.83 |
+| MTP, 1 draft | 82.3 | 96.1 | 98.0 | 104.3 | 158.8 | 93.3 | 148.8 | 0.75 |
+
+The first two rows are the mean of two runs, but for the 4K document without drafts, whose first run
+(124.7) read experts that no earlier run had cached. The Engine therefore drafts for
+Qwen3.8-Flash-Next's disk experts only under `--spec`.
 
 ## DFlash2 speculative decoding
 
@@ -205,9 +221,10 @@ the same features, ring lanes, rounds, acceptance and `--draft-min-p`, with DSpi
 bridge, on one device or under tensor parallelism. No DSpine drafter for Qwen3.8-Flash-Next is
 published yet.
 
-Without `--spec`, an artifact with the drafter and host experts on one device drafts four tokens a
-round with `--draft-min-p 0.7`; over pipeline stages its MTP block drafts instead. Beside either
-drafter, serving one request at a time on one device, a context lookup proposes the next
+Without `--spec`, an artifact with the drafter drafts four tokens a round with `--draft-min-p 0.7`:
+with host experts, and with device experts when the engine serves one request at a time, on one device
+or under tensor parallelism. Over pipeline stages with host experts its MTP block drafts instead.
+Beside either drafter, serving one request at a time on one device, a context lookup proposes the next
 [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) and no
 copies. On an RTX 3090
 with host experts (EPYC 7K62, 96 CPUs; 256 greedy tokens after a code prompt and after a prose
@@ -226,8 +243,30 @@ configured width for a single request. With several requests it chooses from the
 widths ([measurements on Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dflash2-drafting)); concurrent answers to one prompt
 can differ from run to run with or without drafts.
 `--lookup-ngram 3` beside seven drafts decoded 85.9, 76.4 and 49.5 tokens per second on IQ3_S, below
-the drafter alone. Under tensor parallelism over two RTX 3090s (Q2_0, device experts, which draft
-only under `--spec`), four drafts with the floor 0.7 decoded 1.46, 1.21 and 1.24 times as fast as
-without drafts after the three prompts and 1.43 times after a 9,741-token document (MTP's three
-drafts 1.47, 1.18, 0.98 and 1.26), and every answer matched decoding without drafts, where MTP's did
-not.
+the drafter alone. Under tensor parallelism over two RTX 3090s (Q2_0, device experts), four drafts
+with the floor 0.7 decoded 1.46, 1.21 and 1.24 times as fast as without drafts after the three prompts
+and 1.43 times after a 9,741-token document (MTP's three drafts 1.47, 1.18, 0.98 and 1.26), and every
+answer matched decoding without drafts, where MTP's did not. An artifact without the drafter therefore
+decodes without drafts there unless `--spec mtp` asks for them.
+
+### Drafting with every expert on the GPU
+
+GSQ-RCO Q2_0 without its n-gram table, one greedy request, 256 tokens after the seven prompts
+[above](#mtp-with-several-requests), December 24, 2026. The ratio to decoding without drafts is the
+geometric mean over the prompts and, in brackets, the lowest of them. Every answer is the same in the
+three rows of a card.
+
+| Device experts, tok/s | Code | English | Chinese | Proof | JSON | 4K | 32K | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 Blackwell Server Edition, without drafts | 236.7 | 236.6 | 236.7 | 238.3 | 238.6 | 230.4 | 217.1 | |
+| **DFlash2, 4 drafts, floor 0.7** | 368.7 | 278.5 | 266.4 | 430.8 | 502.1 | 307.8 | 292.1 | 1.46 (1.13) |
+| MTP, 3 drafts, floor 0.5 | 349.2 | 301.1 | 256.6 | 380.9 | 440.5 | 320.9 | 294.3 | 1.41 (1.08) |
+| A40, without drafts | 92.7 | 92.5 | 92.5 | 93.4 | 93.7 | 90.9 | 88.8 | |
+| **DFlash2, 4 drafts, floor 0.7** | 183.1 | 126.3 | 107.7 | 208.3 | 230.2 | 137.8 | 130.2 | 1.68 (1.16) |
+| MTP, 3 drafts, floor 0.5 | 164.1 | 126.1 | 121.3 | 183.0 | 195.9 | 138.2 | 139.7 | 1.63 (1.31) |
+| Quadro RTX 8000, without drafts | 73.5 | 73.5 | 73.4 | 73.5 | 73.6 | 71.8 | 70.2 | |
+| **DFlash2, 4 drafts, floor 0.7** | 122.2 | 92.2 | 84.4 | 145.8 | 158.8 | 97.3 | 92.0 | 1.51 (1.15) |
+| MTP, 3 drafts, floor 0.5 | 116.4 | 94.5 | 88.8 | 123.6 | 145.0 | 101.3 | 96.9 | 1.48 (1.21) |
+
+The default is in bold. The first two rows of the RTX PRO 6000 and of the Quadro RTX 8000 are the mean
+of two runs, the others one run.

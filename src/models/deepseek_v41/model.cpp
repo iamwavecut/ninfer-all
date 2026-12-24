@@ -338,7 +338,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         drafter.markov_head      = b.direct("dspark/markov_head", {config.vocab_size, rank});
         drafter.confidence       = b.direct("dspark/confidence", {h + rank}, QType::FP32);
         const std::uint64_t de   = dspark_config->experts;
-        // Measured with the STQ drafter only (docs/deepseek-v41.md#the-drafters-experts).
+        // Measured with the STQ drafter only (docs/deepseek-execution.md#the-drafters-experts).
         const std::uint32_t keep =
             options.draft_experts.value_or(
                 stq_drafter && options.experts != ExpertResidency::Device ? kDefaultDraftExperts : 0U);

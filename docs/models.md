@@ -98,6 +98,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OpenU
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
 | [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-all) | 10.10 | GGUF blocks, IQ1_S to IQ2_XS experts | ✓ | MTP | Unsloth's UD-IQ1_S GGUF byte for byte, its Q4_K hyper-connection matrices in Q8_0; requires an n-gram table ([BF16; Q8_0 or IQ4_NL only when disk space is short](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all)) |
+| [MACaQ-R 3bit](https://huggingface.co/WaveCut/Qwen4-35B-A3B-MACaQ-R-3bit-NInfer-all) | 13.58 | GGUF blocks, IQ2_XS to IQ3_S experts | ✓ | MTP | Huawei Computing Systems Lab's MACaQ-R 3bit GGUF, its hyper-connection matrices in Q8_0; requires an n-gram table ([BF16; Q8_0 or IQ4_NL only when disk space is short](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all)) |
 | [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-all) | 13.94 | GGUF blocks, IQ1_S to IQ3_S experts | ✓ | MTP<br>DFlash2 | ISTA-DASLab's GSQ-RCO IQ2_S GGUF byte for byte, its BF16 and Q4_K hyper-connection matrices in Q8_0; requires an n-gram table ([BF16; Q8_0 only when disk space is short](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all)) |
 | [QUASAR IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-QUASAR-IQ2_S-NInfer-all) | 13.93 | GGUF blocks, IQ2_XS to IQ3_XXS and Q2_K experts | ✓ | MTP<br>DFlash2 | QUASAR-QAT's quantization-aware-trained IQ2_S GGUF byte for byte, with fussraider's tuned MTP head and OceanZ's DFlash2 drafter; requires an n-gram table ([BF16; Q8_0 only when disk space is short](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all)) |
 | [GSQ-RCO IQ3_XXS Uncensored](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-NInfer-all) | 16.10 | GGUF blocks, IQ1_M to IQ3_S experts | ✓ | MTP<br>DFlash2 | ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF with alesha-pro's refusal directions merged into 39 output matrices (Q8_0): refusals removed; the other matrices as in IQ3_S; requires an n-gram table ([BF16; Q8_0 only when disk space is short](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all)) |
@@ -149,15 +150,15 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) | 57.79 | MXFP4 routed experts, BF16 in 12 bits and FP32, Q4_0 draft head | ✓ | MTP | [One GPU](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), optional host or disk experts, [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism), Tekken v15 |
-| [NemoChonk Nano 95B-A7B Uncensored](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all) | 57.79 | as the Preview | ✓ | MTP | OpenUncensored's v2 weights: 72 BF16 matrices of 28 layers differ from the Preview, the rest byte for byte |
-| [NemoChonk Flash 422B-A24B Uncensored](https://huggingface.co/WaveCut/NemoChonk-Flash-422B-A24B-Preview-Uncensored-MXFP4-NInfer-all) | 236.01 | as the Nano Preview | ✓ | MTP | Work in progress: mrfakename's abliterated Flash Preview, [host experts on one GPU](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#flash-422b-a24b) |
+| [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) | 56.91 | MXFP4 routed experts, MXFP8 matrices, BF16 ones in 12 bits, Q4_0 draft head | ✓ | MTP | [One GPU](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), optional host or disk experts, [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism), Tekken v15 |
+| [NemoChonk Nano 95B-A7B Uncensored](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all) | 57.79 | as the Preview, with BF16 in place of MXFP8 | ✓ | MTP | OpenUncensored's v2 weights, which change 72 matrices of 28 layers. The 112 matrices that the Preview file stores as MXFP8 are BF16 here with their FP32 scales |
+| [NemoChonk Flash 422B-A24B Uncensored](https://huggingface.co/WaveCut/NemoChonk-Flash-422B-A24B-Preview-Uncensored-MXFP4-NInfer-all) | 236.01 | MXFP4 routed experts, BF16 matrices in 12 bits, Q4_0 draft head | ✓ | MTP | Work in progress: mrfakename's abliterated Flash Preview, [host experts on one GPU](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#flash-422b-a24b) |
 
 ## Flint
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [Flint UD-Q4_K_XL](https://huggingface.co/WaveCut/Flint-UD-Q4_K_XL-NInfer-all) | 23.38 | GGUF blocks, Q8_0 to IQ3_S | — | — | Unsloth's UD-Q4_K_XL GGUF byte for byte; drafts by context lookup |
+| [Flint UD-Q4_K_XL](https://huggingface.co/WaveCut/Flint-UD-Q4_K_XL-NInfer-all) | 23.39 | GGUF blocks, Q8_0 to IQ3_S | — | — | Unsloth's UD-Q4_K_XL GGUF byte for byte; drafts by context lookup |
 
 ## DeepSeek-V4.1-Flash
 
@@ -166,8 +167,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
 | [1214 GSQ-RCO IQ1_M](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-NInfer-all) | 117.48 | GGUF blocks, IQ1_S to IQ2_S experts | ✓ | DSpark | ISTA-DASLab's GGUF of the 1214 release byte for byte, beamster's STQ encoding of its drafter; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [1214 Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) |
-| [1214 GSQ-RCO IQ2_XXS](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all) | 137.34 | GGUF blocks, IQ1_M to IQ2_XS experts | ✓ | DSpark | Atomic Chat's GGUF of the 1214 release byte for byte; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [1214 Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) |
-| [1214 Uncensored GSQ-RCO IQ2_XXS](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all) | 137.93 | GGUF blocks, IQ1_M to IQ2_XS experts; Q8_0 edited matrices | ✓ | DSpark | the 1214 GSQ-RCO IQ2_XXS build with [OpenUncensored's edit](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#uncensored) of 62 matrices; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [1214 Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) |
+| [1214 GSQ-RCO IQ2_XXS](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all) | 133.50 | GGUF blocks, IQ1_M to IQ2_XS experts | ✓ | DSpark | Atomic Chat's GGUF of the 1214 release byte for byte, beamster's STQ encoding of its drafter; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [1214 Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) |
+| [1214 Uncensored GSQ-RCO IQ2_XXS](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all) | 134.09 | GGUF blocks, IQ1_M to IQ2_XS experts; Q8_0 edited matrices | ✓ | DSpark | the 1214 GSQ-RCO IQ2_XXS build with [OpenUncensored's edit](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#uncensored) of 62 matrices; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [1214 Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) |
 | [GSQ-RCO IQ1_M](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all) | 117.18 | GGUF blocks, IQ1_S to IQ2_S experts | ✓ | DSpark | ISTA-DASLab's GGUF byte for byte; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all) |
 | [GSQ-RCO Coder IQ2_XXS](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-all) | 71.85 | GGUF blocks, IQ1_M to IQ2_XS experts | ✓ | DSpark | ISTA-DASLab's expert-pruned coding build byte for byte, 192 of 384 experts per block; otherwise as the IQ1_M artifact; requires the [Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all) |
 
@@ -200,10 +201,6 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
 | [Tess-4.5-26B-A3B NVFP4](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-NVFP4-NInfer-all) | 17.69 | GGUF blocks, NVFP4 experts in 20 of 24 layers | ✓ | DSpark<br>DFlash2 | Migel Tissera's [agentic-coding fine-tune](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#tess-45) of Inkling 2 Mini, the author's NVFP4 GGUF byte for byte; Q8_0 vision tower; IQ4_NL DSpark drafter |
 | [Tess-4.5-26B-A3B-Prime-heretic NVFP4](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic-NVFP4-NInfer-all) | 17.69 | GGUF blocks, NVFP4 experts in 20 of 24 layers | ✓ | DSpark<br>DFlash2 | [Decensored](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#tess-45-prime-heretic) Tess 4.5 with nokeep's Prime LoRA merged; Q8_0 vision tower; IQ4_NL DSpark drafter |
 | [Inkling 2 Mini UD-Q8_K_XL](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q8_K_XL-NInfer-all) | 19.07 | BF16 attention, head and token table; MXFP8 experts in layers 20-23, NVFP4 in the other 20 | ✓ | DSpark<br>DFlash2 | Unsloth's UD-Q8_K_XL GGUF byte for byte except layers 20-23's BF16 experts, the same values in MXFP8; a card of 24 GB, or host experts; otherwise as UD-IQ4_XS |
-
-Tencent's [DSpine drafter for Qwen3.8-27B](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-all)
-(2.27 GiB, Q8 layers and a BF16 code bridge) is an artifact of its own, which
-`--spec dspine --draft-model` loads beside any Qwen3.8-27B artifact.
 
 ## Muse Glimmer 1.5
 
@@ -256,11 +253,11 @@ BF16 KV, one RTX 3090; the differences are within its ±0.05% uncertainty
 |---|---:|---|:-:|---|---:|
 | [BF16](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all), recommended | 38.15 | BF16, 256 bytes a row: the release's rows bit for bit, from ISTA-DASLab's BF16 table | — | QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S, NVFP4, Uncensored DealignAI Q4_K_M | 5.044166 |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all), only when disk space is short | 20.27 | Q8_0 blocks, 136 bytes a row: the table shard of Unsloth's Q8_0 and UD-Q6_K to UD-Q8_K_XL and ISTA-DASLab's Q8_0 table byte for byte | — | Q8_0, GSQ-RCO IQ2_S, IQ3_XXS Uncensored and IQ3_S, NVFP4 Abliterated | 5.044284 |
-| [IQ4_NL](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all), only when Q8_0 does not fit either, never with GSQ-RCO | 10.73 | IQ4_NL blocks, 72 bytes a row: the table shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL byte for byte | — | UD-IQ1_S, UD-IQ4_XS, UD-Q4_K_M | 5.044783 |
+| [IQ4_NL](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all), only when Q8_0 does not fit either, never with GSQ-RCO | 10.73 | IQ4_NL blocks, 72 bytes a row: the table shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL byte for byte | — | UD-IQ1_S, MACaQ-R 3bit, Swift IQ3_XXS and IQ4_XS, UD-IQ4_XS, UD-Q4_K_M | 5.044783 |
 
 DeepSeek-V4.1-Flash models read the Engram table, the release's IQ4_NL rows with a hot-row profile
-(`--ngram-residency ram-hot`). IQ4_NL is the only row format the engine reads for them, so there is no
-larger table to prefer.
+(`--ngram-residency ram-hot`). A model takes only the table it names, and IQ4_NL is the one format
+these are published in, so there is no larger table to prefer.
 
 | Table | Size, GiB | Rows | Hot-row profile | Named by |
 |---|---:|---|:-:|---|

@@ -26,11 +26,11 @@ IQ4_NL down experts, where the card's profile takes them; Q3_K experts keep thei
 values are those of the synchronous loop.
 
 Every folder also holds the skeleton as a llama.cpp GGUF (6.0 GB), the n-gram table in FP8
-(`ple-fp8.gguf`, 51.2 GB, the same in all four), the MTP block and the publisher's tokenizer. The
-folders hold no Vision tower: `edge0-strata` reads pictures with the base model's, the
+(`ple-fp8.gguf`, 51.2 GB, the same in all four), the MTP block, the publisher's tokenizer and the base
+model's Vision tower (`mmproj-BF16.gguf`, 0.9 GB, the same bytes as
 `mmproj-Qwen3.8-Flash-Next-BF16.gguf` of
-[ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF),
-and the NInfer artifacts carry that tower. The models are under the Edge0 Community Model License
+[ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)),
+which the NInfer artifacts carry too. The models are under the Edge0 Community Model License
 1.0 and the Qwen license of the base model; a converted artifact is a conversion under those
 licenses.
 
@@ -52,7 +52,7 @@ the Vision tower `preprocessor_config.json` and `video_preprocessor_config.json`
 [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next); the converter refuses a
 folder whose vocabulary or merges differ from them. `--source pack=FOLDER` names the release folder,
 which supplies the skeleton, the experts, the n-gram table and the MTP block; `--source vision=FILE`
-names the Vision tower's mmproj.
+names the Vision tower's mmproj, the folder's `mmproj-BF16.gguf`.
 
 ```bash
 # The n-gram table once, as an artifact of its own that every Edge0 model names by digest, with a
@@ -65,7 +65,7 @@ python3.11 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
 # Each model without the table, with its MTP block and the base model's Vision tower.
 python3.11 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --recipe edge0_pack --source pack=/path/to/Edge0-120B-q3k \
-  --source vision=/path/to/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --source vision=/path/to/Edge0-120B-q3k/mmproj-BF16.gguf \
   --components text,vision,mtp --device cpu --name Edge0-120B-q3k \
   --out models/Edge0-120B-q3k-ninfer-v3.ninfer
 ```
@@ -107,7 +107,7 @@ T=models/Edge0-ngram-table-FP8-ninfer-v3.ninfer
 ./build/apps/ninfer-serve $M --ngram-table $T --expert-residency disk --max-context 32768
 
 # Several GPUs dividing every layer: each GPU holds whole groups with their encoder, decoder and
-# experts (Linux).
+# experts.
 ./build/apps/ninfer-serve models/Edge0-145B-q3k-ninfer-v3.ninfer --ngram-table $T \
   --devices 0,1 --tensor-parallel --max-context 32768
 ```
@@ -160,8 +160,9 @@ What differs from Flash-Next:
   releases share the router), not from Flash-Next's: a layer's 64 most routed experts in the two
   profiles have a third in common on average. `--expert-profile` replaces it with counts recorded
   by `--expert-profile-out`. Disk experts fill their cache as the layers route, as for Flash-Next.
-- **Drafting**: MTP also by default with device experts and one request at a time
-  ([below](#drafting)). The releases have no DFlash2 drafter.
+- **Drafting**: MTP also by default with device experts and one request at a time, and with disk
+  experts on a card with at least 40 GiB of memory ([below](#drafting)). The releases have no DFlash2
+  drafter.
 
 `edge0-strata` applies the decoder to each routed expert's quantized output before the router
 weights add them; NInfer applies it once per routed group to the weighted sum of that group's
@@ -177,8 +178,10 @@ drafter has run on a latent MoE yet. Without `--spec`, an Edge0 model drafts thr
 with `--draft-min-p 0.5` with host experts, as Flash-Next does, and also with device experts when
 the engine serves one request at a time (`--max-concurrency 1`, the default): each layer's chain of
 group encoders, latent experts and decoders makes a token's step cost enough that the verification
-pays on prose as well ([measurements](#mtp)). With disk experts, or device experts and several
-requests, it decodes without drafts unless `--spec mtp` asks for them.
+pays on prose as well ([measurements](#mtp)). With disk experts it drafts for one request on a single
+GPU with at least 40 GiB of memory ([measurements](#mtp-with-disk-experts)). With disk experts on a
+smaller card, or device or disk experts and several requests, it decodes without drafts unless
+`--spec mtp` asks for them.
 
 ## Measurements
 
@@ -273,6 +276,30 @@ second:
 Eight requests at once through `ninfer-serve` (160 tokens each, about 850 in all) decoded 131.9 and
 148.1 tokens per second in all without drafts and 111.3 and 129.5 with MTP, so the engine drafts by
 default with device experts only for one request at a time.
+
+### MTP with disk experts
+
+One greedy request, 256 tokens after each prompt, without the n-gram table, MTP with three drafts and
+the floor 0.5, December 24, 2026. The last two prompts are documents of 4,097 and 32,026 tokens. The
+ratio is the geometric mean over the prompts and, in brackets, the lowest of them. Every answer is the
+same with and without drafts.
+
+| Decode tok/s | | Code | English | Chinese | Proof | JSON | 4K | 32K | Ratio |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 145B-NVFP4, A40 | without drafts | 25.5 | 32.2 | 33.7 | 34.9 | 38.8 | 40.8 | 39.9 | |
+| | MTP | 37.9 | 45.2 | 40.0 | 56.2 | 77.0 | 74.4 | 57.1 | 1.54 (1.19) |
+| 120B-q3k, A40 | without drafts | 26.4 | 36.0 | 37.6 | 39.3 | 45.9 | 53.7 | 52.4 | |
+| | MTP | 34.1 | 45.0 | 43.7 | 58.1 | 79.5 | 76.6 | 74.5 | 1.38 (1.16) |
+| 120B-q3k, RTX 5090 | without drafts | 100.2 | 109.6 | 110.2 | 114.0 | 112.2 | 111.8 | 101.7 | |
+| | MTP | 88.8 | 92.5 | 88.0 | 125.4 | 174.0 | 152.3 | 122.3 | 1.08 (0.80) |
+| 120B-q3k, Tesla V100 32 GB | without drafts | 15.0 | 19.9 | 21.3 | 23.2 | 27.7 | 34.0 | 26.6 | |
+| | MTP | 14.6 | 19.0 | 17.7 | 25.1 | 40.4 | 36.9 | 27.9 | 1.05 (0.83) |
+
+The A40 (48 GB) had 50 GB of RAM, less than either file, and each of its rows is one run. The hosts of
+the two 32 GB cards held the file in the page cache, and their rows are the mean of two runs in the
+order without, with, with, without. There MTP lost 3% to 20% on code and prose, so a card of 32 GB
+decodes without drafts by default; `--spec mtp --draft-tokens 3 --draft-min-p 0.5` turns them on for
+JSON, proofs and long documents.
 
 ### Vision
 

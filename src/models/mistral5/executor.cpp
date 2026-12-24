@@ -2443,6 +2443,7 @@ Memory Executor::memory() const {
             out.experts.metadata_bytes += m.metadata_bytes;
             out.experts.pinned_bytes += m.pinned_bytes;
             out.experts.cache_slots += m.cache_slots;
+            out.experts.experts += m.experts;
             out.experts.banks += m.banks;
             out.experts.lent_slots += m.lent_slots;
         }

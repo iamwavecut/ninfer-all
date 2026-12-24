@@ -110,8 +110,9 @@ model:
   sampled request's draw under the target's keyed noise,
   [coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)), so five rows give five drafts.
   A confidence head scores each draft; the round keeps the drafts up to the first scored below
-  `--draft-confidence` (0.5 by default, Strata's for this drafter; 0 keeps every draft), at most
-  `--draft-tokens`, and with none decodes one token.
+  `--draft-confidence`, at most `--draft-tokens`, and with none decodes one token. The default floor
+  is 0.5, Strata's for this drafter, and 0.7 with disk experts of which the GPU caches fewer than
+  half ([measurements](#drafting-by-default)); 0 keeps every draft.
 - **Exactness.** The target verifies the drafts in one pass of decode rows. Its attention splits a
   row's keys the same way however many rows a pass has, and the log probabilities split a row's
   vocabulary the same way however many rows they reduce, so a verified token and its log
@@ -119,8 +120,10 @@ model:
   gave the same tokens and log probabilities with host and disk experts on an RTX 4090 and with
   host experts on an RTX PRO 6000. A sampled request keeps a draft only while it equals the
   target's own draw, as context-lookup drafts are kept.
-- **One request.** The drafter drafts while one request decodes; with more, each round decodes one
-  token per request.
+- **One or two requests.** A verification holds eight rows: a lone request takes up to five drafts,
+  two that decode together up to three each, and with more each round decodes one token per request.
+  The engine times rounds and plain steps on the card that runs, apart for one and for two requests,
+  and runs the faster kind.
 - **Memory.** Unsloth's drafter's weights take 7.3 GiB of device memory, almost all of it its 384
   MXFP4 experts, and the STQ drafter's 3.52 GiB, or 1.94 GiB with the 64 experts a block it keeps
   on the card by default ([the drafter's experts](#the-drafters-experts)); its Markov embedding
@@ -168,26 +171,89 @@ that comparison's RTX 4090 host, with and without [the CPU share](https://iamwav
 
 One run per row; no spread is measured.
 
-Without `--spec` the drafter drafts while one request decodes (`--max-concurrency 1`) on a Volta
-or newer card, with device experts or with host experts that the CPU shares; with host experts a
-round keeps its drafts up to the first scored below 0.7 (`--draft-confidence 0.7`). Disk experts,
-`--expert-dma-share 1` and `--lookup-ngram` decode without it. On December 18, 2026 one RTX 3090
-at its stock 350 W served the 1017 Coder GSQ-RCO IQ2_XXS artifact without its Engram table
-(`--no-ngram-table`), one request, 512 tokens each of four prompts with thinking off, greedy and at
-the release's sampling (seed 7); tok/s:
+### Drafting by default
+
+Without `--spec` an artifact that carries the drafter drafts on a Volta or newer card:
+
+- with device experts, for one request (`--max-concurrency 1`),
+- with host experts that the CPU shares, for up to two,
+- with disk experts on a card of 30 GiB or more, for up to two.
+
+A larger `--max-concurrency`, `--expert-dma-share 1` and disk experts on a smaller card decode
+without it. On the RTX 4090 below four request slots with the drafter left the expert cache less
+memory: four requests decoded at 41.2 tok/s together, against 46.8 without it.
+
+On December 24, 2026 the [1214 GSQ-RCO IQ1_M](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m)
+ran on three rented hosts: an RTX PRO 6000 Blackwell Server Edition (600 W, PCIe 5.0 x16, two EPYC
+9554), an RTX 5090 (575 W, PCIe 5.0 x16, EPYC 9554) and an RTX 4090 (500 W, PCIe 4.0 x16, EPYC
+7B13). `ninfer-serve --max-context 65536 --max-concurrency 1` read the Engram rows from the file and
+answered seven requests one after another, 512 greedy tokens each with thinking off. One run a row,
+every answer the one without drafts. The page cache held the experts of the disk rows, on the RTX 5090
+nearly all of them; the rows marked "earlier" are of a run hours before the others. Tok/s by the
+confidence floor:
+
+| Card, experts | Floor | Code | Prose | Arithmetic | JSON | File edit | After 4,086 tokens | After 63,986 tokens |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000, host | no drafts | 80.8 | 81.6 | 82.9 | 82.8 | 82.8 | 82.0 | 81.5 |
+| | 0.35 | 178.0 | 128.8 | 168.1 | 245.5 | 213.0 | 145.8 | 144.2 |
+| | 0.5 | 175.4 | 121.8 | 166.1 | 246.6 | 218.1 | 144.1 | 145.8 |
+| | 0.7 | 159.7 | 103.6 | 156.7 | 242.8 | 213.6 | 135.8 | 132.8 |
+| RTX PRO 6000, disk | no drafts | 75.8 | 77.4 | 78.7 | 78.9 | 77.0 | 74.6 | 77.3 |
+| | 0.5 | 160.9 | 116.7 | 159.8 | 224.7 | 195.2 | 129.6 | 136.3 |
+| | 0.5, earlier | 159.0 | 115.0 | 158.2 | 222.4 | 187.1 | 128.8 | 136.1 |
+| | 0.7, earlier | 140.9 | 98.4 | 146.8 | 219.8 | 187.9 | 119.5 | 121.3 |
+| RTX 5090, host | no drafts | 64.3 | 68.7 | 70.0 | 80.0 | 67.5 | 65.3 | 62.2 |
+| | 0.5 | 88.2 | 76.2 | 104.5 | 147.5 | 99.7 | 92.3 | 81.4 |
+| | 0.7 | 81.0 | 68.2 | 90.9 | 130.6 | 81.2 | 81.6 | 80.1 |
+| RTX 5090, disk | no drafts | 34.3 | 38.1 | 39.0 | 54.2 | 37.3 | 34.9 | 33.0 |
+| | 0.7 | 37.2 | 35.8 | 44.0 | 66.0 | 41.7 | 39.4 | 35.1 |
+| | 0.5, earlier | 36.2 | 35.3 | 42.0 | 67.3 | 42.0 | 37.8 | 34.2 |
+| | 0.7, earlier | 38.9 | 36.5 | 47.0 | 70.5 | 43.3 | 40.4 | 36.7 |
+| RTX 4090, host | no drafts | 37.8 | 40.6 | 43.5 | 47.2 | 39.7 | 37.9 | 36.0 |
+| | 0.5 | 51.1 | 45.8 | 59.4 | 75.4 | 58.5 | 48.7 | 42.8 |
+| | 0.7 | 50.8 | 42.5 | 57.4 | 75.4 | 62.1 | 49.2 | 45.9 |
+
+With the default floors the drafts decode 2.07 (RTX PRO 6000), 1.42 (RTX 5090) and 1.33 (RTX 4090)
+times as fast as no drafts with host experts in the geometric mean of the seven, and 2.03 (RTX PRO
+6000) and 1.09 (RTX 5090) times with disk experts. The one slower answer is the RTX 5090's prose with
+disk experts, by 6%.
+
+With `--max-concurrency 2`, two clients at once sent the code and the prose request, then two texts
+of 4,086 tokens. Both together, tok/s with drafts and without:
+
+| Card | Host experts: code and prose | two texts | Disk experts: code and prose | two texts |
+|---|---:|---:|---:|---:|
+| RTX PRO 6000 | 200.4, 134.6 | 189.3, 135.1 | 176.5, 130.9 | 183.5, 125.9 |
+| RTX 5090 | 96.5, 78.7 | 110.4, 88.2 | 35.9, 35.3 | 43.4, 43.4 |
+| RTX 4090 | 52.7, 43.0 | 55.7, 48.1 | not run | not run |
+
+- **The confidence floor.** A failed draft costs the experts it routes to. The GPU has them, or the
+  bus and the CPU bring them from RAM, and 0.5 decodes as fast as 0.7 on the RTX 4090 and faster on
+  the two larger cards. Experts read from the file cost more: the RTX 5090, whose cache held 13% of
+  them, decoded 3 to 11% slower with 0.5 than with 0.7, while the RTX PRO 6000 held 72% of them and
+  decoded up to 17% faster. So the floor is 0.7 with disk experts of which the cache holds fewer
+  than half, and 0.5 otherwise; device experts were not measured with 0.7.
+- **A context lookup beside the drafter.** `--lookup-ngram N` adds one, and it is off by default.
+  Limited to the [rows of tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table), a lookup of 8 tokens decoded a
+  CSV file of 200 rows 5 and 25% faster on the RTX PRO 6000 (two runs each way, in reversed order) and the
+  six other answers 0.5 to 4.4% slower.
+- **Disk experts on a 24 GB card.** The RTX 4090 decoded 9.7, 9.5, 9.3 and 11.2 tok/s with drafts
+  (0.7) against 12.4, 14.1, 14.4 and 9.9 without (code, prose, after 4,086 and 63,986 tokens; 256
+  tokens each). An RTX 3090 also lost, below.
+
+On December 18, 2026 one RTX 3090 at its stock 350 W served the 1017 Coder GSQ-RCO IQ2_XXS artifact
+without its Engram table (`--no-ngram-table`), one request, 512 tokens each of four prompts with
+thinking off, greedy and at the release's sampling (seed 7); tok/s:
 
 | experts | drafts | greedy: code / prose / math / edit | sampled: code / prose / math / edit |
 |---|---|---|---|
 | host | none | 36.2 / 36.1 / 44.6 / 35.9 | 34.8 / 37.1 / 39.0 / 35.6 |
-| | `--spec dspark` | 42.3 / 38.0 / 51.8 / 47.9 | 32.2 / 35.6 / 43.4 / 43.7 |
-| | `--spec dspark --draft-tokens 3` | 42.1 / 39.1 / 54.2 / 46.4 | 31.4 / 35.1 / 42.4 / 42.6 |
+| | `--spec dspark --draft-confidence 0.5` | 42.3 / 38.0 / 51.8 / 47.9 | 32.2 / 35.6 / 43.4 / 43.7 |
+| | `--spec dspark --draft-confidence 0.5 --draft-tokens 3` | 42.1 / 39.1 / 54.2 / 46.4 | 31.4 / 35.1 / 42.4 / 42.6 |
 | | `--spec dspark --draft-confidence 0.7` | 42.7 / 37.3 / 53.2 / 47.3 | 34.1 / 35.4 / 47.5 / 46.3 |
-| | `--lookup-ngram 8` | 35.6 / 43.3 / 52.8 / 41.8 | 34.7 / 37.1 / 40.0 / 41.5 |
+| | `--spec none --lookup-ngram 8` | 35.6 / 43.3 / 52.8 / 41.8 | 34.7 / 37.1 / 40.0 / 41.5 |
 | disk | none | 17.0 / 19.8 / 29.9 / 20.5 | 19.6 / 22.1 / 24.5 / 20.8 |
-| | `--spec dspark` | 18.5 / 16.7 / 24.5 / 19.6 | 15.1 / 17.5 / 19.6 / 18.4 |
-
-The confidence 0.7 was not measured on a card whose cache holds most experts, nor with device
-experts, which keep the drafter's 0.5.
+| | `--spec dspark --draft-confidence 0.5` | 18.5 / 16.7 / 24.5 / 19.6 | 15.1 / 17.5 / 19.6 / 18.4 |
 
 A [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained for this model can draft instead:
 `--spec dspine --draft-model PATH --draft-tokens N` (1 to 7) loads it beside a model without
@@ -322,4 +388,5 @@ With host experts the memory the drafter gives back goes to the expert cache: 64
 faster than all 128, 32 kept accept fewer drafts. With every expert on the card nothing takes that
 memory: 64 decoded 1.4% faster than 128 on the Workstation card and 4.5% slower on the Server card
 (a 300-token answer, `--no-ngram-table`, the same bytes either way), one run each, so device
-experts keep all 128.
+experts keep all 128. With host experts of the 1214 IQ1_M the Server card decoded the seven requests
+[above](#drafting-by-default) 0.8 to 4.9% faster with 64 than with 128 (floor 0.7).

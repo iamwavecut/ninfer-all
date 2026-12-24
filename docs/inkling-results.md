@@ -409,7 +409,9 @@ The NLL differences are against UD-IQ4_XS's 1.859871 (`--kv-dtype bf16`, 9,718 s
 With `--expert-residency host` (6.3, 7.5 and 11.4 GiB pinned) or `disk` each gave the device
 run's 384 greedy tokens, reasoning included, byte for byte, as did DSpark, on both dates; the
 3090's cache held every expert. Each names the mailbox's 24 and the sun on the right in the image
-prompt of examples/cli/messages/image_natural.json. No card under 24 GB has run them.
+prompt of examples/cli/messages/image_natural.json. UD-Q3_K_XL also ran on a 16 GB RTX 4080 SUPER, at an
+8,192-token context with DSpark or DFlash2 ([field
+report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4080-super-inkling-2-speculation)).
 
 ### GSQ-RCO
 

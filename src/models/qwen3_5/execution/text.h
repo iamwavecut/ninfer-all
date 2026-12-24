@@ -273,14 +273,16 @@ public:
 
     [[nodiscard]] int proposal_head_n() const noexcept { return proposal_head_n_; }
 
+    // `rope_delta`: a token's rotary position less its index, zero but behind images and videos.
     [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
-                                                   bool finalize_at_end);
+                                                   std::int32_t rope_delta, bool finalize_at_end);
     [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
-                                                   bool finalize_at_end, DFlashFeatureSink& sink);
+                                                   std::int32_t rope_delta, bool finalize_at_end,
+                                                   DFlashFeatureSink& sink);
     [[nodiscard]] PrefillChunkResult
     prefill_chunk(const qwen3_5::PreparedPromptData& input, std::uint32_t begin,
                   std::uint32_t nominal_length, VisionPrefillSession& vision, bool finalize_at_end);
@@ -518,7 +520,8 @@ private:
 
     struct TextPrefill {
         std::span<const int> token_ids;
-        std::uint32_t begin = 0;
+        std::uint32_t begin     = 0;
+        std::int32_t rope_delta = 0;
     };
 
     template <class Tap>
@@ -573,7 +576,6 @@ private:
     const Tensor* active_column_rows_                                              = nullptr;
     // A later pipeline stage's or tensor-parallel rank's copy of RoundState::loop_lane_omega.
     const Tensor* active_loop_lane_omega_                                          = nullptr;
-    std::int32_t rope_delta_                                                       = 0;
     std::int32_t linear_state_source_slot_                                         = 0;
     std::int32_t linear_state_destination_slot_                                    = 0;
     GdnStateAction gdn_state_action_          = GdnStateAction::UpdateInPlace;

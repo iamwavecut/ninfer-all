@@ -6,14 +6,16 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Without --spec an Engine that serves one request drafts with what its artifact carries, on a real
 // model through the public Engine: a Qwen3.5-core model with its DFlash2 drafter or MTP block,
 // DeepSeek-V4.1 with its DSpark drafter. The drafts run, the configuration options() reports writes
 // the same greedy tokens when a command line names it, and an Engine of two requests runs without
-// drafts. Where the drafts leave a window too little memory, the Engine loads again with a smaller
-// drafter or without drafts.
+// drafts, but DeepSeek-V4.1's with host or disk experts, whose drafted rounds write the tokens of
+// decoding without drafts. Where the drafts leave a window too little memory, the Engine loads
+// again with a smaller drafter or without drafts.
 //   NINFER_AUTO_SPEC_ARTIFACT     the artifact (skipped without one)
 //   NINFER_AUTO_SPEC_NGRAM_TABLE  off: DeepSeek-V4.1 without its Engram table
 //   NINFER_AUTO_SPEC_EXPERTS      host or disk: the routed experts' residency (device by default)
@@ -65,6 +67,25 @@ ninfer::RequestOptions greedy(std::uint32_t outputs) {
 constexpr std::string_view kPrompt =
     "def fibonacci(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n"
     "    return a\n\nRepeat the function above exactly, then add a docstring.\n";
+constexpr std::string_view kSecondPrompt =
+    "Write the numbers from one to sixty in words, one a line, then the same list backwards.\n";
+
+// The answers of the two prompts admitted together, whose prompts then share their passes in every
+// Engine alike.
+std::vector<ninfer::GenerationResult> pair_of_answers(const ninfer::EngineOptions& options,
+                                                      std::uint32_t outputs) {
+    ninfer::Engine engine(options);
+    std::vector<ninfer::GenerationSubmission> pair;
+    for (const std::string_view prompt : {kPrompt, kSecondPrompt}) {
+        pair.push_back({.prompt = engine.prepare_tokens(engine.tokenize_text(prompt)),
+                        .options = greedy(outputs)});
+    }
+    std::vector<ninfer::GenerationResult> out;
+    for (ninfer::GenerationHandle& handle : engine.submit_group(std::move(pair))) {
+        out.push_back(handle.wait());
+    }
+    return out;
+}
 
 int run() {
     const char* artifact = std::getenv("NINFER_AUTO_SPEC_ARTIFACT");
@@ -119,9 +140,26 @@ int run() {
     {
         auto options                  = engine_options(artifact, 2);
         options.speculative.automatic = true;
-        ninfer::Engine engine(options);
-        check(engine.options().speculative.backend == ninfer::SpeculativeBackend::None,
-              "two requests without --spec run without drafts");
+        const bool drafts = chosen.backend == ninfer::SpeculativeBackend::DSpark &&
+                            options.expert_residency != ninfer::ExpertResidency::Device;
+        {
+            ninfer::Engine engine(options);
+            check((engine.options().speculative.backend != ninfer::SpeculativeBackend::None) == drafts,
+                  "two requests without --spec draft with DeepSeek-V4.1's host or disk experts alone");
+        }
+        if (drafts) {
+            const auto drafted            = pair_of_answers(options, kOutputs);
+            options.speculative           = {};
+            options.speculative.automatic = false;
+            const auto plain              = pair_of_answers(options, kOutputs);
+            for (std::size_t i = 0; i < drafted.size(); ++i) {
+                check(drafted[i].speculative.rounds != 0 &&
+                          drafted[i].speculative.accepted_tokens != 0,
+                      "both of two requests keep drafts");
+                check(drafted[i].generated_token_ids == plain[i].generated_token_ids,
+                      "the rounds of two requests write the tokens of decoding without drafts");
+            }
+        }
     }
     if (const std::string_view fit = variable("NINFER_AUTO_SPEC_MTP_CONTEXT"); !fit.empty()) {
         auto options                  = engine_options(artifact, 1);

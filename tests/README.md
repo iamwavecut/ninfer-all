@@ -292,13 +292,14 @@ the fixed Engine fixture does not define bit parity across arbitrary floating-po
 named, as the CLI does without `--spec`: one request drafts with the drafter the Engine chooses
 (Qwen3.5-core DFlash2 or MTP, DeepSeek-V4.1 DSpark), whose rounds run and keep drafts; the
 configuration `options()` reports, named, writes the same greedy tokens; two requests run without
+drafts, or with DeepSeek-V4.1's host or disk experts draft and write the tokens of decoding without
 drafts. `NINFER_AUTO_SPEC_FIT_CONTEXT` names a window that fits the device without the drafts but
 not beside them, where the Engine loads again without drafts and generates;
 `NINFER_AUTO_SPEC_MTP_CONTEXT` names one that fits beside the MTP block but not beside DFlash2,
 where the Engine loads again with the block and drafts. `NINFER_AUTO_SPEC_EXPERTS`
 (`host` or `disk`) places the routed experts, `NINFER_AUTO_SPEC_NGRAM_TABLE=off` leaves out
 DeepSeek-V4.1's Engram table, and `NINFER_AUTO_SPEC_EXPECT=none` checks a configuration that runs
-without drafts:
+without drafts, as DeepSeek-V4.1's disk experts do on a card with less than 30 GiB of memory:
 
 ```bash
 cmake --build build -j --target ninfer_tests

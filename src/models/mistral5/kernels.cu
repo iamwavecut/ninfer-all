@@ -8,6 +8,7 @@
 
 #include "core/device_launch.h"
 #include "ops/common/device_tier.h"
+#include "ops/common/route_order.cuh"
 #include "ops/linear/sm70/sm70_gemm.cuh"
 
 #include <algorithm>
@@ -253,7 +254,7 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
     int t = blockIdx.x, i = threadIdx.x;
     const float logit = logits[t * experts + i];
     float p           = sigmoid(logit);
-    float rank        = (G::logit_bias ? logit : p) + bias[i] + expert_route_bonus(held, i);
+    float rank = ops::route_order((G::logit_bias ? logit : p) + bias[i] + expert_route_bonus(held, i));
     __shared__ int best[16];
     __shared__ float prob[most_selected];
     for (int k = 0; k < routes; ++k) {
@@ -267,7 +268,7 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
         __syncthreads();
         if (i == ids[t * routes + k]) {
             prob[k] = p;
-            rank    = -FLT_MAX;
+            rank    = -INFINITY; // below every expert that is not chosen yet
         }
     }
     __syncthreads();

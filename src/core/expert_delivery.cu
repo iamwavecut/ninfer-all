@@ -810,6 +810,7 @@ struct ExpertDelivery::Impl {
         std::vector<std::uint32_t> widths, layer_pools;
         for (const auto& layer : layers) {
             widths.push_back(std::uint32_t(layer.source.experts.size()));
+            allocation.experts += widths.back();
             layer_pools.push_back(layer.pool);
         }
         tier = std::make_unique<ExpertTier>(widths, layer_pools, options.tier);
@@ -1815,7 +1816,8 @@ struct ExpertDelivery::Impl {
                 file_bytes += in_memory(blob) ? 0 : blob.bytes;
             }
         }
-        cpu_bytes.resize(std::size_t(file_bytes));
+        // Grown only: a vector that shrinks and grows again writes zeros over the bytes read next.
+        if (cpu_bytes.size() < file_bytes) { cpu_bytes.resize(std::size_t(file_bytes)); }
         std::uint64_t at = 0;
         for (std::size_t i = 0; i < cpu.size(); ++i) {
             for (const auto& blob : layer.source.experts[std::size_t(cpu[i])]) {

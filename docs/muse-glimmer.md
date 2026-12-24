@@ -962,8 +962,9 @@ those blocks and the BF16 token table, and adds Meta's vision tower and DFlash2 
 table stays in mapped host memory, from which a step reads one 13 KiB row a token: `--embedding-residency auto`
 selects this for a BF16 table on Linux where the host has the memory. Under Windows and WSL2 the automatic
 choice keeps the table on the GPU, and `--embedding-residency host` moves it. The configuration below sets
-`host` itself. Windows may still count mapped host memory against the card, and no Windows run was made with this
-artifact, so a 16 GB card is shown to suffice only under Linux. On an RTX 4090 the table
+`host` itself. Under Windows 11 a 16 GB Tesla V100 ran the model with drafts at a 16,384-token context, 2.23 GiB
+of the card free after startup ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#tesla-v100-muse-glimmer-under-windows));
+longer contexts and images have run on 16 GB only under Linux. On an RTX 4090 the table
 on the GPU gave the same tokens and the same speed at 4,096 tokens (193.4 and 193.2 tok/s with
 drafts). `configs/muse-glimmer-iq3_xxs.ini` serves 131,072 tokens with images and drafts.
 On an RTX 4080 SUPER with 16 GB it took 15.0 GiB, with the

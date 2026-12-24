@@ -155,7 +155,7 @@ layer takes 2,048 bytes. At 32,768 positions the companion KV uses 80 MiB per se
 before snapshots and workspace. Prefix images include the companion's identity. Different
 companions cannot reuse one another's images.
 
-Start with one request. Compare against `--spec mtp --draft-tokens 2` on your own prompts.
+Start with one request. Compare against the default drafting (no `--spec`) on your own prompts.
 A long run of accepted proposals can pay for the extra block. When the target regularly
 rejects its early proposals, MTP alone can be faster. The server reports accepted and
 proposed tokens per request. Include prompt time in the comparison, especially for short
