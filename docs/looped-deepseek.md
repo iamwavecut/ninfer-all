@@ -343,8 +343,29 @@ A greedy answer of 256 tokens with DSpark drafts equals the answer without them 
 at `T = 1` the base model's. On 53 problems of LiveCodeBench v6, with the full-precision weights in
 vLLM and up to 64K tokens an answer, the release reports 47 solved by the base model, 46 at two passes
 and 48 at three with LoopCD 0.3; the mean answer with its reasoning takes 18,121, 14,350 and 14,014
-tokens. Not run with this checkpoint: the comparison with the FP64 reference, the real-artifact test,
-speed, and answer quality on the quantized artifacts.
+tokens.
+
+**Speed** on the Coder IQ2_XXS artifact with host experts, one RTX 5090 (600 W, PCIe 5.0 x16, 259 GB of
+RAM, Linux, driver 620.70.06), December 24, 2026, release `2026-12-24.5`: one greedy request, 256 tokens
+an answer, the default DSpark drafts and `--spec none`. The two long prompts are of 4,085 and 63,982
+tokens; each row is one server.
+
+| Passes | Drafts | Code, tok/s | Prose | 4K | 64K | First token, 4K | First token, 64K |
+|---|---|---:|---:|---:|---:|---:|---:|
+| No overlay, first and last run | default | 104.5, 103.4 | 81.4, 81.1 | 92.0, 92.2 | 93.1, 92.9 | 1.44 s | 15.0, 15.1 s |
+| 1 | default | 98.2 | 78.0 | 91.1 | 92.5 | 1.44 s | 15.0 s |
+| | none | 69.5 | 73.1 | 70.7 | 73.4 | 1.43 s | 15.0 s |
+| 2 | default | 87.4 | 71.2 | 74.4 | 89.8 | 1.97 s | 17.1 s |
+| | none | 56.9 | 58.5 | 54.2 | 57.3 | 1.96 s | 17.3 s |
+| 3 | default | 81.6 | 63.6 | 67.0 | 67.7 | 2.42 s | 20.3 s |
+| | none | 48.1 | 48.9 | 46.6 | 47.7 | 2.41 s | 20.4 s |
+
+With drafts two passes keep 87% of the base model's speed and three 76% (geometric means over the four
+prompts). One pass gives the base model's texts at 97% of its speed, and every answer is the same with
+and without drafts.
+
+Not run with this checkpoint: the comparison with the FP64 reference, the real-artifact test, and
+answer quality on the quantized artifacts.
 
 #### The 1214 adapters
 
