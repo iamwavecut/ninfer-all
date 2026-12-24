@@ -342,6 +342,15 @@ void test_backed_before_unbacked() {
     require(index.choose(index.match(prompt, hashes, {}, prompt_tokens), prompt_tokens)
                     .predicted_seconds == index.choose(match, prompt_tokens).predicted_seconds,
             "a filling block must count as one to copy");
+    // The copies ahead of that block on the restore stream delay it: past the time to compute the
+    // prompt, the root is faster.
+    MatchResult delayed = index.match(prompt, hashes, {}, prompt_tokens);
+    require(delayed.candidates[0].landing_bytes == index.config().block_bytes &&
+                index.choose(delayed, prompt_tokens).candidate.has_value(),
+            "a filling block alone is worth the wait");
+    delayed.candidates[0].landing_bytes = std::uint64_t{1} << 40U;
+    require(!index.choose(delayed, prompt_tokens).candidate.has_value(),
+            "a restore longer than the prompt's prefill must not be waited for");
     index.complete_device_fill(match.path[0]);
     require(!index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
                  .candidates[0]
@@ -601,8 +610,12 @@ void test_tail_device_fill() {
         return index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
             .candidates.at(0);
     };
-    require(candidate().tail_filling && candidate().filling() && !candidate().tail_on_device,
-            "a filling tail must be reported");
+    const std::uint64_t others = candidate().host_only_blocks * index.config().block_bytes +
+                                 (candidate().image_on_device ? 0U : index.config().image_bytes);
+    require(candidate().tail_filling && candidate().filling() && !candidate().tail_on_device &&
+                candidate().landing_bytes == index.config().block_bytes &&
+                candidate().restore_bytes == others,
+            "a filling tail must be reported, and counted once");
     require_throws([&] { index.begin_tail_device_fill(endpoint.snapshot, second); },
                    "a second fill of a filling tail");
     index.complete_tail_device_fill(endpoint.snapshot);

@@ -117,7 +117,10 @@ struct MatchCandidate {
     bool tail_on_device            = false;
     bool tail_filling              = false; // another restore is still copying the tail
     bool image_on_device           = false;
-    std::uint64_t restore_bytes    = 0;
+    std::uint64_t restore_bytes    = 0; // what resuming from it copies from the Host tier
+    // What other restores copy before its own copies run and before it can be resumed: its blocks
+    // and tail among them, or those restores as a whole where the caller knows their size.
+    std::uint64_t landing_bytes = 0;
 
     // Whether part of it still arrives: it can be resumed once that restore has landed.
     [[nodiscard]] bool filling() const noexcept { return filling_blocks != 0 || tail_filling; }

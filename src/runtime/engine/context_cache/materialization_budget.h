@@ -29,6 +29,8 @@ struct PlanningAllowance {
     // gives every eligible node its own bounded discovery grant, and prices each request's gain
     // alone instead of sharing it across the runnable requests.
     bool thorough = false;
+    // The request stands behind a blocked FIFO head: its inspection waits for no copy in flight.
+    bool behind_head = false;
 
     static constexpr std::uint64_t kThoroughBoundaryNs = 250'000'000;
 

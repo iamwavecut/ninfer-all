@@ -16,7 +16,7 @@ struct HybridAdmissionQuote {               // hybrid_quote(): the selected sour
     std::shared_ptr<detail::HybridQuoteImpl> impl;
 };
 [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPrompt&, const RequestBasePlan&,
-                                                runtime::LaneId destination);
+                                                runtime::LaneId destination, bool may_wait);
 [[nodiscard]] runtime::ContextTransactionReserveStatus
     hybrid_reserve_materialization(HybridAdmissionQuote&&, PreparedPrompt&&,
                                    runtime::CancellationFlagView);   // §6.4; progressed by

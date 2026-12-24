@@ -225,9 +225,12 @@ path are fully device resident, `s_dev`. At most three. For each:
 
 ```text
 cost(s) = restore_seconds(s) + prefill_seconds(base=F_s, tokens=n-F_s)
-restore_seconds = (host_path_bytes + host_image_bytes + host_tail_bytes) / measured_h2d_bw
-                  + per_batch_latency
+restore_seconds = (landing_bytes + host_path_bytes + host_image_bytes + host_tail_bytes)
+                  / measured_h2d_bw + per_batch_latency
 ```
+
+`landing_bytes` is what other restores still copy ahead of `s` on the one restore stream: all of
+them where `s` needs copies of its own, else up to the last one that copies a part of `s` (§6.3).
 
 `prefill_seconds` is the existing calibrated machine model (`context_cost.cpp`: linear tokens
 plus `B·S + S(S+1)/2` attention pairs, keyed by `prefill_signature`). Pick the minimum. Ties
@@ -268,8 +271,14 @@ pages (active-request preemption, a product change).
 
 Every unpinned Device-resident cache entry (node or snapshot tail) owns its page bundle
 exclusively, so evicting one returns exactly one page to each pool and the arithmetic is exact.
-Exact-frontier tap tails are copied into their own pages for this reason (§7.4). Candidates with a
-block another admission is still filling are skipped.
+Exact-frontier tap tails are copied into their own pages for this reason (§7.4).
+
+A candidate whose blocks or tail another restore is still copying is priced with those copies
+(§6.2). Where it stays the best choice, the quote first looks for a lane that computes more of this
+prompt (`hybrid_await_sibling`), whose next pass then does not wait for the copies, and otherwise
+waits for the batches up to the last one it needs (`settle_restores`) and matches again. A request
+behind the blocked head cannot be admitted, so where its quote would wait it reports
+`TemporarilyBlocked` instead.
 
 Neither a tap's tail copy nor the tail an admission pins while it copies it is part of any
 entitlement. The derived output budget (`Engine::concurrent_output_budget`, the serving default
@@ -335,8 +344,8 @@ stream wait for the whole batch, because the state slot it returns may still be 
 The index keeps the batch's nodes and tail `Filling`, and the batch keeps them and its snapshot
 pinned, until `poll()` (every admission quote, and the block publication after each KV commit)
 or `drain()` sees the last event. So no eviction,
-dead-KV reclaim or Host write can free a slab or page a copy still reads or writes. Other admissions
-skip `Filling` candidates for that short window.
+dead-KV reclaim or Host write can free a slab or page a copy still reads or writes. Another
+admission that would resume from them waits for the batch (§6.3).
 
 Consequences:
 
@@ -371,11 +380,11 @@ so its restore can happen during the wait instead.
   a transfer, and never runs beside an open admission or another prefetch. Active leases may evict
   the prefetched blocks like any cache.
 - One batch is about 550 MB for 27B INT8 KV (about 20 ms of PCIe). The Engine retries for the same
-  head only while the last attempt copied blocks or the spare room grew, because matching walks
-  the whole prompt path.
-- A quote whose candidates cross a landing prefetch waits for it (`settle_prefetch`) instead of
-  skipping those candidates for a shallower source. A lane's own restore batches are never waited
-  for synchronously (§6.5).
+  head only while the last attempt copied blocks or met a restore in flight, or the spare room
+  grew, because matching walks the whole prompt path.
+- A quote that would resume over a landing prefetch waits for it as for any restore (§6.3). The
+  prefetch itself waits for nothing: while an admission's restore holds a part of the best source,
+  it copies nothing and the Engine tries again.
 
 In the production log about 57 % of the restored bytes could have been copied this way. The rest
 did not fit beside the active sequences while the head waited.

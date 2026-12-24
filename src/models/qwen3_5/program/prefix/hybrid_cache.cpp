@@ -644,9 +644,10 @@ void HybridPrefixCache::submit_restore() {
     counters_.host_block_restores += restore_.nodes.size();
     counters_.host_tail_restores += restore_.tail ? 1U : 0U;
     counters_.host_image_restores += restore_.image ? 1U : 0U;
-    counters_.host_restore_bytes +=
+    restore_.bytes =
         (restore_.nodes.size() + (restore_.tail ? 1U : 0U)) * host_layout_.block_payload_bytes +
         (restore_.image ? host_layout_.image_bytes : 0U);
+    counters_.host_restore_bytes += restore_.bytes;
 }
 
 std::uint64_t HybridPrefixCache::land_restore(RankStreams consumers) {
@@ -684,10 +685,41 @@ bool HybridPrefixCache::prefetch_landing() const noexcept {
                        [](const RestoreBatch& batch) { return batch.prefetch; });
 }
 
-void HybridPrefixCache::settle_restores() {
-    // One restore stream completes batches in submission order: the last batch's final event
-    // covers every batch before it.
-    if (!landing_.empty()) { CUDA_CHECK(ninfer::wait_for_event(landing_.back().layers.back())); }
+std::size_t HybridPrefixCache::batches_before(std::span<const NodeRef> path,
+                                              SnapshotRef snapshot) const {
+    for (std::size_t count = landing_.size(); count != 0; --count) {
+        const RestoreBatch& batch = landing_[count - 1U];
+        if (batch.tail == snapshot ||
+            std::any_of(batch.nodes.begin(), batch.nodes.end(), [&](const NodeRef& node) {
+                const std::uint32_t depth = index_->node(node).depth;
+                return depth < path.size() && path[depth] == node;
+            })) {
+            return count;
+        }
+    }
+    return 0;
+}
+
+std::uint64_t HybridPrefixCache::landing_bytes() const noexcept {
+    std::uint64_t bytes = 0;
+    for (const RestoreBatch& batch : landing_) { bytes += batch.bytes; }
+    return bytes;
+}
+
+std::uint64_t HybridPrefixCache::landing_bytes(std::span<const NodeRef> path,
+                                               SnapshotRef snapshot) const {
+    const std::size_t count = batches_before(path, snapshot);
+    std::uint64_t bytes     = 0;
+    for (std::size_t i = 0; i < count; ++i) { bytes += landing_[i].bytes; }
+    return bytes;
+}
+
+void HybridPrefixCache::settle_restores(std::span<const NodeRef> path, SnapshotRef snapshot) {
+    // One restore stream completes batches in submission order: a batch's final event covers
+    // every batch before it.
+    if (const std::size_t count = batches_before(path, snapshot); count != 0) {
+        CUDA_CHECK(ninfer::wait_for_event(landing_[count - 1U].layers.back()));
+    }
     poll();
 }
 

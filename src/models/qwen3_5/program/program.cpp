@@ -713,9 +713,9 @@ bool Program::isolated_request_feasible(const RequestBasePlan& base) const noexc
 bool Program::hybrid_prefix_cache() const noexcept { return impl_->hybrid_prefix_cache(); }
 
 HybridAdmissionQuote Program::hybrid_quote(const PreparedPrompt& prompt,
-                                           const RequestBasePlan& base,
-                                           runtime::LaneId destination) {
-    return impl_->hybrid_quote(PreparedPromptAccess::view(prompt), base, destination);
+                                           const RequestBasePlan& base, runtime::LaneId destination,
+                                           bool may_wait) {
+    return impl_->hybrid_quote(PreparedPromptAccess::view(prompt), base, destination, may_wait);
 }
 
 runtime::ContextTransactionReserveStatus
