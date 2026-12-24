@@ -120,7 +120,8 @@ namespace ninfer {
 //
 // Pieces. A prompt's exchange may run as up to kPieces pieces, each a contiguous range of the
 // partial's values (`TensorParallelPiece`) with fences of its own, so a piece's exchange crosses on
-// a rank's side stream (`side_stream`) while its compute stream runs the next piece. Each piece is
+// a rank's side streams (`publish_piece`, `side_stream`) while its compute stream runs the next
+// piece: it leaves on one of them while the piece before arrives on the other. Each piece is
 // an exchange as above over its own values: its route is its own size's, its reduce-scatter divides
 // its own values, and under PeerWrite an inbox row holds every piece's range at a place of its own,
 // in the bytes its partials move as (rounded ones take fewer); a later piece whose range would pass
@@ -208,6 +209,12 @@ struct TensorParallelExchangeOptions {
     std::vector<TensorParallelBand> routes;
     // Largest partial exchanged as words.
     std::size_t words_bytes = 32U << 10U;
+    // Where an exchange crosses host memory, a piece's reduce on the side stream first copies the
+    // other ranks' partials, as prompt exchanges move them (`rounded_partials`), into device
+    // memory: a kernel that reads them over the bus holds the shaders for that long, beside a
+    // compute stream that wants them. It takes the device memory of one slot of them per other
+    // rank.
+    bool stage_pieces = false;
     // How many exchanges every rank has already counted (tests: an epoch close to the wrap).
     std::uint32_t words_count = 0;
     // The rounded partials prompt exchanges ask for, Bf16 or Int8 (Fp32: none). Each rank then
@@ -240,11 +247,13 @@ public:
     TensorParallelExchange& operator=(TensorParallelExchange&&)      = delete;
 
     // Device memory one rank's exchange of `slot_bytes` slots takes at most while it is built, over
-    // `ranks` ranks that do (`peer`) or do not all have peer access, with `transport` and, where
-    // `rounded_partials`, the rounded copies of its slots.
-    [[nodiscard]] static std::size_t device_bytes(std::size_t slot_bytes, std::size_t ranks,
-                                                  bool peer, TensorParallelTransport transport,
-                                                  bool rounded_partials = false);
+    // `ranks` ranks that do (`peer`) or do not all have peer access, with `transport`, the rounded
+    // copies of its slots for `rounded_partials` other than Fp32 and the copies `stage_pieces` asks.
+    [[nodiscard]] static std::size_t
+    device_bytes(std::size_t slot_bytes, std::size_t ranks, bool peer,
+                 TensorParallelTransport transport,
+                 TensorParallelPartials rounded_partials = TensorParallelPartials::Fp32,
+                 bool stage_pieces                       = false);
 
     [[nodiscard]] std::size_t ranks() const noexcept { return ranks_.size(); }
     [[nodiscard]] std::size_t slot_bytes() const noexcept { return slot_bytes_; }
@@ -303,10 +312,14 @@ public:
                   cudaStream_t stream, TensorParallelSum sum = TensorParallelSum::AddBf16,
                   TensorParallelPiece piece        = {},
                   TensorParallelPartials partials = TensorParallelPartials::Fp32);
-    // Pieces: `rank`'s side stream, and the events with which its compute stream hands piece
-    // `piece` to the side stream (`piece_ready`) and takes its exchange back (`piece_done`).
+    // Pieces: `publish` of a piece that `rank`'s compute stream `stream` has finished, on the
+    // rank's send stream; its side stream goes on after it. The piece's reduce and complete then
+    // take `side_stream`, whose `piece_done` the caller records after them and the compute stream
+    // waits for before it reads the output.
+    void publish_piece(std::size_t rank, std::size_t slot, std::size_t bytes, void* out,
+                       cudaStream_t stream, TensorParallelSum sum, TensorParallelPiece piece,
+                       TensorParallelPartials partials);
     [[nodiscard]] cudaStream_t side_stream(std::size_t rank) const;
-    [[nodiscard]] cudaEvent_t piece_ready(std::size_t rank, std::size_t piece) const;
     [[nodiscard]] cudaEvent_t piece_done(std::size_t rank, std::size_t piece) const;
     // A gather in place of the sum (a position-split attention's partials, merged by
     // ops::causal_attention_merge_partials): `publish_whole` makes `rank`'s partial of `bytes` in
@@ -328,6 +341,9 @@ private:
         // The rank's partial rounded, per slot (`rounded_partials`): half a slot of bytes, BF16
         // values or 8-bit blocks.
         std::array<unsigned char*, kSlots> rounded{};
+        // `stage_pieces`: [ranks - 1] copies of a slot's partials as prompt exchanges move them,
+        // the other ranks' in rank order without the rank itself, each piece at its place.
+        unsigned char* staged = nullptr;
         // PeerWrite: [ranks - 1][inbox_values_] partials, or owners' ranges of them, the other
         // ranks stored here, in rank order without the rank itself.
         std::array<float*, kSlots> inbox{};
@@ -339,9 +355,12 @@ private:
         std::array<std::array<cudaEvent_t, kPieces>, kSlots> reduced{};
         // Per slot and piece: the route the rank's last reduce of that piece took.
         std::array<std::array<TensorParallelRoute, kPieces>, kSlots> piece_route{};
-        // Pieces: the side stream and the hand-over events (see `piece_ready`).
+        // Pieces: the streams that send a piece and take the others', and the events that hand it
+        // from the compute stream to the first, to the second and back.
         cudaStream_t side = nullptr;
+        cudaStream_t send = nullptr;
         std::array<cudaEvent_t, kPieces> piece_ready{};
+        std::array<cudaEvent_t, kPieces> piece_sent{};
         std::array<cudaEvent_t, kPieces> piece_done{};
         // Words: the rank's mapped host row, [kSlots][words_values_], the rows the other ranks
         // store into in its device memory, [ranks][kSlots][words_values_], and its {exchanges
@@ -403,6 +422,8 @@ private:
     // Bytes of a host slot: half a slot more where partials may be rounded, for an FP32 output
     // past them.
     [[nodiscard]] std::size_t host_slot_bytes() const noexcept;
+    // A rank's copy of one other rank's slot (`Rank::staged`).
+    [[nodiscard]] std::size_t staged_bytes() const noexcept;
 
     void publish_on(TensorParallelRoute route, std::size_t rank, std::size_t slot,
                     std::size_t bytes, void* out, cudaStream_t stream, TensorParallelSum sum,

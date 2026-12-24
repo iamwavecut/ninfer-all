@@ -735,14 +735,17 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     }
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
-    // workspace, beside the margin requests still allocate.
+    // workspace, beside the copies of the other devices' partials that pieces may stage and the
+    // margin requests still allocate.
     if (options.tensor_parallel && options.prefill_chunk == 0 &&
         executor.prefill_chunk < chunk_of(kTensorPrefillChunk)) {
         const models::qwen4_exp::ExecutorMemory memory = instance->executor->memory();
         const std::vector<std::uint64_t> free          = rank_free_bytes(device);
-        bool room                                      = true;
+        const std::uint64_t staged = std::uint64_t(free.size() - 1) * chunk_of(kTensorPrefillChunk) *
+                                     model->config().hidden_size * sizeof(float);
+        bool room = true;
         for (std::size_t r = 0; r < free.size(); ++r) {
-            room = room && free[r] >= memory.ranks.at(r).workspace_bytes + kGrowthMargin;
+            room = room && free[r] >= memory.ranks.at(r).workspace_bytes + staged + kGrowthMargin;
         }
         if (room) {
             instance->executor.reset();

@@ -141,7 +141,7 @@ float* RankTeam::partial(std::size_t rank) const {
 }
 
 void RankTeam::exchange(std::size_t rank, float* out, std::int64_t count,
-                        std::size_t contributors) {
+                        std::size_t contributors, TensorParallelPartials partials) {
     pending_[rank] = out;
     meet(rank, [&] {
         const std::size_t slot  = exchanges_ % TensorParallelExchange::kSlots;
@@ -149,18 +149,52 @@ void RankTeam::exchange(std::size_t rank, float* out, std::int64_t count,
         constexpr auto sum      = TensorParallelSum::StoreFp32;
         for (std::size_t r = 0; r < ranks(); ++r) {
             const RankBinding bind(context_, r);
-            exchange_->publish(r, slot, r < contributors ? bytes : 0, pending_[r], stream(r), sum);
+            exchange_->publish(r, slot, r < contributors ? bytes : 0, pending_[r], stream(r), sum,
+                               {}, partials);
         }
         for (std::size_t r = 0; r < ranks(); ++r) {
             const RankBinding bind(context_, r);
-            exchange_->reduce(r, slot, pending_[r], count, contributors, stream(r), sum);
+            exchange_->reduce(r, slot, pending_[r], count, contributors, stream(r), sum, {},
+                              partials);
         }
         for (std::size_t r = 0; r < ranks(); ++r) {
             const RankBinding bind(context_, r);
-            exchange_->complete(r, slot, pending_[r], count, stream(r), sum);
+            exchange_->complete(r, slot, pending_[r], count, stream(r), sum, {}, partials);
         }
         ++exchanges_;
     });
+}
+
+void RankTeam::exchange_piece(std::size_t rank, TensorParallelPiece piece, float* out,
+                              std::int64_t count, std::size_t contributors,
+                              TensorParallelPartials partials, bool last) {
+    pending_[rank] = out;
+    meet(rank, [&] {
+        const std::size_t slot  = exchanges_ % TensorParallelExchange::kSlots;
+        const std::size_t bytes = std::size_t(count) * sizeof(float);
+        constexpr auto sum      = TensorParallelSum::StoreFp32;
+        for (std::size_t r = 0; r < ranks(); ++r) {
+            const RankBinding bind(context_, r);
+            exchange_->publish_piece(r, slot, r < contributors ? bytes : 0, pending_[r], stream(r),
+                                     sum, piece, partials);
+        }
+        for (std::size_t r = 0; r < ranks(); ++r) {
+            const RankBinding bind(context_, r);
+            exchange_->reduce(r, slot, pending_[r], count, contributors, exchange_->side_stream(r),
+                              sum, piece, partials);
+        }
+        for (std::size_t r = 0; r < ranks(); ++r) {
+            const RankBinding bind(context_, r);
+            const cudaStream_t side = exchange_->side_stream(r);
+            exchange_->complete(r, slot, pending_[r], count, side, sum, piece, partials);
+            CUDA_CHECK(cudaEventRecord(exchange_->piece_done(r, piece.index), side));
+        }
+        if (last) { ++exchanges_; }
+    });
+}
+
+void RankTeam::take_back(std::size_t rank, std::size_t index) {
+    CUDA_CHECK(cudaStreamWaitEvent(stream(rank), exchange_->piece_done(rank, index), 0));
 }
 
 void RankTeam::broadcast(std::size_t rank, void* buffer, std::size_t bytes) {

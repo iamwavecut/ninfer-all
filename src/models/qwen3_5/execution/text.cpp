@@ -3250,9 +3250,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     std::vector<Piece> pieces;
     // Dense FFNs only: a MoE layer serves each piece's tokens separately, and a piece of a long
     // prompt routes to nearly every expert, so most expert weights would be read once per piece.
-    const bool dense = std::all_of(
-        parameters_.text.layers.begin(), parameters_.text.layers.end(),
-        [](const BlockParameters& block) { return std::holds_alternative<DenseParameters>(block.ffn); });
+    const bool dense = parameters_.text.dense_ffns();
     if (ph == Phase::Prefill && !Tap::enabled && dense && !positions && steering_ == nullptr &&
         loop == nullptr && active_segments_.empty() && active_sequence_batch_ == 0 &&
         active_causal_attention_envelope_ != nullptr && current[0] != nullptr &&
@@ -3338,14 +3336,11 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                     residual_partial_ = nullptr;
                     throw;
                 }
-                tensor_rank_            = 0;
-                const cudaStream_t side = exchange.side_stream(rank);
-                CUDA_CHECK(cudaEventRecord(exchange.piece_ready(rank, index), ctx_.stream));
-                CUDA_CHECK(cudaStreamWaitEvent(side, exchange.piece_ready(rank, index), 0));
-                exchange.publish(rank, exchange_slot,
-                                 contributes ? static_cast<std::size_t>(piece_values) * sizeof(float)
-                                             : 0,
-                                 sub.data, side, TensorParallelSum::AddBf16, fence, partials);
+                tensor_rank_ = 0;
+                exchange.publish_piece(
+                    rank, exchange_slot,
+                    contributes ? static_cast<std::size_t>(piece_values) * sizeof(float) : 0,
+                    sub.data, ctx_.stream, TensorParallelSum::AddBf16, fence, partials);
             }
             for (std::size_t rank = 0; rank < ranks; ++rank) {
                 std::optional<ScopedDeviceRank> device_guard;

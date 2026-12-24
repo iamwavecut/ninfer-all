@@ -97,7 +97,9 @@ tokens (`configs/muse-glimmer.ini`) 1.98 GiB, and `--kv-dtype sk4v4` at 131,072 
 - **Multiple GPUs.** Use `--devices 0,1 --tensor-parallel` to divide attention, KV and the MLP.
   The first card also holds the head, drafter and vision tower. Use `--tensor-split` to set the
   MLP shares. Summing partial results changes the order of floating-point additions, so greedy
-  text can differ from one GPU. See [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer).
+  text can differ from one GPU. Cards without peer access read prompts faster with
+  `--tensor-parallel-prompt-partials int8`: two RTX 5060 Ti on PCIe 3.0 x8 3,660 tok/s against 1,770 at
+  4,081 tokens, two RTX 3090 on PCIe 4.0 x8 1,910 against 1,900. See [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer).
 
 ## Prompts and generation
 
