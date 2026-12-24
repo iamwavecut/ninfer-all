@@ -358,6 +358,23 @@ int main() {
         require(accepts_value(thought, "mull it over</think>\n\nblue") &&
                     !accepts_value(thought, "mull</think>green") && !accepts_value(thought, "blue"),
                 "choice after reasoning lost the reasoning close or the options");
+        // Behind a reasoning phase the schema's grammar is written out and read again: a letter of
+        // Latin-1 before a hexadecimal digit stays that letter in names, constants and options.
+        for (const char* close : {"", "</think>"}) {
+            const std::string before_answer = *close ? std::string("hm") + close : std::string();
+            auto accented                   = compiler.compile(
+                {StructuredOutputKind::JsonSchema,
+                 R"({"type":"object","properties":{"année":{"enum":["España","°C","Größe","жук"]}},
+                    "required":["année"],"additionalProperties":false})"},
+                {.reasoning_close = close});
+            for (const char* value : {"España", "°C", "Größe", "жук"}) {
+                require(accepts_value(accented, before_answer + "{\"année\":\"" + value + "\"}"),
+                        "an accented option was refused");
+            }
+            require(!accepts_value(accented, before_answer + "{\"année\":\"Espa\xE0\xBC\x9A\"}") &&
+                        !accepts_value(accented, before_answer + "{\"annee\":\"°C\"}"),
+                    "an accented option became another text");
+        }
         for (const auto& bad :
              {with(StructuredOutputKind::Regex, "[a-"), with(StructuredOutputKind::Regex, ""),
               with(StructuredOutputKind::Grammar, "root ::= missing"),
