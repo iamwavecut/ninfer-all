@@ -18,6 +18,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -487,6 +488,35 @@ void routing(int routes) {
             expect(ids[t * routes + j] == order[j], "router index");
             close(w[t * routes + j], 3.16 * p(order[j]) / sum, 2e-6, "router weight");
         }
+    }
+}
+
+// A hidden state that overflowed gives NaN scores. Its row still names distinct experts of the bank:
+// the finite scores in their order, then the lowest ids. The other rows route as without it.
+template <class G>
+void routing_nan(int routes) {
+    constexpr int rows = 4;
+    Array<float> logits(rows * experts), bias(experts), w(rows * routes);
+    Array<int> ids(rows * routes);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (int i = 0; i < experts; ++i) {
+        const bool finite = i == 7 || i == 100 || i == 500;
+        logits[i] = logits[3 * experts + i] = float(i % 23 - 11) / 8;
+        logits[experts + i]                 = nan;
+        logits[2 * experts + i]             = finite ? float(i) / 500 : nan;
+    }
+    logits.upload();
+    bias.upload();
+    k::route<G>(logits.p(), bias.p(), ids.p(), w.p(), rows, routes, nullptr);
+    ids.load();
+    std::vector<int> partly{500, 100, 7};
+    for (int i = 0; int(partly.size()) < routes; ++i) {
+        if (i != 7) { partly.push_back(i); }
+    }
+    for (int j = 0; j < routes; ++j) {
+        expect(ids[routes + j] == j, "router index of a NaN row");
+        expect(ids[2 * routes + j] == partly[j], "router index of a partly NaN row");
+        expect(ids[3 * routes + j] == ids[j], "a NaN row changed another row's experts");
     }
 }
 
@@ -1631,7 +1661,10 @@ void geometry(bool wide_calls) {
     steered_write<G>({0}, 1, 4, 4);                   // one prompt chunk's rows of one sequence
     recurrent<G>({3, 2});
     recurrent<G>({130, 5, 97});
-    for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }
+    for (int routes : {1, 4, selected, most_selected}) {
+        routing<G>(routes);
+        routing_nan<G>(routes);
+    }
     products<G>(1, selected);
     products<G>(6, 14);
     products<G>(190, 14);
