@@ -1,6 +1,7 @@
 #include "serve/structured_output.h"
 #include "serve/anthropic_messages.h"
 #include "serve/request_validation.h"
+#include "product/prompt_input/tool_history.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -618,7 +619,7 @@ void parse_messages(const Json& body, GenerationRequest& request) {
     parsed = normalize_same_role_messages(std::move(parsed));
     validate_tool_history(parsed);
     lower_messages(std::move(parsed), request);
-    order_tool_results(request.messages);
+    product::order_tool_results(request.messages);
 
     if (!request.messages.empty() && request.messages.back().role == ChatRole::Assistant) {
         const ChatTurn& final = request.messages.back();

@@ -2,6 +2,7 @@
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "product/prompt_input/tool_history.h"
 
 #include <algorithm>
 #include <cctype>
@@ -565,26 +566,6 @@ ChatTurn parse_message(const Json& item, std::size_t index) {
     return parse_regular_message(item, index, role);
 }
 
-// Calls and results without an id, as the legacy function_call and function messages have none:
-// each call gets one that its place in the history names, and the results after it take the ids of
-// those calls in order. A template may look a result's function up by it.
-void name_calls_without_ids(std::vector<ChatTurn>& turns) {
-    for (std::size_t index = 0; index < turns.size(); ++index) {
-        std::vector<std::string> made;
-        for (ToolCall& call : turns[index].tool_calls) {
-            if (!call.id.empty()) { continue; }
-            call.id = "call_" + std::to_string(index) + "_" + std::to_string(made.size());
-            made.push_back(call.id);
-        }
-        std::size_t next = 0;
-        for (std::size_t result = index + 1;
-             result < turns.size() && turns[result].role == ChatRole::Tool && next < made.size();
-             ++result) {
-            if (turns[result].tool_call_id.empty()) { turns[result].tool_call_id = made[next++]; }
-        }
-    }
-}
-
 void parse_messages(const Json& body, bool assistant_prefill, GenerationRequest& output) {
     if (!body.contains("messages")) { bad_request("missing required field: messages", "messages"); }
     const Json& messages = body.at("messages");
@@ -595,8 +576,8 @@ void parse_messages(const Json& body, bool assistant_prefill, GenerationRequest&
     for (std::size_t index = 0; index < messages.size(); ++index) {
         output.messages.push_back(parse_message(messages.at(index), index));
     }
-    name_calls_without_ids(output.messages);
-    order_tool_results(output.messages);
+    product::name_calls_without_ids(output.messages);
+    product::order_tool_results(output.messages);
     // A trailing assistant message is an assistant prefill, as on /v1/messages: the client sends
     // back a partial assistant turn and the Engine continues it in place.
     if (assistant_prefill && output.messages.back().role == ChatRole::Assistant) {

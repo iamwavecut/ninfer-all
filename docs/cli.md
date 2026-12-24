@@ -198,9 +198,13 @@ Message content may be a string or an ordered array containing:
 | video / video_url | `video` or `video_url` | local path, HTTP(S) URL, or base64 data URI |
 
 `image_url` and `video_url` may be strings or objects containing a string `url`. The decoded
-formats are listed in [media formats](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-formats). Assistant
-history may include `reasoning_content` and `tool_calls`; a tool result uses role `tool` and
-`tool_call_id`.
+formats are listed in [media formats](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-formats).
+
+Assistant history may include `reasoning_content` and `tool_calls`; a tool result uses role `tool`
+and `tool_call_id`. The results of parallel tool calls enter the template in the order of the calls,
+as on [Chat Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
+If one of them cannot be matched to a call of its own, all keep the file's order. Calls without an ID
+and the results without one that follow them are paired in order.
 
 See [`examples/cli/`](https://iamwavecut.github.io/ninfer-all/examples/cli/) for committed text, image, video, mixed-media, thinking,
 long-decode, and long-context inputs.

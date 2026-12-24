@@ -1,5 +1,6 @@
 #include "serve/openai_responses.h"
 #include "serve/request_validation.h"
+#include "product/prompt_input/tool_history.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -105,7 +106,7 @@ std::vector<ChatTurn> normalize_call_graph(std::vector<ChatTurn> turns) {
                 "partial function results must cover a prefix of the assistant call group");
         }
     }
-    order_tool_results(turns);
+    product::order_tool_results(turns);
     return turns;
 }
 
