@@ -102,9 +102,10 @@ and the first three where they take a loop adapter (`--loop-adapter`):
 ```
 
 `OWNER/REPO` names the repository's `.ninfer` file and fails, listing them, when it holds several;
-`OWNER/REPO:FILE` names one. An argument is a repository only when nothing exists at that path and it
-is two names of letters, digits, `-`, `_` and `.`; a missing path that ends in `.ninfer` stays a missing
-file.
+`OWNER/REPO:FILE` names one. Where a repository keeps a model's earlier container beside the current
+one (`NAME-ninfer-v3.ninfer` beside `NAME-ninferall-v4.ninfer`), `OWNER/REPO` names the current one.
+An argument is a repository only when nothing exists at that path and it is two names of letters,
+digits, `-`, `_` and `.`; a missing path that ends in `.ninfer` stays a missing file.
 
 The program asks the Hub for the repository's `main` revision and runs the file from the Hub's cache,
 in the layout `hf download` writes (a renamed repository's old name reaches the new one through the

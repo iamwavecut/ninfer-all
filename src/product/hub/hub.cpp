@@ -224,6 +224,17 @@ std::string cached_commit(const fs::path& repository) {
                : std::string();
 }
 
+// A repository may keep a model's earlier container beside the current one for the programs that name
+// it, NAME-ninfer-v3.ninfer beside NAME-ninferall-v4.ninfer. The repository's name means the current
+// one.
+bool superseded(std::string_view file, const std::vector<std::string>& files) {
+    constexpr std::string_view earlier = "-ninfer-v3.ninfer";
+    if (!file.ends_with(earlier)) { return false; }
+    file.remove_suffix(earlier.size());
+    return std::find(files.begin(), files.end(), std::string(file) + "-ninferall-v4.ninfer") !=
+           files.end();
+}
+
 std::string choose_file(const Reference& reference, const std::vector<std::string>& files) {
     if (!reference.file.empty()) {
         if (std::find(files.begin(), files.end(), reference.file) == files.end()) {
@@ -234,7 +245,7 @@ std::string choose_file(const Reference& reference, const std::vector<std::strin
     }
     std::vector<std::string> artifacts;
     for (const std::string& file : files) {
-        if (file.ends_with(".ninfer")) { artifacts.push_back(file); }
+        if (file.ends_with(".ninfer") && !superseded(file, files)) { artifacts.push_back(file); }
     }
     if (artifacts.size() == 1) { return artifacts.front(); }
     if (artifacts.empty()) {
