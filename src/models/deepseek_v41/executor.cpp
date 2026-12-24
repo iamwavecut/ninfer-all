@@ -5583,15 +5583,14 @@ struct Executor::Impl {
             while (held < batches && pages->reserve(held, verify_drafts + 2, stream)) { ++held; }
             batches = std::max<std::uint32_t>(held, 1);
         }
-        // A verification's graph is keyed by its rows: one (sequences, width) shape for each.
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> rounds;
-        for (std::uint32_t rows = 1; verify_drafts > 0 && rows <= 8; ++rows) {
-            for (std::uint32_t w = std::min(verify_drafts + 1, rows); w >= 1; --w) {
-                if (rows % w == 0 && rows / w <= batches) {
-                    rounds.emplace_back(rows / w, w);
-                    break;
-                }
-            }
+        // A verification's graph is keyed by its rows: each count over the fewest sequences that
+        // hold it, as evenly as they divide it.
+        std::vector<std::vector<std::uint32_t>> rounds;
+        for (std::uint32_t rows = 1; verify_drafts > 0 && rows <= kMaximumVerifiedRows; ++rows) {
+            const std::uint32_t n = (rows + verify_drafts) / (verify_drafts + 1);
+            if (n > batches) { break; }
+            std::vector<std::uint32_t>& widths = rounds.emplace_back(n, rows / n);
+            std::fill_n(widths.begin(), rows % n, rows / n + 1);
         }
         // With rows of one pass, each shape again with every row and with the last alone taking one,
         // which a verification runs for its kernels only.
@@ -5619,11 +5618,13 @@ struct Executor::Impl {
                     for (const std::uint32_t s : sequences) { reset_state(s); }
                 }
             }
-            for (const auto& [n, w] : rounds) {
-                const std::vector<std::uint32_t> owners(sequences.begin(), sequences.begin() + n);
-                for (const auto& single : kinds(n * w, pass == 0)) {
-                    verify(owners, std::vector<std::int32_t>(std::size_t(n) * w, 2), {}, single);
-                    commit(owners, std::vector<std::uint32_t>(n, 1));
+            for (const std::vector<std::uint32_t>& widths : rounds) {
+                const std::vector<std::uint32_t> owners(
+                    sequences.begin(), sequences.begin() + std::ptrdiff_t(widths.size()));
+                const std::uint32_t rows = std::accumulate(widths.begin(), widths.end(), 0U);
+                for (const auto& single : kinds(rows, pass == 0)) {
+                    verify(owners, std::vector<std::int32_t>(rows, 2), widths, single);
+                    commit(owners, std::vector<std::uint32_t>(owners.size(), 1));
                     CUDA_CHECK(ninfer::wait_for_stream(stream));
                     for (const std::uint32_t s : owners) { reset_state(s); }
                 }

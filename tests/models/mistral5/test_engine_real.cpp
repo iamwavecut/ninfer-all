@@ -279,7 +279,7 @@ void check_automatic_concurrency(const char* artifact) {
         options.speculative.automatic = true;
         Engine engine(options);
         const SpeculativeOptions& chosen = engine.options().speculative;
-        const bool drafts = concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency;
+        const bool drafts = concurrency <= SpeculativeOptions::kAutomaticHostDraftConcurrency;
         const std::string name = "host experts at concurrency " + std::to_string(concurrency);
         expect((chosen.backend == SpeculativeBackend::Mtp) == drafts,
                name + (drafts ? " drafts with MTP" : " runs without drafts"));

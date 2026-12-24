@@ -13,7 +13,7 @@ namespace ninfer::models::deepseek_v41 {
 // The experts a block keeps by default with the STQ drafter and host or disk experts: of 64, 32 and
 // all 128 kept, 64 decoded fastest with host experts on an RTX 4090, whose expert cache takes the
 // memory the drafter gives back. With device experts nothing takes it, and 64 lost acceptance on an
-// RTX PRO 6000 (docs/deepseek-v41.md#the-drafters-experts), so those keep all 128.
+// RTX PRO 6000 (docs/deepseek-execution.md#the-drafters-experts), so those keep all 128.
 inline constexpr std::uint32_t kDefaultDraftExperts = 64;
 
 inline constexpr std::array<std::array<std::uint8_t, 128>, 3> kDSparkExpertRanking{{

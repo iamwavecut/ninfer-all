@@ -787,7 +787,7 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   bank holds, CPU threads compute a share from the stored blocks while the GPU copies and runs the
   rest (`--expert-dma-share`, `auto` by default: the split whose copies and CPU products end soonest
   by earlier calls' times; `--expert-cpu-threads`, one pinned thread per physical core by default,
-  at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
+  one usable CPU in eight staying free). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
   fixed-point sums ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share) describes the arithmetic),
   so outputs do not depend on the split. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,

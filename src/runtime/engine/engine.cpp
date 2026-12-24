@@ -349,6 +349,14 @@ int head_compute_capability(const EngineOptions& options) {
     return 10 * major + minor;
 }
 
+// The head device's memory holds a cache large enough for the experts drafted tokens route to when
+// the misses are read from the artifact's files.
+bool drafts_disk_experts(const EngineOptions& options) {
+    cudaDeviceProp properties{};
+    CUDA_CHECK(cudaGetDeviceProperties(&properties, head_device(options)));
+    return properties.totalGlobalMem >= SpeculativeOptions::kAutomaticDiskDraftMemory;
+}
+
 // Without --spec (SpeculativeOptions::automatic), a Flash-Next artifact with host experts, or a
 // Gemma 4 one with host or disk experts, drafts with the drafter it carries: a verification
 // window's routes share the layer's missing experts, which the CPU computes while the cached ones
@@ -530,7 +538,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
         const bool drafted_concurrency =
             options.max_concurrency == 1 ||
             (options.expert_residency == ExpertResidency::Host &&
-             options.max_concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency);
+             options.max_concurrency <= SpeculativeOptions::kAutomaticHostDraftConcurrency);
         if (drafted_concurrency &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             int major = 0, minor = 0;
@@ -539,12 +547,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
                 CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, head));
                 CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, head));
                 if (major < 7) { return options; }
-                if (options.expert_residency == ExpertResidency::Disk) {
-                    cudaDeviceProp properties{};
-                    CUDA_CHECK(cudaGetDeviceProperties(&properties, head));
-                    if (properties.totalGlobalMem < SpeculativeOptions::kAutomaticNanoDiskDraftMemory) {
-                        return options;
-                    }
+                if (options.expert_residency == ExpertResidency::Disk && !drafts_disk_experts(options)) {
+                    return options;
                 }
             }
             speculative.backend      = SpeculativeBackend::Mtp;
@@ -561,30 +565,29 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
-        // DeepSeek-V4.1 drafts with its DSpark drafter while it serves one request on a Volta or
-        // newer card, its experts on the device or in host memory with the CPU share. 512 tokens
-        // each of code, prose, arithmetic and a file edit, thinking off, the 1017 Coder GSQ-RCO
-        // IQ2_XXS with host experts on an RTX 3090 without its Engram table: five drafts a round
-        // kept through the first below the confidence 0.7 decoded 42.7, 37.3, 53.2 and 47.3 tok/s
-        // greedy against 36.2, 36.1, 44.6 and 35.9 without drafts, and 34.1, 35.4, 47.5 and 46.3
-        // at the release's sampling against 34.8, 37.1, 39.0 and 35.6; the drafter's own floor
-        // 0.5 decoded 42.3, 38.0, 51.8 and 47.9, then 32.2, 35.6, 43.4 and 43.7, and a context
-        // lookup of 8 tokens 35.6, 43.3, 52.8 and 41.8, then 34.7, 37.1, 40.0 and 41.5. With disk
-        // experts the drafter decoded 18.5, 16.7, 24.5 and 19.6 greedy and 15.1, 17.5, 19.6 and
-        // 18.4 sampled against 17.0, 19.8, 29.9 and 20.5, then 19.6, 22.1, 24.5 and 20.8, and
-        // copying every miss (--expert-dma-share 1) it decoded 25% slower than plain decoding on
-        // an RTX 4090 (docs/deepseek-execution.md#the-dspark-drafter): neither drafts. There an RTX
-        // PRO 6000, whose cache kept most host experts, decoded 1.55-1.6 times as fast with the
-        // floor 0.5 (0.7 not measured); device experts keep the drafter's floor.
-        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0 &&
-            options.expert_residency != ExpertResidency::Disk &&
-            options.hybrid_experts.dma_share.value_or(0.0F) < 1.0F &&
+        // DeepSeek-V4.1 drafts with its DSpark drafter on a Volta or newer card while it serves one
+        // request, or up to two with host experts that the CPU shares, or with disk experts where
+        // the card's memory holds a larger cache. The 1214 GSQ-RCO IQ1_M, 512 greedy tokens each of
+        // code, prose, arithmetic, JSON, a file edit and answers after 4,086 and 63,986 tokens, every
+        // answer the one without drafts (docs/deepseek-execution.md#drafting-by-default): with host
+        // experts an RTX 4090 decoded 1.33 times as fast in the geometric mean (1.13 at the least),
+        // an RTX 5090 1.42 (1.11) and an RTX PRO 6000 2.07 (1.49); with disk experts from the page
+        // cache the RTX PRO 6000 2.03 (1.51) and the RTX 5090 1.09 (0.94, on prose), while the RTX
+        // 4090 decoded 9.7, 9.5, 9.3 and 11.2 tok/s against 12.4, 14.1, 14.4 and 9.9. Two clients at
+        // once decoded 52.7, 96.5 and 200.4 tok/s together with host experts against 43.0, 78.7 and
+        // 132.6, and with disk experts 35.9 (RTX 5090) and 176.5 against 35.3 and 130.9. The Core
+        // picks the confidence a draft must reach (dspark_confidence_floor).
+        const bool shared_misses =
+            options.expert_residency == ExpertResidency::Host
+                ? options.hybrid_experts.dma_share.value_or(0.0F) < 1.0F
+                : options.expert_residency == ExpertResidency::Device || drafts_disk_experts(options);
+        const std::uint32_t requests = options.expert_residency == ExpertResidency::Device
+                                           ? 1U
+                                           : SpeculativeOptions::kAutomaticHostDraftConcurrency;
+        if (options.max_concurrency <= requests && shared_misses &&
             head_compute_capability(options) >= 70 &&
             artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
             speculative.backend = SpeculativeBackend::DSpark;
-            if (options.expert_residency == ExpertResidency::Host) {
-                speculative.draft_confidence = SpeculativeOptions::kAutomaticDSparkHostConfidence;
-            }
         }
         return options;
     }

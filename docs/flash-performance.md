@@ -270,7 +270,7 @@ gains less, 4% with 59 threads and 8% with 16: the bus no longer bounds a step o
 59 threads the CPU took a larger share of the misses and still decoded slower than with 16 in 11 of
 the 12 pairs of answers. A second sweep (the same three prompts once per server, two rounds) decoded
 at a mean of 72.5 tok/s with 8 threads, 74.4 with 16, 74.3 with 24, 73.4 with 32 and 71.3 with 59,
-every answer equal; the default pool takes half the process's CPUs (30 here). Spinning on all 61
+every answer equal; that build's default pool took half the process's CPUs (30 here). Spinning on all 61
 CPUs of the container's quota, the pool had the process throttled in 208 of 211 scheduling periods
 while it decoded.
 
@@ -280,13 +280,13 @@ build) answered the Python and blue-sky prompts twice and a 31,865-token prompt 
 | `--expert-cpu-threads` | Decode, tok/s: Python, blue sky, 32K prompt, Python, blue sky | Throttled periods |
 |---|---|---:|
 | 8 | 81.8, 76.4, 70.4, 82.0, 76.4 | 4 of 291 |
-| 15 (the default here) | 84.8, 79.5, 75.2, 84.5, 84.0 | 3 of 278 |
+| 15 (that build's default) | 84.8, 79.5, 75.2, 84.5, 84.0 | 3 of 278 |
 | 22 | 91.3, 82.8, 77.4, 91.4, 87.0 | 4 of 270 |
 | 29 | 92.3, 85.2, 76.5, 92.6, 86.7 | 13 of 271 |
 
-Every answer was equal. Here more threads decoded 3-8% faster at 22 than at the default, where the
-first host gained nothing past 16; the default stays at half the CPUs, and `--expert-cpu-threads`
-tunes a host.
+Every answer was equal. Here 22 threads decoded 3-8% faster than 15, where the first host gained
+nothing past 16. The default is now one thread per physical core, one usable CPU in eight staying
+free; `--expert-cpu-threads` tunes a host.
 
 ### The expert tier's paced rounds on one RTX 4090
 
