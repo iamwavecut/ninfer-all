@@ -10,6 +10,7 @@
 #include "ops/common/device_tier.h"
 #include "ops/common/f32_tile_gemm.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
@@ -2564,7 +2565,8 @@ __global__ void route_kernel(RouteArgs a) {
     const float logit = e < a.experts ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
     const float selection =
-        e < a.experts ? p + a.bias[e] + expert_route_bonus(a.held, e) : -INFINITY;
+        e < a.experts ? ops::route_order(p + a.bias[e] + expert_route_bonus(a.held, e))
+                      : -INFINITY;
     // Ranked among each warp's best top_k (ops/common/route_rank.cuh).
     const int in_warp = ops::warp_route_rank(selection);
     if (in_warp < a.top_k) {
@@ -2614,7 +2616,8 @@ __global__ void __launch_bounds__(kSortedRouteRows * kSortedRouteExperts)
     const bool expert = e < a.experts;
     const float logit = expert ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
-    const float selection = expert ? p + a.bias[e] + expert_route_bonus(a.held, e) : -INFINITY;
+    const float selection =
+        expert ? ops::route_order(p + a.bias[e] + expert_route_bonus(a.held, e)) : -INFINITY;
     // Row t's top_k ranked among each of its warps' best top_k (ops/common/route_rank.cuh).
     const int in_warp = ops::warp_route_rank(selection);
     if (in_warp < a.top_k) {

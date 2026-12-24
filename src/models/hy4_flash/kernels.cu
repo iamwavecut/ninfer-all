@@ -4,6 +4,7 @@
 #include "ops/common/cublas_call.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/rope_angle.cuh"
+#include "ops/common/route_order.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
 
@@ -816,21 +817,21 @@ __global__ void route_sigmoid_bias_kernel(const float* __restrict__ logits,
         const float sc = sigmoid_f(lg[e]);
         const float b  = sc + (bias != nullptr ? bias[e] : 0.0F) + expert_route_bonus(held, e);
         s_scores[e] = sc;
-        s_biased[e] = b;
+        s_biased[e] = ops::route_order(b);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         float sum = 0.0F;
         for (int k = 0; k < top_k; ++k) {
             int best    = -1;
-            float bestv = -1e30F;
+            float bestv = -INFINITY;
             for (int e = 0; e < experts; ++e) {
                 if (s_biased[e] > bestv) {
                     bestv = s_biased[e];
                     best  = e;
                 }
             }
-            s_biased[best]               = -1e30F;
+            s_biased[best]               = -INFINITY;
             ids[t * top_k + k]           = best;
             const float w                = s_scores[best];
             weights[t * top_k + k]       = w;

@@ -8,7 +8,9 @@
 //    and mla_gate_mul
 //  - engram_norm (of rows ops::ngram_embed_rows decodes; independent FP64 decoding of Q4_0 blocks) and
 //    engram_apply (HY_V4_FLASH_ENGRAM_EPS, kv_b bias, signed-sqrt gate + hc_scale, valid=0 no-op)
-//  - route_sigmoid_bias, swiglu, clamped_swiglu (min(g, 10) * clamp(u, -10, 10)), and its middles
+//  - route_sigmoid_bias, whose rows of NaN scores name distinct experts of the bank and leave the
+//    other rows as they are
+//  - swiglu, clamped_swiglu (min(g, 10) * clamp(u, -10, 10)), and its middles
 //    bit for bit as the CPU's share of the decode misses computes them (gguf_cpu_clamped_swiglu_bf16
 //    with FP32 inputs, every CPU backend, rows scaled per token)
 
@@ -519,6 +521,44 @@ void test_engram_and_moe_ops(std::mt19937& rng, cudaStream_t stream) {
             sum += wts[t * top_k + k];
         }
         require(std::abs(sum - double(rscale)) < 1e-4, "route weight sum != routed_scaling_factor");
+    }
+
+    // NaN scores (a hidden state that overflowed): a row of them selects experts 0..top_k-1, a row
+    // with three finite scores those and then the lowest ids, the other rows as before.
+    {
+        const int rows   = 4;
+        auto scores      = rand_vec(rng, rows * E, -3.0F, 3.0F);
+        const auto route = [&](const std::vector<float>& bias) {
+            DeviceBuffer dscores(scores.size() * 4), dbias(bias.size() * 4),
+                drouted(rows * top_k * 4), dweights(rows * top_k * 4);
+            dscores.copy_from_host(scores.data(), scores.size() * 4);
+            dbias.copy_from_host(bias.data(), bias.size() * 4);
+            K::route_sigmoid_bias(static_cast<const float*>(dscores.p),
+                                  static_cast<const float*>(dbias.p), rows, E, top_k, rscale,
+                                  static_cast<std::int32_t*>(drouted.p),
+                                  static_cast<float*>(dweights.p), stream);
+            check_cuda_test(cudaStreamSynchronize(stream), "route NaN rows");
+            std::vector<std::int32_t> routed(rows * top_k);
+            drouted.copy_to_host(routed.data(), routed.size() * 4);
+            return routed;
+        };
+        const auto clean = route(rbias);
+        std::vector<float> partly(E, 0.0F);
+        partly[50] = 0.3F;
+        partly[33] = 0.2F;
+        partly[2]  = 0.1F;
+        for (int e = 0; e < E; ++e) {
+            scores[E + e]     = std::nanf("");
+            scores[2 * E + e] = partly[e] != 0.0F ? 40.0F : std::nanf("");
+        }
+        const auto poisoned = route(rbias), three = route(partly);
+        const std::vector<std::int32_t> expected{50, 33, 2, 0, 1, 3, 4, 5};
+        for (int k = 0; k < top_k; ++k) {
+            require(poisoned[top_k + k] == k && three[top_k + k] == k, "route of a NaN row");
+            require(three[2 * top_k + k] == expected[k], "route of a partly NaN row");
+            require(poisoned[k] == clean[k] && poisoned[3 * top_k + k] == clean[3 * top_k + k],
+                    "a NaN row changed another row's experts");
+        }
     }
 
     // clamped_swiglu with values beyond +/-10
