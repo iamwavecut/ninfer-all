@@ -26,11 +26,11 @@ IQ4_NL down experts, where the card's profile takes them; Q3_K experts keep thei
 values are those of the synchronous loop.
 
 Every folder also holds the skeleton as a llama.cpp GGUF (6.0 GB), the n-gram table in FP8
-(`ple-fp8.gguf`, 51.2 GB, the same in all four), the MTP block and the publisher's tokenizer. The
-folders hold no Vision tower: `edge0-strata` reads pictures with the base model's, the
+(`ple-fp8.gguf`, 51.2 GB, the same in all four), the MTP block, the publisher's tokenizer and the base
+model's Vision tower (`mmproj-BF16.gguf`, 0.9 GB, the same bytes as
 `mmproj-Qwen3.8-Flash-Next-BF16.gguf` of
-[ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF),
-and the NInfer artifacts carry that tower. The models are under the Edge0 Community Model License
+[ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)),
+which the NInfer artifacts carry too. The models are under the Edge0 Community Model License
 1.0 and the Qwen license of the base model; a converted artifact is a conversion under those
 licenses.
 
@@ -52,7 +52,7 @@ the Vision tower `preprocessor_config.json` and `video_preprocessor_config.json`
 [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next); the converter refuses a
 folder whose vocabulary or merges differ from them. `--source pack=FOLDER` names the release folder,
 which supplies the skeleton, the experts, the n-gram table and the MTP block; `--source vision=FILE`
-names the Vision tower's mmproj.
+names the Vision tower's mmproj, the folder's `mmproj-BF16.gguf`.
 
 ```bash
 # The n-gram table once, as an artifact of its own that every Edge0 model names by digest, with a
@@ -65,7 +65,7 @@ python3.11 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
 # Each model without the table, with its MTP block and the base model's Vision tower.
 python3.11 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --recipe edge0_pack --source pack=/path/to/Edge0-120B-q3k \
-  --source vision=/path/to/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --source vision=/path/to/Edge0-120B-q3k/mmproj-BF16.gguf \
   --components text,vision,mtp --device cpu --name Edge0-120B-q3k \
   --out models/Edge0-120B-q3k-ninfer-v3.ninfer
 ```
@@ -107,7 +107,7 @@ T=models/Edge0-ngram-table-FP8-ninfer-v3.ninfer
 ./build/apps/ninfer-serve $M --ngram-table $T --expert-residency disk --max-context 32768
 
 # Several GPUs dividing every layer: each GPU holds whole groups with their encoder, decoder and
-# experts (Linux).
+# experts.
 ./build/apps/ninfer-serve models/Edge0-145B-q3k-ninfer-v3.ninfer --ngram-table $T \
   --devices 0,1 --tensor-parallel --max-context 32768
 ```

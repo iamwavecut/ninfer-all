@@ -169,7 +169,7 @@ short.
 | Qwen3.8-Flash-Next | FP8, 48.38 GiB | IQ4_NL, 26.92 GiB, the table ISTA-DASLab evaluated its builds with: 0.27% ± 0.39% higher perplexity with GSQ-RCO Q2_0 |
 | [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) | FP8, 48.38 GiB | IQ4_NL, 26.92 GiB: 0.60% to 1.15% higher perplexity |
 | [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) | BF16, 38.15 GiB | Q8_0, 20.27 GiB; IQ4_NL, 10.73 GiB, as a last resort. [Use BF16 with GSQ-RCO](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality). |
-| [DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table) | IQ4_NL, 103.32 GiB | none: the engine reads no other row format for it |
+| [DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table) | IQ4_NL, 103.32 GiB, the table the model names | none: a model takes only the table it names, and each is published in this format alone |
 | [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html) | Q8_0 rows | IQ4_NL or Q4_0 rows |
 
 `--ngram-residency ram` is the exception: it holds the whole table in RAM, so there the table must also
@@ -178,8 +178,9 @@ fit in RAM.
 ## Another table of the same shape
 
 A model reads any n-gram table artifact of its hash constants, row count and row width, in any row
-format the runtime decodes (IQ4_NL, Q8_0, FP8 with an FP16 row scale, BF16): the table its `ngram`
-component names, or another one. The engine checks the table's shape against the model's
+format the runtime decodes (BF16, FP8 with an FP16 row scale, or a [GGUF block
+type](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats) whose blocks fill the row, the trellis-coded ones excepted):
+the table its `ngram` component names, or another one. The engine checks the table's shape against the model's
 configuration, not its values; for another table it warns at startup with both tables' formats and
 digests. A table of the same shape with other values starts too and degrades the output, as a wrong
 table would.

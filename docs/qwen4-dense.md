@@ -104,7 +104,7 @@ for Flash-Next.
 ./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --max-context 32768 \
   --spec mtp --draft-tokens 3
 
-# Two GPUs as pipeline stages, or dividing every layer (Linux).
+# Two GPUs as pipeline stages, or dividing every layer.
 ./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --devices 0,1 --max-context 65536
 ./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --devices 0,1 --tensor-parallel \
   --max-context 65536
