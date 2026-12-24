@@ -1613,8 +1613,8 @@ constexpr MoeColumnsFormat kMoeColumnsFormats[] = {
 // slices past whole warps (`spread`), 2048 and 1024 do not (`whole`). 48 experts, each token routing
 // eight of them and six tokens' sets distinct, so a call of eight tokens routes 32 experts once and
 // 16 twice, as a decode round about does; the timer's L2 flush streams the weights from DRAM. A
-// [gate; up] product with the down product (Inkling 2, Edge0) and a fused gate and up product with
-// the down product (Gemma 4, Flint, DeepSeek) must both run faster.
+// [gate; up] product with the down product (DeepSeek-V4.1, Inkling 2, Hy4-Flash) and a fused gate
+// and up product with the down product (Gemma 4's mixed-format GGUFs) must both run faster.
 void calibrate_gguf_moe_columns(ops::DeviceRouteProfile& profile, Timer& timer,
                                 const CalibrationOptions& options, const MoeColumnsFormat& format,
                                 const char* form, std::int32_t hidden, std::int32_t width) {

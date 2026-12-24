@@ -300,8 +300,8 @@ On a 16 GB card the official Qwen3.8-27B artifact loads with `--embedding-q4 --l
 Q8 embedding and output head stored as Q4 while loading, 14.7 GiB of weights). What else fits is in
 the [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html#models-on-a-16-gb-card).
 
-The device route profiles of the V100-SXM2 and V100 PCIe (16 and 32 GB) and of the V100-FHHL-16GB
-are built in; another V100 part calibrates at first start, in about 12 seconds (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+The device route profiles of the V100 cards that the [card tables](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) mark are built in;
+another V100 part calibrates at first start, in under a minute (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
 ## Pascal (sm_60, sm_61)
 
@@ -349,8 +349,8 @@ tensor cores or >48 KiB shared memory:
   Mixing Pascal (`sm_60`/`sm_61`, CUDA 12 only) with Blackwell (`sm_120a`, CUDA 13 only) in one
   process is refused by the launcher because no single CUDA toolkit compiles both targets.
 
-The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in (55 and 58
-routed keys); other Pascal cards calibrate once at first start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in; other Pascal cards
+calibrate once at first start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 `sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
 compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
 
