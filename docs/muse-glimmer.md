@@ -95,11 +95,12 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
 - **Rotation scaling** is refused: the full-attention blocks have no rotary positions, and the
   sliding ones never rotate a distance past their window. Pipeline stages are unavailable.
 - **Multiple GPUs.** Use `--devices 0,1 --tensor-parallel` to divide attention, KV and the MLP.
-  The first card also holds the head, drafter and vision tower. Use `--tensor-split` to set the
-  MLP shares. Summing partial results changes the order of floating-point additions, so greedy
-  text can differ from one GPU. Cards without peer access read prompts faster with
-  `--tensor-parallel-prompt-partials int8`: two RTX 5060 Ti on PCIe 3.0 x8 3,660 tok/s against 1,770 at
-  4,081 tokens, two RTX 3090 on PCIe 4.0 x8 1,910 against 1,900. See [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer).
+  Two cards also divide the head and the drafter; the first holds the vision tower. Use
+  `--tensor-split` to set the shares of the MLP and the head. Summing partial results changes the
+  order of floating-point additions, so greedy text can differ from one GPU. Cards without peer
+  access read prompts faster with `--tensor-parallel-prompt-partials int8`: two RTX 5060 Ti on PCIe
+  3.0 x8 3,660 tok/s against 1,770 at 4,081 tokens, two RTX 3090 on PCIe 4.0 x8 1,910 against 1,900.
+  See [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer).
 
 ## Prompts and generation
 

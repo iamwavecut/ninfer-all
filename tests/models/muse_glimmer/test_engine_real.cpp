@@ -2,6 +2,7 @@
 //   NINFER_MUSE_ARTIFACT     a .ninfer of the family with its DFlash2 drafter
 //   NINFER_MUSE_KV           the --kv-dtype names to run, comma separated (bf16,fp16,int8,rk8v4,
 //                            rk4v4,sk4v4 by default); the first is the reference
+//   NINFER_MUSE_DEVICES      optional, the devices of tensor parallelism, comma separated (0,1)
 //   NINFER_MUSE_IMAGE        optional, an image file: the image checks run with it
 //   NINFER_MUSE_VIDEO        optional, a video file: the video check runs with it
 //   NINFER_MUSE_UNCENSORED   optional, the Uncensored artifact (the ablation component)
@@ -97,8 +98,19 @@ RequestOptions greedy(std::uint32_t tokens, bool raw) {
     return request;
 }
 
+// The devices of tensor parallelism; one device without NINFER_MUSE_DEVICES.
+std::vector<int> team() {
+    std::vector<int> devices;
+    const char* list = std::getenv("NINFER_MUSE_DEVICES");
+    std::stringstream in(list ? list : "");
+    for (std::string item; std::getline(in, item, ',');) { devices.push_back(std::stoi(item)); }
+    return devices;
+}
+
 EngineOptions base(const char* artifact, std::uint32_t concurrency) {
     EngineOptions options;
+    options.devices               = team();
+    options.tensor_parallel       = options.devices.size() > 1;
     options.artifact_path         = artifact;
     options.max_context           = 8192;
     options.max_concurrency       = concurrency;
@@ -267,7 +279,7 @@ void check_drafting(const char* artifact) {
         const int capability = 10 * major + minor;
         const bool gguf      = models::muse_glimmer::has_gguf_text(artifact::Reader(artifact));
         const std::uint32_t width =
-            gguf ? (capability >= 80 ? 15U : 3U) : (capability >= 70 ? 7U : 4U);
+            gguf ? (capability >= 80 ? 15U : 3U) : (capability >= 70 && !automatic.tensor_parallel ? 7U : 4U);
         const auto policy = gguf && capability >= 80 ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
         expect(chosen.backend == SpeculativeBackend::DFlash2 && chosen.draft_tokens == width &&
                    chosen.mtp_policy == policy && !chosen.draft_min_p &&

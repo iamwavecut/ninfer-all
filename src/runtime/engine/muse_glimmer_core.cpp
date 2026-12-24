@@ -143,9 +143,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                          .dflash2        = dflash2,
                          .host_embedding = options.embedding_residency == EmbeddingResidency::Host};
     // Tensor parallelism: each device's KV heads and run of the MLP rows. Without --tensor-split
-    // each takes a share of its speed that fits beside what it holds (rank 0: the head, the token
-    // table unless host memory holds it, the drafter and the vision tower).
+    // each takes a share of its speed that fits beside what it holds (rank 0: the token table
+    // unless host memory holds it, the vision tower, and the head and the drafter where the ranks
+    // do not divide them).
     if (options.tensor_parallel) {
+        const bool divided = mg::divides_head(device.size(), dflash2);
         load.tensor_split = options.tensor_split;
         if (load.tensor_split.empty()) {
             load.tensor_split = models::default_expert_split(
@@ -157,7 +159,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            (dflash2 && name.starts_with("dflash2/")) ||
                            (options.enable_vision && name.starts_with("vision/"));
                 },
-                [](std::string_view name) { return name.starts_with("text/layers/"); },
+                [&](std::string_view name) {
+                    return name.starts_with("text/layers/") ||
+                           (divided && (name == "text/output_head" ||
+                                        name.starts_with("dflash2/layers/")));
+                },
                 rank_free_bytes(device), rank_copy_bandwidth(device));
         }
         if (load.tensor_split.size() != device.size()) {
@@ -323,6 +329,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                        : std::string("none")) +
                       ", MLP rows " + std::to_string(share.mlp_begin) + "-" +
                       std::to_string(share.mlp_end - 1);
+            if (model->head_divided()) {
+                shares += ", head rows " + std::to_string(share.head_begin) + "-" +
+                          std::to_string(share.head_end - 1);
+            }
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: tensor parallel over %zu devices (%s exchange); %s",
@@ -373,11 +383,12 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     if (dflash2) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: DFlash2 drafter, up to %u drafts a round%s; weights "
-                           "%.0f MiB, ring, features and workspace %.0f MiB",
+                           "%.0f MiB, ring, features and workspace %.0f MiB%s",
                            draft_tokens,
                            lookups.copies != 0 ? " where no context lookup matches" : "",
                            double(drafter_bytes) / 1048576.0,
-                           double(memory.drafter_bytes) / 1048576.0);
+                           double(memory.drafter_bytes) / 1048576.0,
+                           model->head_divided() ? ", divided over the devices" : "");
     }
     if (dflash2 && speculative.ngram_draft_tokens != 0) {
         // --spec dflash2 turns n-gram copy proposals on by default (the Qwen3.5-core models');

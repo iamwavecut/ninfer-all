@@ -20,8 +20,9 @@
 //
 // Over several devices (a Model loaded with LoadOptions::tensor_split) each rank computes its KV
 // heads' attention and its run of the MLP rows on a thread of its own, and the ranks sum the o- and
-// down-projections' partials in FP32 (core/tensor_parallel.h); the head, the drafter and the vision
-// tower run on rank 0, whose stream is head_stream().
+// down-projections' partials in FP32 (core/tensor_parallel.h). Each also computes its rows of the
+// head and its part of the drafter (Model::head_divided()), whose logits and candidates rank 0
+// gathers; the vision tower runs on rank 0, whose stream is head_stream().
 
 #include "core/device.h"
 #include "core/device_buffer.h"

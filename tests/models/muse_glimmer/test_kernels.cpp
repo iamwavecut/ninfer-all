@@ -837,9 +837,20 @@ void logits_case(std::mt19937& rng) {
     auto plane = gaussian(std::size_t(columns) * kPlane, 60.0f, rng);
     DeviceBuffer d_plane = upload(plane), d_cap(std::size_t(columns) * kVocab * 2);
     k::softcap(ptr<float>(d_plane), kPlane, kVocab, columns, multiplier, cap,
-               ptr<__nv_bfloat16>(d_cap), nullptr);
+               ptr<__nv_bfloat16>(d_cap), kVocab, nullptr);
     check(cudaDeviceSynchronize(), "logits");
     const auto capped = download<__nv_bfloat16>(d_cap, std::size_t(columns) * kVocab);
+    // The same columns from two runs of rows, as a divided head writes its own beside another's.
+    constexpr int kFirst = 101120;
+    d_cap.fill(0);
+    k::softcap(ptr<float>(d_plane), kPlane, kFirst, columns, multiplier, cap,
+               ptr<__nv_bfloat16>(d_cap), kVocab, nullptr);
+    k::softcap(ptr<float>(d_plane) + kFirst, kPlane, kVocab - kFirst, columns, multiplier, cap,
+               ptr<__nv_bfloat16>(d_cap) + kFirst, kVocab, nullptr);
+    check(cudaDeviceSynchronize(), "logits in runs of rows");
+    const auto parts = download<__nv_bfloat16>(d_cap, std::size_t(columns) * kVocab);
+    report(std::memcmp(parts.data(), capped.data(), capped.size() * 2) == 0,
+           "softcap in two runs of rows");
     std::size_t wrong = 0;
     for (int c = 0; c < columns; ++c) {
         for (int i = 0; i < kVocab; ++i) {

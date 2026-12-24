@@ -7,7 +7,8 @@
 
 namespace ninfer::models::muse_glimmer {
 
-RankTeam::RankTeam(const DeviceContext& context, const TensorParallelExchangeOptions& exchange)
+RankTeam::RankTeam(const DeviceContext& context, const TensorParallelExchangeOptions& exchange,
+                   std::size_t gather_bytes)
     : context_(context) {
     const std::size_t ranks = context.size();
     if (ranks < 2) { throw std::invalid_argument("a rank team needs two ranks or more"); }
@@ -24,6 +25,10 @@ RankTeam::RankTeam(const DeviceContext& context, const TensorParallelExchangeOpt
     }
     pending_.assign(ranks, nullptr);
     votes_.assign(ranks, 0);
+    gather_bytes_.assign(ranks, 0);
+    for (std::size_t r = 1; gather_bytes != 0 && r < ranks; ++r) {
+        gather_links_.emplace_back(context, r, 0, StageLinkOptions{.slot_bytes = gather_bytes});
+    }
     for (std::size_t r = 1; r < ranks; ++r) {
         threads_.emplace_back([this, r] { work_loop(r); });
     }
@@ -142,24 +147,34 @@ float* RankTeam::partial(std::size_t rank) const {
 
 void RankTeam::exchange(std::size_t rank, float* out, std::int64_t count,
                         std::size_t contributors, TensorParallelPartials partials) {
+    sum(rank, out, count, contributors, TensorParallelSum::StoreFp32, partials);
+}
+
+void RankTeam::exchange(std::size_t rank, __nv_bfloat16* out, std::int64_t count,
+                        std::size_t contributors) {
+    sum(rank, out, count, contributors, TensorParallelSum::StoreBf16,
+        TensorParallelPartials::Fp32);
+}
+
+void RankTeam::sum(std::size_t rank, void* out, std::int64_t count, std::size_t contributors,
+                   TensorParallelSum kind, TensorParallelPartials partials) {
     pending_[rank] = out;
     meet(rank, [&] {
         const std::size_t slot  = exchanges_ % TensorParallelExchange::kSlots;
         const std::size_t bytes = std::size_t(count) * sizeof(float);
-        constexpr auto sum      = TensorParallelSum::StoreFp32;
         for (std::size_t r = 0; r < ranks(); ++r) {
             const RankBinding bind(context_, r);
-            exchange_->publish(r, slot, r < contributors ? bytes : 0, pending_[r], stream(r), sum,
+            exchange_->publish(r, slot, r < contributors ? bytes : 0, pending_[r], stream(r), kind,
                                {}, partials);
         }
         for (std::size_t r = 0; r < ranks(); ++r) {
             const RankBinding bind(context_, r);
-            exchange_->reduce(r, slot, pending_[r], count, contributors, stream(r), sum, {},
+            exchange_->reduce(r, slot, pending_[r], count, contributors, stream(r), kind, {},
                               partials);
         }
         for (std::size_t r = 0; r < ranks(); ++r) {
             const RankBinding bind(context_, r);
-            exchange_->complete(r, slot, pending_[r], count, stream(r), sum, {}, partials);
+            exchange_->complete(r, slot, pending_[r], count, stream(r), kind, {}, partials);
         }
         ++exchanges_;
     });
@@ -215,6 +230,22 @@ void RankTeam::broadcast(std::size_t rank, void* buffer, std::size_t bytes) {
             CUDA_CHECK(cudaStreamWaitEvent(stream(0), marks[r][copy], 0));
         }
     }
+}
+
+void RankTeam::gather(std::size_t rank, const void* part, std::size_t bytes,
+                      std::span<void* const> into) {
+    if (gather_links_.empty()) { throw std::logic_error("a rank team without gather links"); }
+    const std::size_t slot = gathers_ % gather_links_.front().slots();
+    gather_bytes_[rank]    = bytes;
+    if (rank != 0 && bytes != 0) { gather_links_[rank - 1].send(part, bytes, slot, stream(rank)); }
+    meet(rank);
+    if (rank == 0) {
+        for (std::size_t r = 1; r < ranks(); ++r) {
+            if (gather_bytes_[r] == 0) { continue; }
+            gather_links_[r - 1].recv(into[r], gather_bytes_[r], slot, stream(0));
+        }
+    }
+    meet(rank, [&] { ++gathers_; });
 }
 
 void RankTeam::fork(std::size_t rank) {

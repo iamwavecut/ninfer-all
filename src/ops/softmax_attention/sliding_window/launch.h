@@ -11,8 +11,8 @@ enum class SlidingWindowAttentionRoute {
     SplitKv,
 };
 
-// The registered head geometries of 128 lanes: 32 query heads over 8 KV heads (T up to 16), and
-// 16 over 2 (T up to 8, one MMA row tile of 64 query rows a KV head).
+// The registered head geometries of 128 lanes: 32 query heads over 8 KV heads and 16 over 4, half
+// of them (T up to 16), and 16 over 2 (T up to 8, one MMA row tile of 64 query rows a KV head).
 [[nodiscard]] bool sliding_window_attention_heads_registered(AttentionHeadGeometry geometry);
 [[nodiscard]] std::int32_t sliding_window_attention_max_tokens(AttentionHeadGeometry geometry);
 
