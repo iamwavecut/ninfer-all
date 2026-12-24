@@ -88,7 +88,7 @@ EngineOptions with_family_context_cache(EngineOptions options) {
         option = "--graft";
     } else if (options.slot_auto_save.enabled) {
         option = "--auto-save-evicted";
-    } else if (options.suspend.enabled) {
+    } else if (options.suspend.enabled && !options.suspend.where_supported) {
         option = "--model-suspend";
     }
     if (option != nullptr) {
@@ -96,6 +96,7 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     " applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM "
                                     "artifacts");
     }
+    options.suspend.enabled    = false;
     options.context_cache.mode = ContextCacheMode::Legacy;
     if (!options.context_cache.host_cache_sharing) {
         options.context_cache.host_cache_sharing = true;

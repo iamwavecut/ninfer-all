@@ -489,6 +489,11 @@ bool same_assistant_turn(const ChatTurn& left, const ChatTurn& right) {
     return true;
 }
 
+// The value this server writes for a reasoning Item's raw text.
+std::string mirrored(const std::string& reasoning) {
+    return std::string(kReasoningMirror) + reasoning;
+}
+
 int test_response_output_history_round_trip() {
     const OpenAIResponsesCreateRequest source = parse_openai_responses_create_request(
         Json{{"model", "m"},
@@ -522,8 +527,13 @@ int test_response_output_history_round_trip() {
     }
     input.push_back(Json{{"type", "message"}, {"role", "user"}, {"content", "Continue"}});
     Json plain_input = input;
+    // As Codex returns it: without the raw text.
+    Json mirror_input = input;
     for (Json& item : plain_input) {
         if (item.at("type") == "reasoning") { item.erase("encrypted_content"); }
+    }
+    for (Json& item : mirror_input) {
+        if (item.at("type") == "reasoning") { item.erase("content"); }
     }
     const OpenAIResponsesCreateRequest replay = parse_openai_responses_create_request(
         Json{{"model", "m"},
@@ -533,11 +543,20 @@ int test_response_output_history_round_trip() {
         limits());
     const OpenAIResponsesCreateRequest plain_replay = parse_openai_responses_create_request(
         Json{{"model", "m"}, {"input", std::move(plain_input)}, {"store", false}}, limits());
+    const OpenAIResponsesCreateRequest mirror_replay = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"input", std::move(mirror_input)}, {"store", false}}, limits());
 
     int failures = 0;
     failures += check(
+        mirror_replay.prompt.input_turns.size() == 5 &&
+            same_assistant_turn(mirror_replay.prompt.input_turns[1],
+                                plain_replay.prompt.input_turns[1]) &&
+            mirror_replay.prompt.input_items.at(1).at("content") ==
+                plain_replay.prompt.input_items.at(1).at("content"),
+        "a reasoning Item with only this server's encrypted_content lost its text");
+    failures += check(
         built.output_history.size() == 1 && replay.prompt.input_turns.size() == 5 &&
-            built.output_items[0].at("encrypted_content") == outcome.reasoning &&
+            built.output_items[0].at("encrypted_content") == mirrored(outcome.reasoning) &&
             same_assistant_turn(replay.prompt.input_turns[1], built.output_history[0]) &&
             same_assistant_turn(replay.prompt.input_turns[1], plain_replay.prompt.input_turns[1]),
         "Reasoning Items did not round-trip without changing prompt or cache semantics");
@@ -1295,7 +1314,7 @@ int test_response_object() {
         check(response.at("reasoning").at("summary") == "concise" &&
                   response.at("output")[0].at("summary") == summary &&
                   response.at("output")[0].at("content")[0].at("text") == "thought" &&
-                  response.at("output")[0].at("encrypted_content") == "thought",
+                  response.at("output")[0].at("encrypted_content") == mirrored("thought"),
               "reasoning placeholders preserve raw reasoning in both replays");
     failures += check(response.at("max_output_tokens").is_null(),
                       "omitted output budget remains null in the response");
@@ -1344,7 +1363,7 @@ int test_response_object() {
                           limited.body.at("completed_at").is_null() &&
                           limited.body.at("output").size() == 1 &&
                           limited.body.at("output")[0].at("type") == "reasoning" &&
-                          limited.body.at("output")[0].at("encrypted_content") == "thought",
+                          limited.body.at("output")[0].at("encrypted_content") == mirrored("thought"),
                       "reasoning-only incomplete output does not invent an empty message");
 
     GenerationOutcome tools = sample_outcome();
@@ -1481,7 +1500,7 @@ int test_sse_sequence_and_failures() {
             failures += check(payload.at("output_index") == 0 &&
                                   payload.at("item").at("id") == reasoning_id &&
                                   payload.at("item").at("summary") == summary &&
-                                  payload.at("item").at("encrypted_content") == "thought",
+                                  payload.at("item").at("encrypted_content") == mirrored("thought"),
                               "reasoning output_item.done carries the complete raw mirror");
         } else if (type.starts_with("response.reasoning_summary_")) {
             failures +=
@@ -1537,7 +1556,7 @@ int test_sse_sequence_and_failures() {
             parse_event(wire.back())
                     .at("response")
                     .at("output")[0]
-                    .at("encrypted_content") == "thought" &&
+                    .at("encrypted_content") == mirrored("thought") &&
             text_deltas == "answer",
         "SSE starts, reconstructs output, and terminates canonically");
 
@@ -1666,7 +1685,7 @@ int test_sse_reasoning_after_content() {
                           text_of(done[1]) == "answer" &&
                           text_of(done[2]) == ", second thought" &&
                           text_of(done[3]) == ", amended" &&
-                          done[2].at("encrypted_content") == ", second thought",
+                          done[2].at("encrypted_content") == mirrored(", second thought"),
                       "reasoning after content did not stream as Items in the model's order");
     bool same_output = output.size() == done.size();
     for (std::size_t i = 0; same_output && i < done.size(); ++i) {

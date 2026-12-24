@@ -996,7 +996,7 @@ Continue a Chat Completions request's trailing assistant message in place, as `/
 
 Accept assistant text or reasoning after a `function_call` in the same Responses input turn. The template renders the text and reasoning before the calls. By default this order fails with `invalid_assistant_history`.
 
-This option also accepts Responses reasoning Items with only a summary or `encrypted_content`. The server retains the metadata in the input Items. Only raw `reasoning_text` enters the prompt. Malformed content still fails validation.
+This option also accepts Responses reasoning Items with only a summary or another server's `encrypted_content`. The server retains the metadata in the input Items. Only raw `reasoning_text`, or the `encrypted_content` this server wrote, enters the prompt. Malformed content still fails validation.
 
 #### `--lenient-image-detail`
 

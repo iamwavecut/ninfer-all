@@ -246,7 +246,8 @@ Graphs, block tables and Host caches stay as they are. A resume maps fresh memor
 addresses, uploads the weights and copies the retained state back, so conversations retained before
 the suspend reuse their prefixes afterwards exactly as before. It needs CUDA virtual memory
 management on every device and cannot be combined with `--wddm-evictable-budget`. The other
-families have no suspend and refuse the flag at startup.
+families have no suspend and refuse the flag at startup, except where a
+[router](https://iamwavecut.github.io/ninfer-all/docs/routing.html#several-models-router) gives it to all its models.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/models/qwen3.8-27b/suspend -d '{}'

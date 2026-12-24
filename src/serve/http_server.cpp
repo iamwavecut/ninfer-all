@@ -1232,10 +1232,37 @@ void HttpServer::handle_lora_adapters(const httplib::Request& req, httplib::Resp
 }
 
 void HttpServer::handle_props(const httplib::Request& req, httplib::Response& res) const {
+    const std::string build_info =
+        "ninfer " + options_.build_version +
+        (options_.build_toolchain.empty() ? "" : " (" + options_.build_toolchain + ")");
+    // llama.cpp's WebUI recognises a router by the role in the properties of no named model.
+    const bool router = registry_->router() && !req.has_param("model");
+    const auto send   = [&](nlohmann::json props) {
+        if (router) {
+            props["role"]            = "router";
+            props["max_instances"]   = registry_->policy().models_max;
+            props["models_autoload"] = registry_->policy().autoload;
+        }
+        // --ui-config-file: the WebUI takes these as its defaults where the user changed nothing.
+        if (!options_.ui_settings.empty()) {
+            props["ui_settings"] = nlohmann::json::parse(options_.ui_settings);
+        }
+        res.set_content(props.dump(), "application/json");
+    };
     ModelRegistry::Lease lease;
     try {
         lease = lease_query_model(req);
     } catch (const ApiException& exception) {
+        if (router) {
+            // No model is loaded: the fields of llama.cpp's router, which has none of its own either.
+            send({{"model_alias", "ninfer-serve"},
+                  {"model_path", "none"},
+                  {"default_generation_settings",
+                   {{"n_ctx", 0}, {"params", nlohmann::json::object()}}},
+                  {"build_info", build_info},
+                  {"cors_proxy_enabled", options_.webui_mcp_proxy}});
+            return;
+        }
         write_openai_error(res, exception.error());
         return;
     }
@@ -1270,9 +1297,7 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
         {"model_alias", lease.model()},
         {"model_path", options.artifact_path},
         {"modalities", {{"vision", options.enable_vision}, {"audio", false}}},
-        {"build_info",
-         "ninfer " + options_.build_version +
-             (options_.build_toolchain.empty() ? "" : " (" + options_.build_toolchain + ")")},
+        {"build_info", build_info},
         {"is_sleeping", service.residency().state == ninfer::ModelResidency::Suspended},
         {"endpoint_slots", true},
         {"endpoint_props", true},
@@ -1280,11 +1305,7 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
         // The WebUI ungreys its "Use llama-server proxy" option from this flag alone.
         {"cors_proxy_enabled", options_.webui_mcp_proxy},
     };
-    // --ui-config-file: the WebUI takes these as its defaults where the user changed nothing.
-    if (!options_.ui_settings.empty()) {
-        props["ui_settings"] = nlohmann::json::parse(options_.ui_settings);
-    }
-    res.set_content(props.dump(), "application/json");
+    send(std::move(props));
 }
 
 ModelDescription HttpServer::model_description(const ModelRegistry::Lease& lease) const {
@@ -1315,8 +1336,9 @@ void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) 
             models.push_back(std::move(description));
             continue;
         }
-        models.push_back(ModelDescription{.id           = status.id,
-                                          .status       = model_state_name(status.state),
+        models.push_back(ModelDescription{.id            = status.id,
+                                          .max_model_len = status.max_context,
+                                          .status        = model_state_name(status.state),
                                           .loaded_facts = false,
                                           .args         = status.arguments,
                                           .aliases      = status.aliases,
@@ -1496,7 +1518,8 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
         return;
     }
     const auto status = registry_->status(*resolved);
-    res.set_content(make_model_object(ModelDescription{.id     = *resolved,
+    res.set_content(make_model_object(ModelDescription{.id            = *resolved,
+                                                       .max_model_len = status->max_context,
                                                        .status = model_state_name(status->state),
                                                        .loaded_facts = false,
                                                        .args         = status->arguments,
@@ -1519,7 +1542,8 @@ ModelRegistry::Lease HttpServer::lease_model(std::string_view model, const httpl
         if (request != nullptr && registry_->has_copies(model)) {
             marks = conversation_marks(*request);
         }
-        ModelRegistry::Lease lease = registry_->acquire(model, autoload, marks);
+        ModelRegistry::Lease lease = registry_->acquire(
+            model, autoload, marks, [&req] { return client_disconnected(req); });
         (void)model_facts(lease);
         return lease;
     } catch (const ModelUnknown& error) {
@@ -1543,6 +1567,13 @@ ModelRegistry::Lease HttpServer::lease_model(std::string_view model, const httpl
         api.type    = "server_error";
         api.param   = "model";
         api.code    = "model_load_failed";
+        api.message = error.what();
+        throw ApiException(std::move(api));
+    } catch (const ModelWaitCancelled& error) {
+        ApiError api;
+        api.status  = 499;
+        api.type    = "request_cancelled";
+        api.code    = "client_disconnected";
         api.message = error.what();
         throw ApiException(std::move(api));
     }
@@ -1646,7 +1677,7 @@ void HttpServer::handle_models_sse(const httplib::Request&, httplib::Response& r
     prepare_sse_response(res);
     auto cursor = std::make_shared<std::uint64_t>(0);
     res.set_chunked_content_provider(
-        "text/event-stream", [this, cursor](std::size_t, httplib::DataSink& sink) -> bool {
+        kEventStreamType, [this, cursor](std::size_t, httplib::DataSink& sink) -> bool {
             std::vector<ModelEvent> events;
             *cursor = registry_->events(*cursor, std::chrono::seconds(5), events);
             std::string out;

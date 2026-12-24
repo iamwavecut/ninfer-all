@@ -16,8 +16,10 @@ starts one server process per model, every model here is an Engine in the one pr
   --max-context 65536 --sleep-idle-seconds 600
 ```
 
-- `--models-dir DIR` serves every `.ninfer` directly in `DIR` under its file stem, and every
-  subdirectory holding exactly one `.ninfer` under the subdirectory's name.
+- `--models-dir DIR` serves every model directly in `DIR` under its file stem, and every
+  subdirectory holding exactly one model under the subdirectory's name. An n-gram or Engram table
+  artifact is no model of its own: a model that stores no table takes the one beside it whose
+  SHA-256 it names, or the only one there, as with `--ngram-table`, which overrides it.
 - `--models-preset FILE` is an INI file in llama.cpp's preset format. `[*]` holds options for every
   model; any other section is a model: `model = PATH` (or `artifact`), `alias = a, b` for further
   names, `load-on-startup = true`, and any serve option without its leading dashes, as in a
@@ -36,10 +38,15 @@ A request names its model in the body's `model` field (POST) or in the `model` q
 loaded is loaded first, or woken when it sleeps, unless `--no-models-autoload` is set (per request,
 `?autoload=0|1` overrides it; `--models-autoload` names the default); the request then fails with
 503 `model_not_loaded`. An unknown name
-is a 404 `model_not_found`, and a failed load a 503 `model_load_failed`.
+is a 404 `model_not_found`, and a failed load a 503 `model_load_failed` for every request that
+waited for it; the next request loads the model again. A request whose client disconnects stops
+waiting, and gives back a model that was draining for it.
 
 To make room, the least recently used model without requests in flight goes to sleep when it was
-started with [`--model-suspend`](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#model-suspend), and is unloaded otherwise. A sleeping model keeps
+started with [`--model-suspend`](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#model-suspend), and is unloaded otherwise. The option on the router's command line or in
+`[*]` applies to the models that have it, the Qwen3.5 core's; in a model's own section it is refused
+for another family. A model that cannot go to sleep, for example without the memory for its
+snapshot, is reported in the log and unloaded. A sleeping model keeps
 its Engine, host caches and retained conversations and gives back its device memory; it wakes in
 about two seconds where a cold load takes over ten (27B, RTX 3090: 1.8 s against 11.6 s), and its
 retained conversations reuse their prefixes as before. A model with requests in flight is never put
@@ -52,8 +59,8 @@ to the model the waiting request asked for before any other. A model under const
 the others in after the switch delay plus its longest running request, and the hold time keeps two
 loaded models from changing places on every request. `--models-switch-seconds 0` never drains a
 model. `--sleep-idle-seconds N` puts a model idle for N seconds to sleep (it needs
-`--model-suspend`) and `--unload-idle-seconds N` unloads one; both apply to a single-model server
-too. Only requests count as use: polling a model's state (`/props`, `/metrics`, `/slots`) does not
+`--model-suspend`) and `--unload-idle-seconds N` unloads one, unless it was suspended with
+`auto_resume` off; both apply to a single-model server too. Only requests count as use: polling a model's state (`/props`, `/metrics`, `/slots`) does not
 keep it awake. A model whose Engine fails Engine-wide is unloaded and loads again on its next request
 (see [Stop the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server)).
 
@@ -66,14 +73,16 @@ sent during the switch waited for Qwen's answer and Bonsai's load (8.8 s).
 
 | Method and path | Behavior |
 |---|---|
-| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.draining` while a loaded model takes no new requests to make way for another, `status.failed` and `status.error` after a failed load, `aliases`, `path`; a loaded or sleeping model adds the fields of [`GET /v1/models`](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#models) |
+| `GET /models` | every catalog model: `status.value` (`unloaded`, `loading`, `loaded`, `sleeping`, `unloading`), `status.args` (its serve arguments), `status.draining` while a loaded model takes no new requests to make way for another, `status.failed` and `status.error` after a failed load, `aliases`, `path`, `max_model_len` (`--max-context`); a loaded or sleeping model adds the fields of [`GET /v1/models`](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#models) |
 | `POST /models/load` | `{"model": "<id>"}`: load the model, or wake it when it sleeps |
 | `POST /models/unload` | `{"model": "<id>"}`: unload it once its requests have finished |
 | `POST /models/sleep` | `{"model": "<id>"}`: NInfer's addition, put an idle model to sleep; `409 model_busy` while it has requests |
 | `GET /models/sse` | one event per status change: `{"model": "<id>", "event": "model_status", "data": {"status": "<state>"}}`, with `failed` and `error` after a failed load |
 
 Read-only endpoints (`/props`, `/slots`, `/v1/load`, `/metrics`, `/v1/models/{id}/residency`) report
-a sleeping model as it is and neither load nor wake it. Neither do `/tokenize`, `/detokenize` and
+a sleeping model as it is and neither load nor wake it. `/props` without a `model` carries
+llama.cpp's router fields `role: "router"`, `max_instances` and `models_autoload`, by which its
+WebUI recognises a router, also while no model is loaded. Neither do `/tokenize`, `/detokenize` and
 `/apply-template`, which run on the host. The `/models` routes exist on a single-model server too,
 whose catalog is its one model.
 

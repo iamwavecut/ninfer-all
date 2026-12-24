@@ -419,7 +419,7 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
-            "text/event-stream",
+            kEventStreamType,
             [service, stream, encoder, lifecycle, return_progress,
              live_timings](std::size_t, httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {

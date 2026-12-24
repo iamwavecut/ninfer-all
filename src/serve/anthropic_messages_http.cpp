@@ -162,7 +162,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
-            "text/event-stream",
+            kEventStreamType,
             [this, service, stream, encoder, lifecycle](std::size_t,
                                                         httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
