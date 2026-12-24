@@ -689,6 +689,16 @@ DMTP or DSpine drafter artifact trained for the model.
 
 DMTP takes 2 to 7 drafts including the first MTP token (default 7). `1..15` for MTP, DFlash and DFlash2; `1..7` for the DFlash2 drafters of Qwen3.8-Flash-Next and Inkling 2 (their block of 8), Gemma 4's assistant and its DFlash and DSpark drafters; DSpark up to its block, `1..5` on DeepSeek-V4.1 and `1..7` on Inkling 2 and Gemma 4; for DSpine up to its block less one and at most 15, or 7 on Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2; `1..3` for Mistral 5 Nano's MTP block.
 
+#### `--batch-draft-tokens`
+
+`--batch-draft-tokens A,B,...` · **Default** `1,1,0`. Each value 0 to 15.
+
+For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting) with
+explicit `--spec dflash2`: the most drafts each request takes in a round of two requests, of three
+and so on; the last value holds for every larger round, `0` leaves those to plain steps. A request
+alone keeps `--draft-tokens`, which also bounds the list. A round verifies at most 64 tokens, the
+anchors included, for at most 8 requests. Rounds run while they decode faster than plain steps.
+
 #### `--no-draft-probes`
 
 **Default** probes on. For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#fixed-draft-rounds)

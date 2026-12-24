@@ -175,6 +175,23 @@ lookup, and decodes without drafts while as many requests commit tokens faster t
 ([below](#drafts-with-several-slots)). Above 8 it chooses no drafter.
 The drafter's block size minus one limits the number of drafts in all cases.
 
+Requests that decode together share a round. By default two or three of them take one draft each and
+four or more none, whatever `--draft-tokens` says. `--batch-draft-tokens A,B,...` sets the most
+drafts a request takes in a round of two requests, of three and so on.
+
+| Requests, text | Default | 1 draft | 2 | 3 | 4 | 5 |
+|---|---:|---:|---:|---:|---:|---:|
+| Two, chat | 98.1 | 98.2 | 103.7 | 102.1 | 98.6 | 94.8 |
+| Two, code | 113.1 | 111.4 | 127.6 | 131.3 | 130.7 | 137.0 |
+| Four, chat | 153.8 | 165.8 | 162.2 | 162.2 | 147.7 | 145.0 |
+| Four, code | 158.6 | 179.5 | 194.5 | 194.9 | 156.3 | 155.8 |
+
+Decode tok/s in all on two RTX 5060 Ti with tensor parallelism (24 December 2026): the NVFP4
+artifact, `--draft-tokens 7`, six or eight prompts of 300 tokens an answer at temperature 1. Four
+requests with four or five drafts decode mostly by plain steps, which the Engine found faster. A
+second run of two drafts for four requests gave 162.3 and 194.6. With `--gumbel-sampling` and
+`--batch-draft-tokens 3,2,2` the rows read 109.3, 138.2, 168.4 and 198.9 (two runs).
+
 Use `--spec dflash2 --draft-tokens N` for 1 to 15 drafts, or `--spec none` to turn drafting off.
 Seven proposals and the current token fit the eight-row verification kernel. Wider rounds can
 save more steps on predictable code but cost more on prose.

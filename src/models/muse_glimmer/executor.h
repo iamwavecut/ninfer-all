@@ -71,6 +71,9 @@ struct ExecutorOptions {
     std::uint32_t draft_tree = 0;
     // Drafts of a context lookup a verification may carry per sequence (0: no lookup).
     std::uint32_t lookup_tokens = 0;
+    // Rows a verification of several sequences may take, their anchors included (at least one draft
+    // each for up to three sequences where anything drafts).
+    std::uint32_t shared_rows = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     // Drafts with the model's DFlash2 drafter (Model::dflash2()).
@@ -154,6 +157,8 @@ public:
     // The DFlash2 block includes its anchor. A lookup can use up to 128 verification rows.
     static constexpr std::uint32_t kMaxDrafts       = 15;
     static constexpr std::uint32_t kMaxLookupDrafts = 127;
+    // The most sequences a drafter's call takes.
+    static constexpr std::uint32_t kMaxDraftedSequences = 8;
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();

@@ -106,6 +106,10 @@ struct SpeculativeOptions {
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
+    // Muse DFlash2: the drafts each request may take in a round of two requests, of three and so
+    // on, the last for every larger round (0: plain steps). Empty: one for two or three requests,
+    // none for more. Rounds still run only while they commit tokens faster than plain steps.
+    std::vector<std::uint32_t> batch_draft_tokens;
     // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
     bool draft_probes = true;
     // Keep the one-row NVFP4 projection arithmetic for Muse DFlash2 target verification.

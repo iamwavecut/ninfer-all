@@ -200,7 +200,7 @@ constexpr std::uint32_t kDraftKey        = 1U << 24;
 constexpr std::uint32_t kRewindSlack = 64;
 
 // The most sequences a drafter's call takes.
-constexpr std::uint32_t kSpineRows = 8;
+constexpr std::uint32_t kSpineRows = Executor::kMaxDraftedSequences;
 
 // The head columns of one FP32 plane. A divided head takes as many, since a product's route, and so
 // its rounding, follows its width.
@@ -1146,11 +1146,12 @@ struct Executor::Impl {
     static constexpr int kMlpRows  = 512; // tokens per FP32 [gate; up] plane
 
     // Rows of a decode or verification call: a decode step of every sequence (up to
-    // ops::kMaximumDecodeRows), a verification of one sequence's anchor and drafts, or of up to
-    // three sequences' anchors and one draft each.
+    // ops::kMaximumDecodeRows), a verification of one sequence's anchor and drafts, or of several
+    // sequences' anchors and the drafts a shared round leaves each.
     [[nodiscard]] int decode_rows() const {
         return std::max<int>({int(options.sequences), int(verify_drafts) + 1,
-                              verify_drafts > 0 ? 2 * std::min<int>(int(options.sequences), 3) : 1});
+                              verify_drafts > 0 ? 2 * std::min<int>(int(options.sequences), 3) : 1,
+                              int(options.shared_rows)});
     }
 
     // Rows the staging buffers hold: a prompt chunk's tokens or a decode call's rows.

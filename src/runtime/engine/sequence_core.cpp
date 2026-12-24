@@ -292,6 +292,8 @@ struct SequenceCore<Instance>::Impl {
     // (--draft-tokens).
     // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
     const std::uint32_t lookup_drafts, copy_drafts, model_drafts;
+    // Drafts a request in a round of several (--batch-draft-tokens; empty: round_drafts' rule).
+    const std::vector<std::uint32_t> shared_drafts;
     const SpeculativeBackend backend;
     const bool draft_probes;
     // Verify through the first edge or prefix at or below the requested probability.
@@ -390,6 +392,7 @@ struct SequenceCore<Instance>::Impl {
           copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
                                            SpeculativeOptions::kAutomaticLookupDraftTokens)),
           model_drafts(i.executor->draft_tokens()),
+          shared_drafts(options.speculative.batch_draft_tokens),
           backend(options.speculative.backend),
           draft_probes(options.speculative.draft_probes),
           joint_floor(options.speculative.draft_min_joint_p.has_value()),
@@ -2530,8 +2533,8 @@ struct SequenceCore<Instance>::Impl {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
         // The drafter's drafts a round, and a context lookup's.
-        const std::uint32_t steps        = round_drafts(decoding, model_drafts);
-        const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
+        const std::uint32_t steps        = round_drafts(decoding, model_drafts, shared_drafts);
+        const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts, shared_drafts);
         const std::uint32_t copy_steps   = std::min(lookup_steps, copy_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {

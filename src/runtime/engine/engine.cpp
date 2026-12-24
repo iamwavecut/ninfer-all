@@ -431,6 +431,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
             "each require Muse Glimmer generation "
             "with --spec dflash2, one slot and no --adaptive-mtp");
     }
+    if (!speculative.batch_draft_tokens.empty() &&
+        (options.purpose != EnginePurpose::Generation ||
+         speculative.backend != SpeculativeBackend::DFlash2 ||
+         !runtime::is_muse_glimmer_artifact(options.artifact_path))) {
+        throw std::invalid_argument(
+            "--batch-draft-tokens requires Muse Glimmer generation with --spec dflash2");
+    }
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
         options.purpose != EnginePurpose::Generation) {
         return options;

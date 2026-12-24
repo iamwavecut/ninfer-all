@@ -8,6 +8,8 @@
 #include "models/expert_parallel.h"
 #include "models/kv_storage_name.h"
 #include "models/muse_glimmer/kv_format.h"
+#include "ninfer/ops/batch_rows.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
@@ -17,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <variant>
 
@@ -185,6 +188,23 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("Muse Glimmer verifies 1 to " + std::to_string(most_drafts) +
                                     " DFlash2 drafts a round (--draft-tokens)");
     }
+    std::uint32_t shared_rows = 0;
+    if (const std::span<const std::uint32_t> shared = speculative.batch_draft_tokens;
+        !shared.empty() && options.max_concurrency > 1) {
+        const std::uint32_t lanes =
+            std::min<std::uint32_t>(options.max_concurrency, kMaximumConcurrency);
+        const std::uint32_t widest = std::max(draft_tokens, lookups.rows);
+        shared_rows                = runtime::shared_round_rows(lanes, widest, shared);
+        if (shared_rows > std::uint32_t(ops::kMaximumDecodeRows) ||
+            (lanes > mg::Executor::kMaxDraftedSequences &&
+             runtime::round_drafts(lanes, widest, shared) != 0)) {
+            throw std::invalid_argument(
+                "Muse Glimmer: --batch-draft-tokens allows a round of up to " +
+                std::to_string(ops::kMaximumDecodeRows) + " rows, anchors included, and of up to " +
+                std::to_string(mg::Executor::kMaxDraftedSequences) +
+                " requests; end the list with 0 for more");
+        }
+    }
     const auto free_bytes = [] {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -253,6 +273,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.cuda_graphs   = resolve_cuda_graphs(options, false);
     executor.draft_tokens  = draft_tokens;
     executor.lookup_tokens = lookups.rows;
+    executor.shared_rows   = shared_rows;
     executor.dflash2       = dflash2;
     executor.draft_tree    = speculative.draft_tree;
     executor.draft_gemv_order = speculative.draft_gemv_order;

@@ -8,7 +8,9 @@
 #include "runtime/contract/lookup_draft.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
@@ -542,10 +544,30 @@ void verification_fits_one_round() {
     }
 }
 
+void shared_rounds_take_the_named_drafts() {
+    const std::array<std::uint32_t, 2> named{4, 3}; // two requests, three and more
+    require(round_drafts(1, 7, named) == 7, "a lone request keeps its own width");
+    require(round_drafts(2, 7, named) == 4 && round_drafts(3, 7, named) == 3 &&
+                round_drafts(4, 7, named) == 3 && round_drafts(9, 7, named) == 3,
+            "the last width holds for every larger round");
+    require(round_drafts(2, 2, named) == 2, "a round never passes its proposer's width");
+    for (unsigned n = 1; n <= 9; ++n) {
+        require(round_drafts(n, 7, {}) == round_drafts(n, 7), "no name keeps the rule");
+    }
+    const std::array<std::uint32_t, 2> none{3, 0};
+    require(round_drafts(2, 7, none) == 3 && round_drafts(4, 7, none) == 0,
+            "zero leaves larger rounds to plain steps");
+    require(shared_round_rows(4, 7, named) == 16 && shared_round_rows(2, 7, named) == 10 &&
+                shared_round_rows(1, 7, named) == 0 && shared_round_rows(4, 0, named) == 4 &&
+                shared_round_rows(4, 7, none) == 8,
+            "a round of several requests holds every anchor and draft");
+}
+
 } // namespace
 
 int main() {
     try {
+        shared_rounds_take_the_named_drafts();
         verification_fits_one_round();
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();

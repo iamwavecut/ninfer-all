@@ -111,6 +111,35 @@ Trace trace(models::muse_glimmer::Executor& e) {
     e.verify(one, std::span(next).first(kLookup + 1));
     keep(kLookup + 1);
     e.commit(one, {&kept, 1});
+    // A round of both sequences, each its anchor and drafts, reads what each reads alone, up to the
+    // rounding a round of as many rows of one sequence has: a product's route follows its width.
+    constexpr std::uint32_t kRow = kDrafts + 1;
+    const auto gap = [](const std::vector<float>& x, const std::vector<float>& y) {
+        float most = 0;
+        for (std::size_t v = 0; v < x.size(); ++v) { most = std::max(most, std::fabs(x[v] - y[v])); }
+        return most;
+    };
+    e.verify(two, std::span(next).first(2 * kRow));
+    const auto shared = keep(2 * kRow);
+    e.verify(one, std::span(next).first(2 * kRow));
+    const auto wide = test::shared_logits(e, 2 * kRow);
+    float apart = 0, rounding = 0;
+    for (std::uint32_t j = 0; j < 2; ++j) {
+        e.verify({&two[j], 1}, std::span(next).subspan(j * kRow, kRow));
+        const auto alone = test::shared_logits(e, kRow);
+        for (std::uint32_t r = 0; r < kRow; ++r) {
+            const auto& row = shared[j * kRow + r];
+            test::shared_expect(argmax(row) == argmax(alone[r]), "a shared round's greedy token");
+            apart = std::max(apart, gap(row, alone[r]));
+            if (j == 0) { rounding = std::max(rounding, gap(wide[r], alone[r])); }
+        }
+    }
+    std::cout << "a shared round's logits lie within " << apart << " of each sequence's alone, a "
+              << "wider round's of one sequence within " << rounding << '\n';
+    test::shared_expect(apart <= 2 * rounding, "a shared round's logits");
+    e.verify(two, std::span(next).first(2 * kRow));
+    const std::array<std::uint32_t, 2> both{3, 1};
+    e.commit(two, both);
     // Both sequences' next tokens in one prompt pass, then two branches after a shared prefix.
     const auto pieces = std::array{
         models::muse_glimmer::PromptPiece{0, std::span(next).first(30), true},
@@ -180,6 +209,7 @@ int main() {
         options.dflash2       = true;
         options.draft_tokens  = kDrafts;
         options.lookup_tokens = kLookup;
+        options.shared_rows   = 2 * (kDrafts + 1);
         options.kv_cache      = test::kv_from_env();
         models::muse_glimmer::Executor executor(*model, device, options);
         for (int pass = 0; pass < 2; ++pass) {
