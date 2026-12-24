@@ -99,14 +99,14 @@ n-gram table's 160,003,584 rows hold 128 values each (130 bytes as FP8 rows, 20.
 # Text, MTP block and the n-gram table in one file, experts as GGUF Q8_0 banks:
 python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_q8 \
   --components text,mtp,ngram --source ngram=models/Qwen4-35B-A3B \
-  --out models/qwen4-35b-a3b-q8-ninfer-v3.ninfer
+  --out models/qwen4-35b-a3b-q8-ninferall-v4.ninfer
 ```
 
 ```bash
 # The same with the release's Vision tower; the file is self-contained.
 python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_q8 \
   --components text,mtp,ngram,vision --source ngram=models/Qwen4-35B-A3B \
-  --out models/qwen4-35b-a3b-q8-vision-ninfer-v3.ninfer
+  --out models/qwen4-35b-a3b-q8-vision-ninferall-v4.ninfer
 ```
 
 `--components text` writes the model without its table, and `--components ngram` the table

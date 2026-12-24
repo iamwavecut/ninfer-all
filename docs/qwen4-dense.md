@@ -59,12 +59,12 @@ converter refuses `--source gguf` and `--source pack` for it.
 ```bash
 # Text and MTP block in one file.
 python3.11 -m tools.convert --model models/Qwen4-27B --recipe qwen4_dense \
-  --components text,mtp --out models/qwen4-27b-ninfer-v3.ninfer
+  --components text,mtp --out models/qwen4-27b-ninferall-v4.ninfer
 
 # With the Vision tower (`model.visual.*`) of a Qwen4ForConditionalGeneration checkpoint; the
 # folder also needs preprocessor_config.json and video_preprocessor_config.json.
 python3.11 -m tools.convert --model models/Qwen4-27B --recipe qwen4_dense \
-  --components text,mtp,vision --out models/qwen4-27b-vision-ninfer-v3.ninfer
+  --components text,mtp,vision --out models/qwen4-27b-vision-ninferall-v4.ninfer
 ```
 
 A checkpoint whose root has no `tokenizer.json` but a `tokenizer-compat` folder with one (the form
@@ -98,15 +98,15 @@ for Flash-Next.
 
 ```bash
 # One GPU.
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --max-context 32768
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --max-context 32768
 
 # MTP drafting from the model's MTP block.
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --max-context 32768 \
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --max-context 32768 \
   --spec mtp --draft-tokens 3
 
 # Two GPUs as pipeline stages, or dividing every layer.
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --devices 0,1 --max-context 65536
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --devices 0,1 --tensor-parallel \
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --devices 0,1 --max-context 65536
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --devices 0,1 --tensor-parallel \
   --max-context 65536
 ```
 
