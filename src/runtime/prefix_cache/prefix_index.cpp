@@ -183,6 +183,7 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
         candidate.filling_blocks   = path_blocks == 0 ? 0U : filling[path_blocks - 1U];
         candidate.tail             = snapshot.tail_len != 0;
         candidate.tail_on_device   = snapshot.tail_device_copy == CopyState::Resident;
+        candidate.tail_filling     = snapshot.tail_device_copy == CopyState::Filling;
         candidate.image_on_device  = snapshot.device_slot != kNoId;
         candidate.restore_bytes =
             static_cast<std::uint64_t>(candidate.host_only_blocks) * config_.block_bytes +
@@ -210,8 +211,12 @@ AdmissionChoice PrefixCacheIndex::choose(const MatchResult& match,
     std::uint64_t best_restore = 0;
     for (std::size_t i = 0; i < match.candidates.size(); ++i) {
         const MatchCandidate& candidate = match.candidates[i];
+        // Blocks that another restore is copying cost at most the wait for the whole of them.
+        const std::uint64_t copied =
+            candidate.restore_bytes +
+            static_cast<std::uint64_t>(candidate.filling_blocks) * config_.block_bytes;
         const double seconds =
-            config_.cost.restore_seconds(candidate.restore_bytes) +
+            config_.cost.restore_seconds(copied) +
             config_.cost.prefill_seconds(candidate.frontier, prompt_tokens - candidate.frontier);
         const bool better = seconds < best.predicted_seconds ||
                             (seconds == best.predicted_seconds && best.candidate &&

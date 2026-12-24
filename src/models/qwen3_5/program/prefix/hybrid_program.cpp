@@ -311,30 +311,32 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             lookup        = branched_tokens;
             lookup_tokens = n + 1U;
         }
-        pc::MatchResult match =
-            index.match(lookup, prompt.block_hashes, prompt.block_extras, lookup_tokens);
-        const auto filling = [](const pc::MatchResult& result) {
-            return std::any_of(
-                result.candidates.begin(), result.candidates.end(),
-                [](const pc::MatchCandidate& candidate) { return candidate.filling_blocks != 0; });
-        };
-        if (hybrid_->prefetch_landing() && filling(match)) {
-            // A prefetch (§6.6) is copying blocks this prompt resumes over: they land within a
-            // batch's copy time, and skipping them would pick a shallower source.
-            hybrid_->settle_prefetch();
-            match = index.match(lookup, prompt.block_hashes, prompt.block_extras, lookup_tokens);
-        }
-        quote->cached_prefix_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
         const std::vector<pc::TapExclusion> exclusions =
             prompt.vision_items.empty() ? std::vector<pc::TapExclusion>{}
                                         : media_exclusions(vision_ranges(prompt));
-        std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
-            return candidate.filling_blocks != 0 ||
-                   (candidate.restore_bytes != 0 && hybrid_restores_paused()) ||
-                   pc::inside_exclusion(candidate.frontier, exclusions) ||
-                   !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
-        });
-        const pc::AdmissionChoice choice = index.choose(match, lookup_tokens);
+        const auto usable_match = [&] {
+            pc::MatchResult result =
+                index.match(lookup, prompt.block_hashes, prompt.block_extras, lookup_tokens);
+            std::erase_if(result.candidates, [&](const pc::MatchCandidate& candidate) {
+                return (candidate.restore_bytes != 0 && hybrid_restores_paused()) ||
+                       pc::inside_exclusion(candidate.frontier, exclusions) ||
+                       !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
+            });
+            return result;
+        };
+        pc::MatchResult match      = usable_match();
+        pc::AdmissionChoice choice = index.choose(match, lookup_tokens);
+        if (choice.candidate && match.candidates[*choice.candidate].filling()) {
+            // Another admission or a prefetch (§6.6) is copying what this prompt resumes from. It
+            // lands within that restore's copy time, which the choice counted; a shallower source
+            // would take longer.
+            hybrid_->settle_restores();
+            match = usable_match();
+        }
+        quote->cached_prefix_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
+        std::erase_if(match.candidates,
+                      [](const pc::MatchCandidate& candidate) { return candidate.filling(); });
+        choice = index.choose(match, lookup_tokens);
         std::vector<std::size_t> order;
         if (choice.candidate) { order.push_back(*choice.candidate); }
         for (std::size_t i = 0; i < match.candidates.size(); ++i) {
@@ -769,7 +771,8 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
             return false;
         }
     }
-    const bool tail_restore  = tail != 0 && snapshot.tail_device_copy != pc::CopyState::Resident;
+    if (tail != 0 && snapshot.tail_device_copy == pc::CopyState::Filling) { return false; }
+    const bool tail_restore  = tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
     const bool image_restore = reuse != 0 && snapshot.device_slot == pc::kNoId;
     const bool backend_pool  = backend_kv_pages != nullptr;
     const auto restored = static_cast<std::uint32_t>(host_only.size()) + (tail_restore ? 1U : 0U);
@@ -1286,22 +1289,22 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
         const std::uint32_t full    = tap.frontier / kBlock;
         const std::uint32_t tail    = tap.frontier % kBlock;
         const bool anchored         = lane.path.size() >= full;
-        const bool tail_block_ready = tail == 0 || lane.path.size() > full;
+        // The lane's own page holds the tail once its block is published, and a finishing lane's
+        // partial page as soon as its tokens are; it is copied before the lane releases it. The
+        // published block may name another page: one that a restore is still filling with what
+        // this lane computed again.
+        const bool tail_written =
+            lane.path.size() > full ||
+            (finishing && sequence.kv && sequence.text_kv_valid >= tap.frontier &&
+             (!sequence.kv->backend ||
+              backend_kv_valid(sequence) >= hybrid_backend_frontier(tap.frontier)));
         std::optional<HybridBlockPages> tail_source;
-        if (anchored && tail != 0) {
-            if (tail_block_ready) {
-                tail_source = hybrid_->block(index.node(lane.path[full]).device_id);
-            } else if (finishing && sequence.kv && sequence.text_kv_valid >= tap.frontier &&
-                       (!sequence.kv->backend ||
-                        backend_kv_valid(sequence) >= hybrid_backend_frontier(tap.frontier))) {
-                // The finishing lane's own partial page holds the tail; it is copied before the
-                // lane releases it.
-                HybridBlockPages own{.text =
-                                         text_kv_addresses->logical_page(sequence.kv->text, full)};
-                if (sequence.kv->backend) {
-                    own.backend = backend_kv_addresses->logical_page(*sequence.kv->backend, full);
-                }
-                tail_source = own;
+        if (anchored && tail != 0 && tail_written && sequence.kv) {
+            tail_source.emplace(
+                HybridBlockPages{.text = text_kv_addresses->logical_page(sequence.kv->text, full)});
+            if (sequence.kv->backend) {
+                tail_source->backend =
+                    backend_kv_addresses->logical_page(*sequence.kv->backend, full);
             }
         }
         if (!anchored || (tail != 0 && !tail_source)) {

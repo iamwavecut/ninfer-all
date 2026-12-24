@@ -684,15 +684,10 @@ bool HybridPrefixCache::prefetch_landing() const noexcept {
                        [](const RestoreBatch& batch) { return batch.prefetch; });
 }
 
-void HybridPrefixCache::settle_prefetch() {
-    // One restore stream completes batches in submission order: the last prefetch batch's final
-    // event covers every batch submitted before it.
-    for (auto batch = landing_.rbegin(); batch != landing_.rend(); ++batch) {
-        if (batch->prefetch) {
-            CUDA_CHECK(ninfer::wait_for_event(batch->layers.back()));
-            break;
-        }
-    }
+void HybridPrefixCache::settle_restores() {
+    // One restore stream completes batches in submission order: the last batch's final event
+    // covers every batch before it.
+    if (!landing_.empty()) { CUDA_CHECK(ninfer::wait_for_event(landing_.back().layers.back())); }
     poll();
 }
 

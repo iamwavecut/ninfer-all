@@ -220,8 +220,8 @@ public:
     void detach_prefetch();
     // Whether a prefetch batch may still be landing.
     [[nodiscard]] bool prefetch_landing() const noexcept;
-    // Waits for every landing prefetch batch and publishes it.
-    void settle_prefetch();
+    // Waits for every landing batch, an admission's or a prefetch's, and publishes it.
+    void settle_restores();
 
     // Releases every reference the cache holds. The index is rebuilt empty.
     void clear() noexcept;
