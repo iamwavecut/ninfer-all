@@ -34,7 +34,8 @@ The endpoint supports:
   both apply the [default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit); llama.cpp's `n_predict` overrides
   both, as on llama.cpp's server, and any negative `n_predict` is no limit;
 - `temperature` (any value from `0`, with no upper bound), `top_p`, presence/frequency penalties
-  (any finite value), and signed integer `seed`;
+  (any finite value; they count the tokens the model sampled, not the guidance that closes its
+  thinking), and signed integer `seed`;
 - the compatible `top_k` and `min_p` (`0..1`) sampler extensions; `top_k` is a non-negative
   integer, and a value above the sampler's 64-candidate domain is clamped to 64 rather than
   rejected, on every endpoint and in `post_thinking`; the request log records the effective value;

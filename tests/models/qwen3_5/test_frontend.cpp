@@ -6009,6 +6009,47 @@ int test_qwen4_chat_template() {
     return failures;
 }
 
+// Raw output of a compact layout (Qwen4): its </think> token ends the count of the thinking tokens
+// as it does in decoded output, so a budget neither fires in the answer nor fails to close.
+int test_raw_compact_thinking_budget() {
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.architecture    = ninfer::models::Architecture::Qwen4Exp;
+    options.max_context     = 262144;
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), options);
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    const auto prompt  = frontend.prepare(std::move(input));
+    const auto session = [&](std::uint32_t budget) {
+        return frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.raw = true},
+                                            ninfer::ThinkingControlOptions{.budget = budget});
+    };
+    int failures      = 0;
+    auto closed       = session(3);
+    const auto answer = closed.preview_model(std::array<ninfer::TokenId, 6>{0, 248069, 0, 0, 0, 0},
+                                             20, ninfer::FinishReason::OutputLimit);
+    (void)closed.commit_preview();
+    failures += check(answer.accepted_tokens == 6 &&
+                          answer.continuation == ninfer::runtime::ContinuationAction::Decode &&
+                          closed.thinking_stats().model_thinking_tokens <= 2,
+                      "raw output counted the answer behind Qwen4's </think> as thinking");
+    auto open           = session(2);
+    const auto boundary = open.preview_model(std::array<ninfer::TokenId, 2>{0, 0}, 1000,
+                                             ninfer::FinishReason::OutputLimit);
+    (void)open.commit_preview();
+    const std::vector<ninfer::TokenId> control(open.pending_control_tokens().begin(),
+                                               open.pending_control_tokens().end());
+    failures +=
+        check(boundary.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl &&
+                  !control.empty() && control.back() == 248069,
+              "raw output of Qwen4 did not reach its thinking budget");
+    const auto applied = open.preview_control(control, 998);
+    (void)open.commit_preview();
+    failures += check(applied.accepted_tokens == control.size() && open.thinking_stats().applied,
+                      "raw output of Qwen4 did not close at its thinking budget");
+    return failures;
+}
+
 int test_qwen4_native_video_batches() {
     // The existing 40-frame, 8fps fixture exercises multiple temporal groups.
     // The two execution envelopes must produce identical model inputs and patch bytes.
@@ -6377,6 +6418,7 @@ int main() {
     failures += test_constrained_close_is_exact(frontend);
     failures += test_structured_thinking_control(frontend);
     failures += test_thinking_budget_message();
+    failures += test_raw_compact_thinking_budget();
     failures += test_thinking_budget_branches(frontend);
     failures += test_reasoning_loop_guard(frontend);
     failures += test_strict_call_ends_open_thinking(frontend);
