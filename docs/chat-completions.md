@@ -243,10 +243,12 @@ calls enters the template as two messages of one turn, so that its text renders 
 ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
 their original positions. A template without the `developer` role, one that raises on it or leaves
 the message out (DeepSeek-V4.1's, Inkling 2's, Mistral 5's), gets the message as a system message in
-the same place. With `--assistant-prefill` a final assistant
-message is an assistant prefill, as on `/v1/messages`: generation continues that turn in place
-instead of opening a new assistant turn after it. The prefill must be text only, and a prefill whose
-thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
+the same place. The assistant's turn opens after any last message: where the template writes no
+generation prompt after an answer or a leading system message, as Hy4-Flash's and DeepSeek-V4.1's
+do, NInfer adds the one that it writes after a user message. With `--assistant-prefill` a final
+assistant message is an assistant prefill, as on `/v1/messages`: generation continues that turn in
+place instead of opening a new assistant turn after it. The prefill must be text only, and a prefill
+whose thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
 `reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`, unless the server's
 default is thinking off (`--no-thinking`, or Gemma 4).
 
