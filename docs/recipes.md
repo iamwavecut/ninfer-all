@@ -556,7 +556,7 @@ Atomic Chat's GSQ-RCO IQ2_XXS build takes 123.0 GiB for them:
 
 ```bash
 hf download WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all \
-  DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --local-dir models
+  DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninferall-v4.ninfer --local-dir models
 hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all \
   DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
 ninfer-serve --config configs/deepseek-v4.1-flash-1214-host.ini
@@ -569,7 +569,7 @@ IQ2_XXS GGUF, reads the same table:
 
 ```bash
 hf download WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all \
-  DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --local-dir models
+  DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninferall-v4.ninfer --local-dir models
 hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all \
   DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
 ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-host.ini
