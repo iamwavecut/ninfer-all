@@ -7,6 +7,7 @@
 // - Tool calls: wrapped in `<tool_calls:opensource>...</tool_calls:opensource>`, each call as
 //   `<tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource>...</tool_call:opensource>`.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -20,7 +21,6 @@ namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
 enum class CallBlockState : std::uint8_t;
-struct ToolCallOutputContract;
 
 inline constexpr std::string_view kHy4ThinkOpen  = "<think:opensource>";
 inline constexpr std::string_view kHy4ThinkClose = "</think:opensource>";
@@ -80,6 +80,7 @@ private:
     [[nodiscard]] CallBlockState read_region(std::string_view region, bool quotes);
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
     std::size_t seeded_bytes_ = 0;

@@ -8,6 +8,7 @@
 // header itself (the chat template has no generation prompt) and decides whether it reasons; the
 // turn ends with `<|content_model_end_sampling|>`. All of these are special tokens.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -20,7 +21,6 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
-struct ToolCallOutputContract;
 
 inline constexpr std::string_view kInklingHeader    = "<|message_model|>";
 inline constexpr std::string_view kInklingThinking  = "<|content_thinking|>";
@@ -71,10 +71,16 @@ public:
     explicit InklingToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+
+    // A message ended or another began.
+    void begin_message();
+    // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
+    // the caller's stop tokens or strings.
+    [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
     bool in_call_ = false;

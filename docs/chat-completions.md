@@ -146,21 +146,32 @@ nested parameter opener; either makes the call malformed.
 
 The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escape either. A value of
 theirs may quote whole calls; a closing tag inside a value ends it only when the next argument or the
-end of the call follows. When a call breaks off inside a value, the text after it arrives at the end
-of the turn, and the call stays text when the output was cut there. A repeated argument keeps its
-last value.
+end of the call follows. A string of a Gemma 4 call may quote calls that hold no strings. When a call
+breaks off inside a value, the text after it arrives at the end of the turn, and the call stays text
+when the output was cut there. A repeated argument keeps its last value.
 
 A marker inside Markdown code is a quoted example and stays text: inside a fenced block (a run of
 three or more backticks or tildes, closed by a run of the same character at least as long on a line
-of its own) or inside inline code (an odd number of backticks earlier in the same paragraph; a
-blank line or a fence ends the paragraph). A marker after a closed fence still opens a call.
+of its own) or inside inline code (behind a run of backticks that no run of the same length has
+closed yet in the paragraph; a blank line or a fence ends the paragraph, and `''` closes a run of
+two, as in TeX). A marker after a closed fence still opens a call.
 
-A backtick that the model left unpaired opens no inline code. A call in the template's form behind
-one (`<tool_call>`, a line break, `<function=NAME>`) is therefore held back until what follows
-settles it: it is a call when the model ends its turn after it, and text when a closing backtick or
-other text follows, or when the output is cut. Everything else quoted in code streams as it arrives,
-and streamed and complete responses agree. Strict tools' grammar completes a call the model opens
-inside code; it is returned by the same rules.
+In the calls of Flint, Hy4-Flash, DeepSeek-V4.1, Muse Glimmer, Gemma 4, Inkling 2 and Mistral 5, what
+follows a call inside Markdown code settles it, since the model may have left the code open: it is a
+call when the model ends its turn or message after it, and text when anything but further calls
+follows, or when the output is cut. A further call that a blank line parts from the inline code
+before it is a call in either case. The values of a call count as one word: a fence or a backtick
+in them opens and closes nothing around it. A caller's stop string ends the output inside a call in
+Markdown code, not inside other calls. A Mistral 5 marker opens a call only before a function's name:
+at most 256 bytes on one line, without a backtick or another marker.
+
+In the Qwen form a call inside an open fence is always text. A backtick that the model left unpaired
+opens no inline code. A call in the template's form behind one (`<tool_call>`, a line break,
+`<function=NAME>`) is therefore held back until what follows settles it: it is a call when the model
+ends its turn after it, and text when a closing backtick or other text follows, or when the output
+is cut. Everything else quoted in code streams as it arrives, and streamed and complete responses
+agree. Strict tools' grammar completes a call the model opens inside code; it is returned by the
+same rules.
 
 Generated prose can quote tool-call markup before the real call. Unless the first marker's region
 opens with a complete call, each marker is tried in order, and the first complete region that

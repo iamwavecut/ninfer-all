@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -20,15 +21,6 @@ using Json = nlohmann::ordered_json;
 std::int32_t single_token(const Tokenizer& tokenizer, std::string_view text) {
     const std::vector<int> ids = tokenizer.encode(text);
     return ids.size() == 1 && tokenizer.is_special_token(ids.front()) ? ids.front() : -1;
-}
-
-// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
 }
 
 constexpr bool is_space(char byte) noexcept {
@@ -77,6 +69,16 @@ Json forced_calls(const ToolCallOutputContract& contract) {
                                   Json{{"type", "star"}, {"content", any_call(contract)}}})}};
 }
 
+constexpr std::size_t kMaxNameBytes = 256;
+
+// Whether `name`, the text behind an opener so far, can be the name of a function. The answer can
+// name the tag in its prose too.
+bool names_function(std::string_view name) {
+    name = trim(name);
+    return name.size() <= kMaxNameBytes && name.find_first_of("`\n") == std::string_view::npos &&
+           name.find(kMistral5CallOpen) == std::string_view::npos;
+}
+
 } // namespace
 
 Mistral5Markers Mistral5Markers::from(const Tokenizer& tokenizer) {
@@ -105,14 +107,12 @@ Mistral5ToolCallDecoder::Mistral5ToolCallDecoder(
     diagnostics_.marker_seen = true;
 }
 
-void Mistral5ToolCallDecoder::fail_call(std::string& published) {
-    diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-    // Only what the model produced: a forced call's opener and name came from the prompt.
-    if (!forced_) { published.append(kMistral5CallOpen); }
-    published.append(region_);
+void Mistral5ToolCallDecoder::close_call(bool read, std::string& published) {
+    text_.close_call(read, region_, {}, pending_, {published, calls_, diagnostics_});
     region_.clear();
     forced_ = false;
-    mode_   = Mode::Text;
+    // Text after a call that the answer's Markdown code holds makes the call an example.
+    mode_ = read && !text_.in_code() && !text_.holds_calls() ? Mode::BetweenCalls : Mode::Text;
 }
 
 std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
@@ -121,15 +121,14 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
     for (;;) {
         switch (mode_) {
         case Mode::Text: {
-            const std::size_t open = pending_.find(kMistral5CallOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kMistral5CallOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
-                return published;
+            constexpr std::array opens{kMistral5CallOpen};
+            bool behind_call = false;
+            if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}, &behind_call)
+                    .empty()) {
+                if (!behind_call) { return published; }
+                mode_ = Mode::BetweenCalls;
+                break;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + kMistral5CallOpen.size());
             mode_ = Mode::Name;
             break;
         }
@@ -138,8 +137,7 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
             const auto first = std::find_if_not(pending_.begin(), pending_.end(), is_space);
             pending_.erase(pending_.begin(), first);
             if (pending_.starts_with(kMistral5CallOpen)) {
-                pending_.erase(0, kMistral5CallOpen.size());
-                mode_ = Mode::Name;
+                mode_ = Mode::Text;
                 break;
             }
             if (pending_.empty() || kMistral5CallOpen.starts_with(pending_)) { return published; }
@@ -162,15 +160,23 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
                 const std::size_t hold = std::max(partial_suffix(pending_, kMistral5Arguments),
                                                   partial_suffix(pending_, kMistral5CallId));
                 name_.append(pending_, 0, pending_.size() - hold);
-                region_.append(pending_, 0, pending_.size() - hold);
                 pending_.erase(0, pending_.size() - hold);
-                return published;
+                if (names_function(name_)) { return published; }
+            } else {
+                name_.append(pending_, 0, end);
+                pending_.erase(0, end);
+            }
+            if (!names_function(name_)) {
+                text_.quote_opener(name_, pending_, {published, calls_, diagnostics_});
+                name_.clear();
+                forced_ = false;
+                mode_   = Mode::Text;
+                break;
             }
             const bool id_follows        = call_id < arguments;
             const std::string_view after = id_follows ? kMistral5CallId : kMistral5Arguments;
-            name_.append(pending_, 0, end);
-            region_.append(pending_, 0, end + after.size());
-            pending_.erase(0, end + after.size());
+            region_.append(name_).append(after);
+            pending_.erase(0, after.size());
             mode_ = id_follows ? Mode::CallId : Mode::Arguments;
             break;
         }
@@ -232,15 +238,13 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
             depth_     = 0;
             in_string_ = false;
             escaped_   = false;
-            if (!arguments.is_object() || name.empty()) {
-                fail_call(published);
-                break;
+            const bool read = arguments.is_object() && !name.empty();
+            if (read) {
+                calls_.push_back(
+                    GeneratedToolCall{.name = name, .arguments_json = arguments.dump()});
+                ++diagnostics_.structured_call_count;
             }
-            calls_.push_back(GeneratedToolCall{.name = name, .arguments_json = arguments.dump()});
-            ++diagnostics_.structured_call_count;
-            region_.clear();
-            forced_ = false;
-            mode_   = Mode::BetweenCalls;
+            close_call(read, published);
             break;
         }
         }
@@ -256,7 +260,7 @@ Mistral5ToolCallDecoder::Terminal Mistral5ToolCallDecoder::finish(bool ended_by_
     Terminal out;
     switch (mode_) {
     case Mode::Text:
-        out.content = pending_;
+        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
         break;
     case Mode::BetweenCalls:
         if (std::any_of(pending_.begin(), pending_.end(),
@@ -282,8 +286,10 @@ Mistral5ToolCallDecoder::Terminal Mistral5ToolCallDecoder::finish(bool ended_by_
     case Mode::Name:
     case Mode::CallId:
         // The turn ended inside a call: its arguments are incomplete.
+        if (mode_ == Mode::Name) { region_.append(name_); }
         region_.append(pending_);
-        fail_call(out.content);
+        (void)text_.finish_call(false, region_, ended_by_model,
+                                {out.content, calls_, diagnostics_});
         break;
     }
     pending_.clear();

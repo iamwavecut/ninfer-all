@@ -32,15 +32,7 @@ bool take_tagged(std::string_view text, std::size_t& at, std::string_view open,
     return true;
 }
 
-// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
-}
-
+constexpr std::array kCallOpens{kFlintCallOpen};
 constexpr std::array kValueOpens{kFlintValueOpen};
 constexpr std::array kBeforeValues{kFlintKeyClose};
 constexpr std::array kValueCloses{kFlintValueClose};
@@ -130,15 +122,10 @@ std::string FlintToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_call_) {
-            const std::size_t open = pending_.find(kFlintCallOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kFlintCallOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            if (text_.take_opener(pending_, kCallOpens, {published, calls_, diagnostics_})
+                    .empty()) {
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + kFlintCallOpen.size());
             in_call_                 = true;
             diagnostics_.marker_seen = true;
             region_.clear();
@@ -161,13 +148,9 @@ std::string FlintToolCallDecoder::feed(std::string_view text) {
         }
         in_call_     = false;
         holds_close_ = false;
-        if (state != CallBlockState::Read) {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            // Only what the model produced: a forced call's head came from the prompt.
-            if (seeded_bytes_ == 0) { published.append(kFlintCallOpen); }
-            published.append(region_, seeded_bytes_, std::string::npos);
-            published.append(kFlintCallClose);
-        }
+        text_.close_call(state == CallBlockState::Read && (quotes_ || !text_.holds_opener(region_)),
+                         std::string_view(region_).substr(seeded_bytes_), kFlintCallClose, pending_,
+                         {published, calls_, diagnostics_});
         region_.clear();
         seeded_bytes_ = 0;
     }
@@ -193,21 +176,20 @@ FlintToolCallDecoder::Terminal FlintToolCallDecoder::finish(bool ended_by_model)
             out.content  = feed(text);
             if (in_call_) { region_.append(std::exchange(pending_, {})); }
         }
-        read = read || !in_call_ || (ended_by_model && read_unclosed(false));
-        if (!in_call_) {
-            out.content.append(pending_);
-        } else if (read) {
-            // A forced turn that ends after its last argument is a complete call missing only its
-            // closing marker. Supplying that marker invents no argument byte; anything less
-            // complete does not parse and stays text.
-            if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { out.content.append(kFlintCallOpen); }
-            out.content.append(region_, seeded_bytes_, std::string::npos);
+        read = read || !in_call_ ||
+               (ended_by_model && !text_.holds_opener(region_) && read_unclosed(false));
+        // A forced turn that ends after its last argument is a complete call missing only its
+        // closing marker. Supplying that marker invents no argument byte; anything less
+        // complete does not parse and stays text.
+        if (in_call_ &&
+            text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
+                              {out.content, calls_, diagnostics_}) &&
+            seeded_bytes_ != 0) {
+            diagnostics_.forced_call_closed = true;
         }
-    } else {
-        out.content = pending_;
+    }
+    if (!in_call_) {
+        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
     }
     pending_.clear();
     region_.clear();

@@ -474,10 +474,14 @@ struct Turn {
 // Generates `tokens` and EOS, one round or one token per round.
 Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
               const ninfer::models::qwen3_5::PreparedPrompt& prompt,
-              std::vector<ninfer::TokenId> tokens, bool streamed) {
-    auto session =
-        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
-    tokens.push_back(kEosId);
+              std::vector<ninfer::TokenId> tokens, bool streamed, bool cut = false,
+              const std::vector<std::string>& stops = {}) {
+    ninfer::StopPolicy policy;
+    for (const std::string& text : stops) { policy.strings.push_back({.text = text}); }
+    auto session = frontend.make_output_session(prompt, policy,
+                                                ninfer::OutputOptions{.tool_name_max_length = 64});
+    // `cut`: the output limit ends the output, not the model.
+    if (!cut) { tokens.push_back(kEosId); }
     Turn turn;
     const auto commit = [&] {
         for (const ninfer::OutputDelta& delta : session.commit_preview()) {
@@ -485,10 +489,10 @@ Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
                 delta.text;
         }
     };
-    const auto budget = static_cast<std::uint32_t>(tokens.size() + 8);
+    auto budget = static_cast<std::uint32_t>(tokens.size() + (cut ? 0 : 8));
     if (streamed) {
         for (const ninfer::TokenId token : tokens) {
-            (void)session.preview_model(std::span(&token, 1), budget,
+            (void)session.preview_model(std::span(&token, 1), budget--,
                                         ninfer::FinishReason::OutputLimit);
             commit();
         }
@@ -641,6 +645,44 @@ void test_prompt_and_output() {
                            Json({{"city", "Paris"}, {"days", 3}}) &&
                        turn.calls[1].arguments_json == "{}",
                    "tool call output: [" + turn.reasoning + "] [" + turn.content + "]");
+            // Markdown code ends with its block: a fence left open there quotes no later call.
+            const Turn open = generate(frontend, tools,
+                                       joined({{kModelId, kTextId},
+                                               bytes("Run:\n```\nls"),
+                                               {kEndId, kModelId},
+                                               bytes("get_weather"),
+                                               {kCallId},
+                                               bytes(call),
+                                               {kEndId}}),
+                                       streamed);
+            expect(open.content == "Run:\n```\nls" && open.calls.size() == 1,
+                   "a call block after an open fence: [" + open.content + "]");
+            const Turn shown = generate(frontend, tools,
+                                        joined({{kModelId, kTextId},
+                                                bytes("```\n"),
+                                                {kCallId},
+                                                bytes(call),
+                                                {kEndId},
+                                                bytes("\n```")}),
+                                        streamed);
+            expect(shown.content == "```\n" + std::string(fi::kInklingCallOpen) + call +
+                                        std::string(fi::kInklingEnd) + "\n```" &&
+                       shown.calls.empty(),
+                   "a call that the answer only shows: [" + shown.content + "]");
+            // The output limit right behind the call, or in the next header: a call.
+            for (const std::vector<ninfer::TokenId>& rest :
+                 {std::vector<ninfer::TokenId>{}, std::vector<ninfer::TokenId>{kModelId}}) {
+                const Turn cut = generate(frontend, tools,
+                                          joined({{kModelId, kTextId},
+                                                  bytes("```\n"),
+                                                  {kCallId},
+                                                  bytes(call),
+                                                  {kEndId},
+                                                  rest}),
+                                          streamed, true);
+                expect(cut.content == "```\n" && cut.calls.size() == 1,
+                       "a call block that the output limit follows: [" + cut.content + "]");
+            }
         }
     }
     {
@@ -795,7 +837,7 @@ fi::InklingToolCallDecoder::Terminal run(const std::string& text, std::string& s
                                          std::string_view forced = {}) {
     fi::InklingToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(true);
     streamed += terminal.content;
     return terminal;
 }

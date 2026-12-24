@@ -6,6 +6,7 @@
 // Nothing closes a call: its object ends it, and the calls run to the end of the turn. The markers
 // are control tokens of the vocabulary. v11's `NAME[CALL_ID]ID[ARGS]` is read as the same call.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -18,7 +19,6 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
-struct ToolCallOutputContract;
 
 // The control tokens of Mistral 5's output markup; -1 where the vocabulary lacks one.
 struct Mistral5Markers {
@@ -67,12 +67,12 @@ public:
 private:
     enum class Mode : std::uint8_t { Text, Name, CallId, Arguments, BetweenCalls };
 
-    // The call read so far goes back to content as the model wrote it; the decoder reads text
-    // again.
-    void fail_call(std::string& published);
+    // The call read so far has ended: read into calls_, or content as the model wrote it.
+    void close_call(bool read, std::string& published);
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
     Mode mode_ = Mode::Text;
+    CallText text_;
     std::string pending_;
     // The current call's bytes after its opener, as the model wrote them; a forced call's start
     // came from the prompt and is not here.

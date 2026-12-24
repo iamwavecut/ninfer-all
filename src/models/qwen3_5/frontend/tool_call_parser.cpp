@@ -1101,72 +1101,328 @@ GeneratedToolCall normalize_untyped_tool_call(
 }
 
 void MarkdownCodeTracker::feed(std::string_view text) {
+    const auto blank = [](char byte) {
+        return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\f' || byte == '\v';
+    };
     for (const char byte : text) {
         if (byte == '\n') {
             end_line();
+            continue;
+        }
+        if (byte == '`') {
+            ++ticks_;
         } else {
-            line_.push_back(byte);
+            end_ticks();
+        }
+        // TeX quotes a word as ``word''.
+        if (span_ == 2 && byte == '\'' && apostrophe_) { span_ = 0; }
+        apostrophe_ = byte == '\'';
+        if (line_.lead == '\0') {
+            if (blank(byte)) { continue; }
+            line_ = {.lead = byte, .run = 1, .in_run = true};
+        } else if (line_.in_run && byte == line_.lead) {
+            ++line_.run;
+        } else {
+            line_.in_run = false;
+            line_.bare   = line_.bare && blank(byte);
+            line_.tail   = byte == line_.lead ? line_.tail + 1 : 0;
+            line_.closed = line_.closed || line_.tail == 3;
         }
     }
+}
+
+void MarkdownCodeTracker::end_ticks() noexcept {
+    if (ticks_ == 0) { return; }
+    if (span_ == 0) {
+        span_ = ticks_;
+    } else if (span_ == ticks_) {
+        span_ = 0;
+    }
+    ticks_ = 0;
+}
+
+// Three or more backticks or tildes, and an info string that does not close them on the same line
+// (that is inline code).
+bool MarkdownCodeTracker::opens_fence() const noexcept {
+    return (line_.lead == '`' || line_.lead == '~') && line_.run >= 3 && !line_.closed;
+}
+
+// A run of the opener's character at least as long as the opener's, followed only by white space,
+// so a content line such as `~~~shell` or a shorter `~~~` inside a `~~~~` block stays inside the
+// block.
+bool MarkdownCodeTracker::closes_fence() const noexcept {
+    return line_.lead == fence_ && line_.run >= fence_len_ && line_.bare;
+}
+
+void MarkdownCodeTracker::end_line() {
+    end_ticks();
+    if (fence_ != '\0') {
+        if (closes_fence()) { fence_ = '\0'; }
+        span_ = 0;
+    } else if (opens_fence()) {
+        // The fence ends the paragraph, so a backtick left unmatched before it opens nothing after
+        // it.
+        fence_     = line_.lead;
+        fence_len_ = line_.run;
+        span_      = 0;
+    } else if (line_.lead == '\0') {
+        span_ = 0; // a blank line ends the paragraph and any inline code left open in it
+    }
+    line_ = {};
+}
+
+bool MarkdownCodeTracker::in_code() const noexcept {
+    if (fence_ != '\0') { return !closes_fence(); }
+    // The backticks that the text ends with open or close inline code.
+    return ticks_ == 0 ? span_ != 0 : span_ != ticks_;
+}
+
+bool MarkdownCodeTracker::in_fence() const noexcept {
+    return fence_ != '\0' ? !closes_fence() : opens_fence();
+}
+
+std::size_t partial_suffix(std::string_view text, std::string_view marker) noexcept {
+    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
+    for (std::size_t size = maximum; size != 0; --size) {
+        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
+    }
+    return 0;
 }
 
 namespace {
 
-// `line` without its indentation.
-std::string_view unindented(std::string_view line) {
-    const std::size_t first = line.find_first_not_of(" \t\r\f\v");
-    return first == std::string_view::npos ? std::string_view{} : line.substr(first);
-}
-
-// Length of the leading run of `fence` characters.
-std::size_t run_length(std::string_view text, char fence) {
-    const std::size_t end = text.find_first_not_of(fence);
-    return end == std::string_view::npos ? text.size() : end;
-}
-
-// Whether an unindented line opens a fence: three or more backticks or tildes, and an info string
-// that does not close them on the same line (that is inline code).
-bool opens_fence(std::string_view line) {
-    return !line.empty() && (line[0] == '`' || line[0] == '~') && run_length(line, line[0]) >= 3 &&
-           line.substr(run_length(line, line[0])).find(std::string(3, line[0])) ==
-               std::string_view::npos;
+// `before` with what `now` has recorded since `split`.
+ToolCallParseDiagnostics recorded_since(ToolCallParseDiagnostics before,
+                                        const ToolCallParseDiagnostics& split,
+                                        const ToolCallParseDiagnostics& now) {
+    using Diagnostics = ToolCallParseDiagnostics;
+    for (const auto count :
+         {&Diagnostics::structured_call_count, &Diagnostics::empty_arguments_omitted,
+          &Diagnostics::schema_mismatch_arguments, &Diagnostics::duplicate_parameters_repaired,
+          &Diagnostics::recovered_call_count}) {
+        before.*count += now.*count - split.*count;
+    }
+    before.marker_seen = now.marker_seen;
+    before.recovered   = before.recovered || now.recovered_call_count != split.recovered_call_count;
+    if (now.fallback_reason != split.fallback_reason ||
+        now.recovered_call_count != split.recovered_call_count) {
+        before.fallback_reason = now.fallback_reason;
+    }
+    return before;
 }
 
 } // namespace
 
-void MarkdownCodeTracker::end_line() {
-    const std::string_view line = unindented(line_);
-    if (fence_ != '\0') {
-        // A closing fence is a run of the opener's character at least as long as the opener's,
-        // followed only by whitespace, so a content line such as `~~~shell` or a shorter `~~~`
-        // inside a `~~~~` block stays inside the block.
-        const std::size_t run = run_length(line, fence_);
-        if (run >= fence_len_ &&
-            line.find_first_not_of(" \t\r\f\v", run) == std::string_view::npos) {
-            fence_ = '\0';
-        }
-    } else if (opens_fence(line)) {
-        // The fence ends the paragraph, so a backtick left unmatched before it opens nothing after
-        // it.
-        fence_     = line[0];
-        fence_len_ = static_cast<std::uint32_t>(run_length(line, line[0]));
-        ticks_     = 0;
-    } else if (line.empty()) {
-        ticks_ = 0; // a blank line ends the paragraph and any inline code left open in it
+// What a call is in the Markdown of the answer around it, whatever its values hold.
+constexpr std::string_view kCallWord = "x";
+
+void CallText::publish(std::string_view text, Output out) {
+    code_.feed(text);
+    out.content.append(text);
+}
+
+void CallText::hold(std::string_view text) {
+    if (held_.empty()) { shown_ = code_; }
+    const std::size_t call = std::min(text.find_first_not_of(" \t\r\n"), text.size());
+    shown_.feed(text.substr(0, call));
+    if (call != text.size()) { shown_.feed(kCallWord); }
+    held_.append(text);
+}
+
+void CallText::settle() {
+    held_.clear();
+    outside_.reset();
+    space_.clear();
+}
+
+void CallText::release(Output out) {
+    const auto first = out.calls.begin() + static_cast<std::ptrdiff_t>(first_);
+    if (outside_) {
+        out.calls.erase(first, out.calls.begin() + static_cast<std::ptrdiff_t>(outside_->call));
+        out.diagnostics = recorded_since(before_, outside_->before, out.diagnostics);
+        code_           = shown_;
+        out.content.append(held_, 0, outside_->text);
+        publish(space_, out);
     } else {
-        ticks_ += static_cast<std::uint32_t>(std::count(line_.begin(), line_.end(), '`'));
+        out.calls.erase(first, out.calls.end());
+        out.diagnostics = before_;
+        if (!held_.empty()) { code_ = shown_; }
+        out.content.append(held_);
     }
-    line_.clear();
+    settle();
 }
 
-bool MarkdownCodeTracker::in_code() const noexcept {
-    return fence_ != '\0' ||
-           (ticks_ + static_cast<std::uint32_t>(std::count(line_.begin(), line_.end(), '`'))) % 2 ==
-               1;
+std::size_t CallText::last_opener(std::string_view body) const noexcept {
+    std::size_t at = std::string_view::npos, end = 0;
+    for (const std::string_view tag : tags_) {
+        const std::size_t found = tag.empty() ? std::string_view::npos : body.rfind(tag);
+        if (found == std::string_view::npos) { continue; }
+        if (found + tag.size() > end || (found + tag.size() == end && found < at)) {
+            at  = found;
+            end = found + tag.size();
+        }
+    }
+    return at;
 }
 
-bool MarkdownCodeTracker::in_fence() const noexcept {
-    return fence_ != '\0' || opens_fence(unindented(line_));
+bool CallText::holds_opener(std::string_view body) const {
+    const std::size_t at = in_code_ ? last_opener(body) : std::string_view::npos;
+    if (at == std::string_view::npos) { return false; }
+    MarkdownCodeTracker inner = held_.empty() ? code_ : shown_;
+    inner.feed(opener_);
+    inner.feed(body.substr(0, at));
+    return !inner.in_code();
+}
+
+std::string_view CallText::take_opener(std::string& pending, std::span<const std::string_view> tags,
+                                       Output out, bool* behind_call) {
+    std::copy_n(tags.begin(), std::min(tags.size(), tags_.size()), tags_.begin());
+    if (!held_.empty()) {
+        const std::size_t text = std::min(pending.find_first_not_of(" \t\r\n"), pending.size());
+        if (outside_) {
+            space_.append(pending, 0, text);
+        } else {
+            hold(std::string_view(pending).substr(0, text));
+        }
+        pending.erase(0, text);
+        bool unsettled = false;
+        for (const std::string_view tag : tags) {
+            if (pending.starts_with(tag)) {
+                pending.erase(0, tag.size());
+                in_code_ = !outside_ && shown_.in_code();
+                if (!in_code_ && !outside_) {
+                    outside_ = Outside{held_.size(), out.calls.size(), out.diagnostics};
+                }
+                return opener_ = tag;
+            }
+            unsettled = unsettled || tag.starts_with(pending);
+        }
+        if (unsettled) { return {}; }
+        if (outside_ && behind_call != nullptr) {
+            pending.insert(0, space_);
+            space_.clear();
+            release(out);
+            *behind_call = true;
+            return {};
+        }
+        release(out);
+    }
+    const auto take = [&](std::size_t bytes) {
+        publish(std::string_view(pending).substr(0, bytes), out);
+        pending.erase(0, bytes);
+    };
+    for (;;) {
+        std::size_t open = std::string::npos;
+        std::string_view tag;
+        std::size_t hold = 0;
+        for (const std::string_view candidate : tags) {
+            const std::size_t at = pending.find(candidate);
+            if (at < open) {
+                open = at;
+                tag  = candidate;
+            }
+            hold = std::max(hold, partial_suffix(pending, candidate));
+        }
+        if (open == std::string::npos) {
+            take(pending.size() - hold);
+            return {};
+        }
+        take(open);
+        // The line breaks that a tag begins with may close a fence.
+        MarkdownCodeTracker before = code_;
+        before.feed(tag.substr(0, std::min(tag.find_first_not_of(" \t\r\n"), tag.size())));
+        in_code_ = before.in_code();
+        if (in_code_) {
+            if (pending.size() == tag.size()) { return {}; }
+            if (pending[tag.size()] == '`') {
+                take(tag.size()); // the answer names the tag
+                continue;
+            }
+            first_  = out.calls.size();
+            before_ = out.diagnostics;
+        }
+        pending.erase(0, tag.size());
+        return opener_ = tag;
+    }
+}
+
+bool CallText::names_functions(Output out) const {
+    return std::none_of(out.calls.begin() + static_cast<std::ptrdiff_t>(first_), out.calls.end(),
+                        [](const GeneratedToolCall& call) {
+                            return call.name.find_first_of("`\n") != std::string::npos;
+                        });
+}
+
+void CallText::close_call(bool read, std::string_view body, std::string_view close,
+                          std::string& pending, Output out) {
+    if (read && !in_code_) { return; }
+    if (read && names_functions(out)) {
+        unread_ = 0;
+        hold(std::string(opener_).append(body).append(close));
+        return;
+    }
+    if (in_code_ || !held_.empty()) { release(out); }
+    if (!in_code_) {
+        // The text of a broken call is no Markdown of the answer; prose that names the tag is, up
+        // to the example behind it.
+        out.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+        if (const std::size_t last = last_opener(body); last != std::string_view::npos) {
+            code_.feed(opener_);
+            code_.feed(body.substr(0, last));
+            code_.feed(kCallWord);
+        }
+        out.content.append(opener_).append(body).append(close);
+        return;
+    }
+    publish(opener_, out);
+    // The body may hold the opener of a call that can be read. After many that could not, only the
+    // last one is tried.
+    if (++unread_ >= kMaxMarkerAttempts) {
+        const std::size_t last = std::min(last_opener(body), body.size());
+        publish(body.substr(0, last), out);
+        body.remove_prefix(last);
+    }
+    pending.insert(0, close).insert(0, body);
+}
+
+void CallText::quote_opener(std::string_view body, std::string& pending, Output out) {
+    if (in_code_ || !held_.empty()) { release(out); }
+    if (!in_code_) {
+        out.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+    }
+    publish(opener_, out);
+    pending.insert(0, body);
+}
+
+bool CallText::finish_call(bool read, std::string_view body, bool ended_by_model, Output out) {
+    if (read && ended_by_model && (!in_code_ || names_functions(out))) {
+        settle();
+        return true;
+    }
+    if (in_code_ || !held_.empty()) { release(out); }
+    if (in_code_) {
+        publish(opener_, out);
+        publish(body, out);
+        return false;
+    }
+    if (read) { return true; }
+    out.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+    out.content.append(opener_).append(body);
+    return false;
+}
+
+void CallText::finish_text(std::string_view pending, bool ended_by_model, Output out) {
+    if (!held_.empty() && !(ended_by_model && pending.empty())) { release(out); }
+    settle();
+    publish(pending, out);
+}
+
+void CallText::begin_message(Output out) {
+    code_ = {};
+    settle();
+    first_  = out.calls.size();
+    before_ = out.diagnostics;
+    unread_ = 0;
 }
 
 std::optional<std::string> close_trailing_containers(std::string_view json) {

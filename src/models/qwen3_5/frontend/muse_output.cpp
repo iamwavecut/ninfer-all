@@ -66,18 +66,10 @@ constexpr ArgumentValueTags kValueTags{.open       = kParameterOpens,
                                        .call_close = kInvokeCloses,
                                        .call_open  = kInvokeOpens};
 
-// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
-}
-
 // The longest suffix of `text` that begins either form of `tag`.
 std::size_t partial_suffix(std::string_view text, const Tag& tag) {
-    return std::max(partial_suffix(text, tag.text), partial_suffix(text, tag.slip));
+    return std::max(frontend::partial_suffix(text, tag.text),
+                    frontend::partial_suffix(text, tag.slip));
 }
 
 // `open` at `at` (after white space), an attribute value up to `">`, moving `at` past it.
@@ -386,16 +378,10 @@ std::string MuseToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_call_) {
-            const auto [open, tag] = find_tag(pending_, kCallsOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kCallsOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            constexpr std::array opens{kCallsOpen.text, kCallsOpen.slip};
+            if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + tag.size());
-            opener_                  = tag;
             in_call_                 = true;
             diagnostics_.marker_seen = true;
             region_.clear();
@@ -418,13 +404,9 @@ std::string MuseToolCallDecoder::feed(std::string_view text) {
         }
         in_call_     = false;
         holds_close_ = false;
-        if (state != CallBlockState::Read) {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            // Only what the model produced: a forced call's head came from the prompt.
-            if (seeded_bytes_ == 0) { published.append(opener_); }
-            published.append(region_, seeded_bytes_, std::string::npos);
-            published.append(tag);
-        }
+        text_.close_call(state == CallBlockState::Read && (quotes_ || !text_.holds_opener(region_)),
+                         std::string_view(region_).substr(seeded_bytes_), tag, pending_,
+                         {published, calls_, diagnostics_});
         region_.clear();
         seeded_bytes_ = 0;
     }
@@ -452,18 +434,17 @@ MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish(bool ended_by_model) {
             out.content  = feed(text);
             if (in_call_) { region_.append(std::exchange(pending_, {})); }
         }
-        read = read || !in_call_ || (ended_by_model && read_unclosed(false));
-        if (!in_call_) {
-            out.content.append(pending_);
-        } else if (read) {
-            if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { out.content.append(opener_); }
-            out.content.append(region_, seeded_bytes_, std::string::npos);
+        read = read || !in_call_ ||
+               (ended_by_model && !text_.holds_opener(region_) && read_unclosed(false));
+        if (in_call_ &&
+            text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
+                              {out.content, calls_, diagnostics_}) &&
+            seeded_bytes_ != 0) {
+            diagnostics_.forced_call_closed = true;
         }
-    } else {
-        out.content = pending_;
+    }
+    if (!in_call_) {
+        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
     }
     pending_.clear();
     region_.clear();
@@ -474,6 +455,11 @@ MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish(bool ended_by_model) {
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;
+}
+
+void MuseToolCallDecoder::begin_message() {
+    std::string content;
+    text_.begin_message({content, calls_, diagnostics_});
 }
 
 } // namespace ninfer::models::qwen3_5::frontend

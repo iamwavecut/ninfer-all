@@ -1,5 +1,6 @@
 #include "models/qwen3_5/frontend/deepseek_output.h"
 #include "models/qwen3_5/frontend/flint_output.h"
+#include "models/qwen3_5/frontend/gemma_output.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -1479,6 +1481,8 @@ int test_markdown_quoted_calls() {
         {"~~~\nx\n~~~\n\n" + call, "~~~\nx\n~~~"},
         // A closing fence may be longer than the opener's three and carry trailing whitespace.
         {"~~~\nx\n~~~~  \n" + call, "~~~\nx\n~~~~"},
+        // A call right behind the closing fence.
+        {"```\ncode\n```" + call, "```\ncode\n```"},
         // A fence ends the paragraph, so a backtick left unmatched before it opens no inline code
         // after the fence closes.
         {"Use a ` here\n```\ncode\n```\n" + call, "Use a ` here\n```\ncode\n```"}};
@@ -2346,8 +2350,227 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .block_close = std::string(fi::kMuseCallsClose)});
 }
 
+// `call`, a dialect's call of `write` with the path "/tmp/a", stays text where the answer's
+// Markdown code quotes it and is a call everywhere else, for every streamed chunking. `close` ends
+// a call of the dialect; `broken` is one that cannot be read and holds a fence. Mistral's decoder
+// drops the text behind a call.
+template <typename Decoder, typename... Arguments>
+int check_code_quotes(const std::string& name, std::string_view open, std::string_view close,
+                      const std::string& call, const std::string& broken,
+                      const Arguments&... arguments) {
+    const std::string opener(open);
+    const bool drops       = std::is_same_v<Decoder, fi::Mistral5ToolCallDecoder>;
+    const std::string rest = drops ? "" : "\nDone.";
+    // The call with a backtick in its value.
+    std::string ticked = call;
+    ticked.replace(ticked.find("/tmp/a"), 6, "a ` b");
+    // Text follows the call: it is an example.
+    const std::vector<std::string> quoted{"Format:\n```xml\n" + call + "\n```\nDone.",
+                                          "Format:\n~~~\n" + call + "\n~~~\nDone.",
+                                          "```" + call + "```",
+                                          "~~~\n~~~shell\n" + call + "\n~~~",
+                                          "````\nx\n```\n" + call + "\n````",
+                                          "Use `" + call + "` like this.",
+                                          "Use ``" + call + "`` like this.",
+                                          "A ` here: " + call + " runs it.",
+                                          "```\n" + call + "\n" + call + "\n```",
+                                          "A ` here: " + ticked + "\n" + call + "\nDone.",
+                                          "The tag `" + opener + "` opens a call.",
+                                          "```\n" + opener + "\n```"};
+    // Text before a call that the model ended its turn with, whether it closed its code or not.
+    const std::vector<std::string> before{"",
+                                          "Now. ",
+                                          "```\ncode\n```\n",
+                                          "```\ncode\n```",
+                                          "~~~\nx\n~~~~ ",
+                                          "`a` and `b` ",
+                                          "``a ` b`` and `c``d` ",
+                                          "Line 435 (`\\`b_int`), let's verify: ",
+                                          "Use a ` here\n```\ncode\n```\n",
+                                          "```\nls",
+                                          "```md\n```sh\nls\n```\n```\n",
+                                          "Format:\n```\n" + call + "\n```\nNow. ",
+                                          "Use `" + call + "`. Now. ",
+                                          "Use `" + ticked + "`. Now. ",
+                                          "He said ``hello''. ",
+                                          "The tag `" + opener + "` opens a call. ",
+                                          "```\n" + opener + "\n```\nNow. "};
+    int failures   = 0;
+    const auto run = [&](const std::string& text, const std::string& content, std::size_t calls,
+                         bool ended_by_model = true) {
+        for (const std::size_t width :
+             {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{7}, text.size()}) {
+            Decoder decoder(arguments...);
+            std::string streamed;
+            for (std::size_t at = 0; at < text.size(); at += width) {
+                streamed += decoder.feed(std::string_view(text).substr(at, width));
+            }
+            const auto terminal = decoder.finish(ended_by_model);
+            streamed += terminal.content;
+            const bool read = std::all_of(
+                terminal.tool_calls.begin(), terminal.tool_calls.end(), [](const auto& parsed) {
+                    return parsed.name == "write" &&
+                           Json::parse(parsed.arguments_json) == Json{{"path", "/tmp/a"}};
+                });
+            failures += check(streamed == content && terminal.tool_calls.size() == calls && read,
+                              name + ", width " + std::to_string(width) + ": " +
+                                  std::to_string(terminal.tool_calls.size()) + " calls in [" +
+                                  text + "], content [" + streamed + "]");
+        }
+    };
+    for (const std::string& text : quoted) { run(text, text, 0); }
+    for (const std::string& text : before) { run(text + call, text, 1); }
+    run("```\n" + call + "\n" + call + "\n", "```\n", 2);
+    // A cut can have taken the text after the call.
+    run("```\n" + call, "```\n" + call, 0, false);
+    run("A ` here: " + call + "\n", "A ` here: " + call + "\n", 0, false);
+    run("Now. " + call, "Now. ", 1, false);
+    // A blank line ends the inline code before the second call.
+    const std::string paragraph = "Line (`x): " + call + "\n\n";
+    run(paragraph + call, "Line (`x): ", 2);
+    run(paragraph + call, paragraph, 1, false);
+    run(paragraph + call + "\nDone.", paragraph + rest, 1);
+    run(paragraph + call + "\n" + call + "\nDone.", paragraph + (drops ? "" : "\n") + rest, 2);
+    run("He said ``hello''. " + call + "\nDone.", "He said ``hello''. " + rest, 1);
+    // Prose names the tag before the example.
+    const std::string named = "The " + opener + " tag:\n```\n" + call + "\n```\n";
+    run(named + "Now: " + call + "\nDone.", named + "Now: " + rest, 1);
+    const std::string twice = named + "Or:\n```\n" + call + "\n```\nDone.";
+    run(twice, twice, 0);
+    // What a broken call holds is no Markdown of the answer.
+    run(broken + "\n" + call, broken + "\n", 1);
+    // Openers without a call of their own, then one closing tag.
+    std::string openers = "```\n";
+    for (int i = 0; i < 4000; ++i) { openers += opener + " "; }
+    openers += std::string(close) + "\n```\n";
+    Decoder decoder(arguments...);
+    const auto start      = std::chrono::steady_clock::now();
+    std::string published = decoder.feed(openers + call);
+    const auto terminal   = decoder.finish(true);
+    failures += check(published + terminal.content == openers && terminal.tool_calls.size() == 1 &&
+                          std::chrono::steady_clock::now() - start < std::chrono::seconds(2),
+                      name + ": repeated openers lost text or a call, or took long");
+    return failures;
+}
+
+int test_code_quotes_of_every_dialect() {
+    const std::vector<std::string> definitions = {
+        tool_definition("write", Json{{"path", Json{{"type", "string"}}}})};
+    const auto contract = contract_from_definitions(definitions);
+    const auto text     = [](auto... parts) { return (std::string() + ... + std::string(parts)); };
+    return check_code_quotes<fi::FlintToolCallDecoder>(
+               "Flint", fi::kFlintCallOpen, fi::kFlintCallClose,
+               "<tool_call>write<arg_key>path</arg_key><arg_value>/tmp/a</arg_value></tool_call>",
+               "<tool_call>write<arg_key>\n```sh\nls</tool_call>", contract) +
+           check_code_quotes<fi::Hy4ToolCallDecoder>(
+               "Hy4", fi::kHy4CallsOpen, fi::kHy4CallsClose,
+               text(fi::kHy4CallsOpen, fi::kHy4CallOpen, "write", fi::kHy4KeyOpen, "path",
+                    fi::kHy4KeyClose, fi::kHy4ValueOpen, "/tmp/a", fi::kHy4ValueClose,
+                    fi::kHy4CallClose, fi::kHy4CallsClose),
+               text(fi::kHy4CallsOpen, "\n```sh\nls", fi::kHy4CallsClose), contract) +
+           check_code_quotes<fi::DeepSeekToolCallDecoder>(
+               "DeepSeek", fi::kDeepSeekCallsOpen, fi::kDeepSeekCallsClose,
+               text(fi::kDeepSeekCallsOpen, "\n", fi::kDeepSeekInvokeOpen, "write\">\n",
+                    fi::kDeepSeekParameterOpen, "path\" string=\"true\">/tmp/a",
+                    fi::kDeepSeekParameterClose, "\n", fi::kDeepSeekInvokeClose, "\n",
+                    fi::kDeepSeekCallsClose),
+               text(fi::kDeepSeekCallsOpen, "\n```sh\nls", fi::kDeepSeekCallsClose), contract) +
+           check_code_quotes<fi::MuseToolCallDecoder>(
+               "Muse", fi::kMuseCallsOpen, fi::kMuseCallsClose,
+               text(fi::kMuseCallsOpen, "\n", fi::kMuseInvokeOpen, "write\">\n",
+                    fi::kMuseParameterOpen, "path\">/tmp/a", fi::kMuseParameterClose, "\n",
+                    fi::kMuseInvokeClose, "\n", fi::kMuseCallsClose),
+               text(fi::kMuseCallsOpen, "\n```sh\nls", fi::kMuseCallsClose), contract) +
+           check_code_quotes<fi::GemmaToolCallDecoder>(
+               "Gemma", fi::kGemmaCallOpen, fi::kGemmaCallClose,
+               R"(<|tool_call>call:write{path:<|"|>/tmp/a<|"|>}<tool_call|>)",
+               text(fi::kGemmaCallOpen, "call:write\n```sh\nls", fi::kGemmaCallClose)) +
+           check_code_quotes<fi::InklingToolCallDecoder>(
+               "Inkling", fi::kInklingCallOpen, fi::kInklingEnd,
+               text(fi::kInklingCallOpen, R"({"name":"write","args":{"path":"/tmp/a"}})",
+                    fi::kInklingEnd),
+               text(fi::kInklingCallOpen, "{\n```sh\nls", fi::kInklingEnd), contract) +
+           check_code_quotes<fi::Mistral5ToolCallDecoder>(
+               "Mistral 5", fi::kMistral5CallOpen, text(fi::kMistral5Arguments, "{1}"),
+               text(fi::kMistral5CallOpen, "write", fi::kMistral5Arguments, R"({"path":"/tmp/a"})"),
+               text(fi::kMistral5CallOpen, "write", fi::kMistral5Arguments, "{\n```sh\nls}"),
+               contract);
+}
+
+// An example in Markdown code that leaves its value open does not take the call after it for the
+// rest of that value; a call behind a backtick left open keeps the call that its value quotes.
+int test_open_example_before_a_call() {
+    const std::vector<std::string> definitions = {
+        tool_definition("write", Json{{"path", Json{{"type", "string"}}}})};
+    const auto contract = contract_from_definitions(definitions);
+    const std::string example =
+        "Form:\n```\n<tool_call>NAME<arg_key>KEY</arg_key><arg_value>...\n```\nNow: ";
+    const std::string call =
+        "<tool_call>write<arg_key>path</arg_key><arg_value>/tmp/a</arg_value></tool_call>";
+    int failures = 0;
+    for (const std::string rest : {"", "\nDone."}) {
+        fi::FlintToolCallDecoder decoder(contract);
+        std::string content = decoder.feed(example + call + rest);
+        const auto terminal = decoder.finish(true);
+        content += terminal.content;
+        failures +=
+            check(content == example + rest && terminal.tool_calls.size() == 1 &&
+                      terminal.tool_calls.front().name == "write",
+                  "an open example took the call after it: " +
+                      std::to_string(terminal.tool_calls.size()) + " calls in [" + content + "]");
+    }
+    {
+        const std::string value = "doc <tool_call>write<arg_key>path</arg_key><arg_value> end";
+        fi::FlintToolCallDecoder decoder(contract);
+        std::string content = decoder.feed("Line (`x): <tool_call>write<arg_key>path</arg_key>"
+                                           "<arg_value>" +
+                                           value + "</arg_value></tool_call>");
+        const auto terminal = decoder.finish(true);
+        content += terminal.content;
+        failures += check(content == "Line (`x): " && terminal.tool_calls.size() == 1 &&
+                              Json::parse(terminal.tool_calls.front().arguments_json) ==
+                                  Json{{"path", value}},
+                          "a call behind an open backtick lost the call that its value quotes");
+    }
+    {
+        // DeepSeek's opener with the blank line before it, then without.
+        const auto text = [](auto... parts) { return (std::string() + ... + std::string(parts)); };
+        const std::string head =
+            text(fi::kDeepSeekCallsOpen, "\n", fi::kDeepSeekInvokeOpen, "write\">\n",
+                 fi::kDeepSeekParameterOpen, "path\" string=\"true\">");
+        const std::string shown = "```\nx\n\n" + head + "...\n```\nNow: ";
+        fi::DeepSeekToolCallDecoder decoder(contract);
+        std::string content =
+            decoder.feed(text(shown, head, "/tmp/a", fi::kDeepSeekParameterClose, "\n",
+                              fi::kDeepSeekInvokeClose, "\n", fi::kDeepSeekCallsClose));
+        const auto terminal = decoder.finish(true);
+        content += terminal.content;
+        failures += check(
+            content == shown && terminal.tool_calls.size() == 1 &&
+                Json::parse(terminal.tool_calls.front().arguments_json) == Json{{"path", "/tmp/a"}},
+            "a separated open example took DeepSeek's call after it: [" + content + "]");
+    }
+    {
+        // Two calls without their last brace: the first is an example, the second a call.
+        const std::string repaired = std::string(fi::kInklingCallOpen) +
+                                     R"({"name":"write","args":{"path":"/tmp/a"})" +
+                                     std::string(fi::kInklingEnd);
+        fi::InklingToolCallDecoder decoder(contract);
+        std::string content = decoder.feed("A ` here: " + repaired + "\n\n" + repaired + "\nDone.");
+        const auto terminal = decoder.finish(true);
+        failures += check(terminal.tool_calls.size() == 1 && terminal.diagnostics.recovered &&
+                              terminal.diagnostics.recovered_call_count == 1 &&
+                              terminal.diagnostics.fallback_reason ==
+                                  ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                          "a repaired call behind a repaired example lost its diagnostics");
+    }
+    return failures;
+}
+
 int main() {
     int failures = 0;
+    failures += test_code_quotes_of_every_dialect();
+    failures += test_open_example_before_a_call();
     failures += test_quoted_values_of_tagged_syntaxes();
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_constrained_tool_envelope();
