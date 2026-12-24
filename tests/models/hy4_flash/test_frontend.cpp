@@ -72,7 +72,7 @@ void test_hy4_tool_decoder() {
     for (std::size_t i = 0; i < payload.size(); ++i) {
         content += dec.feed(std::string_view(payload).substr(i, 1));
     }
-    auto tail = dec.finish();
+    auto tail = dec.finish(true);
     content += tail.content;
     require(content == "Let me check.\n", "streamed content mismatch");
     require(tail.tool_calls.size() == 2, "streamed tool call count mismatch");
@@ -296,12 +296,19 @@ void test_hy4_grammars() {
         for (const std::string name : {"", "_web"}) {
             Hy4ToolCallDecoder decoder(build_tool_call_output_contract(tools, true, "search"));
             const std::string content = decoder.feed(name + tail);
-            const auto terminal       = decoder.finish();
+            const auto terminal       = decoder.finish(true);
             require(terminal.tool_calls.size() == (name.empty() ? 1U : 0U) &&
                         content + terminal.content == (name.empty() ? "" : name + tail),
                     "a forced call is the named function's");
         }
     }
+    // A required parameter that the function does not declare opens no argument.
+    require(
+        !forced_call_opens_argument(*build_tool_call_output_contract(
+            std::vector<std::string>{
+                R"({"type":"function","function":{"name":"h","parameters":{"type":"object","required":["a"]}}})"},
+            true, "h")),
+        "an undeclared parameter opened an argument");
     for (const auto& format : {ninfer::StructuredOutputOptions{}, json}) {
         bool refused = false;
         try {

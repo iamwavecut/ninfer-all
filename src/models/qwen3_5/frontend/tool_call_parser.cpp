@@ -6,6 +6,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -321,11 +324,14 @@ Contract::Tool compile_tool_contract(const Json& definition) {
                                    : std::string(R"({"type":"object","properties":{}})");
     }
     if (schema == function->end() || !schema->is_object()) { return contract; }
-    const auto required = schema->find("required");
-    contract.requires_arguments =
-        required != schema->end() && required->is_array() && !required->empty();
     const auto properties = schema->find("properties");
     if (properties == schema->end() || !properties->is_object()) { return contract; }
+    const auto required = schema->find("required");
+    contract.requires_arguments =
+        required != schema->end() && required->is_array() &&
+        std::any_of(required->begin(), required->end(), [&](const auto& name) {
+            return name.is_string() && properties->contains(name.template get<std::string>());
+        });
 
     contract.parameters.reserve(properties->size());
     for (const auto& [parameter_name, property] : properties->items()) {
@@ -1182,10 +1188,46 @@ find_argument_value_end(std::string_view text, std::size_t at, const ArgumentVal
         }
         return std::string_view{};
     };
-    const auto find_any = [&](std::size_t pos, std::span<const std::string_view> any) {
-        std::size_t first = std::string_view::npos;
-        for (const std::string_view tag : any) { first = std::min(first, text.find(tag, pos)); }
-        return first;
+
+    // The positions of any of `tags` from `at` on, in order. The next one of each tag is kept, so
+    // a tag that the text lacks is looked for once.
+    struct Positions {
+        std::string_view text;
+        std::span<const std::string_view> tags;
+        std::array<std::size_t, 2> next{};
+
+        std::size_t from(std::size_t pos) {
+            std::size_t first = std::string_view::npos;
+            for (std::size_t i = 0; i < tags.size(); ++i) {
+                if (next[i] < pos) { next[i] = text.find(tags[i], pos); }
+                first = std::min(first, next[i]);
+            }
+            return first;
+        }
+    };
+
+    const auto positions = [&](std::span<const std::string_view> any) {
+        Positions out{.text = text, .tags = any};
+        if (any.size() > out.next.size()) { throw std::logic_error("too many forms of a tag"); }
+        for (std::size_t i = 0; i < any.size(); ++i) { out.next[i] = text.find(any[i], at); }
+        return out;
+    };
+    // The first opener from `pos` on that stands where a call has one.
+    Positions opens      = positions(tags.open);
+    const auto next_open = [&](std::size_t pos) {
+        for (;;) {
+            pos = opens.from(pos);
+            if (pos == std::string_view::npos) { return pos; }
+            std::string_view before = text.substr(at, pos - at);
+            while (!before.empty() && std::isspace(static_cast<unsigned char>(before.back()))) {
+                before.remove_suffix(1);
+            }
+            if (std::any_of(tags.before.begin(), tags.before.end(),
+                            [&](std::string_view tag) { return before.ends_with(tag); })) {
+                return pos;
+            }
+            ++pos;
+        }
     };
     const auto ends_value = [&](std::size_t pos) {
         skip_format_whitespace(text, pos);
@@ -1198,12 +1240,13 @@ find_argument_value_end(std::string_view text, std::size_t at, const ArgumentVal
         return pos == text.size() || !tag_at(pos, tags.call_open).empty();
     };
     std::size_t depth = 1;
-    std::size_t open  = quotes ? find_any(at, tags.open) : std::string_view::npos;
+    std::size_t open  = quotes ? next_open(at) : std::string_view::npos;
+    Positions closes  = positions(tags.close);
     std::optional<std::pair<std::size_t, std::size_t>> first;
-    for (std::size_t close = find_any(at, tags.close); close != std::string_view::npos;) {
+    for (std::size_t close = closes.from(at); close != std::string_view::npos;) {
         while (open < close) {
             ++depth;
-            open = find_any(open + 1, tags.open);
+            open = next_open(open + 1);
         }
         const std::size_t size = tag_at(close, tags.close).size();
         if (!first) { first = {close, size}; }
@@ -1212,7 +1255,7 @@ find_argument_value_end(std::string_view text, std::size_t at, const ArgumentVal
         } else if (ends_value(close + size)) {
             return std::pair{close, size};
         }
-        close = find_any(close + size, tags.close);
+        close = closes.from(close + size);
     }
     return quotes ? std::nullopt : first;
 }

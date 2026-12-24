@@ -38,6 +38,9 @@ inline constexpr std::string_view kMuseEot            = "<|eot|>";
 inline constexpr std::string_view kMuseAssistant      = "assistant";
 inline constexpr std::string_view kMuseCallsOpen      = "<atem:function_calls>";
 inline constexpr std::string_view kMuseCallsClose     = "</atem:function_calls>";
+// The same without the colon, a slip of the model.
+inline constexpr std::string_view kMuseCallsOpenSlip  = "<atemfunction_calls>";
+inline constexpr std::string_view kMuseCallsCloseSlip = "</atemfunction_calls>";
 inline constexpr std::string_view kMuseInvokeOpen     = "<atem:invoke name=\"";
 inline constexpr std::string_view kMuseInvokeClose    = "</atem:invoke>";
 inline constexpr std::string_view kMuseParameterOpen  = "<atem:parameter name=\"";
@@ -134,7 +137,9 @@ public:
     explicit MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+    // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
+    // the caller's stop tokens or strings, which may have cut a value.
+    [[nodiscard]] Terminal finish(bool ended_by_model);
 
     // The bytes a forced call's prompt ends with after `<atem:function_calls>`.
     [[nodiscard]] static std::string forced_invoke_head(std::string_view name);

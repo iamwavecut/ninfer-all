@@ -42,9 +42,11 @@ std::size_t partial_suffix(std::string_view text, std::string_view marker) {
 }
 
 constexpr std::array kValueOpens{kFlintValueOpen};
+constexpr std::array kBeforeValues{kFlintKeyClose};
 constexpr std::array kValueCloses{kFlintValueClose};
 constexpr std::array kNextArguments{kFlintKeyOpen};
 constexpr ArgumentValueTags kValueTags{.open       = kValueOpens,
+                                       .before     = kBeforeValues,
                                        .close      = kValueCloses,
                                        .next       = kNextArguments,
                                        .call_close = {},
@@ -171,17 +173,18 @@ std::string FlintToolCallDecoder::feed(std::string_view text) {
     }
 }
 
-FlintToolCallDecoder::Terminal FlintToolCallDecoder::finish() {
+FlintToolCallDecoder::Terminal FlintToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_call_) {
         region_.append(std::exchange(pending_, {}));
-        // An open call the model did not get past the name of may have been cut inside it.
+        // A turn cut inside a call's name leaves the beginning of another name.
         const auto read_unclosed = [&](bool quotes) {
-            return (seeded_bytes_ != 0 || region_.find(kFlintKeyOpen) != std::string::npos) &&
+            return (seeded_bytes_ != 0 || ended_by_model ||
+                    region_.find(kFlintKeyOpen) != std::string::npos) &&
                    read_region(quotes) == CallBlockState::Read;
         };
         bool read = read_unclosed(true);
-        if (!read && holds_close_) {
+        if (!read && holds_close_ && ended_by_model) {
             // No quote after all: the first closing marker ended its call.
             const std::string text = region_.substr(seeded_bytes_);
             region_.resize(seeded_bytes_);
@@ -190,7 +193,7 @@ FlintToolCallDecoder::Terminal FlintToolCallDecoder::finish() {
             out.content  = feed(text);
             if (in_call_) { region_.append(std::exchange(pending_, {})); }
         }
-        read = read || !in_call_ || read_unclosed(false);
+        read = read || !in_call_ || (ended_by_model && read_unclosed(false));
         if (!in_call_) {
             out.content.append(pending_);
         } else if (read) {

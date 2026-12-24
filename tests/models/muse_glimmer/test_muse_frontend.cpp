@@ -603,6 +603,25 @@ void test_prompt_and_output() {
                 joined({to("user"), {kMessageId}, bytes("One."), {kEomId}, bytes(" too late")}),
                 streamed);
             expect(turn.content == "One. too late", "text after a message: " + turn.content);
+            // Text that could begin a header until the turn ends.
+            turn =
+                generate(frontend, tools,
+                         joined({to("user"), {kMessageId}, bytes("One."), {kEomId}, bytes(" to")}),
+                         streamed);
+            expect(turn.content == "One. to", "the turn's last word: " + turn.content);
+            // A block without its closing tag ends with the turn; an empty message after it adds
+            // nothing to it.
+            const std::string block = atem_call("ping", "");
+            turn = generate(frontend, tools,
+                            joined({to("ping"),
+                                    {kMessageId},
+                                    bytes(block.substr(0, block.rfind("</atem:function_calls>"))),
+                                    {kEomId},
+                                    next_header(),
+                                    empty("ping")}),
+                            streamed);
+            expect(turn.content.empty() && turn.calls.size() == 1 && turn.calls[0].name == "ping",
+                   "an empty message after an open block: [" + turn.content + "]");
         }
         auto session = frontend.make_output_session(
             tools, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
@@ -620,6 +639,34 @@ void test_prompt_and_output() {
                                     ninfer::FinishReason::OutputLimit);
         (void)stopped.commit_preview();
         expect(stopped.take_tool_calls().empty(), "a caller's stop token ends no message");
+        // A stop string inside a call is the call's text, also with the tags' slips; after the
+        // call it stops the output.
+        for (const std::string_view colon : {":", ""}) {
+            const std::string atem = "atem" + std::string(colon);
+            ninfer::StopPolicy strings;
+            strings.strings.push_back({.text = "STOP"});
+            auto calls = frontend.make_output_session(
+                tools, strings, ninfer::OutputOptions{.tool_name_max_length = 64});
+            std::string content;
+            (void)calls.preview_model(
+                joined({to("ping"),
+                        {kMessageId},
+                        bytes("<" + atem + "function_calls><" + atem + "invoke name=\"ping\"><" +
+                              atem + "parameter name=\"note\">one STOP two</" + atem +
+                              "parameter></" + atem + "invoke></" + atem + "function_calls>"),
+                        {kEomId},
+                        next_header(),
+                        to("user"),
+                        {kMessageId},
+                        bytes("abc STOP def"),
+                        {kEotId}}),
+                1024, ninfer::FinishReason::OutputLimit);
+            for (const auto& delta : calls.commit_preview()) { content += delta.text; }
+            const auto read = calls.take_tool_calls();
+            expect(read.size() == 1 && content == "abc " &&
+                       Json::parse(read[0].arguments_json) == Json({{"note", "one STOP two"}}),
+                   "a stop string in and after a call: [" + content + "]");
+        }
     }
     {
         // A forced call: the prompt ends inside the invoke, the model writes its parameters.
@@ -812,7 +859,7 @@ fi::MuseToolCallDecoder::Terminal run(const std::string& text, std::string& stre
                                       std::string_view forced = {}) {
     fi::MuseToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(true);
     streamed += terminal.content;
     return terminal;
 }

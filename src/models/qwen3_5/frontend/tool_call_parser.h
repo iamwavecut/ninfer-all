@@ -132,6 +132,7 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 // (Flint's, Hy4's, DeepSeek's and Muse's).
 struct ArgumentValueTags {
     std::span<const std::string_view> open;       // a value's opener, up to its attributes
+    std::span<const std::string_view> before;     // what a call has right before that opener
     std::span<const std::string_view> close;      // its closers
     std::span<const std::string_view> next;       // what opens the next argument
     std::span<const std::string_view> call_close; // the call's closers; empty: the text's end
@@ -143,10 +144,11 @@ struct ArgumentValueTags {
 enum class CallBlockState : std::uint8_t { Read, Open, Malformed };
 
 // The closer that ends the value at `at`, as its position and size. A value may quote the tags
-// themselves, a whole call included, so the closer of a quoted opener ends nothing, and one that
-// neither the next argument nor the call's end follows is the value's text. Nothing when no closer
-// ends the value: one that quotes an opener alone reads with `quotes` off, where the first closer
-// with a fitting successor ends it, or the first one of all.
+// themselves, a whole call included, so the closer of a quoted argument ends nothing, and one that
+// neither the next argument nor the call's end follows is the value's text. An opener that does
+// not stand where a call has one is text as well. Nothing when no closer ends the value: one that
+// quotes an argument without its closer reads with `quotes` off, where the first closer with a
+// fitting successor ends it, or the first one of all.
 [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>>
 find_argument_value_end(std::string_view text, std::size_t at, const ArgumentValueTags& tags,
                         bool quotes);

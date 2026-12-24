@@ -263,10 +263,10 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_v
 }
 
 fi::FlintToolCallDecoder::Terminal run(const std::string& text, std::string& streamed,
-                                       std::string_view forced = {}) {
+                                       std::string_view forced = {}, bool ended_by_model = true) {
     fi::FlintToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(ended_by_model);
     streamed += terminal.content;
     return terminal;
 }
@@ -332,6 +332,14 @@ void test_tool_calls() {
         expect(terminal.tool_calls.empty() &&
                    streamed == "<tool_call>get_weather<arg_key>city</arg_key><arg_val",
                "incomplete call returns to content");
+        // The model may end its turn after a name alone; a cut turn may have cut the name.
+        for (const bool ended : {true, false}) {
+            streamed.clear();
+            terminal = run("<tool_call>get_weather", streamed, {}, ended);
+            expect(terminal.tool_calls.size() == (ended ? 1U : 0U) &&
+                       streamed == (ended ? "" : "<tool_call>get_weather"),
+                   "a call that ends with its name: " + streamed);
+        }
     }
     {
         // A forced call: the prompt holds `<tool_call>get_weather`; the model writes the rest.
@@ -360,7 +368,7 @@ void test_tool_calls() {
         const std::string text     = "text</arg_key><arg_value>a</arg_value></tool_call>"
                                      "<tool_call>other</tool_call>";
         const std::string streamed = decoder.feed(text);
-        const auto terminal        = decoder.finish();
+        const auto terminal        = decoder.finish(true);
         expect(streamed.empty() && terminal.content.empty() && terminal.tool_calls.size() == 2 &&
                    terminal.tool_calls[0].name == "find" &&
                    Json::parse(terminal.tool_calls[0].arguments_json) == Json({{"text", "a"}}) &&

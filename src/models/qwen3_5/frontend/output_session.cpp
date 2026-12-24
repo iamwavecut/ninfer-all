@@ -21,6 +21,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace ninfer::models::qwen3_5 {
@@ -269,6 +270,9 @@ struct ToolCallGuard {
     std::string_view open_tag;
     // Empty where nothing closes a call: Mistral 5's calls run to the end of the turn.
     std::string_view close_tag;
+    // Another form of each that the call decoder reads as well (Muse's), or empty.
+    std::string_view open_slip;
+    std::string_view close_slip;
     bool respect_markdown_code = false;
 
     [[nodiscard]] bool active() const noexcept { return !open_tag.empty(); }
@@ -493,6 +497,20 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
         return;
     }
 
+    // The first of either form of a tag in `bytes` from `from` on, and that form.
+    const auto find_tag = [](std::string_view bytes, std::string_view tag, std::string_view slip,
+                             std::size_t from) {
+        const std::size_t at = bytes.find(tag, from);
+        const std::size_t other =
+            slip.empty() ? std::string_view::npos : bytes.substr(0, at).find(slip, from);
+        return other != std::string_view::npos ? std::pair{other, slip} : std::pair{at, tag};
+    };
+    const auto held_prefix = [](std::string_view bytes, std::string_view tag,
+                                std::string_view slip) {
+        const std::size_t hold = longest_suffix_prefix(bytes, tag);
+        return slip.empty() ? hold : std::max(hold, longest_suffix_prefix(bytes, slip));
+    };
+
     std::string_view remaining = text;
     while (!remaining.empty()) {
         if (!state.in_tool_call) {
@@ -501,8 +519,11 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
             combined.append(remaining);
 
             std::size_t open_pos = std::string::npos;
-            std::size_t search   = 0;
-            while ((open_pos = combined.find(guard.open_tag, search)) != std::string::npos) {
+            std::string_view open_tag;
+            std::size_t search = 0;
+            while (std::tie(open_pos, open_tag) =
+                       find_tag(combined, guard.open_tag, guard.open_slip, search),
+                   open_pos != std::string::npos) {
                 const std::size_t before_new =
                     open_pos > old_pending ? open_pos - old_pending : 0U;
                 if (guard.respect_markdown_code) {
@@ -520,7 +541,7 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
                 feed_channel(state, OutputChannel::Content, remaining, policy, emitted,
                              committed_tokens, best_match);
                 if (guard.respect_markdown_code) { state.tool_markdown_code.feed(remaining); }
-                const std::size_t hold = longest_suffix_prefix(combined, guard.open_tag);
+                const std::size_t hold = held_prefix(combined, guard.open_tag, guard.open_slip);
                 state.tool_tag_pending = combined.substr(combined.size() - hold);
                 return;
             }
@@ -537,7 +558,7 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
             // Entering an open tool call: flush any partial stop-string prefix that did not match
             // before the opener, then emit the opener bytes directly without stop matching.
             close_channel(state, OutputChannel::Content, emitted);
-            const std::size_t open_end = open_pos + guard.open_tag.size();
+            const std::size_t open_end = open_pos + open_tag.size();
             const std::size_t tag_new  = open_end - old_pending;
             emit_content_unguarded(state, remaining.substr(before_new, tag_new - before_new),
                                    emitted);
@@ -552,14 +573,15 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
             const std::size_t old_pending = state.tool_tag_pending.size();
             std::string combined          = state.tool_tag_pending;
             combined.append(remaining);
-            const std::size_t close_pos = combined.find(guard.close_tag);
+            const auto [close_pos, close_tag] =
+                find_tag(combined, guard.close_tag, guard.close_slip, 0);
             if (close_pos == std::string::npos) {
                 emit_content_unguarded(state, remaining, emitted);
-                const std::size_t hold = longest_suffix_prefix(combined, guard.close_tag);
+                const std::size_t hold = held_prefix(combined, guard.close_tag, guard.close_slip);
                 state.tool_tag_pending = combined.substr(combined.size() - hold);
                 return;
             }
-            const std::size_t close_end    = close_pos + guard.close_tag.size();
+            const std::size_t close_end    = close_pos + close_tag.size();
             const std::size_t consumed_new = close_end - old_pending;
             emit_content_unguarded(state, remaining.substr(0, consumed_new), emitted);
             state.in_tool_call = false;
@@ -711,11 +733,16 @@ std::string_view inkling_bytes(const fi::InklingMarkers& markers, DecoderState& 
     return decoder.inkling_block == fi::InklingBlock::Header ? std::string_view{} : bytes;
 }
 
-// The call an ending Muse message without a body stands for (muse_empty_call), as the call decoder
-// reads it; empty when the message is anything else.
+// What an ending Muse message still puts into the content: the call that one without a body stands
+// for (muse_empty_call), as the call decoder reads it, unless an earlier block is still open and
+// would take it in; or the text after the last message that could have begun a header.
 std::string_view muse_message_end(DecoderState& decoder, const fi::ToolCallOutputContract* tools) {
+    if (decoder.muse_block == fi::MuseBlock::None && !decoder.in_reasoning) {
+        decoder.muse_shown = std::exchange(decoder.muse_header, {});
+        return decoder.muse_shown;
+    }
     if (decoder.muse_block != fi::MuseBlock::Call || decoder.muse_recipient.empty() ||
-        tools == nullptr) {
+        decoder.in_tool_call || tools == nullptr) {
         return {};
     }
     decoder.muse_shown = fi::muse_empty_call(decoder.muse_recipient, *tools);
@@ -895,6 +922,8 @@ public:
             muse_tools.emplace(tool_call_output_);
             tool_guard = ToolCallGuard{.open_tag              = fi::kMuseCallsOpen,
                                        .close_tag             = fi::kMuseCallsClose,
+                                       .open_slip             = fi::kMuseCallsOpenSlip,
+                                       .close_slip            = fi::kMuseCallsCloseSlip,
                                        .respect_markdown_code = false};
         } else if (!output.raw && tool_call_output_ != nullptr) {
             qwen_tools_active = true;
@@ -2287,6 +2316,8 @@ PublishedOutput OutputSession::commit_tokens() {
         impl_->open_reasoning         = {};
     }
     if (impl_->state.terminal) {
+        const bool ended_by_model =
+            impl_->preview_finish_reason == FinishReason::StopToken && impl_->model_ended_turn;
         fi::ToolCallOutputDecoder::Terminal terminal;
         if (impl_->gemma_tools) {
             auto gemma          = impl_->gemma_tools->finish();
@@ -2294,18 +2325,17 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.tool_calls = std::move(gemma.tool_calls);
             terminal.diagnostics = gemma.diagnostics;
         } else if (impl_->flint_tools) {
-            auto flint           = impl_->flint_tools->finish();
+            auto flint           = impl_->flint_tools->finish(ended_by_model);
             terminal.content     = std::move(flint.content);
             terminal.tool_calls  = std::move(flint.tool_calls);
             terminal.diagnostics = flint.diagnostics;
         } else if (impl_->mistral5_tools) {
-            auto mistral5        = impl_->mistral5_tools->finish(
-                impl_->preview_finish_reason == FinishReason::StopToken && impl_->model_ended_turn);
+            auto mistral5        = impl_->mistral5_tools->finish(ended_by_model);
             terminal.content     = std::move(mistral5.content);
             terminal.tool_calls  = std::move(mistral5.tool_calls);
             terminal.diagnostics = mistral5.diagnostics;
         } else if (impl_->deepseek_tools) {
-            auto deepseek        = impl_->deepseek_tools->finish();
+            auto deepseek        = impl_->deepseek_tools->finish(ended_by_model);
             terminal.content     = std::move(deepseek.content);
             terminal.tool_calls  = std::move(deepseek.tool_calls);
             terminal.diagnostics = deepseek.diagnostics;
@@ -2315,12 +2345,12 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.tool_calls  = std::move(inkling.tool_calls);
             terminal.diagnostics = inkling.diagnostics;
         } else if (impl_->hy4_tools) {
-            auto hy4             = impl_->hy4_tools->finish();
+            auto hy4             = impl_->hy4_tools->finish(ended_by_model);
             terminal.content     = std::move(hy4.content);
             terminal.tool_calls  = std::move(hy4.tool_calls);
             terminal.diagnostics = hy4.diagnostics;
         } else if (impl_->muse_tools) {
-            auto muse            = impl_->muse_tools->finish();
+            auto muse            = impl_->muse_tools->finish(ended_by_model);
             terminal.content     = std::move(muse.content);
             terminal.tool_calls  = std::move(muse.tool_calls);
             terminal.diagnostics = muse.diagnostics;

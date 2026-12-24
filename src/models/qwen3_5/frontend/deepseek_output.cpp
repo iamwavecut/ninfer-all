@@ -48,9 +48,11 @@ const std::string kSeparatedOpen =
 
 constexpr std::array kParameterOpens{kDeepSeekParameterOpen};
 constexpr std::array kParameterCloses{kDeepSeekParameterClose};
+constexpr std::array<std::string_view, 2> kBeforeParameters{"\">", kDeepSeekParameterClose};
 constexpr std::array kInvokeCloses{kDeepSeekInvokeClose};
 constexpr std::array kInvokeOpens{kDeepSeekInvokeOpen};
 constexpr ArgumentValueTags kValueTags{.open       = kParameterOpens,
+                                       .before     = kBeforeParameters,
                                        .close      = kParameterCloses,
                                        .next       = kParameterOpens,
                                        .call_close = kInvokeCloses,
@@ -268,7 +270,7 @@ void DeepSeekToolCallDecoder::restore(std::string& content) const {
     content.append(region_, seeded_bytes_, std::string::npos);
 }
 
-DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish() {
+DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_block_) {
         const auto read_region = [&](bool quotes) {
@@ -277,7 +279,7 @@ DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish() {
         };
         region_.append(std::exchange(pending_, {}));
         bool read = read_region(true);
-        if (!read && holds_close_) {
+        if (!read && holds_close_ && ended_by_model) {
             // No quote after all: the first closing marker ended its block.
             const std::string text = region_.substr(seeded_bytes_);
             region_.resize(seeded_bytes_);
@@ -286,7 +288,7 @@ DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish() {
             out.content  = feed(text);
             if (in_block_) { region_.append(std::exchange(pending_, {})); }
         }
-        read = read || !in_block_ || read_region(false);
+        read = read || !in_block_ || (ended_by_model && read_region(false));
         if (!in_block_) {
             out.content.append(pending_);
         } else if (read) {
