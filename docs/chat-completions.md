@@ -142,8 +142,9 @@ nested parameter opener; either makes the call malformed.
 
 The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escape either. A value of
 theirs may quote whole calls; a closing tag inside a value ends it only when the next argument or the
-end of the call follows. A call whose value quotes an opening tag alone is read when the turn ends,
-and content after it arrives then. A repeated argument keeps its last value.
+end of the call follows. When a call breaks off inside a value, the text after it arrives at the end
+of the turn, and the call stays text when the output was cut there. A repeated argument keeps its
+last value.
 
 A marker inside Markdown code is a quoted example and stays text: inside a fenced block (a run of
 three or more backticks or tildes, closed by a run of the same character at least as long on a line

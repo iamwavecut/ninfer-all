@@ -66,7 +66,9 @@ public:
     explicit DeepSeekToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+    // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
+    // the caller's stop tokens or strings, which may have cut a value.
+    [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
     // Appends the open block as the model wrote it, for a block that does not parse.

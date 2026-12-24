@@ -44,11 +44,13 @@ std::size_t partial_suffix(std::string_view text, std::string_view marker) {
 }
 
 constexpr std::array kValueOpens{kHy4ValueOpen};
+constexpr std::array kBeforeValues{kHy4KeyClose};
 constexpr std::array kValueCloses{kHy4ValueClose};
 constexpr std::array kNextArguments{kHy4KeyOpen};
 constexpr std::array kCallCloses{kHy4CallClose};
 constexpr std::array kCallOpens{kHy4CallOpen};
 constexpr ArgumentValueTags kValueTags{.open       = kValueOpens,
+                                       .before     = kBeforeValues,
                                        .close      = kValueCloses,
                                        .next       = kNextArguments,
                                        .call_close = kCallCloses,
@@ -281,7 +283,7 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
     }
 }
 
-Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish() {
+Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_block_) {
         // A forced turn may end after its last argument, without the call's close.
@@ -294,7 +296,7 @@ Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish() {
         };
         region_.append(std::exchange(pending_, {}));
         bool read = read_unclosed(true);
-        if (!read && holds_close_) {
+        if (!read && holds_close_ && ended_by_model) {
             // No quote after all: the first closing marker ended its block.
             const std::string text = region_.substr(seeded_bytes_);
             region_.resize(seeded_bytes_);
@@ -303,7 +305,7 @@ Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish() {
             out.content  = feed(text);
             if (in_block_) { region_.append(std::exchange(pending_, {})); }
         }
-        read = read || !in_block_ || read_unclosed(false);
+        read = read || !in_block_ || (ended_by_model && read_unclosed(false));
         if (!in_block_) {
             out.content.append(pending_);
         } else if (read) {

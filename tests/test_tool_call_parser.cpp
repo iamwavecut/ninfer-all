@@ -1941,8 +1941,8 @@ int test_strict_tool_arguments() {
 
 // A syntax that writes argument values raw between tags: a call to `write` inside its block.
 struct TaggedSyntax {
-    std::string name, block_open, call_open, name_end, key_open, key_end, value_close, call_close,
-        block_close;
+    std::string name, block_open, call_open, name_end, key_open, key_end, value_open, value_close,
+        call_close, block_close;
 
     [[nodiscard]] std::string
     call(std::initializer_list<std::pair<std::string_view, std::string_view>> arguments) const {
@@ -1966,6 +1966,7 @@ int check_quoted_values(const TaggedSyntax& syntax) {
         std::string what, output;
         std::vector<std::string> calls; // their arguments
         std::string content;
+        bool ended_by_model = true;
     };
 
     const std::string quoted = "Before. " + syntax.call({{"path", "x"}, {"text", "y"}}) + " After.";
@@ -1975,6 +1976,8 @@ int check_quoted_values(const TaggedSyntax& syntax) {
     const std::string cut    = syntax.block_open + syntax.call_open + "write" + syntax.name_end +
                                syntax.key_open + "path" + syntax.key_end + "a";
     const std::string plain  = syntax.call({{"path", "p"}, {"text", "t"}});
+    const std::string value_tag   = "find " + syntax.value_open + " here";
+    const std::string inside      = cut + " doc: " + plain + " then";
     const std::vector<Case> cases = {
         {"a quoted call",
          syntax.call({{"path", quoted}, {"text", quoted}}),
@@ -2005,6 +2008,17 @@ int check_quoted_values(const TaggedSyntax& syntax) {
          {arguments("p", "t")},
          cut + syntax.call_close + syntax.block_close},
         {"a value without an end", cut, {}, cut},
+        {"an opening tag and a later closing tag",
+         syntax.call({{"path", value_tag}, {"text", closer}}),
+         {arguments(value_tag, closer)},
+         ""},
+        {"an opening tag and a closing tag of the next call",
+         syntax.call({{"path", value_tag}, {"text", "t"}}) +
+             syntax.call({{"path", closer}, {"text", "t"}}),
+         {arguments(value_tag, "t"), arguments(closer, "t")},
+         ""},
+        {"a turn cut after a quoted call", inside, {}, inside, false},
+        {"a turn cut after a call", plain + "text", {arguments("p", "t")}, "text", false},
         {"a repeated argument",
          syntax.call({{"path", "a"}, {"text", "t"}, {"path", "p"}}),
          {arguments("p", "t")},
@@ -2018,7 +2032,7 @@ int check_quoted_values(const TaggedSyntax& syntax) {
             for (std::size_t at = 0; at < test.output.size(); at += step) {
                 content += decoder.feed(std::string_view(test.output).substr(at, step));
             }
-            const auto terminal = decoder.finish();
+            const auto terminal = decoder.finish(test.ended_by_model);
             content += terminal.content;
             bool same       = terminal.tool_calls.size() == test.calls.size() &&
                               content == test.content &&
@@ -2042,6 +2056,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .call_open   = std::string(fi::kFlintCallOpen),
                 .key_open    = std::string(fi::kFlintKeyOpen),
                 .key_end     = std::string(fi::kFlintKeyClose) + std::string(fi::kFlintValueOpen),
+                .value_open  = std::string(fi::kFlintValueOpen),
                 .value_close = std::string(fi::kFlintValueClose),
                 .block_close = std::string(fi::kFlintCallClose)}) +
            check_quoted_values<fi::Hy4ToolCallDecoder>(
@@ -2050,6 +2065,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .call_open   = std::string(fi::kHy4CallOpen),
                 .key_open    = std::string(fi::kHy4KeyOpen),
                 .key_end     = std::string(fi::kHy4KeyClose) + std::string(fi::kHy4ValueOpen),
+                .value_open  = std::string(fi::kHy4ValueOpen),
                 .value_close = std::string(fi::kHy4ValueClose),
                 .call_close  = std::string(fi::kHy4CallClose),
                 .block_close = std::string(fi::kHy4CallsClose)}) +
@@ -2060,6 +2076,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .name_end    = "\">\n",
                 .key_open    = std::string(fi::kDeepSeekParameterOpen),
                 .key_end     = "\" string=\"true\">",
+                .value_open  = std::string(fi::kDeepSeekParameterOpen) + "k\" string=\"true\">",
                 .value_close = std::string(fi::kDeepSeekParameterClose),
                 .call_close  = "\n" + std::string(fi::kDeepSeekInvokeClose) + "\n",
                 .block_close = std::string(fi::kDeepSeekCallsClose)}) +
@@ -2070,6 +2087,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .name_end    = "\">\n",
                 .key_open    = std::string(fi::kMuseParameterOpen),
                 .key_end     = "\">",
+                .value_open  = std::string(fi::kMuseParameterOpen) + "k\">",
                 .value_close = std::string(fi::kMuseParameterClose),
                 .call_close  = "\n" + std::string(fi::kMuseInvokeClose) + "\n",
                 .block_close = std::string(fi::kMuseCallsClose)});

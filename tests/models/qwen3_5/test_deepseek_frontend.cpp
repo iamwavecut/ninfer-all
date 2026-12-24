@@ -492,7 +492,7 @@ fi::DeepSeekToolCallDecoder::Terminal run(const std::string& text, std::string& 
                                           std::string_view forced = {}) {
     fi::DeepSeekToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(true);
     streamed += terminal.content;
     return terminal;
 }

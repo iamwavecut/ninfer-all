@@ -69,7 +69,9 @@ public:
     explicit Hy4ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+    // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
+    // the caller's stop tokens or strings, which may have cut a value.
+    [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
     // The function of the block's first call when the prompt opened it, else empty.

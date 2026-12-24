@@ -32,8 +32,8 @@ struct Tag {
     std::string_view slip;
 };
 
-constexpr Tag kCallsOpen{kMuseCallsOpen, "<atemfunction_calls>"};
-constexpr Tag kCallsClose{kMuseCallsClose, "</atemfunction_calls>"};
+constexpr Tag kCallsOpen{kMuseCallsOpen, kMuseCallsOpenSlip};
+constexpr Tag kCallsClose{kMuseCallsClose, kMuseCallsCloseSlip};
 constexpr Tag kInvokeOpen{kMuseInvokeOpen, "<ateminvoke name=\""};
 constexpr Tag kInvokeClose{kMuseInvokeClose, "</ateminvoke>"};
 constexpr Tag kParameterOpen{kMuseParameterOpen, "<atemparameter name=\""};
@@ -55,9 +55,12 @@ std::pair<std::size_t, std::string_view> find_tag(std::string_view text, const T
 
 constexpr std::array kParameterOpens{kParameterOpen.text, kParameterOpen.slip};
 constexpr std::array kParameterCloses{kParameterClose.text, kParameterClose.slip};
+constexpr std::array<std::string_view, 3> kBeforeParameters{"\">", kParameterClose.text,
+                                                            kParameterClose.slip};
 constexpr std::array kInvokeCloses{kInvokeClose.text, kInvokeClose.slip};
 constexpr std::array kInvokeOpens{kInvokeOpen.text, kInvokeOpen.slip};
 constexpr ArgumentValueTags kValueTags{.open       = kParameterOpens,
+                                       .before     = kBeforeParameters,
                                        .close      = kParameterCloses,
                                        .next       = kParameterOpens,
                                        .call_close = kInvokeCloses,
@@ -427,7 +430,7 @@ std::string MuseToolCallDecoder::feed(std::string_view text) {
     }
 }
 
-MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish() {
+MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_call_) {
         // A call ended without its closing tags is read only when its invoke is whole: a forced
@@ -440,7 +443,7 @@ MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish() {
         };
         region_.append(std::exchange(pending_, {}));
         bool read = read_unclosed(true);
-        if (!read && holds_close_) {
+        if (!read && holds_close_ && ended_by_model) {
             // No quote after all: the first closing tag ended its block.
             const std::string text = region_.substr(seeded_bytes_);
             region_.resize(seeded_bytes_);
@@ -449,7 +452,7 @@ MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish() {
             out.content  = feed(text);
             if (in_call_) { region_.append(std::exchange(pending_, {})); }
         }
-        read = read || !in_call_ || read_unclosed(false);
+        read = read || !in_call_ || (ended_by_model && read_unclosed(false));
         if (!in_call_) {
             out.content.append(pending_);
         } else if (read) {
