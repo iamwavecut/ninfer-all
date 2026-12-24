@@ -49,7 +49,11 @@ CUDA_SOURCES = ('.cu', '.cuh', '.cu.in')
 HOST_UNITS = ('.cpp', '.cc', '.c', '.cpp.in')
 COMPILED_INPUTS = (*CUDA_SOURCES, *HOST_UNITS, '.h', '.hpp', '.inc', '.cmake', '/CMakeLists.txt')
 # Compiled into a host unit at configuration.
-HOST_DATA = {'src/runtime/engine/device_profiles.json': 'src/runtime/engine/device_profiles_builtin.cpp.in'}
+HOST_DATA = {
+    'src/runtime/engine/device_profiles.json': 'src/runtime/engine/device_profiles_builtin.cpp.in',
+    'tools/chat_templates/qwen3_6.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
+    'tools/chat_templates/qwen3_8.jinja': 'src/models/qwen3_5/frontend/maintained_template.cpp.in',
+}
 
 
 def include_lines():
@@ -116,7 +120,7 @@ def classify(paths):
         result['native'] |= packaged
         if path.endswith('.md'):
             continue
-        product = (path.startswith(PRODUCT_ROOTS) or path in COMPILER_INPUTS
+        product = (path.startswith(PRODUCT_ROOTS) or path in COMPILER_INPUTS or path in HOST_DATA
                    or (path.startswith('bench/inference/') and path.endswith(COMPILED_INPUTS)))
         # CI compiles developer tools, benchmarks and test targets in addition to release products.
         ci_source = path.startswith(('tests/', 'bench/', 'tools/')) and path.endswith(COMPILED_INPUTS)

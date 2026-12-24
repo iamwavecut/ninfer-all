@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -185,6 +186,10 @@ public:
     [[nodiscard]] static CompiledChatTemplate
     resolve(std::string_view source, std::string source_name = "chat_template.jinja",
             nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object());
+    // Renders with `fallback` the conversations that this text refuses, those with a system or
+    // developer message after the first message among them. The turns of one conversation may then
+    // come from either text, so the two have to write the same bytes for the same messages.
+    void set_fallback(CompiledChatTemplate fallback);
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
@@ -211,6 +216,7 @@ private:
     // Found by rendering a one-message generation prompt with thinking off at resolve; spaced
     // when the probe cannot render.
     ReasoningLayout reasoning_layout_ = ReasoningLayout::Spaced;
+    std::shared_ptr<const CompiledChatTemplate> fallback_;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

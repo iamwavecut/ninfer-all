@@ -387,9 +387,20 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
     return result;
 }
 
+void CompiledChatTemplate::set_fallback(CompiledChatTemplate fallback) {
+    fallback_ = std::make_shared<const CompiledChatTemplate>(std::move(fallback));
+}
+
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
                                           ChatRenderOptions options,
                                           const PreparationControl& control) const {
+    // A text that raises at a later instruction would first render everything before it.
+    if (fallback_ && messages.size() > 1 &&
+        std::any_of(messages.begin() + 1, messages.end(), [](const ChatMessage& message) {
+            return message.role == ChatRole::System || message.role == ChatRole::Developer;
+        })) {
+        return fallback_->render(messages, std::move(options), control);
+    }
     // A developer message is a system-level instruction, so a template without the role (the
     // upstream Qwen templates raise on it, DeepSeek-V4.1's leaves the message out) gets it as a
     // system message; a template that refuses the system role as well still fails.
@@ -397,13 +408,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         std::any_of(messages.begin(), messages.end(), [](const ChatMessage& message) {
             return message.role == ChatRole::Developer;
         });
-    if (developer && developer_role_ == DeveloperRole::System) {
-        return render_as(messages, options, control, true);
-    }
+    const bool as_system = developer && developer_role_ == DeveloperRole::System;
     try {
-        return render_as(messages, options, control, false);
+        return render_as(messages, options, control, as_system);
     } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
-        if (!developer) throw;
+        if (fallback_) return fallback_->render(messages, std::move(options), control);
+        if (!developer || as_system) throw;
         return render_as(messages, options, control, true);
     }
 }

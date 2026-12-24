@@ -267,6 +267,10 @@ The official conversion examples select these maintained templates:
 | Qwen3.6 Dense/MoE | [qwen3_6.jinja](../tools/chat_templates/qwen3_6.jinja) | thinking on; closed-turn reasoning omitted |
 | Qwen3.8, Qwen3.8-Flash-Next, Edge0 | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
 
+They derive from the templates in Qwen's repositories and also accept system and developer messages
+at any position and tool results whose user message is gone. An artifact that stores Qwen's own
+template unmodified renders [such conversations](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions) with the maintained text and all others with its own.
+
 [froggeric_v22_5.jinja](../tools/chat_templates/froggeric_v22_5.jinja) is an unmodified copy of
 the v22.5 universal Qwen3.5/3.6/3.8 template from
 [froggeric/Qwen-Fixed-Chat-Templates](https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates)

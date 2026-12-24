@@ -204,6 +204,14 @@ does not match the model-held endpoint and can reuse only an earlier exact check
 `--chat-template FILE` selects a local Jinja template; by default, the server uses the template
 stored in the artifact. See the [CLI guide](https://iamwavecut.github.io/ninfer-all/docs/cli.html#text-input) for an example.
 
+Qwen's official Qwen3.6 and Qwen3.8 templates raise an error for a system or developer message after
+the first message and for a history whose tool results have lost their user message. When an artifact
+stores one of these templates unmodified, NInfer renders such a conversation with its
+[maintained text](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#resources-files-and-inspection) of the same release, which is part of the binary, and every other
+conversation with the stored one; a line of the startup log says so. Both texts write the same bytes
+for the messages before a late instruction, so the earlier prompt stays reusable. An edited template
+and one given with `--chat-template` render everything themselves.
+
 Clients send a wider effort vocabulary than the maintained Qwen3.8 template accepts (`low`,
 `medium`, `xhigh`). A value that the selected template rejects renders as the nearest value it
 accepts, so OpenAI and Claude Code requests that send `high` do not fail inside the template.

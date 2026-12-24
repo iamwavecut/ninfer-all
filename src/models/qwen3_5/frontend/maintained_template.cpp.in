@@ -1,0 +1,56 @@
+#include "models/qwen3_5/frontend/maintained_template.h"
+
+#include "models/qwen3_5/frontend/digest.h"
+
+#include <initializer_list>
+#include <string>
+
+namespace ninfer::models::qwen3_5::frontend {
+namespace {
+
+using namespace std::literals::string_view_literals;
+
+std::string joined(std::initializer_list<std::string_view> parts) {
+    std::string text;
+    for (const std::string_view part : parts) { text += part; }
+    return text;
+}
+
+// The texts of tools/chat_templates, generated at configure time (frontend_sources.cmake).
+MaintainedTemplate qwen3_6() {
+    static const std::string text = joined({
+@NINFER_QWEN3_6_TEMPLATE@    });
+    return {"Qwen3.6", "qwen3_6.jinja", text};
+}
+
+MaintainedTemplate qwen3_8() {
+    static const std::string text = joined({
+@NINFER_QWEN3_8_TEMPLATE@    });
+    return {"Qwen3.8", "qwen3_8.jinja", text};
+}
+
+struct OfficialText {
+    std::string_view sha256;
+    MaintainedTemplate (*maintained)();
+};
+
+// The chat templates of Qwen's repositories, two revisions of each release that render the same:
+// the later one marks the assistant's own text for training.
+constexpr OfficialText kOfficialTexts[] = {
+    {"e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259", qwen3_6},
+    {"1b8361565cc35d47551d342214cff341c0f1a9685ce529c7ce31de0ed3616248", qwen3_6},
+    {"c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", qwen3_8},
+    {"af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375", qwen3_8},
+};
+
+} // namespace
+
+std::optional<MaintainedTemplate> maintained_template(std::string_view official) {
+    const std::string digest = sha256_hex(sha256(official));
+    for (const OfficialText& text : kOfficialTexts) {
+        if (text.sha256 == digest) { return text.maintained(); }
+    }
+    return std::nullopt;
+}
+
+} // namespace ninfer::models::qwen3_5::frontend
