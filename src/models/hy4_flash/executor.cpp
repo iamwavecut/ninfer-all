@@ -896,7 +896,7 @@ struct Executor::Impl {
                     quantized = transposed ? nullptr : act_buf.p;
                     gguf::MoeOutput mo;
                     mo.f32          = rows;
-                    const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+                    const int chunk = gguf::moe_columns(T);
                     gguf::moe_vector_product(bank.type, table, routing, max_a, K, K, act_buf.p, T,
                                              mo, chunk, st);
                 }
@@ -927,7 +927,7 @@ struct Executor::Impl {
                 gguf::MoeOutput mo;
                 mo.weighted = fixed_sums;
                 mo.weights  = weights;
-                const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+                const int chunk = gguf::moe_columns(T);
                 gguf::moe_vector_product(pl.exp.down_type, t_dn, routing, max_a, 1, K, act_buf.p, pairs,
                                          mo, chunk, st);
             }

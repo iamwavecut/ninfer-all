@@ -290,6 +290,18 @@ struct MoeOutput {
 void moe_vector_product(GgmlType type, const MoeTable& table, const MoeRouting& routing,
                         int max_active, int column_group, int per_token, const void* activation,
                         int columns, const MoeOutput& out, int chunk, cudaStream_t stream);
+
+// The columns a pass of a call of `tokens` tokens over routed experts: all of them up to eight
+// tokens, two up to 64, eight past that. Few pairs of a call of 9 to 64 tokens share an expert, and a
+// pass of four or eight columns holds registers for all of them. Over eight pairs of formats and
+// shapes with even and with skewed routes on an RTX 3090, 4090 and 5090, a product at two columns
+// took a median of 0 to 2% longer than at its best number (24% at most), at four 1 to 21% (65%) and
+// at eight 10 to 49% (105%).
+[[nodiscard]] constexpr int moe_columns(int tokens) {
+    if (tokens > kMaxVectorColumns && tokens <= 64) { return 2; }
+    return tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8;
+}
+
 // silu(gate . x) * (up . x) of each pair into out [pairs][rows] (BF16): gate and up are two tables
 // of one block type. With `scales` (FP32 [experts][3] by expert id, NVFP4 only) the gate and up sums
 // are first multiplied by entries 0 and 1, as MoeDecodeUpArgs::scales are.
