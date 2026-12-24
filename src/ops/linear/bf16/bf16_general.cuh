@@ -4,8 +4,8 @@
 // tile (for example a full-precision vocab projection kept as BF16 by a QAT checkpoint), and for
 // every FP32 result. Computes out[T, N] = x[T, K] * weight[N, K]^T with an fp32 accumulation and a
 // BF16 or FP32 store, matching the contiguous token-major layout of the specialised kernels. Tiling is fixed and the extents are
-// runtime, so any (N, K, T) is handled without a per-shape instantiation. Up to 16 tokens over
-// 16-byte rows take the GEMV form instead: one warp per output row streams the row once.
+// runtime, so any (N, K, T) is handled without a per-shape instantiation. 16-byte rows take the
+// GEMV form instead, up to 16 tokens a launch: one warp per output row streams the row once.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
