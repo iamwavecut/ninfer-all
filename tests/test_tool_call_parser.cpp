@@ -584,6 +584,88 @@ int test_composed_schema_types() {
     return failures;
 }
 
+// A parameter's types also come from the schemas it refers to and combines and from the values it
+// lists, and a tool's parameters from those its schema refers to and combines.
+int test_types_through_references_and_lists() {
+    const Json ref  = Json{{"$ref", "#/$defs/Id"}};
+    const Json mode = Json{{"enum", Json::array({"auto", "2"})}};
+    const Json schema{
+        {"$defs", Json{{"Id", Json{{"type", "string"}}},
+                       {"Loop", Json{{"$ref", "#/$defs/Loop"}}},
+                       {"Tree", Json{{"anyOf", Json::array({Json{{"$ref", "#/$defs/Tree"}},
+                                                            Json{{"$ref", "#/$defs/Tree"}},
+                                                            Json{{"$ref", "#/$defs/Tree"}}})}}},
+                       {"Base", Json{{"properties", Json{{"base", Json{{"type", "string"}}}}}}}}},
+        {"allOf", Json::array({Json{{"$ref", "#/$defs/Base"}}})},
+        {"anyOf", Json::array({Json{{"properties", Json{{"left", Json{{"type", "string"}}}}}},
+                               Json{{"properties", Json{{"right", Json{{"type", "integer"}}}}}}})},
+        {"properties",
+         Json{{"id", ref},
+              {"optional_id", Json{{"anyOf", Json::array({ref, Json{{"type", "null"}}})}}},
+              {"wrapped_id", Json{{"allOf", Json::array({ref})}, {"description", "an ID"}}},
+              {"listed", Json{{"enum", Json::array({"2025", "2026"})}}},
+              {"fixed", Json{{"const", "7"}}},
+              {"count", Json{{"enum", Json::array({1, 2})}}},
+              {"mode_or_count", Json{{"anyOf", Json::array({mode, Json{{"type", "integer"}}})}}},
+              {"text_or_count",
+               Json{{"anyOf", Json::array({mode, ref, Json{{"type", "integer"}}})}}},
+              {"loop", Json{{"$ref", "#/$defs/Loop"}}},
+              {"tree", Json{{"$ref", "#/$defs/Tree"}}},
+              {"missing", Json{{"$ref", "#/$defs/None"}}}}}};
+    const std::vector<std::string> definitions = {Json{
+        {"type", "function"},
+        {"function",
+         Json{{"name", "f"}, {"parameters", schema}}}}.dump()};
+    const auto contract                        = contract_from_definitions(definitions);
+
+    // (parameter, the value's text, the argument it becomes)
+    struct Case {
+        std::string name;
+        std::string text;
+        Json value;
+    };
+
+    int failures = 0;
+    for (const Case& item : std::vector<Case>{{"id", "2026", "2026"},
+                                              {"id", " a ", " a "},
+                                              {"optional_id", "2026", "2026"},
+                                              {"optional_id", "null", nullptr},
+                                              {"wrapped_id", "true", "true"},
+                                              {"listed", "2026", "2026"},
+                                              {"fixed", "7", "7"},
+                                              {"count", "2", 2},
+                                              {"mode_or_count", "auto", "auto"},
+                                              {"mode_or_count", "2", "2"},
+                                              {"mode_or_count", "3", 3},
+                                              {"mode_or_count", "other", "other"},
+                                              {"text_or_count", "3", "3"},
+                                              {"loop", "7", 7},
+                                              {"tree", "7", 7},
+                                              {"missing", "7", 7},
+                                              {"base", "7", "7"},
+                                              {"left", "7", "7"},
+                                              {"right", "7", 7}}) {
+        const auto parsed = fi::parse_qwen_tool_call_output(
+            tool_call("f", {{item.name, item.text}}), 64, *contract);
+        const Json value = parsed.tool_calls.size() == 1
+                               ? Json::parse(parsed.tool_calls.front().arguments_json)
+                                     .value(item.name, Json("no argument"))
+                               : Json("no call");
+        failures +=
+            check(value == item.value, item.name + " " + item.text + " became " + value.dump() +
+                                           ", expected " + item.value.dump());
+    }
+    // A tag that closes itself opens no nested parameter.
+    const std::string markup = "see <parameter name=\"a\" value=\"b\"/> and <parameter=c/>.";
+    const auto parsed =
+        fi::parse_qwen_tool_call_output(tool_call("f", {{"id", markup}}), 64, *contract);
+    failures +=
+        check(parsed.tool_calls.size() == 1 &&
+                  Json::parse(parsed.tool_calls.front().arguments_json) == Json{{"id", markup}},
+              "a value with a self-closed parameter tag was cut");
+    return failures;
+}
+
 int test_empty_declared_non_string_is_omitted() {
     const Json properties = {
         {"file_path", Json{{"type", "string"}}},
@@ -700,7 +782,7 @@ int test_unsupported_schema_uses_legacy_policy() {
              {"alias", Json{{"type", "int"}}},
              {"invalid_type_array", Json{{"type", Json::array({"integer", "int"})}}},
              {"partial_anyof", Json{{"anyOf", Json::array({Json{{"type", "integer"}},
-                                                           Json{{"enum", Json::array({1, 2})}}})}}},
+                                                           Json{{"description", "any"}}})}}},
              {"mixed_composition", Json{{"anyOf", Json::array({Json{{"type", "boolean"}}})},
                                         {"oneOf", Json::array({Json{{"type", "null"}}})}}}});
     const std::string text = tool_call("configure", {{"missing_type", "7"},
@@ -2112,6 +2194,7 @@ int main() {
     failures += test_boolean_boundary();
     failures += test_exact_integer_boundary();
     failures += test_composed_schema_types();
+    failures += test_types_through_references_and_lists();
     failures += test_empty_declared_non_string_is_omitted();
     failures += test_schema_mismatches_remain_structured();
     failures += test_unsupported_schema_uses_legacy_policy();

@@ -49,6 +49,8 @@ struct ToolCallOutputContract {
         std::string name;
         NormalizationPolicy policy = NormalizationPolicy::Legacy;
         TypeSet types;
+        // The only strings it takes, where its schema lists them (enum, const).
+        std::optional<std::vector<std::string>> strings;
     };
 
     struct Tool {
