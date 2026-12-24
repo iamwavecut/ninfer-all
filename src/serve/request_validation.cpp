@@ -9,8 +9,6 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace ninfer::serve {
@@ -37,29 +35,6 @@ void settle_image_details(std::vector<ChatTurn>& turns, const RequestLimits& lim
             }
             part.unknown_image_detail.clear();
         }
-    }
-}
-
-void order_tool_results(std::vector<ChatTurn>& turns) {
-    for (auto turn = turns.begin(); turn != turns.end(); ++turn) {
-        if (turn->tool_calls.size() < 2) { continue; }
-        std::unordered_map<std::string_view, std::size_t> positions;
-        for (const ToolCall& call : turn->tool_calls) {
-            positions.emplace(call.id, positions.size());
-        }
-        const auto first = turn + 1;
-        const auto last  = std::find_if(first, turns.end(), [](const ChatTurn& next) {
-            return next.role != ChatRole::Tool;
-        });
-        std::unordered_set<std::size_t> answered;
-        const bool matched = std::all_of(first, last, [&](const ChatTurn& result) {
-            const auto position = positions.find(result.tool_call_id);
-            return position != positions.end() && answered.insert(position->second).second;
-        });
-        if (!matched) { continue; }
-        std::sort(first, last, [&](const ChatTurn& left, const ChatTurn& right) {
-            return positions.at(left.tool_call_id) < positions.at(right.tool_call_id);
-        });
     }
 }
 

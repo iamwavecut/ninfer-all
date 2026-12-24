@@ -20,11 +20,6 @@ namespace ninfer::serve {
 void settle_image_details(std::vector<ChatTurn>& turns, const RequestLimits& limits,
                           const std::string& param, const std::string& field);
 
-// Puts the tool results that directly follow an assistant message into the order of its calls: the
-// chat templates print no call id, so a result reads as the answer to the call in its place.
-// Results that do not each name a different call of that message keep their order.
-void order_tool_results(std::vector<ChatTurn>& turns);
-
 std::optional<int> optional_int(const RequestJson& object, const char* key);
 std::optional<double> optional_number(const RequestJson& object, const char* key);
 bool optional_bool(const RequestJson& object, const char* key, bool fallback);
