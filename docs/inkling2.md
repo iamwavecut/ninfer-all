@@ -100,14 +100,13 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   shares](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) of their rows, or one token a pass where the card's
   [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) chooses that. Greedy decode with
   DSpark, 14 prompts of up to 400 tokens on an RTX 3090 (`mxfp8` KV, December 8, 2026), went from
-  116.3 to 125.1 tok/s with the shares; without drafts the same builds decoded at 108.6 and
-  108.5 tok/s. The reasoning and answer bytes matched on every prompt. An RTX 5090 gains less. With
-  the shares in place of one token a pass for the `NVFP4` banks (UD-IQ4_XS, 575 W, 384 greedy tokens
-  an answer, December 24, 2026), four prompts decoded at 241.6–315.1 instead of 238.4–309.9 tok/s
+  116.3 tok/s with a block per expert to 125.1 with the shares; without drafts the same builds
+  decoded at 108.6 and 108.5 tok/s. The reasoning and answer bytes matched on every prompt. On an
+  RTX 5090 the alternative is one token a pass. With the shares in its place for the `NVFP4` banks
+  (UD-IQ4_XS, 575 W, 384 greedy tokens an answer, December 24, 2026), four prompts decoded at 241.6–315.1 instead of 238.4–309.9 tok/s
   with the automatic drafts and from 4.1% slower to 2.3% faster with seven drafts (means of two
   runs); four requests at once without drafts were 0.7–0.8% slower (one run). The answers were the
-  same. Its built-in profile keeps one token a pass there for calls of three and four tokens. The
-  `NVFP4` down products, those of one token too, read their rows through a
+  same. The `NVFP4` down products, those of one token too, read their rows through a
   [shared-memory ring](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
   2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4 tok/s
   without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.

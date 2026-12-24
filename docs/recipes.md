@@ -651,7 +651,7 @@ November 2026: the server started with `--max-concurrency 1` and answered a requ
 cards and most others of this size start with a built-in device profile (the
 [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks them); another card
 [calibrates once](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#where-profiles-come-from) at its first start, in
-about four to eight minutes if it is a Turing card or newer.
+about four to eight minutes on most cards from Turing on (a 70 W RTX A2000 took eleven).
 
 ```bash
 # 8 GB (RTX 3060 Ti): Ternary Bonsai 2 with 24,576 tokens of rk4v4 and no drafter. MTP does not fit.
