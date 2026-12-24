@@ -468,7 +468,12 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_inkling2_artifact(options.artifact_path)) {
         // Inkling 2 drafts with the DSpark drafter its artifact carries while it serves one request
         // at a time, on one device or over its expert parallelism, a lone round's width adapting
-        // to how far the drafts survive.
+        // to how far the drafts survive. A context lookup beside it proposes the rows of tables.
+        // GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy tokens of a numbered JSON array: 650 tok/s
+        // with a lookup against 459 with device experts and 596 against 417 with host experts, the
+        // same texts. Its copies gained nothing on the drafter: a chat, an essay, code, Russian
+        // and a proof changed by -2.4 to +2.1% with device experts and -2.9 to +1.8% with host
+        // experts, a document's summary and quotes by -1.8 and +0.5%.
         if (options.max_concurrency != 1 ||
             !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
             return options;
@@ -478,6 +483,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
         speculative.mtp_policy   = MtpDraftPolicy::Adaptive;
         if (!speculative.draft_min_p) {
             speculative.draft_min_p = SpeculativeOptions::kAutomaticDSparkMinP;
+        }
+        if (speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram     = SpeculativeOptions::kAutomaticLookupNgram;
+            speculative.lookup_rows_only = true;
         }
         return options;
     }
@@ -650,6 +659,16 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
+    // Beside Qwen3.8-Flash-Next's drafter a context lookup proposes the rows of tables alone, for
+    // one request on one device. The GSQ-RCO Q2_0 with host experts on an RTX 5090 decoded 7,230
+    // greedy tokens of a numbered JSON array at 602 tok/s with a lookup against 486, the same text;
+    // its copies helped an essay by 3.7% and lost 10.6% on a proof that repeats its terms.
+    const auto table_rows = [&] {
+        if (single && !latent && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram     = SpeculativeOptions::kAutomaticLookupNgram;
+            speculative.lookup_rows_only = true;
+        }
+    };
     // The block drafter keeps a slot for every request; past kMaximumSpeculativeRows requests MTP
     // drafts instead. Qwen4-35B-A3B keeps its MTP block beside RadixArk's drafter.
     if (flash_next && !a3b && !stages && components.contains("dflash2") &&
@@ -661,6 +680,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
         if (!speculative.draft_min_p) {
             speculative.draft_min_p = SpeculativeOptions::kAutomaticDFlash2MinP;
         }
+        table_rows();
         return options;
     }
     if (!components.contains("mtp")) { return options; }
@@ -684,6 +704,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (lookup && speculative.lookup_ngram == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
+    if (flash_next && !a3b) { table_rows(); }
     return options;
 }
 

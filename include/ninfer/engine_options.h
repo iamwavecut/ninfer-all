@@ -91,11 +91,15 @@ struct SpeculativeOptions {
     // (up to 63 when explicitly requested, for sustained copies from the prompt).
     // Otherwise kAutomaticLookupDraftTokens on this family, Gemma 4 and Flint,
     // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash.
+    // A table's rows (runtime/contract/series_draft.h) take 31 on Muse Glimmer and 7 on those three.
     // Muse Glimmer uses 7 by default. At 16..127 (up to 63 with sealed KV),
     // a lookup may extend a full
     // DFlash2 proposal up to this limit when its suffix matches the context.
     // Qwen3.5-core models use ngram_draft_tokens to copy past the drafter's window.
     std::uint32_t lookup_draft_tokens = 0;
+    // The lookup proposes a table's next rows and no copies, unless lookup_draft_tokens is set: the
+    // Engine's choice beside a drafter that copies as well by itself (automatic).
+    bool lookup_rows_only = false;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
@@ -106,7 +110,8 @@ struct SpeculativeOptions {
     bool draft_gemv_order = false;
     // Muse DFlash2, one slot: propose 1..31 tree nodes when context lookup supplies no copy.
     std::uint32_t draft_tree = 0;
-    // Optional target-verified copy proposals with MTP, DFlash or DFlash2, C1 only.
+    // Optional target-verified copy proposals, and the next rows of tables, with MTP, DFlash or
+    // DFlash2, C1 only.
     // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
@@ -124,7 +129,9 @@ struct SpeculativeOptions {
     // Qwen3.8-Flash-Next with host experts with its DFlash2 drafter, kAutomaticDFlash2Tokens a
     // round verified through the first draft at or below kAutomaticDFlash2MinP, or without one with
     // its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
-    // kAutomaticDraftMinP, a round of several requests with a CPU share verifying at most the
+    // kAutomaticDraftMinP, at max_concurrency 1 on one device beside a lookup for the rows of
+    // tables alone (lookup_rows_only), a round of several requests with a CPU share verifying at
+    // most the
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
     // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
     // max_concurrency up to kMaximumMtpRows on one device, with device or host experts
@@ -138,7 +145,8 @@ struct SpeculativeOptions {
     // device experts at max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
-    // kAutomaticDSparkMinP; Mistral 5 Nano at max_concurrency 1 with its MTP block,
+    // kAutomaticDSparkMinP, a lookup of kAutomaticLookupNgram tokens beside it for the rows of
+    // tables alone (lookup_rows_only) unless lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
     // kAutomaticNanoDraftTokens a round, with device experts, with host experts on Volta and
     // newer (also at max_concurrency up to kAutomaticNanoHostDraftConcurrency) and with disk
     // experts on those with at least kAutomaticNanoDiskDraftMemory bytes,

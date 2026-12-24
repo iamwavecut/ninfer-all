@@ -1,5 +1,6 @@
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/q6/q6_shapes.h"
 #include <array>
 #include <stdexcept>
@@ -67,8 +68,31 @@ Q6Launch select_q6_fp32_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     return select_q6_general_launch(t, DType::FP32);
 }
 
+// The forms that keep a one-column route's split and summing order over several columns.
+Q6Launch select_q6_columns_alone(std::int32_t n, std::int32_t k, std::int32_t tokens) {
+    const Q6Launch one = select_q6_a16_launch(n, k, 1);
+    if (one == launch_q6_a16_small_t_c8) {
+        return tokens <= 8    ? one
+               : tokens <= 16 ? launch_q6_a16_small_t_c16
+               : tokens <= 32 ? launch_q6_a16_small_t_c32
+                              : nullptr;
+    }
+    if (tokens > 8) { return nullptr; }
+    if (one == launch_q6_a16_gemv_r4_w2_g16) { return launch_q6_a16_simt_r4_t8_w2_g16; }
+    if (one == launch_q6_a16_simt_r8_t4 || one == launch_q6_a16_simt_r8_t4_cg) {
+        return launch_q6_a16_simt_r8_t8;
+    }
+    if (one == launch_q6_a16_rowsplit_gemv_t1) { return launch_q6_a16_rowsplit_columns; }
+    return nullptr;
+}
+
 void q6_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+    if (gguf_columns_alone() && x.ne[1] > 1 && out.dtype == DType::BF16) {
+        if (const Q6Launch launch = select_q6_columns_alone(weight.n, weight.k, x.ne[1])) {
+            return launch(x, weight, out, stream);
+        }
+    }
     const Q6Launch launch = out.dtype == DType::FP32
                                 ? select_q6_fp32_launch(weight.n, weight.k, x.ne[1])
                                 : select_q6_launch(weight.n, weight.k, x.ne[1], policy);

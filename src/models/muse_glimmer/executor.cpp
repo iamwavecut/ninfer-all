@@ -2313,15 +2313,18 @@ struct Executor::Impl {
                 for (const std::uint32_t s : sequences) { positions[s] = 0; }
             }
         }
-        if (verify_drafts > 0) {
+        // The drafter's full round, and a table's rows, which may take more.
+        for (const std::uint32_t k : {options.draft_tokens, verify_drafts}) {
+            if (k == 0) { continue; }
             const std::uint32_t s = 0;
-            std::vector<std::int32_t> row(verify_drafts + 1, 2);
+            std::vector<std::int32_t> row(k + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
                 const std::uint32_t one = 1;
                 commit({&s, 1}, {&one, 1});
                 positions[0] = 0;
             }
+            if (k == verify_drafts) { break; }
         }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         if (pages) {

@@ -12,6 +12,11 @@ using SimtR8T5Cg = Q6A16SimtSchedule<8, 5, 1, 16, 2, Cache::cg, 1>;
 using SimtR8T6Cg = Q6A16SimtSchedule<8, 6, 1, 16, 2, Cache::cg, 1>;
 using SimtR8T7Cg = Q6A16SimtSchedule<8, 7, 1, 16, 2, Cache::cg, 1>;
 
+// Up to eight columns with the split and the summing order of the one-column routes GemvR4W2G16 and
+// SimtR8T4: each column gets the bits it gets alone.
+using SimtR4T8W2G16 = Q6A16SimtSchedule<4, 8, 2, 16, 2, Cache::ca, 1>;
+using SimtR8T8      = Q6A16SimtSchedule<8, 8, 1, 16, 2, Cache::ca, 1>;
+
 using GemvR4W2G16      = Q6A16GemvSchedule<4, 2, 16, 2, Cache::ca, 1>;
 using SlicedR16T8W4S2  = Q6A16SlicedKMmaSchedule<16, 8, 4, 2, Cache::cg, Cache::ca, 2>;
 using SlicedR32T16W4S2 = Q6A16SlicedKMmaSchedule<32, 16, 4, 2, Cache::cg, Cache::ca, 2>;

@@ -96,7 +96,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Flint");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("Flint verifies 1 to 7 drafts a round (--draft-tokens)");
@@ -197,7 +197,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
-    executor.lookup_tokens = lookup_drafts;
+    executor.lookup_tokens = lookups.rows;
     executor.dspine        = dspine;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_dma_share   = hybrid.dma_share;
@@ -332,11 +332,11 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     : "by the first requests");
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Flint: context-lookup speculative decoding, %u-token match, up to %u "
-                           "drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     if (dspine) {
         const auto& drafter = *model->dspine();
@@ -344,7 +344,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                            "Flint: DSpine drafter %s, up to %u drafts a round%s, ring of %u "
                            "positions; weights %.0f MiB, ring, table and workspace %.0f MiB",
                            drafter.name().c_str(), speculative.draft_tokens,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches" : "",
                            models::dspine::ring_capacity(drafter.config(), options.max_context),
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);

@@ -595,6 +595,7 @@ struct SharedPrefixSlot {
 // gives every occupied request slot its own instance of this state.
 struct RequestControl {
     runtime::LookupIndex lookup_index;
+    std::shared_ptr<const runtime::DigitTokens> digits; // the prompt's, for a lookup's rows
     std::unique_ptr<NgramProposer> ngram;
     // The build of `ngram` until its first proposal takes it.
     std::shared_ptr<NgramIndexBuild> ngram_build;

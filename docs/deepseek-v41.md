@@ -96,8 +96,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
   request decodes, with device experts or host experts
   ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)).
 - **Speculative decoding by context lookup.** Without `--spec`, `--lookup-ngram N` proposes what
-  followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, 3
-  by default, at most 7): the occurrence the sequence was already copying while it still matches,
+  followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, at
+  most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)): the occurrence the sequence was already copying while it still matches,
   for 64 tokens past an edit the nearest occurrence of its last four tokens within 64 positions of
   that copy, else the newest, and the target verifies the proposal in one pass of decode rows; the
   output is the one plain decoding gives.

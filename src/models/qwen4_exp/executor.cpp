@@ -187,9 +187,10 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 [[nodiscard]] bool gguf_projection(const Projection& p);
 
 // The most columns of one call of a projection that is not all GGUF which give every column the
-// bits of a call of that column alone (ops::linear_columns_alone), at most kVectorTokens.
+// bits of a call of that column alone (ops::linear_columns_alone): the head's Q6 takes up to 32,
+// the other formats up to kVectorTokens.
 [[nodiscard]] std::int32_t alone_columns(const Projection& p) {
-    for (std::int32_t n = kVectorTokens; n > 1; n /= 2) {
+    for (std::int32_t n = 32; n > 1; n /= 2) {
         if (std::all_of(p.pieces.begin(), p.pieces.end(), [&](const Projection::Piece& piece) {
                 return ops::linear_columns_alone(piece.weight.weight, n);
             })) {
@@ -205,15 +206,16 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
              cudaStream_t stream) {
     const std::int32_t t = x.ne[1];
-    if (t > kVectorTokens && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
-        const std::int32_t step = alone_columns(p);
-        for (std::int32_t c = 0; c < t; c += step) {
-            const std::int32_t n = std::min(step, t - c);
-            const Tensor xc = x.slice(1, c, n);
-            Tensor oc       = out.slice(1, c, n);
-            project(p, xc, oc, workspace, stream);
+    if (t > 1 && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
+        if (const std::int32_t step = alone_columns(p); step < t) {
+            for (std::int32_t c = 0; c < t; c += step) {
+                const std::int32_t n = std::min(step, t - c);
+                const Tensor xc = x.slice(1, c, n);
+                Tensor oc       = out.slice(1, c, n);
+                project(p, xc, oc, workspace, stream);
+            }
+            return;
         }
-        return;
     }
     if (p.pieces.size() == 1) {
         ops::linear(x, p.pieces.front().weight.weight, out, p.pieces.front().weight.policy,

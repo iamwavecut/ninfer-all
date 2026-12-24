@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
+#include "runtime/contract/series_draft.h"
 #include "runtime/contract/vision_embedding_cache.h"
 
 #include <array>
@@ -153,6 +154,8 @@ public:
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text,
                                                      bool parse_special = true) const;
     [[nodiscard]] std::string token_bytes(TokenId token) const;
+    // How the tokenizer writes numbers, for the drafting of a table's rows (SeriesDraft).
+    [[nodiscard]] const runtime::DigitTokens& digit_tokens() const;
     // The public record of a raw logprob record: the bytes of its token and of each alternative,
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;

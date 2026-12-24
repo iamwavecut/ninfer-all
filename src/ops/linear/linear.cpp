@@ -339,6 +339,11 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
 }
 
 bool linear_columns_alone(const Weight& w, std::int32_t columns) {
+    if (w.qtype == QType::Q6_G64_FP16) {
+        return detail::gguf_columns_alone() && columns > 0 &&
+               !detail::sm70::covers(w, columns, Product::Linear) &&
+               detail::select_q6_columns_alone(w.n, w.k, columns) != nullptr;
+    }
     return linear_columns_together(w, columns) &&
            (w.qtype != QType::Q8_G32_FP16 || !detail::q8_tile_route(w, columns));
 }
