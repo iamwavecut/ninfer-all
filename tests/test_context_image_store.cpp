@@ -199,6 +199,20 @@ void check_retention(const std::filesystem::path& root) {
               "even live votes and repeated hits expire under new demand");
     }
     {
+        // The image a request chose is the oldest and nobody restored it yet: the state its slot
+        // leaves is saved in another one's place.
+        Store store;
+        configure(store, 8, {}, false);
+        put(store, a);
+        put(store, b);
+        const auto chosen = store.index(a, {});
+        if (!chosen) { throw std::runtime_error("missing prefix"); }
+        const auto guard = store.protect(*chosen);
+        put(store, c);
+        check(loads(store, a, 100, 100) && !store.index(b, {}) && store.index(c, {}),
+              "a chosen image outlives the saves before its restore");
+    }
+    {
         Store store;
         configure(store, 8, {}, false);
         put(store, a);
