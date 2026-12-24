@@ -276,7 +276,7 @@ def main(argv=None):
     parser.add_argument(
         "--loop-cd-omega", type=float, metavar="X",
         help="a DeepSeek-V4.1 loop adapter overlay: its default LoopCD-Hidden weight (default 0; "
-        "the release recommends 0.3 for its r5a-000250 checkpoint on low-bit weights)")
+        "the releases run 0.3, the 1017 one with three passes only)")
     parser.add_argument(
         "--loop-cd-ref", choices=("prev", "first"),
         help="a DeepSeek-V4.1 loop adapter overlay: its default LoopCD reference (default prev)")

@@ -42,6 +42,7 @@ python3.11 -m tools.convert --model /models/Flash-Next-config \
   --source gguf=/models/text-00001-of-00002.gguf \
   --source ngram=/models/nvidia/model-fp8-mtp-ple.safetensors \
   --source vision=/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --ngram-sha256 e02bf3d78153f7c95390ffca1b4279776c90ef302a345aa56bf6b3b694d65e42 \
   --device cpu --rows-per-chunk 65536 --out /models/flash-next-q8ple.ninfer
 ```
@@ -60,7 +61,7 @@ The target conversion and drafter attachment are separate operations. The attach
 all existing artifact objects and appends the drafter's objects; its report verifies their hashes.
 
 ```bash
-python3.11 scripts/pods/attach_dflash2.py \
+python3.11 -m scripts.pods.attach_dflash2 \
   --base /models/flash-next-q8ple.ninfer \
   --gguf /models/Qwen3.8-Flash-Next-DFlash2-Q4_0.gguf \
   --config /models/Qwen3.8-Flash-Next-DFlash2/config.json \

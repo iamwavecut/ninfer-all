@@ -349,7 +349,7 @@ with the base model's Vision tower and without its n-gram table, and the table o
 
 ```bash
 hf download WaveCut/Edge0-ngram-table-FP8-NInfer-all Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/Edge0-120B-q3k-NInfer-all Edge0-120B-q3k-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Edge0-120B-q3k-NInfer-all Edge0-120B-q3k-ninferall-v4.ninfer --local-dir models
 hf download WaveCut/Edge0-145B-q3k-NInfer-all Edge0-145B-q3k-ninfer-v3.ninfer --local-dir models
 hf download WaveCut/Edge0-145B-NVFP4-NInfer-all Edge0-145B-NVFP4-ninfer-v3.ninfer --local-dir models
 
@@ -509,7 +509,7 @@ Steelman Labs' 0.8B mouse-control model behind the protocol of the release's own
 ([Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html)).
 
 ```bash
-hf download WaveCut/Dexter-1-0.8B-NInfer-all Dexter-1-0.8B-INT8-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Dexter-1-0.8B-NInfer-all Dexter-1-0.8B-INT8-ninferall-v4.ninfer --local-dir models
 
 # One client at a time on port 8765: DEXTER_SERVER_URL=ws://HOST:8765/ws
 ninfer-serve --config configs/dexter-1.ini

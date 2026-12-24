@@ -75,7 +75,7 @@ artifact keeps its own drafters, and without `--loop-adapter` it runs as before
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [Coder GSQ-RCO IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) | 30.76 | GGUF blocks | ✓ | MTP<br>DFlash2 | Expert-pruned coding build, 256 experts per layer; shared-Q8_0 MTP, incoai's Q4_0 DFlash2 drafter; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
+| [Coder GSQ-RCO IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) | 30.75 | GGUF blocks | ✓ | MTP<br>DFlash2 | Expert-pruned coding build, 256 experts per layer; shared-Q8_0 MTP, incoai's Q4_0 DFlash2 drafter; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
 | [GSQ-RCO Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all) | 38.23 | GGUF blocks: ISTA-DASLab's GSQ-RCO 2.4 bits | ✓ | MTP<br>DFlash2 | Shared-Q8_0 MTP, incoai's Q4_0 DFlash2 drafter; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
 | [UD-IQ2_XS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-all) | 47.43 | GGUF blocks: Unsloth Dynamic v3.1 | ✓ | MTP<br>DFlash2 | Shared-Q8_0 MTP, incoai's Q4_0 DFlash2 drafter; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
 | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-all) | 54.24 | GGUF blocks: ISTA-DASLab's GSQ-RCO 3.5 bits | ✓ | MTP<br>DFlash2 | Shared-Q8_0 MTP, incoai's Q4_0 DFlash2 drafter; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
@@ -121,7 +121,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OpenU
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [Loop adapter](https://huggingface.co/WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-all) | 0.05 | FP32, as published | — | — | An overlay: `--loop-adapter` attaches it to any Qwen4-35B-A3B artifact above |
+| [Loop adapter v2.2](https://huggingface.co/WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-all) | 0.05 | FP32, as published | — | — | An overlay: `--loop-adapter` attaches it to any Qwen4-35B-A3B artifact above; needs release `2026-12-17.1` or newer |
 
 The loop adapter (`ckpt_best`) runs three passes over layers 12-27; the base artifact keeps its
 MTP block and Vision tower, and without `--loop-adapter` it runs as before
@@ -131,9 +131,9 @@ MTP block and Vision tower, and without `--loop-adapter` it runs as before
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [Edge0-120B q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer-all) | 34.60 | Q3_K/IQ4_NL latent experts, Q4_0 encoders and decoders | ✓ | MTP | Edge0's release byte for byte, base model's Vision tower; every expert on one 48 GB card; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
+| [Edge0-120B q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer-all) | 34.59 | Q3_K/IQ4_NL latent experts, Q4_0 encoders and decoders | ✓ | MTP | Edge0's release byte for byte, base model's Vision tower; every expert on one 48 GB card; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
 | [Edge0-145B q3k](https://huggingface.co/WaveCut/Edge0-145B-q3k-NInfer-all) | 47.43 | Q3_K/IQ4_NL latent experts, Q8_0 encoders and decoders | ✓ | MTP | Edge0's release byte for byte, base model's Vision tower; experts in host memory or on disk on one 48 GB card; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
-| [Edge0-120B NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-all) | 39.58 | NVFP4 latent experts, Q4_0 encoders and decoders | ✓ | MTP | Edge0's release byte for byte, base model's Vision tower; every expert on one 48 GB card; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
+| [Edge0-120B NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-all) | 39.57 | NVFP4 latent experts, Q4_0 encoders and decoders | ✓ | MTP | Edge0's release byte for byte, base model's Vision tower; every expert on one 48 GB card; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
 | [Edge0-145B NVFP4](https://huggingface.co/WaveCut/Edge0-145B-NVFP4-NInfer-all) | 54.41 | NVFP4 latent experts, Q8_0 encoders and decoders | ✓ | MTP | Edge0's release byte for byte, base model's Vision tower; experts in host memory or on disk on one 48 GB card; requires an n-gram table ([FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all); [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) only when disk space is short) |
 
 ## Gemma 4
@@ -176,11 +176,12 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [Loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all) | 0.13 each | FP32, as published | — | — | Two overlays, checkpoints `r5a-000300` and `r5a-000250`: `--loop-adapter` attaches either to the 1017 GSQ-RCO IQ1_M or Coder IQ2_XXS artifact above |
+| [Loop adapter](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all) | 0.12 | FP32, as published | — | — | An overlay, checkpoint `v41-000060`: `--loop-adapter` attaches it to the 1017 GSQ-RCO IQ1_M or Coder IQ2_XXS artifact above; needs release `2026-12-17.1` or newer |
 | [1214 loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all) | 0.13 each | FP32 | — | — | Two overlays, 0xMagnus's and Jason Titus's adapters for the 1214 release: `--loop-adapter` attaches either to the 1214 GSQ-RCO IQ2_XXS artifact above, and 0xMagnus's was tried on the 1214 GSQ-RCO IQ1_M; needs release `2026-12-22.4` or newer |
 
-Every adapter loops over blocks 24-35. The two checkpoints run two passes, `r5a-000250` with LoopCD
-0.3. Of the 1214 adapters, 0xMagnus's runs three passes with its
+Every adapter loops over blocks 24-35. The 1017 adapter runs two passes, and with
+`--loop-passes 3 --loop-cd-omega 0.3` three for long coding problems. Of the 1214 adapters, 0xMagnus's
+runs three passes with its
 [halting head](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#the-halting-head) and Jason Titus's two, both with LoopCD 0.3.
 The base artifact keeps its drafter and vision tower, and without `--loop-adapter` it runs as before
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
@@ -220,7 +221,7 @@ shows how to set a server default and override it for one request.
 
 | Model | Size, GiB | Weights | Notes |
 |---|---:|---|---|
-| [Dexter-1 0.8B](https://huggingface.co/WaveCut/Dexter-1-0.8B-NInfer-all) | 1.08 / 1.61 | INT8 (recommended) / BF16 | Steelman Labs' mouse-control model behind the release's own client protocol ([Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html)) |
+| [Dexter-1 0.8B](https://huggingface.co/WaveCut/Dexter-1-0.8B-NInfer-all) | 1.08 / 1.61 | INT8 (recommended) / BF16 | Steelman Labs' mouse-control model behind the release's own client protocol ([Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html)); needs release `2026-12-17.1` or newer |
 
 ## N-gram tables
 
@@ -232,12 +233,12 @@ recommended: use one only when disk space is short**
 Every Qwen3.8-Flash-Next and Edge0 model reads either of these two tables. The engine accepts any
 table of the model's shape, in any row format
 ([another table of the same shape](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#another-table-of-the-same-shape)).
-Perplexity: the first 40 KB of WikiText, INT8 KV, one A40.
+Perplexity: the first 40 KB of WikiText, INT8 KV; Flash-Next on one A40, Edge0 on one GeForce RTX 4090.
 
 | Table | Size, GiB | Rows | Hot-row profile | Named by | Perplexity: Flash-Next Q2_0 · Edge0-120B-q3k |
 |---|---:|---|:-:|---|---|
-| [FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all), recommended | 48.38 | FP8 E4M3 codes and an FP16 scale, 162 bytes a row: Edge0's `ple-fp8.gguf` codes byte for byte, its one scale in every row | ✓ | Edge0 builds | 2.531971 · 4.964565 |
-| [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all), only when disk space is short | 26.92 | IQ4_NL blocks, 90 bytes a row: the GSQ-RCO and Unsloth releases' table byte for byte | ✓ | Flash-Next builds, Coder | 2.542153 · 5.017691 |
+| [FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all), recommended | 48.38 | FP8 E4M3 codes and an FP16 scale, 162 bytes a row: Edge0's `ple-fp8.gguf` codes byte for byte, its one scale in every row | ✓ | Edge0 builds | 2.531971 · 4.301064 |
+| [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all), only when disk space is short | 26.92 | IQ4_NL blocks, 90 bytes a row: the GSQ-RCO and Unsloth releases' table byte for byte | ✓ | Flash-Next builds, Coder | 2.542153 · 4.312284 |
 
 Qwen4-35B-A3B models read any of its three tables, 128 values a row; Flash-Next's and Edge0's
 tables do not fit them. The [Qwen4 speed tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) compare IQ4_NL in RAM with BF16 on disk.

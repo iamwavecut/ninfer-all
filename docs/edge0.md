@@ -52,7 +52,9 @@ the Vision tower `preprocessor_config.json` and `video_preprocessor_config.json`
 [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next); the converter refuses a
 folder whose vocabulary or merges differ from them. `--source pack=FOLDER` names the release folder,
 which supplies the skeleton, the experts, the n-gram table and the MTP block; `--source vision=FILE`
-names the Vision tower's mmproj, the folder's `mmproj-BF16.gguf`.
+names the Vision tower's mmproj, the folder's `mmproj-BF16.gguf`. `--resource` stores NInfer's
+[maintained chat template](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#resources-files-and-inspection),
+which accepts system messages after the first turn.
 
 ```bash
 # The n-gram table once, as an artifact of its own that every Edge0 model names by digest, with a
@@ -66,8 +68,9 @@ python3.11 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
 python3.11 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --recipe edge0_pack --source pack=/path/to/Edge0-120B-q3k \
   --source vision=/path/to/Edge0-120B-q3k/mmproj-BF16.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --components text,vision,mtp --device cpu --name Edge0-120B-q3k \
-  --out models/Edge0-120B-q3k-ninfer-v3.ninfer
+  --out models/Edge0-120B-q3k-ninferall-v4.ninfer
 ```
 
 `edge0_pack` stores the encoder and decoder build the release's launcher selects;
@@ -91,7 +94,7 @@ To change the number of routed experts per token, see
 [experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).
 
 ```bash
-M=models/Edge0-120B-q3k-ninfer-v3.ninfer
+M=models/Edge0-120B-q3k-ninferall-v4.ninfer
 T=models/Edge0-ngram-table-FP8-ninfer-v3.ninfer
 
 # One GPU with room for every expert (Edge0-120B-q3k on a 48 GB card).
@@ -131,7 +134,7 @@ for byte ([the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-t
 same rows. With `ram-hot`, Flash-Next Q2_0 bound to the FP8 table scores the first 40 KB of
 WikiText (9,234 tokens) at perplexity 2.531971, as with `disk`. Flash-Next's 26.92 GiB IQ4_NL table, the same table at lower precision, works in its
 place (`--ngram-table`, [another table of the same shape](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#another-table-of-the-same-shape))
-at 0.6% to 1.2% higher perplexity ([measurements](#with-flash-nexts-table)). It is not recommended:
+at 0.3% to 0.9% higher perplexity ([measurements](#with-flash-nexts-table)). It is not recommended:
 use it only when disk space is short.
 
 What differs from Flash-Next:
@@ -191,17 +194,39 @@ One A40 (48 GB, 300 W, driver 595.91.07) in a RunPod container with a 7.65-CPU q
 6342 and 50 GB of RAM, the CUDA 12.8 `sm_86` build, November 12-13, 2026. Disk experts read the
 container's disk through the page cache. Each configuration ran once.
 
+The published Edge0-120B files hold the group encoders and decoders that Edge0 released on November
+16, 2026 (`latent_dense_q4.bin`, SHA-256 `9ec1974b…`). The next section and the Edge0-120B rows of
+the two perplexity tables measure them. Every other Edge0-120B measurement in these guides ran a
+conversion of the first `latent_dense_q4.bin` (`4824fb68…`), whose matrices have the same shapes and
+formats and other values, so its perplexity, texts and kept drafts differ.
+
+### First token and decode after 4,096 and 64,000 tokens
+
+The published Edge0-120B files, NInfer-all 2026-12-24.3, `ninfer-serve` with a 65,536-token context,
+one greedy request at a time, 256 new tokens, the FP8 table, one run a row, December 24, 2026. One
+GeForce RTX 4090 (24 GB, 500 W, PCIe 4.0 x16) in a container with 30.7 CPUs of an AMD EPYC 7B13 and
+513 GB of RAM. Host experts draft with MTP by default; the last column ran with `--spec none`:
+
+| Release | Experts | Input tokens | First token | MTP, tok/s | Without drafts, tok/s |
+|---|---|---:|---:|---:|---:|
+| Edge0-120B-NVFP4 | host | 4,096 | 1.3 s | 108.3 | 65.5 |
+| Edge0-120B-NVFP4 | host | 64,000 | 11.9 s | 103.1 | 67.1 |
+| Edge0-120B-q3k | host | 4,096 | 1.0 s | 119.6 | 71.0 |
+| Edge0-120B-q3k | host | 64,000 | 12.1 s | 116.9 | 72.5 |
+
+These two files were not timed with their experts on disk.
+
 ### Perplexity
 
-The first 40 KB of `wikitext/00.txt` in `perplexity-1m` (9,234 tokens), INT8 KV. Every placement
-that fits gives the same value:
+The first 40 KB of `wikitext/00.txt` in `perplexity-1m` (9,234 tokens), INT8 KV, Edge0-145B on the
+A40 and Edge0-120B on the GeForce RTX 4090. Every placement that fits gives the same value:
 
 | Release | Device experts | Host experts | Disk experts |
 |---|---:|---:|---:|
 | Edge0-145B-NVFP4 | does not fit | 3.067910 | 3.067910 |
 | Edge0-145B-q3k | does not fit | 3.127031 | 3.127031 |
-| Edge0-120B-NVFP4 | 4.795757 | 4.795757 | 4.795757 |
-| Edge0-120B-q3k | 4.964565 | 4.964565 | 4.964565 |
+| Edge0-120B-NVFP4 | not measured | 4.232069 | 4.232069 |
+| Edge0-120B-q3k | not measured | 4.301064 | 4.301064 |
 
 On a card that runs the 120a code the NVFP4 releases' latent experts take NVFP4 activations in calls
 of more than eight tokens ([NVFP4 activations](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)). On an RTX 5090 (the `cuda13.4`
@@ -209,7 +234,8 @@ build, December 1, 2026), Edge0-120B-NVFP4 with host experts, the FP8 table and 
 same text at 4.745058, against 4.794105 with `--nvfp4-w4a8-int`'s `q8_1` activations, and
 prefilled a 12K-token prompt at 6.95k instead of 6.85-6.86k tokens/s (one run each).
 
-Edge0-120B-q3k with device experts by `--kv-dtype`: `bf16` and `bf16p` 4.925191, `rk4v4` 4.952749,
+Edge0-120B-q3k with the first encoders and decoders and device experts by `--kv-dtype`: `bf16`
+and `bf16p` 4.925191, `rk4v4` 4.952749,
 `fp8` 4.953239, `int8` 4.964565, `k8v4` 4.966284, `nvfp4` 4.970178, `rk8v4` 4.994503. Two
 tensor-parallel ranks on the one card (`--devices 0,0 --tensor-parallel`, each with whole groups
 holding half of a layer's 512 experts) score 4.998407 with INT8 KV and 4.977586 with BF16 KV, 0.7%
@@ -224,11 +250,11 @@ The same text and KV with Flash-Next's IQ4_NL table in place of the FP8 table:
 |---|---|---:|---:|---:|
 | Edge0-145B-NVFP4 | disk | 3.067910 | 3.094717 | +0.87% |
 | Edge0-145B-q3k | disk | 3.127031 | 3.145938 | +0.60% |
-| Edge0-120B-NVFP4 | device | 4.795757 | 4.850954 | +1.15% |
-| Edge0-120B-q3k | device | 4.964565 | 5.017691 | +1.07% |
+| Edge0-120B-NVFP4 | host | 4.232069 | 4.251957 | +0.47% |
+| Edge0-120B-q3k | host | 4.301064 | 4.312284 | +0.26% |
 
-The IQ4_NL column comes from conversions of each release that named the IQ4_NL table; the published
-Edge0-120B-q3k with `--ngram-table` and the IQ4_NL table gives the same 5.017691. The greedy sky
+Edge0-145B's IQ4_NL values come from conversions that named the IQ4_NL table, Edge0-120B's from the
+published files on the GeForce RTX 4090 with the table on `--ngram-table`. The greedy sky
 answers change the wording of their last sentence and stay correct; `image_chart` answers the same.
 Edge0-120B-q3k decoded the sky answer without drafts at 54.1, 55.1 and 55.1 tokens per second with
 the FP8 table and 54.2, 55.0 and 55.1 with the IQ4_NL table, alternating on one pod. The IQ4_NL

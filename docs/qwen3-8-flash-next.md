@@ -41,7 +41,7 @@ The published conversions store the models without the table, which is published
 | [IQ4_NL n-gram table](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all) | 26.92 GiB | the releases' rows and an optional broad hot-row profile; only when disk space is short |
 | [Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all) | 38.23 GiB | Vision and shared-Q8_0 MTP |
 | [IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-all) | 54.24 GiB | Vision and shared-Q8_0 MTP |
-| [Coder IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) | 30.76 GiB | 256 text experts per layer, Vision and shared-Q8_0 MTP |
+| [Coder IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) | 30.75 GiB | 256 text experts per layer, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 | [Unsloth UD-IQ2_XS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-all) | 47.43 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 | [Unsloth UD-IQ3_XXS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ3_XXS-NInfer-all) | 54.66 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 
@@ -121,7 +121,10 @@ assembling the published donor combination below.
 
 `--model` needs only the HF checkpoint's configuration and tokenizer files (`config.json`,
 `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json`) from
-[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).
+[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next). `--resource` stores NInfer's
+[maintained chat template](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#resources-files-and-inspection)
+in place of the checkpoint's: ordinary conversations render the same, and system messages after the
+first turn are accepted.
 
 ```bash
 # The model with its n-gram table, one self-contained file (--components text,ngram, the default).
@@ -129,6 +132,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --recipe qwen3_8_flash_next_gguf \
   --source gguf=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf \
   --source ngram=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --device cpu --rows-per-chunk 65536 \
   --name qwen3.8-flash-next --out models/flash-next-q2_0.ninfer
 
@@ -141,6 +145,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --recipe qwen3_8_flash_next_gguf --components text \
   --source gguf=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf \
   --source ngram=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --device cpu --rows-per-chunk 65536 \
   --name qwen3.8-flash-next --out models/flash-next-q2_0.ninfer
 ```
@@ -166,6 +171,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --source ngram=/path/to/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf \
   --source vision=/path/to/mmproj-BF16.gguf \
   --source mtp=/path/to/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --device cpu --rows-per-chunk 65536 \
   --name qwen3.8-flash-next --out models/flash-next-ud-iq2_xs.ninfer
 ```
@@ -266,6 +272,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --source gguf=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf \
   --source ngram=/path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf \
   --source mtp=/path/to/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --device cpu --rows-per-chunk 65536 \
   --name qwen3.8-flash-next --out models/flash-next-q2_0-mtp.ninfer
 ```
@@ -282,7 +289,7 @@ of [incoai's drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) 
 and adds 339 MB:
 
 ```bash
-python3.11 scripts/pods/attach_dflash2.py --base models/flash-next-q2_0.ninfer \
+python3.11 -m scripts.pods.attach_dflash2 --base models/flash-next-q2_0.ninfer \
   --gguf /path/to/Qwen3.8-Flash-Next-DFlash2-Q4_0.gguf \
   --config /path/to/Qwen3.8-Flash-Next-DFlash2/config.json \
   --output models/flash-next-q2_0-dflash2.ninfer

@@ -15,7 +15,7 @@ executor), `include/ninfer/action.h` (the Engine route for models that answer wi
 ## Run
 
 ```bash
-hf download WaveCut/Dexter-1-0.8B-NInfer-all Dexter-1-0.8B-INT8-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Dexter-1-0.8B-NInfer-all Dexter-1-0.8B-INT8-ninferall-v4.ninfer --local-dir models
 ninfer-serve --config configs/dexter-1.ini
 ```
 
@@ -134,7 +134,9 @@ answer = msgpack.unpackb(session.post("http://127.0.0.1:8765/v1/step",
   trained on 30 observations a second. `frame` is a baseline JPEG. The last observation needs one,
   and a step also reads the one 200 ms earlier; the others may go without.
 - The answer's `rows` are `state` rows 1/30 s apart, the first one for the time `first_t`.
-  `step_status` is `none`, `complete` or `impossible`, `inference_ms` the server's own time.
+  `step_status` is `complete` or `impossible` once the model gives that a probability of 0.6, the
+  threshold in the release's settings, which the artifact holds, and `none` otherwise.
+  `inference_ms` is the server's own time.
 
 A frame of a size the model was not trained on is refused with the largest crop it takes. Errors
 are `{"error": {"message": …, "code": …}}` with status 400, 401, 404 (no such session) or 500.
@@ -185,7 +187,7 @@ each, so most ask for something the screen does not show. RTX 4090, means over t
 | Gesture logits, 51 and 480 steps | 0.023, 0.022 | 0.042, 0.038 | 0.056, 0.049 |
 | Same gesture, 51 and 480 steps | 51, 480 | 51, 478 | 51, 480 |
 | Status probabilities, 51 and 480 steps | 0.0010, 0.0009 | 0.0014, 0.0019 | 0.0014, 0.0015 |
-| Same status, 51 and 480 steps | 51, 480 | 51, 478 | 51, 480 |
+| Same most likely status, 51 and 480 steps | 51, 480 | 51, 478 | 51, 480 |
 
 The BF16 artifact is closer to FP32 than the release's own server in every row. The INT8 artifact is
 closer in the gesture logits and farther in the status on the 480 steps, and its mean pointer
@@ -194,17 +196,18 @@ most; the release's BF16 run 185). Its codes were chosen on 24 of the 48 drawn s
 the screens; on the 240 further steps over the other eight the pointer is 2.25 pixels away against
 the release's 2.75 and the status 0.0014 against 0.0012. An RTX 3090 gives the RTX 4090's INT8
 answers bit for bit; an RTX 5090 rounds a little differently (status 0.0016 on the 51 steps, 0.0021
-on the 480, 479 gestures and 477 statuses of 480). Neither artifact was scored on HardBench, and the
-BF16 artifact is the one to take where an answer like the release's matters more than the
-milliseconds.
+on the 480, 479 gestures and 477 most likely statuses of 480). Neither artifact was scored on
+HardBench, and the BF16 artifact is the one to take where an answer like the release's matters more
+than the milliseconds.
 
 ## Convert
 
 ```bash
-hf download SteelmanLabs/Dexter-1-0.8B --local-dir dexter-1-0.8b
+hf download SteelmanLabs/Dexter-1-0.8B --revision af3ca1d275c6dbde87c8848fa14e76214d22e91e \
+  --local-dir dexter-1-0.8b
 
 python -m tools.convert --model dexter-1-0.8b --recipe dexter_bf16 \
-  --out models/Dexter-1-0.8B-BF16-ninfer-v3.ninfer
+  --out models/Dexter-1-0.8B-BF16-ninferall-v4.ninfer
 
 # The second moments of every matrix's inputs, in the environment of the release's server. The steps
 # the published file was made with are in its repository.
@@ -214,5 +217,5 @@ hf download WaveCut/Dexter-1-0.8B-NInfer-all --include 'calibration/*' --local-d
   …/dexter-calibration/calibration/*.npz)
 
 python -m tools.convert --model dexter-1-0.8b --recipe dexter_int8 --source moments=moments.safetensors \
-  --out models/Dexter-1-0.8B-INT8-ninfer-v3.ninfer
+  --out models/Dexter-1-0.8B-INT8-ninferall-v4.ninfer
 ```

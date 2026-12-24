@@ -13,12 +13,15 @@ export (`sushi-dsv41-loop-v1`, MIT):
 
 | Adapter | Trained on | Revision | Parameters | Its release runs |
 |---|---|---|---:|---|
-| Jason Titus's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) ([article](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/)) | 1017 | `fd4a6945` | 35,405,824 | checkpoint `r5a-000300` with two passes; `r5a-000250` with two passes and LoopCD 0.3 on Sushi's 1.75-bit STQ pack |
+| Jason Titus's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) ([article](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/)) | 1017 | `e506f361` | 31,481,856 | checkpoint `v41-000060` with two passes; with three and LoopCD 0.3 for long coding problems |
 | 0xMagnus's [Looped-DeepSeek-V4.1-Flash-1214](https://huggingface.co/0xMagnus/Looped-DeepSeek-V4.1-Flash-1214) | 1214 | `6f869ec5` | 35,378,205 | three passes, LoopCD 0.3 and its [halting head](#the-halting-head) at 0.5 |
 | Jason Titus's [Looped-DeepSeek-V4.1-Flash-1214](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214) ([article](https://blog.tiltastech.com/projects/looped-deepseek-v41-1214-recurrent-depth/)) | 1214 | `ff3424b7` | 35,378,181 | two passes and LoopCD 0.3; three passes with its halting head at 0.5 as an option |
 
-The first repository holds `r5a-000300` at its root and `r5a-000250`, `r5a-000225` and
-`r4bp-000200` under `checkpoints/`. Both 1214 releases loop only while the model thinks and run one
+The first repository holds `v41-000060` at its root and, under `checkpoints/`, the ones it replaces:
+`r5a-000300`, `r5a-000250`, `r5a-000225` and `r4bp-000200`. Its author advises against the `r5a`
+ones, whose reasoning sometimes never ends on low-bit weights.
+
+Both 1214 releases loop only while the model thinks and run one
 pass after `</think>`; NInfer runs every token through the same passes unless
 [`--loop-scope thinking`](#loops-inside-the-reasoning-only) is set. The transcription
 follows the releases' vLLM plugins (`vllm_loop/dsv41_loop` and `vllm_loop_next/dsv41_loop`:
@@ -52,7 +55,8 @@ passes over the core blocks 24-35:
 3. LoopCD-Hidden before the coda: `h = m + omega (m - m_ref)`, RMS-matched to `m` per stream,
    `m_ref` the pass before the last (`prev`) or the first (`first`). The coda's first block
    collapses the streams with the last pass's pre mix.
-4. The coda, blocks 36-39; with `T > 1` they add the same updates (their own).
+4. The coda, blocks 36-39; with `T > 1` they add the same updates (their own), in `v41-000060` blocks
+   36 and 37 only.
 
 #### The halting head
 
@@ -126,17 +130,14 @@ takes both the same way.
 ### The published DeepSeek-V4.1 overlays
 
 [WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all)
-holds two checkpoints as overlays, every tensor FP32 as published (141,725,696 bytes, 0.13 GiB
-each):
+holds `v41-000060` as an overlay, `Looped-DeepSeek-V4.1-Flash-v41-000060-adapter-ninferall-v4.ninfer`
+(126,009,344 bytes, 0.12 GiB), every tensor FP32 as published, for release `2026-12-17.1` or newer.
+Its defaults are the release's for speed, agents and chat, two passes without LoopCD. For long coding
+problems the release runs `--loop-passes 3 --loop-cd-omega 0.3`.
 
-| File | Checkpoint | Defaults |
-|---|---|---|
-| `Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer` | the repository's root, `r5a-000300` | two passes, no LoopCD |
-| `Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer` | `checkpoints/r5a-000250` | two passes, LoopCD 0.3 against the previous pass |
-
-`--loop-adapter` attaches either to the published 1017 IQ1_M and Coder IQ2_XXS artifacts
-([DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#running)); the overlays change no routed expert, so the Coder's
-pruned experts take them as well. The [measurements](#deepseek-v41-measurements) ran the IQ1_M
+`--loop-adapter` attaches it to the published 1017 IQ1_M and Coder IQ2_XXS artifacts
+([DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#running)); the overlay changes no routed expert, so the Coder's
+pruned experts take it as well. The [measurements](#deepseek-v41-measurements) ran the IQ1_M
 artifact.
 
 [WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all)
@@ -162,19 +163,18 @@ README names them per checkpoint, and `--loop-passes`, `--loop-cd-omega` and `--
 overlay's defaults (two passes, no LoopCD, `prev` when not given):
 
 ```bash
-hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash --revision fd4a69459657a8198257ce1c171ab2e52b606562 \
+hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash --revision e506f361a331f1d5071f98f515e58f03b0cd2ee5 \
   --include 'loop.json' --include 'entry.safetensors' --include 'core/*' --include 'coda/*' \
-  --include 'checkpoints/r5a-000250/*' \
+  --include 'checkpoints/r5a-000300/*' --include 'checkpoints/r5a-000250/*' \
   --local-dir loop-dsv41
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 config.json --local-dir DeepSeek-V4.1-Flash-1017
 python3 -m tools.convert --model DeepSeek-V4.1-Flash-1017 --recipe loop_adapter --components loop \
-  --source loop=loop-dsv41 --device cpu --name Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3 \
-  --out models/Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer
-python3 -m tools.convert --model DeepSeek-V4.1-Flash-1017 --recipe loop_adapter --components loop \
-  --source loop=loop-dsv41/checkpoints/r5a-000250 --loop-cd-omega 0.3 --device cpu \
-  --name Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3 \
-  --out models/Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer
+  --source loop=loop-dsv41 --device cpu --name Looped-DeepSeek-V4.1-Flash-v41-000060-adapter-ninferall-v4 \
+  --out models/Looped-DeepSeek-V4.1-Flash-v41-000060-adapter-ninferall-v4.ninfer
 ```
+
+A checkpoint under `checkpoints/` converts from its own directory; the measurements below ran
+`r5a-000300` with the defaults and `r5a-000250` with `--loop-cd-omega 0.3`.
 
 The 1214 adapters convert the same way, with the passes and LoopCD their releases run. The halting
 head's threshold and first pass come from `halt_head.json`, or are 0.5 and the first pass as the
@@ -206,17 +206,17 @@ geometry.
 ### Running DeepSeek-V4.1 with the adapter
 
 The options are those of
-[running](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running). The overlay's
-LoopCD weight applies from two passes on (`--loop-cd-omega auto`), as the release runs its 1.75-bit
-recipe; a request with thinking off runs without LoopCD, as Sushi's does:
+[running](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running). An overlay's
+LoopCD weight, 0 for `v41-000060`, applies from two passes on (`--loop-cd-omega auto`); a request with
+thinking off runs without LoopCD, as Sushi's does:
 
 ```bash
 M=WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all
-A=WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all
+A=WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all:Looped-DeepSeek-V4.1-Flash-v41-000060-adapter-ninferall-v4.ninfer
 hf download WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all \
   DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
 ninfer $M --ngram-table models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --expert-residency host \
-  --loop-adapter $A:Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer \
+  --loop-adapter $A \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
 
@@ -249,6 +249,8 @@ artifact with the Engram table, BF16 KV, host experts with 56,092 MiB of them pi
 53,156 MiB read from the artifact's files (`--expert-host-mib 57344`). Every prompt step and decode
 call reads the experts it misses from disk, so the rates below are those of this host, not of the
 card; the base model's rates with every expert pinned are in [DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#measurements).
+They ran `r5a-000300` and `r5a-000250`, whose tensors have the shapes of the published overlay's, with
+updates in blocks 38 and 39 too; its own perplexity is [below](#the-published-1017-overlay).
 
 **The real-artifact test** (`ninfer_deepseek_v41_loop_real_test`, `r5a-000300` and an overlay of zero
 entry gates and up matrices) passed its 17 checks: one pass of the adapter and two and three passes of
@@ -284,7 +286,7 @@ reference's standard deviation), below the IQ1 noise, so the check runs LoopCD a
 below the reference's while the tokens follow it (correlation 0.919 against the first pass; 0.353
 against the previous one, whose change is 2.6 times smaller in the reference). Whether the
 extrapolation, which multiplies the last pass's deviation by three, accounts for that offset was
-not established. Neither published overlay runs LoopCD at three passes by default.
+not established. The published overlay runs LoopCD and a third pass only when the options ask for them.
 
 **Perplexity**, one 2,048-token window of WikiText `00.txt` (`--disjoint`, 2,047 scored tokens):
 
@@ -299,8 +301,7 @@ not established. Neither published overlay runs LoopCD at three passes by defaul
 
 A third pass, which the adapter was not trained for (`T = 3` reuses the second entry), keeps most of
 the second pass's gain. `r5a-000300` at `T = 2` with disk experts gives the host experts' NLL bit
-for bit, and so does `r5a-000250` from the published repository (`OWNER/REPO:FILE`) against the
-converted file. Scoring took 142-157 s a run, bound by the expert reads.
+for bit. Scoring took 142-157 s a run, bound by the expert reads.
 
 **Decode**, 256 greedy tokens after a 33-token code prompt with thinking off (`ninfer`):
 
@@ -319,6 +320,31 @@ instead of 6,694 MiB (940).
 Not run with the adapter: answer quality (AIME and the like), the Coder IQ2_XXS artifact, a card
 other than the RTX 4090, every expert pinned, expert parallelism over several devices, images,
 DSpine, context lookup, and more than two sequences at once.
+
+#### The published 1017 overlay
+
+`v41-000060` on the IQ1_M artifact with the Engram table, BF16 KV and disk experts,
+one RTX A5000 (230 W), December 24, 2026, release `2026-12-24.4`; the window of 2,048 WikiText tokens
+above:
+
+| Run | Mean NLL | Perplexity | Against the base |
+|---|---:|---:|---:|
+| Base model | 0.865269 | 2.3756 | |
+| `T = 1` | 0.865269 (identical) | 2.3756 | 0 |
+| `T = 2`, the default | 0.868991 | 2.3845 | +0.43% |
+| `T = 3`, LoopCD 0.3 | 0.844579 | 2.3270 | -2.39% |
+| `r5a-000300`, `T = 2` | 0.823209 | 2.2778 | -4.86% |
+
+On this window the replaced `r5a-000300` scores better than `v41-000060`, whose two passes score a little
+worse than the base model. Its author's advice for `v41-000060` rests on reasoning that ends, which a
+window of perplexity does not show. The repository keeps the overlays of `r5a-000300` and `r5a-000250`.
+
+A greedy answer of 256 tokens with DSpark drafts equals the answer without them byte for byte, and one
+at `T = 1` the base model's. On 53 problems of LiveCodeBench v6, with the full-precision weights in
+vLLM and up to 64K tokens an answer, the release reports 47 solved by the base model, 46 at two passes
+and 48 at three with LoopCD 0.3; the mean answer with its reasoning takes 18,121, 14,350 and 14,014
+tokens. Not run with this checkpoint: the comparison with the FP64 reference, the real-artifact test,
+speed, and answer quality on the quantized artifacts.
 
 #### The 1214 adapters
 
