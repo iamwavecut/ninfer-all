@@ -50,6 +50,10 @@ public:
     // Runs work(rank) for every rank at once, each with its device current, and returns once all
     // have returned; rethrows the first failure.
     void run(const std::function<void(std::size_t)>& work);
+    // Runs `work` inside run() while no other rank is in a record() of its own, except where `work`
+    // waits at a meeting: the ranks' streams record into one graph, which CUDA lets one thread at a
+    // time change.
+    void record(std::size_t rank, const std::function<void()>& work);
 
     // The meetings, which every rank calls in the same order inside run().
     // Waits for every rank; `once` runs on one thread before any rank goes on.
@@ -114,6 +118,9 @@ private:
     // What each rank brings to the meeting in progress.
     std::vector<void*> pending_;
     std::vector<char> votes_;
+
+    std::mutex recording_;       // held by the rank whose turn it is in record()
+    std::vector<char> recorders_; // the ranks inside record()
 
     std::mutex mutex_;
     std::condition_variable meeting_, jobs_, finished_;

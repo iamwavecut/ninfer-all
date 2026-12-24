@@ -188,23 +188,15 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("Muse Glimmer verifies 1 to " + std::to_string(most_drafts) +
                                     " DFlash2 drafts a round (--draft-tokens)");
     }
-    std::uint32_t shared_rows = 0;
-    if (const std::span<const std::uint32_t> shared = speculative.batch_draft_tokens;
-        !shared.empty() && options.max_concurrency > 1) {
-        const std::uint32_t lanes =
-            std::min<std::uint32_t>(options.max_concurrency, kMaximumConcurrency);
-        const std::uint32_t widest = std::max(draft_tokens, lookups.rows);
-        shared_rows                = runtime::shared_round_rows(lanes, widest, shared);
-        if (shared_rows > std::uint32_t(ops::kMaximumDecodeRows) ||
-            (lanes > mg::Executor::kMaxDraftedSequences &&
-             runtime::round_drafts(lanes, widest, shared) != 0)) {
-            throw std::invalid_argument(
-                "Muse Glimmer: --batch-draft-tokens allows a round of up to " +
-                std::to_string(ops::kMaximumDecodeRows) + " rows, anchors included, and of up to " +
-                std::to_string(mg::Executor::kMaxDraftedSequences) +
-                " requests; end the list with 0 for more");
-        }
-    }
+    // A round of several requests verifies up to as many rows as a decode call takes; the Engine
+    // plans how many each request's drafts are worth, within --batch-draft-tokens.
+    const std::uint32_t most_shared = std::max(draft_tokens, lookups.rows);
+    const std::uint32_t shared_rows =
+        options.max_concurrency > 1 && most_shared != 0
+            ? std::min(std::min(options.max_concurrency, mg::Executor::kMaxDraftedSequences) *
+                           (most_shared + 1),
+                       std::uint32_t(ops::kMaximumDecodeRows))
+            : 0;
     const auto free_bytes = [] {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));

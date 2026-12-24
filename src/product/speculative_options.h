@@ -46,7 +46,8 @@ namespace ninfer::product {
     return "unknown";
 }
 
-// --batch-draft-tokens A,B,...: drafts a request in a round of two requests, of three and so on.
+// --batch-draft-tokens A,B,...: the most drafts a request in a round of two requests, of three and
+// so on.
 [[nodiscard]] inline std::vector<std::uint32_t> parse_batch_draft_tokens(std::string_view text) {
     std::vector<std::uint32_t> drafts;
     for (std::size_t start = 0;;) {

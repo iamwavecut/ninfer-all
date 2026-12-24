@@ -544,30 +544,31 @@ void verification_fits_one_round() {
     }
 }
 
-void shared_rounds_take_the_named_drafts() {
-    const std::array<std::uint32_t, 2> named{4, 3}; // two requests, three and more
-    require(round_drafts(1, 7, named) == 7, "a lone request keeps its own width");
-    require(round_drafts(2, 7, named) == 4 && round_drafts(3, 7, named) == 3 &&
-                round_drafts(4, 7, named) == 3 && round_drafts(9, 7, named) == 3,
-            "the last width holds for every larger round");
-    require(round_drafts(2, 2, named) == 2, "a round never passes its proposer's width");
-    for (unsigned n = 1; n <= 9; ++n) {
-        require(round_drafts(n, 7, {}) == round_drafts(n, 7), "no name keeps the rule");
+// Requests that share a planned round take as many drafts as its rows hold for each of them, within
+// the caps of --batch-draft-tokens.
+void shared_rounds_fit_their_rows() {
+    for (unsigned n = 2; n <= 8; ++n) {
+        for (unsigned width = 0; width <= 15; ++width) {
+            const auto drafts = shared_round_drafts(n, width, 64);
+            require(drafts <= width && n * (drafts + 1) <= 64, "a shared round passed its rows");
+            require(drafts == width || n * (drafts + 2) > 64, "a shared round left room unused");
+        }
     }
-    const std::array<std::uint32_t, 2> none{3, 0};
-    require(round_drafts(2, 7, none) == 3 && round_drafts(4, 7, none) == 0,
-            "zero leaves larger rounds to plain steps");
-    require(shared_round_rows(4, 7, named) == 16 && shared_round_rows(2, 7, named) == 10 &&
-                shared_round_rows(1, 7, named) == 0 && shared_round_rows(4, 0, named) == 4 &&
-                shared_round_rows(4, 7, none) == 8,
-            "a round of several requests holds every anchor and draft");
+    require(shared_round_drafts(1, 15, 8) == 15, "a lone request keeps its own width");
+    require(shared_round_drafts(8, 7, 7) == 0, "rows for fewer than the anchors took drafts");
+    const std::array<std::uint32_t, 3> caps{4, 3, 0}; // two requests, three, four and more
+    require(shared_round_drafts(2, 7, 64, caps) == 4 && shared_round_drafts(3, 7, 64, caps) == 3 &&
+                shared_round_drafts(4, 7, 64, caps) == 0 && shared_round_drafts(8, 7, 64, caps) == 0,
+            "the last cap holds for every larger round");
+    require(shared_round_drafts(2, 2, 64, caps) == 2 && shared_round_drafts(3, 7, 9, caps) == 2,
+            "a cap widened a round past its proposer or its rows");
 }
 
 } // namespace
 
 int main() {
     try {
-        shared_rounds_take_the_named_drafts();
+        shared_rounds_fit_their_rows();
         verification_fits_one_round();
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();

@@ -32,11 +32,13 @@
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
+#include "runtime/contract/mtp_adaptive.h"
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <numeric>
@@ -346,6 +348,8 @@ struct Executor::Impl {
     std::array<bool, 2> paired_rows{}; // 8 and 16 rows
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
+    // The seconds of a round of several sequences by its rows in all, timed at startup.
+    std::vector<std::pair<std::uint32_t, double>> shared_round_seconds;
     // The DFlash2 drafter's ring and features (ExecutorOptions::dflash2): every pass stores its
     // taps of the rows it computes; a sequence's kept rows go into its lane. spine_tap_after[li]:
     // the tap block li's output is (the next block's input); spine_final_tap: the final-normed
@@ -2441,9 +2445,11 @@ struct Executor::Impl {
                 // Its kernels release their dependents early (pdl::arch_enter_glue), so the
                 // captured launches become programmatic dependents on an sm_90+ device.
                 const pdl::ArchScope dependents;
-                team->fork(rank);
-                body();
-                team->join(rank);
+                team->record(rank, [&] {
+                    team->fork(rank);
+                    body();
+                    team->join(rank);
+                });
             };
             if (root()) {
                 entry.definition.capture(stream, ranked);
@@ -2684,9 +2690,48 @@ struct Executor::Impl {
             }
             if (k == verify_drafts) { break; }
         }
+        time_shared_rounds();
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         if (pages) {
             for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
+        }
+    }
+
+    // The rounds several requests share, one of each total that the plan's first rounds choose from
+    // (runtime::kSharedRoundTotals): captured, then timed by a replay, whose time the plan starts
+    // from. A wider round is captured while serving.
+    void time_shared_rounds() {
+        const std::uint32_t most = std::min(options.sequences, Executor::kMaxDraftedSequences);
+        if (options.shared_rows == 0 || most < 2) { return; }
+        const std::uint32_t widest =
+            std::min(options.shared_rows,
+                     std::max(16U, most * (runtime::SharedRoundPlanner::kFirstDrafts + 1)));
+        for (const std::uint32_t rows : runtime::kSharedRoundTotals) {
+            // As few sequences as hold the rows, two at least.
+            const std::uint32_t n = std::max(2U, (rows + verify_drafts) / (verify_drafts + 1));
+            if (rows > widest || n > most) { break; }
+            std::vector<std::uint32_t> sequences(n), widths(n, rows / n);
+            std::iota(sequences.begin(), sequences.end(), 0U);
+            for (std::uint32_t s = 0; s < rows % n; ++s) { ++widths[s]; }
+            bool held = true;
+            for (std::uint32_t s = 0; pages && s < n; ++s) {
+                held = held && pages->reserve(s, widths[s], stream);
+            }
+            if (!(team != nullptr ? team->all(rank, held) : held)) { break; }
+            const std::vector<std::int32_t> tokens(rows, 2);
+            const std::vector<std::uint32_t> kept(n, 1U);
+            double seconds = 0.0;
+            for (int pass = 0; pass < 3; ++pass) { // eagerly, captured, timed
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                const auto start = std::chrono::steady_clock::now();
+                verify(sequences, tokens, widths);
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+                              .count();
+                commit(sequences, kept);
+                for (const std::uint32_t s : sequences) { positions[s] = 0; }
+            }
+            shared_round_seconds.emplace_back(rows, seconds);
         }
     }
 
@@ -2986,6 +3031,10 @@ void Executor::each_rank(Work&& work, bool parallel) {
 }
 
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
+
+std::span<const std::pair<std::uint32_t, double>> Executor::shared_round_seconds() const noexcept {
+    return impl_->shared_round_seconds;
+}
 
 ExecutorMemory Executor::rank_memory(std::size_t rank) const {
     const Impl& impl = rank == 0 ? *impl_ : *peers_.at(rank - 1);

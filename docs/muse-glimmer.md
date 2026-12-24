@@ -164,33 +164,16 @@ output_multiplier and soft cap, and reads its best 16 public tokens directly fro
 output. A round drafts a block of up to 15 tokens in one pass, and the target verifies them in one
 call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB beside its weights.
 
-Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
-Volta or newer GPU, and 4 on older GPUs and across devices. With [GGUF blocks](#gsq-rco-iq3_xxs) a single
-Ampere or newer GPU [adapts the width](#gsq-rco-iq3_xxs) of each round between 1 and 15 drafts
-(`--adaptive-mtp`), and an older one uses 3.
+Without `--spec`, a server of up to eight slots (`--max-concurrency` 1 to 8) uses up to 7 DFlash2
+drafts a request on a single Volta or newer GPU, and up to 4 on older GPUs and across devices. With
+[GGUF blocks](#gsq-rco-iq3_xxs) a single Ampere or newer GPU [adapts the width](#gsq-rco-iq3_xxs) of
+each round between 1 and 15 drafts (`--adaptive-mtp`), and an older one uses 3.
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
-has no drafter. At `--max-concurrency` 2 to 8 the Engine uses 4 drafts a request beside the same
-lookup, and decodes without drafts while as many requests commit tokens faster that way
-([below](#drafts-with-several-slots)). Above 8 it chooses no drafter.
+has no drafter. Requests that decode together share a round, and the Engine
+[plans how many drafts each of them takes](#drafts-with-several-slots). Above eight slots it chooses
+no drafter.
 The drafter's block size minus one limits the number of drafts in all cases.
-
-Requests that decode together share a round. By default two or three of them take one draft each and
-four or more none, whatever `--draft-tokens` says. `--batch-draft-tokens A,B,...` sets the most
-drafts a request takes in a round of two requests, of three and so on.
-
-| Requests, text | Default | 1 draft | 2 | 3 | 4 | 5 |
-|---|---:|---:|---:|---:|---:|---:|
-| Two, chat | 98.1 | 98.2 | 103.7 | 102.1 | 98.6 | 94.8 |
-| Two, code | 113.1 | 111.4 | 127.6 | 131.3 | 130.7 | 137.0 |
-| Four, chat | 153.8 | 165.8 | 162.2 | 162.2 | 147.7 | 145.0 |
-| Four, code | 158.6 | 179.5 | 194.5 | 194.9 | 156.3 | 155.8 |
-
-Decode tok/s in all on two RTX 5060 Ti with tensor parallelism (24 December 2026): the NVFP4
-artifact, `--draft-tokens 7`, six or eight prompts of 300 tokens an answer at temperature 1. Four
-requests with four or five drafts decode mostly by plain steps, which the Engine found faster. A
-second run of two drafts for four requests gave 162.3 and 194.6. With `--gumbel-sampling` and
-`--batch-draft-tokens 3,2,2` the rows read 109.3, 138.2, 168.4 and 198.9 (two runs).
 
 Use `--spec dflash2 --draft-tokens N` for 1 to 15 drafts, or `--spec none` to turn drafting off.
 Seven proposals and the current token fit the eight-row verification kernel. Wider rounds can
@@ -215,37 +198,61 @@ hold other widths, cutoffs and INT8 KV.
 
 #### Drafts with several slots
 
-One to four clients of a server with four slots, 400 greedy tokens each, reasoning effort `none`,
-INT8 KV and a 16,384-token context (23 December 2026): decode tok/s of a lone client on four
-prompts, then of all clients together. NVFP4 unless named.
+Requests that decode together share a round: one pass of the drafter and one verification, whose
+time grows with its rows. Before each round the Engine gives every request from 0 to
+`--draft-tokens` drafts, so that the round commits the most tokens a second. It weighs
 
-| Server | Drafts | B-tree | Code | Mathematics | Essay | 2 clients | 4 clients |
-|---|---|---:|---:|---:|---:|---:|---:|
-| RTX 5090, 575 W | `--spec none` | 98.0 | 98.1 | 97.5 | 97.2 | 192.6 | 379.4 |
-| | 4 and the lookup | 190.0 | 276.6 | 257.8 | 178.0 | 265.3 | 369.2 |
-| RTX 5090, 575 W, IQ3_XXS | `--spec none` | 114.4 | 114.2 | 114.2 | 113.3 | 222.6 | 408.1 |
-| | 4 and the lookup | 168.8 | 278.4 | 298.9 | 186.7 | 279.6 | 398.0 |
-| Two RTX 5060 Ti, 180 W, PCIe 3.0 x8 | `--spec none` | 45.4 | 45.4 | 45.5 | 45.8 | 86.5 | 159.5 |
-| | 4 and the lookup | 75.3 | 105.5 | 108.6 | 69.8 | 107.8 | 155.8 |
+- the time of a round of so many rows, from launches at startup and the rounds that ran since;
+- each draft's chance to be accepted, from the drafter's own probabilities and how well they held
+  for that request; a lookup's copy counts as half likely until its rounds show otherwise;
+- plain steps, which run where drafts do not pay.
 
-Eight clients of eight slots decoded 674.3 tok/s on the RTX 5090 against 692.8 without drafts. The
-drafter and its state take 2.1 GiB there at four slots and 2.4 GiB at eight; a server whose memory
-does not hold them starts without drafts.
+`--batch-draft-tokens A,B,...` with an explicit `--spec dflash2` caps the drafts a request takes in
+a round of two requests, of three and so on. A round verifies at most 64 tokens.
+
+Decode tok/s of all clients of a server with eight slots, **`--spec none` / default**. Each client
+sends prompt after prompt and takes up to 300 tokens an answer at temperature 1 and reasoning effort
+`none`. The edits ask for a file of 45 lines back with one change, so that the lookup copies most of
+it. NVFP4 artifact, 8,192-token context, F16 KV, 24 December 2026.
+
+| GPU | Text | 1 client | 2 | 4 | 6 | 8 |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 5090, 600 W | chat | 96.7 / 160 | 190 / 301 | 374 / 552 | 538 / 713 | 701 / 901 |
+|  | code | 96.7 / 282 | 189 / 508 | 374 / 871 | 543 / 1,021 | 701 / 1,327 |
+|  | edits | 94.9 / 610 | 186 / 1,087 | 370 / 1,697 | – | 690 / 2,463 |
+| RTX 4090, 450 W | chat | 55.5 / 98.7 | 101 / 188 | 222 / 348 | 330 / 432 | 437 / 538 |
+|  | code | 55.5 / 165 | 101 / 308 | 222 / 522 | 330 / 552 | 437 / 729 |
+|  | edits | 54.1 / 362 | 92.9 / 646 | 210 / 966 | – | 431 / 1,099 |
+| RTX 3090, 350 W | chat | 44.7 / 70.1 | 74.7 / 136 | 169 / 222 | 251 / 243 | 327 / 313 |
+|  | code | 44.6 / 122 | 74.7 / 196 | 171 / 311 | 251 / 270 | 327 / 367 |
+|  | edits | 42.7 / 233 | 67.3 / 377 | 152 / 446 | – | 317 / 519 |
+| Two RTX 3090, 370 and 350 W, `--tensor-parallel` | chat | 62.1 / 96.8 | 107 / 167 | 230 / 258 | 322 / 282 | 402 / 370 |
+|  | code | 62.1 / 144 | 107 / 238 | 229 / 353 | 320 / 356 | 400 / 440 |
+|  | edits | 59.2 / 311 | 97.5 / 455 | 210 / 575 | 304 / 487 | 396 / 609 |
+
+Many chat clients on RTX 3090 cards decode slower with drafts: there the rounds rarely pay, and each
+plain step also feeds the drafter's context. Without drafts answers of 300 tokens also end together,
+so that the next prompts share one pass. With answers of 140 to 460 tokens one RTX 3090 gives six chat
+clients 228 tok/s instead of 209 and eight 305 instead of 317; two give them 272 instead of 275 and 376
+instead of 396.
+
+At startup an eight-slot server records and times rounds of several widths, in 0.8 s on an RTX 5090,
+1.3 s on an RTX 4090 and 1.6 s on two RTX 3090. Other widths are recorded as rounds first run them: 88 MiB
+on an RTX 3090 after rounds of one to eight clients, out of the 320 MiB that startup keeps free. The drafter and its state take 2.1 GiB on an RTX 5090
+at four slots and 2.4 GiB at eight; a server whose memory does not hold them starts without drafts.
+
+On an RTX 50 card a round of more than eight rows runs the MLPs with
+4-bit activations, as a prompt does, and a lone request's round of
+up to eight rows with BF16. A temperature-0 answer there can depend on the requests that share its
+rounds. `--nvfp4-w4a16` keeps BF16 in all of them: four chat clients of an RTX 5090 then decode at
+548 tok/s instead of 552 and eight at 815 instead of 901.
 
 Drafted runs on two RTX 4090 hosts ended with non-finite logits or a CUDA memory access error
 ([#1169](https://github.com/iamwavecut/ninfer-all/issues/1169)); the cause is not known. Prompt
 attention leaves out keys and values outside a sequence's own prefix and window, so a failed
 request cannot reach a later one through unused cache slots.
 
-Concurrent requests share their prompt passes with the drafter. N clients at once, each asking
-four questions in turn with 512 greedy tokens an answer, decode in all:
-
-| GPU | Drafts a round | N = 2 | N = 4 | N = 8 |
-|---|---|---:|---:|---:|
-| RTX 3090 | 4 | 93.0 | 117.7 | 217.7 |
-| RTX 3090 | none | 76.0 | 122.2 | 224.1 |
-| RTX 4090 | 4 | 150.4 | 192.9 | 377.9 |
-| RTX 4090 | none | 101.7 | 201.1 | 391.7 |
+Concurrent requests share their prompt passes with the drafter.
 
 With `--gumbel-sampling` a sampled request's drafts are the drafter's own draws under the target's
 keyed noise, among the candidates the request's top-k, top-p and min-p keep

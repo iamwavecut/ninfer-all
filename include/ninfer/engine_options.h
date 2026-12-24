@@ -102,13 +102,15 @@ struct SpeculativeOptions {
     // The lookup proposes a table's next rows and no copies, unless lookup_draft_tokens is set: the
     // Engine's choice beside a drafter that copies as well by itself (automatic).
     bool lookup_rows_only = false;
-    // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
-    // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
-    // drafter adapts a lone request's round the same way.
+    // Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone request's
+    // round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark drafter and
+    // Muse Glimmer's DFlash2 drafter adapt a lone request's round the same way.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
-    // Muse DFlash2: the drafts each request may take in a round of two requests, of three and so
-    // on, the last for every larger round (0: plain steps). Empty: one for two or three requests,
-    // none for more. Rounds still run only while they commit tokens faster than plain steps.
+    // Muse DFlash2: the most drafts a request may take in a round of two requests, of three and so
+    // on, the last for every larger round (0: plain steps); empty: as many as draft_tokens. Within
+    // it, and 64 verified tokens in all, the Engine plans each request's drafts by what the drafter
+    // expects of them and the round times it measures, and runs rounds only while they commit tokens
+    // faster than plain steps. Rounds of more than 8 requests take no drafts.
     std::vector<std::uint32_t> batch_draft_tokens;
     // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
     bool draft_probes = true;
@@ -173,10 +175,10 @@ struct SpeculativeOptions {
     // drafter, at max_concurrency 1 with device experts and up to kAutomaticHostDraftConcurrency
     // with host experts that the CPU shares (dma_share below 1) or, on a head device with at least
     // kAutomaticDiskDraftMemory bytes, with disk experts; Muse Glimmer with its DFlash2 drafter at
-    // max_concurrency up to kMaximumSpeculativeRows. One request on a single Volta or newer GPU uses up to
-    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on Ampere and newer an
-    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card
-    // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. A lookup of
+    // max_concurrency up to kMaximumSpeculativeRows: on a single Volta or newer GPU with up to
+    // kAutomaticMuseDFlash2Tokens drafts, over a GGUF's text blocks on Ampere and newer with an
+    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card with
+    // kAutomaticGgufDFlash2Tokens, in other cases with up to kAutomaticDFlash2Tokens. A lookup of
     // kAutomaticLookupNgram tokens runs beside the drafter unless lookup_ngram is set, or alone
     // without the drafter. Others run without drafts.
     // options() report the backend.

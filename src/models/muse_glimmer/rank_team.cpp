@@ -25,6 +25,7 @@ RankTeam::RankTeam(const DeviceContext& context, const TensorParallelExchangeOpt
     }
     pending_.assign(ranks, nullptr);
     votes_.assign(ranks, 0);
+    recorders_.assign(ranks, 0);
     gather_bytes_.assign(ranks, 0);
     for (std::size_t r = 1; gather_bytes != 0 && r < ranks; ++r) {
         gather_links_.emplace_back(context, r, 0, StageLinkOptions{.slot_bytes = gather_bytes});
@@ -106,8 +107,19 @@ void RankTeam::run(const std::function<void(std::size_t)>& work) {
     if (error_) { std::rethrow_exception(error_); }
 }
 
+void RankTeam::record(std::size_t rank, const std::function<void()>& work) {
+    const std::lock_guard turn(recording_);
+    recorders_[rank] = 1;
+    try {
+        work();
+    } catch (...) {
+        recorders_[rank] = 0;
+        throw;
+    }
+    recorders_[rank] = 0;
+}
+
 void RankTeam::meet(std::size_t rank, const std::function<void()>& once) {
-    (void)rank;
     std::unique_lock lock(mutex_);
     if (failed_) { throw Aborted{}; }
     const std::uint64_t meeting = meetings_;
@@ -126,8 +138,14 @@ void RankTeam::meet(std::size_t rank, const std::function<void()>& once) {
         meeting_.notify_all();
         return;
     }
+    // Another rank records until this one goes on.
+    const bool records = recorders_[rank] != 0;
+    if (records) { recording_.unlock(); }
     meeting_.wait(lock, [&] { return meetings_ != meeting || failed_; });
-    if (meetings_ == meeting) { throw Aborted{}; }
+    const bool met = meetings_ != meeting;
+    lock.unlock();
+    if (records) { recording_.lock(); }
+    if (!met) { throw Aborted{}; }
 }
 
 bool RankTeam::all(std::size_t rank, bool value) {

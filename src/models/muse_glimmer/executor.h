@@ -44,6 +44,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::dspine { struct ProposalTree; }
@@ -166,6 +167,10 @@ public:
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
+    // The seconds that verifications of several sequences took at startup, by their rows in all
+    // (runtime::SharedRoundPlanner::seed); none without shared_rows.
+    [[nodiscard]] std::span<const std::pair<std::uint32_t, double>> shared_round_seconds()
+        const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
     [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // The sequence holds nothing; with the shared KV page pool its pages go back unless
