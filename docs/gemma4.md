@@ -146,6 +146,14 @@ experts to the device. The values are those of the synchronous loop. On an RTX 3
 3,655-token prompt of the QAT release prefills at 7.61-7.62k instead of 6.43-6.51k tokens/s with
 the synchronous loop, and a 296-token prompt at 3.35k instead of 3.19k, with the same perplexity.
 
+In decode and verification calls of two to eight tokens the experts of a mixed-format GGUF take the
+columns a pass that the card's profile names for each product
+([`gguf_moe_columns`](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated)). On an RTX 5090 (600 W, Linux, CUDA 13.4, December 24, 2026) the
+HauhauCS artifact with its default drafts decodes code at 748 tok/s, against 669 with one route for
+all products, English prose at 605 against 561, Chinese at 541 against 523 and after 4,096 tokens at
+665 against 607. Without drafts four requests decode at 870 together against 831 and eight at 1,109
+against 891; one request runs the same 437.
+
 ## Converting
 
 The converter reads the weights from the GGUF and the tokenizer, chat template and generation
