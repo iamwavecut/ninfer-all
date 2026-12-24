@@ -223,6 +223,49 @@ void test_compiled_table_names_catalog_schedules() {
            "the Pascal, Volta, Turing and Ampere catalogs differ");
 }
 
+// The engine names the number of route keys a profile lacks at startup: only keys that a
+// calibration of the card would add.
+void test_route_coverage() {
+    using ninfer::calibration::calibration_route_catalog;
+    using ninfer::calibration::route_coverage;
+    using ninfer::ops::DeviceTier;
+
+    struct Card {
+        DeviceTier tier;
+        int compute_capability;
+    };
+
+    for (const Card card : {Card{DeviceTier::Pascal, 61}, Card{DeviceTier::Volta, 70},
+                            Card{DeviceTier::Turing, 75}, Card{DeviceTier::Ampere, 86},
+                            Card{DeviceTier::Blackwell, 120}, Card{DeviceTier::Ampere, 120}}) {
+        const auto coverage = [&](const ninfer::ops::DeviceRouteProfile& profile) {
+            return route_coverage(profile, card.tier, card.compute_capability);
+        };
+        ninfer::ops::DeviceRouteProfile profile;
+        expect(coverage(profile).measured > 0 &&
+                   coverage(profile).lacking == coverage(profile).measured,
+               "an empty profile lacks every measured key");
+        for (const auto& entry : calibration_route_catalog(card.tier)) {
+            profile.routes[entry.key] = {{1, ""}};
+        }
+        expect(coverage(profile).lacking == 0, "a profile with the whole catalog lacks nothing");
+        // Chosen by whole-model runs, so a calibration cannot add it.
+        profile.routes.erase("gguf_shared_middle/q8_0/2048");
+        expect(coverage(profile).lacking == 0,
+               "a key that calibration never measures is not lacking");
+        profile.routes.erase("gguf_vector/q4_k");
+        profile.routes.erase("moe_route/bf16/2048");
+        expect(coverage(profile).lacking == 2, "each measured key that the profile misses counts");
+    }
+    ninfer::ops::DeviceRouteProfile ampere;
+    for (const auto& entry : calibration_route_catalog(DeviceTier::Ampere)) {
+        if (!entry.key.starts_with("hyper_connection/")) { ampere.routes[entry.key] = {{1, ""}}; }
+    }
+    expect(route_coverage(ampere, DeviceTier::Ampere, 86).lacking == 0 &&
+               route_coverage(ampere, DeviceTier::Ampere, 120).lacking != 0,
+           "only cards with thread-block clusters measure the hyper-connection reads");
+}
+
 // Calibration judges the products that one key steers by their summed time.
 void test_replaces_compiled() {
     const auto replaces = [](std::vector<double> compiled, std::vector<double> candidate) {
@@ -545,6 +588,7 @@ int main() {
     test_rejects_other_documents();
     test_compiled_table_parses();
     test_compiled_table_names_catalog_schedules();
+    test_route_coverage();
     test_replaces_compiled();
     test_builtin_parts();
     test_layering();

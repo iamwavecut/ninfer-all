@@ -12,9 +12,14 @@
 
 #include "ops/common/device_tier.h"
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace ninfer::ops {
+struct DeviceRouteProfile;
+}
 
 namespace ninfer::calibration {
 
@@ -36,5 +41,15 @@ struct RouteCatalogEntry {
 // compute capability (major * 10 + minor) for stored profiles; zero names the whole tier.
 [[nodiscard]] const std::string& calibration_route_catalog_digest(ops::DeviceTier tier,
                                                                   int compute_capability = 0);
+
+// The keys that a full calibration measures on a card of `compute_capability` running the code of
+// `tier`, and how many of them `profile` does not name: those keep the compiled routes.
+struct RouteCoverage {
+    std::size_t measured = 0;
+    std::size_t lacking  = 0;
+};
+
+[[nodiscard]] RouteCoverage route_coverage(const ops::DeviceRouteProfile& profile,
+                                           ops::DeviceTier tier, int compute_capability);
 
 } // namespace ninfer::calibration

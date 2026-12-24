@@ -1,5 +1,6 @@
 #include "calibration/route_catalog.h"
 
+#include "ops/common/device_route.h"
 #include "ops/linear/common/route_table.h"
 #include "ops/linear/gguf/grouped_q5.h"
 #include "ops/linear/gguf/projection_shapes.h"
@@ -304,6 +305,26 @@ const std::string& calibration_route_catalog_digest(ops::DeviceTier tier, int co
         catalog_digest(ops::DeviceTier::Turing), catalog_digest(ops::DeviceTier::Ampere),
         catalog_digest(ops::DeviceTier::Blackwell)};
     return digests[static_cast<std::size_t>(tier)];
+}
+
+RouteCoverage route_coverage(const ops::DeviceRouteProfile& profile, ops::DeviceTier tier,
+                             int compute_capability) {
+    const bool pre_turing = tier == ops::DeviceTier::Pascal || tier == ops::DeviceTier::Volta;
+    const bool clusters   = compute_capability >= 90;
+    // A 12.0 card measures the same keys whichever tier runs it.
+    const auto& catalog = calibration_route_catalog(clusters ? ops::DeviceTier::Blackwell : tier);
+    RouteCoverage coverage;
+    for (const RouteCatalogEntry& entry : catalog) {
+        // Keys of the catalog that calibrate_device_routes() leaves out on this card.
+        if (entry.key.starts_with("gguf_shared_middle/") ||
+            (!clusters && entry.key.starts_with("hyper_connection/")) ||
+            (pre_turing && entry.key.starts_with("fractional_q4/"))) {
+            continue;
+        }
+        ++coverage.measured;
+        if (!profile.routes.contains(entry.key)) { ++coverage.lacking; }
+    }
+    return coverage;
 }
 
 } // namespace ninfer::calibration

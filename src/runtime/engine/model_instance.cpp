@@ -709,6 +709,14 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "device profile %s: %zu routed keys (%s)", hardware_class.c_str(),
                        profile->routes.size(), profile->origin.c_str());
+    const calibration::RouteCoverage coverage = calibration::route_coverage(
+        *profile, ops::device_tier(device), props.major * 10 + props.minor);
+    if (coverage.lacking != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "device profile lacks %zu of the %zu route keys that ninfer-calibrate "
+                           "measures; they keep the compiled routes",
+                           coverage.lacking, coverage.measured);
+    }
     ops::install_device_route_profile(
         device, std::make_shared<const ops::DeviceRouteProfile>(std::move(*profile)));
 }

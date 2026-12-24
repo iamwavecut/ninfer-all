@@ -60,7 +60,8 @@ Up to three layers answer, per route key:
    decode. Variants that report different names have their own entries, such as the PRO 6000's Workstation (600 W),
    Max-Q (300 W) and Server editions. The Turing entries come from the `75` code, the only code that
    runs on them; its route catalog lacks the keys a Turing build never selects.
-3. **The compiled route** of each operation, for a key neither names.
+3. **The compiled route** of each operation, for a key neither names. Where a calibration of the card
+   would add such keys, the engine logs their number at startup.
 
 For a key both the file and the built-in table name, the file's bands answer up to their last width
 and the built-in bands past it. A key the file does not name keeps its built-in bands, so calibrating
