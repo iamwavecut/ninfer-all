@@ -38,6 +38,18 @@ Repeat the failing request after a fresh start and compare it with the original 
 requests. Report the build, model, GPU, launch options and both error lines. A difference in
 reuse helps isolate a state restore. Remove private content and credentials before sharing logs.
 
+### Illegal address
+
+An unstable clock offset can end the server with `illegal address` or `misaligned address`, and the
+driver's log (`dmesg` on Linux) then shows Xid 13. The kernel that fails changes from crash to crash.
+Return the GPU to its stock clocks and voltage curve, then repeat the request.
+In [#1260](https://github.com/iamwavecut/ninfer-all/issues/1260) an RTX 4090 with a core offset of
++150 MHz crashed in both runs of Muse Glimmer with `--fast-prefill`; at stock clocks all 72 requests
+completed.
+
+If the error stays at stock clocks, start the server with the environment variable
+`CUDA_LAUNCH_BLOCKING=1`, so that the log names the operation that failed, and report that log.
+
 ## Memory runs out
 
 Start with `--max-concurrency 1 --max-context 8192 --spec none` for a short text request.
