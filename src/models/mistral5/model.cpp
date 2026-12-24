@@ -42,14 +42,12 @@ bool stored_tiles(const artifact::Reader& reader, const std::string& layer,
 }
 
 template <class G>
-std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesystem::path& path,
-                               ExpertResidency placement,
-                               const artifact::MaterializeOptions& materialize, bool mtp,
-                               bool draft_head, bool vision, bool stream_vision,
-                               bool host_embedding, DeviceContext& device,
-                               const StartupObserver* observer,
-                               std::span<const double> expert_split,
-                               const ExpertRouteCounts& expert_counts) {
+std::unique_ptr<Model>
+load_as(const artifact::Reader& reader, const std::filesystem::path& path,
+        ExpertResidency placement, const artifact::MaterializeOptions& materialize,
+        const ExpertPinning& pinning, bool mtp, bool draft_head, bool vision, bool stream_vision,
+        bool host_embedding, DeviceContext& device, const StartupObserver* observer,
+        std::span<const double> expert_split, const ExpertRouteCounts& expert_counts) {
     constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     constexpr const char* pattern = G::pattern;
     constexpr int count = int(sizeof(G::pattern)) - 1;
@@ -363,8 +361,12 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                               .input      = latent,
                               .gated      = false,
                               .down_tiles = G::down_tiles});
-    out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
-                                        nullptr, materialize);
+    auto plan = std::move(binder).finish();
+    if (placement == ExpertResidency::Host) {
+        order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(), pinning);
+    }
+    out.backing =
+        artifact::materialize(reader, std::move(plan), device, observer, nullptr, materialize);
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
     for (const auto& [matrix, id] : mxfp8) {
         const auto& parent = out.backing.device_parent(id);
@@ -405,14 +407,14 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement,
-                            const artifact::MaterializeOptions& materialize, bool mtp,
-                            bool draft_head, bool vision, bool stream_vision, bool host_embedding,
-                            DeviceContext& device,
+                            const artifact::MaterializeOptions& materialize,
+                            const ExpertPinning& pinning, bool mtp, bool draft_head, bool vision,
+                            bool stream_vision, bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
                             const ExpertRouteCounts& expert_counts) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
-    return as(reader, path, placement, materialize, mtp, draft_head, vision, stream_vision,
+    return as(reader, path, placement, materialize, pinning, mtp, draft_head, vision, stream_vision,
               host_embedding, device, observer, expert_split, expert_counts);
 }
 
