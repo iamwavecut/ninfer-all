@@ -159,8 +159,11 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
 // with one call of them.
 [[nodiscard]] bool linear_columns_together(const Weight& w, std::int32_t columns);
 
-// Whether such a call also gives every column the bytes of a call of that column alone: not the Q8
-// tile route, which Blackwell takes from five columns on.
+// Whether a call of up to `columns` columns into a BF16 `out` gives every column the bytes of a call
+// of that column alone: the widths of linear_columns_together but for the Q8 tile route, which
+// Blackwell takes from five columns on. Within a scope of detail::GgufColumnsAlone the Q8 weights
+// keep the rows route, and a Q6 weight takes up to 8 or 32 columns too, by its
+// one-column route.
 [[nodiscard]] bool linear_columns_alone(const Weight& w, std::int32_t columns);
 
 // Whether Linear writes an FP32 `out` for `format` and takes it at runtime shapes: BF16, GGUF and

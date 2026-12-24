@@ -43,8 +43,8 @@ Recommended community GGUF quantizations:
   Engram shard.
 
 Other GGUFs of the model convert in any block type ([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)), those whose
-experts store gate and up rows in different types included. A GGUF with fewer experts than Tencent's
-checkpoint (a pruned one) does not.
+experts store gate and up rows in different types included, and expert-pruned ones: the artifact
+takes the GGUF's experts per block (384 of 512 in AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25`).
 
 The converter reads the config, tokenizer and chat template from Tencent's Hugging Face checkpoint.
 Pass the GGUF weights as named sources. For the dondon Q2_K_M release with the Q4_0 Engram table,
@@ -103,6 +103,18 @@ or warm expert cache at 0 and 512 MiB.
 `ninfer-serve --kv-page-budget N` keeps the sparse layers' latent KV and pooled index keys of every
 sequence in one pool of N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
+## Measurements
+
+AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25` (384 of 512 experts a block, 139,749,200,640 bytes with its FP8
+Engram table) on an RTX 4090 (450 W, driver 620.73, CUDA 13.4) with 385 GB of RAM, December 23, 2026:
+`--expert-residency host --max-context 66000`, one greedy request through `ninfer`, 256 tokens after a
+prompt of Wikipedia text, one run a cell, no drafts; the first token is the prompt over its rate.
+
+| Prompt | First token | Prefill | Decode |
+|---:|---:|---:|---:|
+| 4,074 | 5.7 s | 717 tok/s | 22.8 tok/s |
+| 63,807 | 90 s | 707 tok/s | 19.0 tok/s |
+
 ## Frontend Dialect
 
 Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
@@ -120,6 +132,6 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, 3 by default, at most 7) is supported; no standalone draft model or
+  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is supported; no standalone draft model or
   vision tower is part of the release.
 - No pipeline stages (`--devices` without `--tensor-parallel`).

@@ -725,10 +725,11 @@ def test_an_edit_the_model_cannot_take_is_refused(tmp_path, entries, match):
         _convert(tmp_path, hf, first, table, edit=edit)
 
 
-def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
+def _stq_pack(tmp_path, config=None, expert_codebook="pair1", pair_major=False):
     """The drafter of a Sushi STQ pack (mtp.0): random trellis words and sign vectors of every
-    matrix, the trunk's beside SPEC1 metadata and the routed experts' beside PAIR1, BF16 vectors,
-    the release's config."""
+    matrix, the trunk's beside SPEC1 metadata and the routed experts' beside PAIR1 (their tiles in
+    pack order or, `pair_major`, by pairs of output tiles), BF16 vectors, the release's config.
+    The second result keeps every trellis in pack order."""
 
     from tools.convert.fetch_tensors import write_safetensors
 
@@ -748,9 +749,16 @@ def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
         lead = [] if count is None else [count]
         trellis = generator.integers(0, 1 << 16, size=lead + [k // 16, n // 16, words],
                                      dtype=np.uint16)
-        files[file][name + ".trellis"] = ({"dtype": "U16", "shape": list(trellis.shape)},
-                                          trellis.tobytes())
         stored[name + ".trellis"] = trellis
+        leaf = ".trellis"
+        if pair_major and file == "experts":
+            # sushi's tileMajor, tile by tile: pack tile (t, 2p + o) is tile (p, t, o).
+            leaf, tiles = ".trellis_pm", trellis
+            trellis = np.empty((count, n // 32, k // 16, 2, words), dtype=np.uint16)
+            for e, p, t, o in np.ndindex(trellis.shape[:4]):
+                trellis[e, p, t, o] = tiles[e, t, 2 * p + o]
+        files[file][name + leaf] = ({"dtype": "U16", "shape": list(trellis.shape)},
+                                    trellis.tobytes())
         for part, size in (("suh", k), ("svh", n)):
             signs = generator.choice([-1.0, 1.0], size=lead + [size]).astype(np.float16)
             files[file][f"{name}.{part}"] = ({"dtype": "F16", "shape": list(signs.shape)},
@@ -794,11 +802,12 @@ def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
     return pack, stored
 
 
-def test_the_stq_drafter_keeps_its_words(tmp_path):
+@pytest.mark.parametrize("pair_major", [False, True])
+def test_the_stq_drafter_keeps_its_words(tmp_path, pair_major):
     from tools.artifact.reader import Artifact
 
     hf, first, table, _ = _release(tmp_path)
-    pack, stored = _stq_pack(tmp_path)
+    pack, stored = _stq_pack(tmp_path, pair_major=pair_major)
     output = _convert(tmp_path, hf, first, table, ("text", "dspark"), pack)
     with Artifact(output) as artifact:
         directory = artifact.directory
@@ -814,7 +823,8 @@ def test_the_stq_drafter_keeps_its_words(tmp_path):
         for name, tensor in (("dspark/fc", "mtp.0.main_proj"),
                              ("dspark/layers/0/attention/output_a", "mtp.0.attn.wo_a"),
                              ("dspark/layers/0/moe/shared_down", "mtp.0.ffn.shared_experts.w2"),
-                             ("dspark/layers/0/moe/up", "mtp.0.mlp.switch_mlp.up_proj.g0")):
+                             ("dspark/layers/0/moe/up", "mtp.0.mlp.switch_mlp.up_proj.g0"),
+                             ("dspark/layers/0/moe/down", "mtp.0.mlp.switch_mlp.down_proj.g0")):
             for part in ("trellis", "suh", "svh"):
                 assert stored_bytes(f"{name}/{part}") == stored[f"{tensor}.{part}"].tobytes()
         assert artifact.by_id[bindings["dspark/fc/trellis"]["object"]].format == "uint16"

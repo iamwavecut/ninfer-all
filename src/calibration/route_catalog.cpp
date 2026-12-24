@@ -20,10 +20,11 @@ namespace ninfer::calibration {
 namespace {
 
 // Every block type of the MoE vector products (ggml_bridge.cu's moe_launcher).
-constexpr std::array<std::string_view, 23> kMoeColumnsFormats = {
+constexpr std::array<std::string_view, 29> kMoeColumnsFormats = {
     "q1_0",    "q4_1",   "q5_1",
     "q8_0",    "q4_0",   "q5_0",  "q2_0",    "q2_k",  "q3_k",  "q4_k",   "q5_k",   "q6_k",  "iq2_xxs",
-    "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4"};
+    "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4",
+    "tq2_t",  "tqk6",  "tqk7", "tqp5",   "tqp6",   "tqp7"};
 
 std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     std::vector<RouteCatalogEntry> catalog;
@@ -41,6 +42,8 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         add(std::string(shape.key), {"static_k", "aligned_r2", "aligned_r4"});
     }
     if (tier != ops::DeviceTier::Blackwell) {
+        add("gguf_vector/q4_0", {"w1"});
+        add("gguf_vector/q5_0", {"w1"});
         add("gguf_vector/q8_0", {"w1", "aligned_w1"});
         add("gguf_vector_fused/q8_0", {"w1", "aligned_w1"});
     }
@@ -273,7 +276,9 @@ std::string catalog_digest(ops::DeviceTier tier, int cc = 0) {
         hash *= 0x100000001b3ULL;
     };
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
-        if (cc >= 90 && (entry.key == "gguf_vector/q8_0" || entry.key == "gguf_vector_fused/q8_0")) {
+        if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q5_0" ||
+                         entry.key == "gguf_vector/q8_0" ||
+                         entry.key == "gguf_vector_fused/q8_0")) {
             continue;
         }
         feed(entry.key, '\n');

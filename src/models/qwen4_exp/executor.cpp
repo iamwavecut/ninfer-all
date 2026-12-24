@@ -187,9 +187,10 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 [[nodiscard]] bool gguf_projection(const Projection& p);
 
 // The most columns of one call of a projection that is not all GGUF which give every column the
-// bits of a call of that column alone (ops::linear_columns_alone), at most kVectorTokens.
+// bits of a call of that column alone (ops::linear_columns_alone): the head's Q6 takes up to 32,
+// the other formats up to kVectorTokens.
 [[nodiscard]] std::int32_t alone_columns(const Projection& p) {
-    for (std::int32_t n = kVectorTokens; n > 1; n /= 2) {
+    for (std::int32_t n = 32; n > 1; n /= 2) {
         if (std::all_of(p.pieces.begin(), p.pieces.end(), [&](const Projection::Piece& piece) {
                 return ops::linear_columns_alone(piece.weight.weight, n);
             })) {
@@ -205,15 +206,16 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
              cudaStream_t stream) {
     const std::int32_t t = x.ne[1];
-    if (t > kVectorTokens && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
-        const std::int32_t step = alone_columns(p);
-        for (std::int32_t c = 0; c < t; c += step) {
-            const std::int32_t n = std::min(step, t - c);
-            const Tensor xc = x.slice(1, c, n);
-            Tensor oc       = out.slice(1, c, n);
-            project(p, xc, oc, workspace, stream);
+    if (t > 1 && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
+        if (const std::int32_t step = alone_columns(p); step < t) {
+            for (std::int32_t c = 0; c < t; c += step) {
+                const std::int32_t n = std::min(step, t - c);
+                const Tensor xc = x.slice(1, c, n);
+                Tensor oc       = out.slice(1, c, n);
+                project(p, xc, oc, workspace, stream);
+            }
+            return;
         }
-        return;
     }
     if (p.pieces.size() == 1) {
         ops::linear(x, p.pieces.front().weight.weight, out, p.pieces.front().weight.policy,
@@ -714,6 +716,7 @@ struct LatentPlan {
 struct MoePlan {
     Tensor router, shared_gate;
     Tensor expert_scales;
+    Tensor input_signs, middle_signs; // TextConfig::expert_rotation
     ExpertTable gate, up, down, shared_gate_table, shared_up_table, shared_down_table;
     std::optional<NativeMoePlan> native;
     std::optional<LatentPlan> latent;
@@ -762,6 +765,8 @@ struct MoePlan {
         }
         out.top = top;
         out.tensor_core = nvfp4_tc;
+        out.input_signs  = static_cast<const float*>(input_signs.data);
+        out.middle_signs = static_cast<const float*>(middle_signs.data);
         return out;
     }
     // The latent call over `routed`'s routed and shared tables (banks(), pooled() or cached()).
@@ -2996,6 +3001,12 @@ struct Executor::Impl {
             plan.moe.expert_scales = direct(model, *lw.moe.expert_scales,
                                             {3, static_cast<std::int32_t>(experts)}, DType::FP32);
         }
+        if (lw.moe.input_signs) {
+            plan.moe.input_signs = direct(model, *lw.moe.input_signs, {h}, DType::FP32);
+            plan.moe.middle_signs =
+                direct(model, *lw.moe.middle_signs,
+                       {static_cast<std::int32_t>(config.moe_intermediate_size)}, DType::FP32);
+        }
         if (banks != nullptr) {
             plan.moe.share           = true;
             plan.moe.expert_begin    = share.expert_begin;
@@ -3022,6 +3033,9 @@ struct Executor::Impl {
                                    /*expert_bank=*/true).qtype)) {
             const auto width = static_cast<std::int32_t>(config.moe_intermediate_size);
             const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
+            if (config.expert_rotation) {
+                throw std::invalid_argument("rotated routed experts run from GGUF blocks");
+            }
             NativeMoePlan native;
             native.gate = make_native_table(model, lw.moe.gate, width, h);
             native.up = make_native_table(model, lw.moe.up, width, h);
@@ -3042,6 +3056,9 @@ struct Executor::Impl {
         // expert stays device-resident and is bound through the usual native path.
         if (lw.moe.gate.empty() && !lw.moe.located_gate.empty() &&
             lw.moe.located_gate.front().format == QType::FP8_E4M3FN_ROW_BF16) {
+            if (config.expert_rotation) {
+                throw std::invalid_argument("rotated routed experts run from GGUF blocks");
+            }
             const auto shared_width =
                 static_cast<std::int32_t>(config.shared_expert_intermediate_size);
             // The streamed tables retain the same FP8 operands as the device banks.
@@ -3223,14 +3240,16 @@ struct Executor::Impl {
         if (!config.dense()) {
             bytes = std::max({bytes,
                               ops::moe_experts_gguf_workspace_bytes(
-                                  hidden, experts, t, config.expert_output_scales, top),
+                                  hidden, experts, t, config.expert_output_scales, top,
+                                  config.expert_rotation),
                               ops::moe_route_workspace_bytes(t, experts, hidden)});
         }
         if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
             bytes = std::max(
                 bytes, ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
-                                                                  config.expert_output_scales, top) +
+                                                                  config.expert_output_scales, top,
+                                                                  config.expert_rotation) +
                            round_up(std::uint64_t(config.hidden_size) * t * 8));
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
@@ -5766,6 +5785,13 @@ struct Executor::Impl {
                                       layer.expert_scales.size() * sizeof(float),
                                       cudaMemcpyDeviceToHost));
             }
+            if (plan->moe.middle_signs.data != nullptr) {
+                RankBinding bind(device, plan->rank);
+                layer.middle_signs.resize(std::size_t(plan->moe.middle_signs.numel()));
+                CUDA_CHECK(cudaMemcpy(layer.middle_signs.data(), plan->moe.middle_signs.data,
+                                      layer.middle_signs.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost));
+            }
             layer.gate_table = static_cast<const void* const*>(plan->moe.gate.table_p());
             // The text layers' slots follow their misses; the MTP block's keep the cache's own
             // policy. The disk stream's slots, the MTP block's own included, take every miss they
@@ -8299,12 +8325,21 @@ struct Executor::Impl {
                 run_latent_misses(m, rank, t, layer, mixed, ids, weights, shared, y);
                 return;
             }
-            const auto call = misses->begin(layer, ids, mixed, t, m.banks(), s);
+            // The CPU's experts read what the device's read.
+            Tensor read = mixed;
+            const Tensor* rotated = nullptr;
+            if (m.input_signs.data != nullptr) {
+                read = ws.alloc(DType::BF16, {h, t});
+                ops::moe_experts_rotate(mixed, static_cast<const float*>(m.input_signs.data), read, s);
+                rotated = &read;
+            }
+            const auto call = misses->begin(layer, ids, read, t, m.banks(), s);
             if (t > kVectorTokens) {
                 // As over device banks: the cached experts' slots while the missing experts
                 // cross the bus, then each round of them, and the CPU's products of the few-pair
                 // experts it took (stage_wide).
-                const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top);
+                const auto stage = ops::moe_experts_gguf_begin(
+                    mixed, ws, s, top, m.banks().input_signs, rotated);
                 ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
                 const std::int32_t computed =
@@ -8330,7 +8365,8 @@ struct Executor::Impl {
                                                     call.products, call.pairs, call.count, y, s);
                 return;
             }
-            const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top);
+            const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top, m.banks().input_signs,
+                                                           rotated);
             ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                       m.banks(), ws, s);
             misses->await(layer, s);
@@ -9920,7 +9956,8 @@ struct Executor::Impl {
                                     static_cast<std::int32_t>(config.hidden_size),
                                     static_cast<std::int32_t>(config.num_experts),
                                     static_cast<std::int32_t>(tokens), config.expert_output_scales,
-                                    static_cast<std::int32_t>(config.num_experts_per_tok))
+                                    static_cast<std::int32_t>(config.num_experts_per_tok),
+                                    config.expert_rotation)
                               : 0;
     }
 

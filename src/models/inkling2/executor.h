@@ -303,8 +303,8 @@ public:
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
     // Takes the sequence back `tokens` positions: false, changing nothing, when its rings no
     // longer hold what the earlier position needs (not before its last prompt, checkpoint or
-    // image, and within the slots its rings keep past the window, the convolutions' taps and a
-    // round's drafts).
+    // image, and within the slots its rings keep past the window and the convolutions' taps, a
+    // round's rejected drafts among them).
     bool rewind(std::uint32_t sequence, std::uint32_t tokens);
     // How many positions past `position` (one the sequence has read, not before its last prompt,
     // checkpoint or image) it may read and still rewind() to it.

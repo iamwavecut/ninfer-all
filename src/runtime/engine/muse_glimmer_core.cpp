@@ -79,8 +79,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("Muse Glimmer drafts with its DFlash2 drafter (--spec dflash2) "
                                     "or by context lookup (--lookup-ngram)");
     }
-    const std::uint32_t lookup_drafts =
-        runtime::lookup_round_width(speculative, mg::Executor::kMaxLookupDrafts,
+    const runtime::LookupWidths lookups = runtime::lookup_widths(speculative, mg::Executor::kMaxLookupDrafts,
                                     SpeculativeOptions::kAutomaticLookupDraftTokens, "Muse Glimmer");
     if (!dflash2 && speculative.draft_tokens != 0) {
         throw std::invalid_argument("Muse Glimmer: --draft-tokens sizes the DFlash2 drafter's "
@@ -247,7 +246,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, false);
     executor.draft_tokens  = draft_tokens;
-    executor.lookup_tokens = lookup_drafts;
+    executor.lookup_tokens = lookups.rows;
     executor.dflash2       = dflash2;
     executor.draft_tree    = speculative.draft_tree;
     executor.draft_gemv_order = speculative.draft_gemv_order;
@@ -364,18 +363,18 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            "Muse Glimmer: --fast-prefill keeps this card's prompt routes, which "
                            "the int8 tensor cores do not beat here");
     }
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: context-lookup speculative decoding, %u-token match, up "
-                           "to %u drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "to %u drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     if (dflash2) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: DFlash2 drafter, up to %u drafts a round%s; weights "
                            "%.0f MiB, ring, features and workspace %.0f MiB",
                            draft_tokens,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches" : "",
                            double(drafter_bytes) / 1048576.0,
                            double(memory.drafter_bytes) / 1048576.0);
     }

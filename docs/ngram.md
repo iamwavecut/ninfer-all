@@ -45,6 +45,53 @@ families a lookup round takes its own width, `--lookup-draft-tokens`). Copy
 proposals match at least `--ngram-min-match` tokens, reach past the neural window and draw on
 tool results and retained sessions as well; the two can be combined.
 
+## Rows of a table
+
+A copy of the row above has the old numbers, so a table, a numbered list or a JSON array of records
+loses a copied proposal at its first id. On every family a context lookup (`--lookup-ngram`), and
+on Qwen3.5-core models the copy proposals (`--ngram-draft-tokens`) too, first read the last 1,024
+tokens as rows and columns and propose the next rows:
+
+- a number that changed by the same amount over the last three rows counts on, through a longer or
+  shorter one and with its leading zeros (`99`, `100`; `007`, `008`),
+- words and numbers that come round every two to four rows come round again,
+- a column that stayed the same stays,
+- a column that does none of this ends the proposal at its place in the row.
+
+A row length counts only if at least eight predictions of the last row are right and none is wrong,
+the columns without a prediction aside. Proposals of fewer than four tokens leave the round to the
+copy or the drafter, and a copy that has followed its source through a whole row (the model repeats
+a table it has seen) keeps the round unless the rows go on for longer. The target verifies the rows
+as it does any draft, in rounds of their width: where a family's text can change with the width of
+its rounds, it can change with these.
+
+A proposed row takes up to `--lookup-draft-tokens` drafts. Without that option it takes 31 on Muse
+Glimmer, the lookup's own width on the Flash-Next family and 7 on the others, where a copy may take
+fewer. On Qwen3.5-core models it takes the copies' window (`--ngram-draft-tokens`, 15 by default)
+where it is longer than the drafter's proposal, and the drafter's window with `--lookup-ngram`.
+
+Decode tok/s with copies alone → with the rows, the same text each time: greedy requests on an RTX
+5090 (575 W, CUDA 13.4.3) with each model's default drafting, experts on the GPU unless named. The
+JSON array has 200 numbered records; the other prompts ask for a CSV file, a multiplication table
+and SQL inserts and stop at 3,000 tokens.
+
+| Model | JSON array | CSV | Multiplication | SQL |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B NVFP4 | 609 → 1,392 | 721 → 929 | 732 → 1,300 | 621 → 1,300 |
+| Muse Glimmer 1.5 30B NVFP4 | 551 → 1,818 | 526 → 950 | 567 → 1,790 | 465 → 1,620 |
+| Qwen3.8-27B GSQ-RCO IQ3_S | 423 → 1,089 | 427 → 814 | 469 → 1,070 | 476 → 1,020 |
+| Gemma 4 26B-A4B QAT Q4_0 | 789 → 1,370 | 858 → 1,160 | 936 → 1,370 | not run |
+| Flint UD-Q4_K_XL | 775 → 1,340 | 468 → 949 | 479 → 537 | not run |
+| Inkling 2 Mini GSQ-RCO IQ3_S | 459 → 646 | 439 → 527 | 435 → 664 | not run |
+| Mistral 5 Nano MXFP4, host experts | 331 → 587 | 291 → 394 | 281 → 540 | 353 → 534 |
+| Qwen3.8-Flash-Next GSQ-RCO Q2_0, host experts | 486 → 593 | not run | not run | not run |
+
+Qwen4-35B-A3B's row also holds its [wide output head](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#wide-verifications),
+without which the JSON array ran at 988 tok/s. The gain grows with the drafts a round can verify: 31
+on Muse Glimmer and the Flash-Next family, 15 on Qwen3.8-27B, 7 on the others. Replies without a
+table (a comparison, an essay, code, Russian and a proof) kept their text and ran 3% slower to 5%
+faster on the six models measured; Gemma and Flint ran the tables only.
+
 ## Round shapes
 
 A round in which at least one row has a copy proposal is a copy round and verifies at the ngram

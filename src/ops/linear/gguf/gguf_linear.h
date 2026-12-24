@@ -74,7 +74,9 @@ struct GgufShape {
 // Within a scope on the calling thread, a gguf_project or gguf_swiglu of more than
 // gguf::vector_columns and at most gguf::kWideVectorColumns columns takes the vector kernel's wide
 // form, which gives every column the bits of a call of that column alone (a decode step), in place of
-// the matrix kernel: an exact verification of many drafts. Every block type but PTQ1_0.
+// the matrix kernel: an exact verification of many drafts. Every block type but PTQ1_0. A Q6 weight
+// of a shape with a table takes a form of its one-column route there (linear_columns_alone), and a
+// Q8 weight the rows kernel.
 class GgufColumnsAlone {
 public:
     explicit GgufColumnsAlone(bool on);
@@ -87,6 +89,9 @@ private:
 };
 [[nodiscard]] bool gguf_columns_alone();
 
+// A matrix with a multiplier of its own (Weight::multiplier) multiplies its sums by it before the
+// epilogue, here and in the functions below that take a Weight.
+//
 // Runs every product against one BF16 activation x [K,T], quantizing x once per activation layout
 // (and once more per distinct input gather). A caller that already holds x's vector activation
 // (gguf::quantize_vector_activation of x without a gather, transposed where

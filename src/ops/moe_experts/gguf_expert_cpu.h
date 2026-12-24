@@ -2,7 +2,7 @@
 
 // Host-resident GGUF routed experts computed on the CPU, from the same stored blocks the GPU reads:
 // Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
-// IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4. The Program splits a layer's missing experts between
+// IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4 and Agention's trellis types. The Program splits a layer's missing experts between
 // copies to the GPU and these products; it owns the threads, the activations and the weighted merge.
 //
 // Arithmetic: the GPU's decode products (ggml_bridge_vec.cuh), bit for bit. The activation is
@@ -128,6 +128,9 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
 // out[i] = BF16(silu(gate[i]) * up[i]) for i < count, as the GPU's up kernels store the middle.
 void gguf_cpu_swiglu_bf16(const float* gate, const float* up, std::size_t count, std::uint16_t* out,
                           GgufCpuBackend backend);
+// values = the rotation of k BF16 values, whole blocks of 128, as the GPU computes it
+// (ops/moe_experts/expert_rotation.h): the middle of GgufMoeWeights::middle_signs' experts.
+void gguf_cpu_rotate_bf16(std::uint16_t* values, const float* signs, int k);
 // out[i] = BF16(gelu_tanh(gate[i]) * up[i]), Gemma 4's middle.
 void gguf_cpu_geglu_bf16(const float* gate, const float* up, std::size_t count, std::uint16_t* out,
                          GgufCpuBackend backend);

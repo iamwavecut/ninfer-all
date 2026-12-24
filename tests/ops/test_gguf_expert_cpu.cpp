@@ -119,6 +119,39 @@ void scale_min_k4(int j, const std::uint8_t* q, int& d, int& m) {
 // MIT), with FP64 output, from the stored bytes (ggml-common.h's layouts): one block to its values,
 // and the K-quants' minimum per 32 values.
 void reference_plain_block(QType format, const std::uint8_t* x, double* y, double* minimum) {
+    if (is_gguf_trellis(format)) {
+        // The format's definition, a step at a time: the stream as bits, step t's 15 of them read
+        // circularly (TQ2_T's bytes run forwards, the others' chunks backwards).
+        const double d = exact_half(load16(x)) * double(TQ_LUT_I8_SCALE);
+        const int bits = format == QType::GGUF_TQ2_T   ? 8
+                         : format == QType::GGUF_TQP5 ? 5
+                         : format == QType::GGUF_TQK6 || format == QType::GGUF_TQP6 ? 6
+                                                                                    : 7;
+        const bool pairs = format == QType::GGUF_TQP5 || format == QType::GGUF_TQP6 ||
+                           format == QType::GGUF_TQP7;
+        const int steps = pairs ? 64 : 32;
+        const auto chunk = [&](int t) {
+            std::uint32_t v = 0;
+            const int at = (format == QType::GGUF_TQ2_T ? t : steps - 1 - t) * bits;
+            for (int b = 0; b < bits; ++b) {
+                v |= std::uint32_t((x[2 + (at + b) / 8] >> ((at + b) % 8)) & 1) << b;
+            }
+            return v;
+        };
+        for (int t = 0; t < steps; ++t) {
+            std::uint64_t state = 0;
+            for (int back = 0; back * bits < 15; ++back) {
+                state |= std::uint64_t(chunk((t - back + steps) % steps)) << (back * bits);
+            }
+            const std::uint32_t hash = std::uint32_t(state & 0x7FFF) * 0x9e3779b1U;
+            for (int h = 0; h < (pairs ? 1 : 2); ++h) {
+                const std::uint16_t point = tq_lut_i8[(hash >> (h == 0 ? 21 : 10)) & 2047];
+                *y++ = d * std::int8_t(point & 255);
+                *y++ = d * std::int8_t(point >> 8);
+            }
+        }
+        return;
+    }
     if (format == QType::GGUF_Q1_0) {
         const double d = exact_half(load16(x));
         for (int j = 0; j < 128; ++j) { y[j] = (x[2 + j / 8] >> (j % 8)) & 1 ? d : -d; }
@@ -487,7 +520,7 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
     if (format == QType::GGUF_Q4_0 || format == QType::GGUF_Q5_0 || format == QType::GGUF_Q2_K ||
         format == QType::GGUF_Q3_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K ||
         format == QType::GGUF_Q6_K || format == QType::GGUF_Q1_0 || format == QType::GGUF_Q4_1 ||
-        format == QType::GGUF_Q5_1) {
+        format == QType::GGUF_Q5_1 || is_gguf_trellis(format)) {
         // Random codes and scales; the block multipliers are set to sensible sizes.
         const auto [group, block] = gguf_block_shape(format);
         Matrix m{format, rows, k, std::int64_t(k / group) * block, {}, {}, {}};
@@ -999,6 +1032,15 @@ int main() {
                 for (const int tokens : {1, 2, 3, 4, 5, 8, 9}) { check(m, tokens, rng); }
             }
             require(gguf_cpu_supported(format), "a plain block type is not supported");
+        }
+        // Agention's trellis blocks at Flash-Next's expert widths, an odd number of blocks too.
+        for (const QType format : {QType::GGUF_TQ2_T, QType::GGUF_TQK6, QType::GGUF_TQK7,
+                                   QType::GGUF_TQP5, QType::GGUF_TQP6, QType::GGUF_TQP7}) {
+            for (const auto& [rows, k] : {std::pair{640, 2560}, {2560, 640}, {512, 2048}}) {
+                const Matrix m = make(format, rows, k, rng);
+                for (const int tokens : {1, 2, 3, 4, 5, 8, 9}) { check(m, tokens, rng); }
+            }
+            require(gguf_cpu_supported(format), "a trellis type is not supported");
         }
         for (const QType format : {QType::GGUF_Q4_1, QType::GGUF_Q5_1}) {
             check(make(format, 2816, 704, rng), 3, rng);

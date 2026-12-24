@@ -206,7 +206,10 @@ bridge, on one device or under tensor parallelism. No DSpine drafter for Qwen3.8
 published yet.
 
 Without `--spec`, an artifact with the drafter and host experts on one device drafts four tokens a
-round with `--draft-min-p 0.7`; over pipeline stages its MTP block drafts instead. On an RTX 3090
+round with `--draft-min-p 0.7`; over pipeline stages its MTP block drafts instead. Beside either
+drafter, serving one request at a time on one device, a context lookup proposes the next
+[rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) and no
+copies. On an RTX 3090
 with host experts (EPYC 7K62, 96 CPUs; 256 greedy tokens after a code prompt and after a prose
 prompt, and the answer to a 144-token prompt; the mean of two runs) that decoded 92.3, 77.9 and 58.2
 tokens per second with the IQ3_S release, 1.10, 1.06 and 1.17 times the MTP block's automatic

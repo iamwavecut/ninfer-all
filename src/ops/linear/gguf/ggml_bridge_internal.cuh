@@ -9,6 +9,7 @@
 
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/tq.cuh"
 #include "ggml-cuda/vecdotq.cuh"
 
 #include <cstddef>

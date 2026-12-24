@@ -88,7 +88,7 @@ TextConfig parse_text_config(const Json& value) {
             {"ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram",
              "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "ngram_seed",
              "latent_moe", "fp32_direct", "norm_unit_offset", "hc_prefill_inject",
-             "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales"},
+             "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales", "expert_rotation"},
             "Qwen4Exp text config");
     }
     TextConfig out;
@@ -106,6 +106,10 @@ TextConfig parse_text_config(const Json& value) {
     out.gdn_a_is_log            = boolean("gdn_a_is_log", true);
     out.gdn_gate_silu           = boolean("gdn_gate_silu", false);
     out.expert_output_scales    = boolean("expert_output_scales", false);
+    out.expert_rotation         = boolean("expert_rotation", false);
+    if (out.expert_rotation && (out.expert_output_scales || value.contains("latent_moe"))) {
+        throw ArtifactError("expert_rotation requires ordinary experts without multipliers");
+    }
     out.hidden_size             = integer(value, "hidden_size");
     out.vocab_size              = integer(value, "vocab_size");
     out.num_hidden_layers       = integer(value, "num_hidden_layers");

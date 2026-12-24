@@ -134,7 +134,7 @@ each):
 | `Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer` | the repository's root, `r5a-000300` | two passes, no LoopCD |
 | `Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer` | `checkpoints/r5a-000250` | two passes, LoopCD 0.3 against the previous pass |
 
-`--loop-adapter` attaches either to the published IQ1_M and Coder IQ2_XXS artifacts
+`--loop-adapter` attaches either to the published 1017 IQ1_M and Coder IQ2_XXS artifacts
 ([DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#running)); the overlays change no routed expert, so the Coder's
 pruned experts take them as well. The [measurements](#deepseek-v41-measurements) ran the IQ1_M
 artifact.
@@ -148,7 +148,9 @@ newer:
 | `Looped-DeepSeek-V4.1-Flash-1214-0xMagnus-adapter-ninfer-v3.ninfer` | 0xMagnus's | three passes, LoopCD 0.3, halting at 0.5 |
 | `Looped-DeepSeek-V4.1-Flash-1214-adapter-ninfer-v3.ninfer` | Jason Titus's | two passes, LoopCD 0.3; its halting head works from three passes on |
 
-They attach to the 1214 GSQ-RCO IQ2_XXS artifact, which the [measurements](#the-1214-adapters) ran.
+They attach to the 1214 GSQ-RCO IQ2_XXS artifact, which the [measurements](#the-1214-adapters) ran,
+and to the [1214 GSQ-RCO IQ1_M](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m), on which
+0xMagnus's wrote one short program with DSpark drafts; Jason Titus's was not tried there.
 
 ### Converting the DeepSeek-V4.1 adapter
 
@@ -437,5 +439,5 @@ tokens): perplexity changes by +0.32% with 0xMagnus's adapter in every step (sta
 and by -0.04% with every step in one pass (0.04%), by +1.86% (0.42%) and 0.00% (0.04%) with Jason
 Titus's.
 
-Not run with the 1214 adapters: answer quality (AIME and the like), the IQ1_M artifact, expert
-parallelism over several devices and images.
+Not run with the 1214 adapters: answer quality (AIME and the like), speed and perplexity on an IQ1_M
+artifact, expert parallelism over several devices and images.

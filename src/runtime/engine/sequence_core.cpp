@@ -290,7 +290,8 @@ struct SequenceCore<Instance>::Impl {
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     // A context lookup's drafts a round (--lookup-draft-tokens) and the model drafter's
     // (--draft-tokens).
-    const std::uint32_t lookup_drafts, model_drafts;
+    // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
+    const std::uint32_t lookup_drafts, copy_drafts, model_drafts;
     const SpeculativeBackend backend;
     const bool draft_probes;
     // Verify through the first edge or prefix at or below the requested probability.
@@ -386,6 +387,8 @@ struct SequenceCore<Instance>::Impl {
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
+          copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
+                                           SpeculativeOptions::kAutomaticLookupDraftTokens)),
           model_drafts(i.executor->draft_tokens()),
           backend(options.speculative.backend),
           draft_probes(options.speculative.draft_probes),
@@ -621,7 +624,8 @@ struct SequenceCore<Instance>::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+            (r.words_fed ? std::max(copy_drafts, model_drafts) : drafts) + 1,
+            static_cast<std::uint32_t>(r.feed.size()));
         const auto from =
             r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
         r.output.allow_bad_words_rewind(from <= at &&
@@ -2443,7 +2447,8 @@ struct SequenceCore<Instance>::Impl {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
+            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
     }
@@ -2517,6 +2522,7 @@ struct SequenceCore<Instance>::Impl {
         // The drafter's drafts a round, and a context lookup's.
         const std::uint32_t steps        = round_drafts(decoding, model_drafts);
         const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
+        const std::uint32_t copy_steps   = std::min(lookup_steps, copy_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2536,8 +2542,11 @@ struct SequenceCore<Instance>::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+                // While a banned word may be under way a table's rows take a copy's width: a
+                // wider round could move the word's first token out of reach (allow_rewinds).
                 const std::uint32_t room =
-                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                    std::min<std::uint32_t>(request->words_fed ? copy_steps : lookup_steps,
+                                            max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
@@ -2615,7 +2624,7 @@ struct SequenceCore<Instance>::Impl {
                         tree.emplace().budget = int(std::min(instance.executor->options().draft_tree,
                                                              max_context - r.position - 1));
                         // Only the greedy path is a contiguous suffix for copy extension.
-                        auto& chain = drafted.emplace_back(lookup_steps > 15 ? window : 0);
+                        auto& chain = drafted.emplace_back(copy_steps > 15 ? window : 0);
                         instance.executor->draft_tree(r.feed.front(), window, *tree, chain);
                         NINFER_CUDA_STAGE("draft.tree");
                     }
@@ -2626,8 +2635,8 @@ struct SequenceCore<Instance>::Impl {
                 const auto& r = *drafting[j];
                 model_prefix.push_back(static_cast<std::uint32_t>(drafted[j].size()));
                 // Only a lone request can ask for more than a DFlash2 block.
-                if (lookup_steps > 15 && drafted[j].size() == window) {
-                    const auto room = std::min<std::uint32_t>(lookup_steps, max_context - r.position - 1);
+                if (copy_steps > 15 && drafted[j].size() == window) {
+                    const auto room = std::min<std::uint32_t>(copy_steps, max_context - r.position - 1);
                     runtime::extend_copy(slots[r.slot].fed, r.feed.front(), drafted[j],
                                          lookup_ngram, room);
                 }

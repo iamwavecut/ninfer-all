@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -156,7 +158,8 @@ def test_the_table_artifact_stores_the_rows_and_their_digest(
 
 
 @pytest.mark.parametrize("type_name", ["F8_E4M3", "F16", "F32"])
-def test_a_table_of_other_floating_words_stores_the_bf16_words_of_its_values(tmp_path, type_name):
+def test_a_table_of_other_floating_words_keeps_its_values(tmp_path, type_name):
+    # F16 and F32 rows become BF16 words; F8_E4M3 rows keep their codes, each row with a scale of one.
     from tools.artifact.reader import Artifact
     from tools.convert.pipeline import convert
     from tools.convert.recipe import Recipe
@@ -177,7 +180,11 @@ def test_a_table_of_other_floating_words_stores_the_bf16_words_of_its_values(tmp
     shard = tmp_path / "table.gguf"
     write_gguf(shard, {"general.architecture": "qwen4exp"},
                [(qwen4_exp_gguf.NGRAM_TENSOR, (rows, 160), type_id, words.tobytes())])
-    expected = (values.view("<u4") >> 16).astype("<u2").tobytes()
+    expected, format = (values.view("<u4") >> 16).astype("<u2").tobytes(), "bf16"
+    if type_name == "F8_E4M3":
+        one = np.tile(np.array([0x00, 0x3C], dtype=np.uint8), (rows, 1))
+        expected = np.concatenate([codes.reshape(rows, 160), one], axis=1).tobytes()
+        format = "fp8_e4m3fn_row_fp16"
     with GGUFFile(shard) as table:
         model = qwen4_exp.build_model(Base(), components=("ngram",))
         recipe = Recipe(model)
@@ -186,7 +193,7 @@ def test_a_table_of_other_floating_words_stores_the_bf16_words_of_its_values(tmp
         convert(model, recipe, output, device="cpu")
     with Artifact(output) as artifact:
         descriptor = artifact.directory.components["ngram"]["config"]
-        assert descriptor["format"] == "bf16"
+        assert descriptor["format"] == format
         assert descriptor["table_sha256"] == hashlib.sha256(expected).hexdigest()
         assert artifact.read_object(artifact.directory.bindings["ngram/table"]["object"]) == expected
 
@@ -389,16 +396,19 @@ def _a3b_like_config():
     }
 
 
-def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False):
+def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False, extra=None,
+                   stored=lambda name, shape: None):
     """The model's two layers and its MTP block (block 2) in one GGUF, as Unsloth's Qwen4 releases
     store them; `fused` writes llama.cpp's concatenated matrices from the same values, and
-    `row_vectors` the shared-expert gate vectors as one-row matrices (as UD-Q8_K_XL stores them)."""
+    `row_vectors` the shared-expert gate vectors as one-row matrices (as UD-Q8_K_XL stores them).
+    `extra` adds metadata, and `stored` gives a tensor's type and bytes in place of BF16 words."""
 
     kv = {
         "general.architecture": "qwen4exp", "qwen4exp.block_count": 3,
-        "qwen4exp.nextn_predict_layers": 1, "qwen4exp.embedding_length": 32,
+        "qwen4exp.nextn_predict_layers": 1, "qwen4exp.embedding_length": config["hidden_size"],
         "qwen4exp.expert_count": 4, "qwen4exp.expert_used_count": 2,
-        "qwen4exp.expert_feed_forward_length": 32, "qwen4exp.expert_shared_feed_forward_length": 32,
+        "qwen4exp.expert_feed_forward_length": config["moe_intermediate_size"],
+        "qwen4exp.expert_shared_feed_forward_length": config["shared_expert_intermediate_size"],
         "qwen4exp.attention.head_count": 4, "qwen4exp.attention.head_count_kv": 1,
         "qwen4exp.attention.key_length": 8, "qwen4exp.attention.value_length": 8,
         "qwen4exp.ssm.conv_kernel": 4, "qwen4exp.ssm.state_size": 4, "qwen4exp.ssm.group_count": 2,
@@ -437,10 +447,12 @@ def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False):
     for name, array in values.items():
         if name.endswith("ssm_a") or expected.get(name, (None, "matrix"))[1] == "direct":
             tensors.append((name, array.shape, qwen4_exp_gguf.TYPE_F32, array.tobytes()))
+        elif (given := stored(name, array.shape)) is not None:
+            tensors.append((name, array.shape, *given))
         else:
             words = (array.view("<u4") >> 16).astype("<u2")
             tensors.append((name, array.shape, TYPE_BF16, words.tobytes()))
-    write_gguf(path, kv, tensors)
+    write_gguf(path, kv | (extra or {}), tensors)
 
 
 def _logical_values(found):
@@ -515,3 +527,137 @@ def test_gguf_hash_constants_must_be_the_configs():
     qwen4_exp_gguf.check_hash_constants(Stub, descriptor)
     with pytest.raises(ValueError, match="head_vocab_sizes"):
         qwen4_exp_gguf.check_hash_constants(Stub, descriptor | {"head_vocab": [11, 17]})
+
+
+TYPE_TQ2_T = 144
+
+
+def _rotated_kv(names, widths=(128, 256), values=None):
+    values = [1, -1] * (sum(widths) // 2) if values is None else values
+    return {
+        "general.architecture": "qwen4exp",
+        "prism.hadamard.version": 1, "prism.hadamard.block_size": 128,
+        "prism.hadamard.transform": "normalized-sylvester-walsh-hadamard",
+        "prism.hadamard.axis": "input-last-dimension", "prism.hadamard.sign_mode": "explicit",
+        "prism.hadamard.sign_widths": list(widths), "prism.hadamard.sign_values": list(values),
+        "prism.hadamard.weight_names": list(names),
+    }
+
+
+def _banks(layers):
+    return [f"blk.{layer}.ffn_{role}_exps.weight" for layer in range(layers)
+            for role in ("gate", "up", "down")]
+
+
+def test_a_rotated_release_gives_the_signs_of_each_width(tmp_path):
+    # A Gyro release lists the widths in its own order; the inputs take the hidden width's signs,
+    # the middles the experts'.
+    path = tmp_path / "gyro.gguf"
+    signs = np.random.default_rng(3).choice([-1, 1], size=384)
+    write_gguf(path, _rotated_kv(_banks(2), values=signs.tolist()), [])
+    with GGUFFile(path) as gguf:
+        assert qwen4_exp_gguf.rotated(gguf)
+        found = qwen4_exp_gguf.rotation_signs(gguf, 2, 256, 128)
+        assert np.array_equal(found["middle_signs"], signs[:128])
+        assert np.array_equal(found["input_signs"], signs[128:])
+        assert found["input_signs"].dtype == np.float32
+        # Every bank of the text layers rotates, or none.
+        for layers, hidden, width in ((3, 256, 128), (1, 256, 128), (2, 512, 128)):
+            with pytest.raises(ValueError):
+                qwen4_exp_gguf.rotation_signs(gguf, layers, hidden, width)
+    for change in ({"prism.hadamard.block_size": 1024}, {"prism.hadamard.version": 2},
+                   {"prism.hadamard.sign_values": [2] * 384},
+                   {"prism.hadamard.weight_names": _banks(2) + ["output.weight"]},
+                   {"prism.hadamard.inverse_weight_names": ["token_embd.weight"]}):
+        write_gguf(path, _rotated_kv(_banks(2)) | change, [])
+        with GGUFFile(path) as gguf, pytest.raises(ValueError):
+            qwen4_exp_gguf.rotation_signs(gguf, 2, 256, 128)
+
+
+def test_a_rotated_release_sets_the_model_config(tmp_path):
+    path = tmp_path / "gyro.gguf"
+    write_gguf(path, _rotated_kv(_banks(48)) | {"qwen4exp.expert_count": 256}, [])
+    config = qwen4_exp.text_config(qwen4_exp_gguf.with_gguf_expert_count(_checkpoint(), path))
+    assert config["expert_rotation"] is True and config["num_experts"] == 256
+    write_gguf(path, {"general.architecture": "qwen4exp", "qwen4exp.expert_count": 512}, [])
+    plain = qwen4_exp_gguf.with_gguf_expert_count(_checkpoint(), path)
+    assert not qwen4_exp.text_config(plain).get("expert_rotation", False)
+
+
+@pytest.mark.parametrize("refusal", [None, "states", "shared", "flag", "words"])
+def test_trellis_banks_are_read_for_routed_experts_alone(tmp_path, refusal):
+    # The small model with TQ2_T banks: rows of 128 values keep their blocks.
+    config = _a3b_like_config() | {"hidden_size": 128, "moe_intermediate_size": 128,
+                                   "shared_expert_intermediate_size": 128, "expert_rotation": True}
+    generator = np.random.default_rng(8)
+    trellis = _banks(2) + (["blk.0.ffn_gate_shexp.weight"] if refusal == "shared" else [])
+    blocks, kv = {}, _rotated_kv(_banks(2), widths=(128,), values=[1] * 128)
+    kv["agention.trellis.state_bits"] = 14 if refusal == "states" else 15
+    if refusal == "flag":
+        config.pop("expert_rotation")
+
+    def bank(name, shape):
+        if name not in trellis or (refusal == "words" and name == "blk.1.ffn_down_exps.weight"):
+            return None
+        blocks[name] = generator.integers(0, 256, size=(int(np.prod(shape[:-1])), 34), dtype=np.uint8)
+        return TYPE_TQ2_T, blocks[name].tobytes()
+
+    path = tmp_path / "gyro.gguf"
+    _a3b_like_gguf(path, config, False, extra=kv, stored=bank)
+    with GGUFFile(path) as gguf:
+        if refusal is not None:
+            with pytest.raises(ValueError, match={"states": "state_bits", "flag": "disagree",
+                                                  "shared": "outside the routed experts",
+                                                  "words": "floating-point banks"}[refusal]):
+                qwen4_exp_gguf.validate(gguf, config)
+                qwen4_exp_gguf.text_sources(gguf, config)
+                qwen4_exp_gguf.rotation_signs(gguf, 2, 128, 128)
+            return
+        qwen4_exp_gguf.validate(gguf, config)
+        found = qwen4_exp_gguf.text_sources(gguf, config)
+        for role in ("gate", "up", "down"):
+            source, encoded = found[f"text/layers/1/moe/experts/3/{role}"]
+            rows = source.read_encoded(0, 128)
+            assert encoded and rows.format == "gguf_tq2_t"
+            assert np.array_equal(rows.codes.numpy(), blocks[f"blk.1.ffn_{role}_exps.weight"][3 * 128:])
+
+
+def test_the_recipe_stores_each_layers_signs_by_their_input(tmp_path):
+    # Hidden 256 beside experts of 128: every layer's gate and up read the signs of width 256, its
+    # down those of width 128, as FP32 parameters of the artifact.
+    config = _a3b_like_config() | {"hidden_size": 256, "moe_intermediate_size": 128,
+                                   "shared_expert_intermediate_size": 128, "expert_rotation": True,
+                                   "architectures": ["Qwen4ExpForCausalLM"]}
+    signs = np.random.default_rng(3).choice([-1, 1], size=384)
+    kv = _rotated_kv(_banks(2), values=signs.tolist()) | {"agention.trellis.state_bits": 15}
+
+    def bank(name, shape):
+        if name not in _banks(2):
+            return None
+        rows, blocks = int(np.prod(shape[:-1])), shape[-1] // 128
+        return TYPE_TQ2_T, bytes(rows * blocks * 34)
+
+    path = tmp_path / "gyro.gguf"
+    _a3b_like_gguf(path, config, False, extra=kv, stored=bank)
+    assigned = {}
+
+    class Recipe:
+        def assign(self, name, *, format, source, **_):
+            assigned[name] = (format, source)
+
+        def group(self, names):
+            pass
+
+    with GGUFFile(path) as gguf:
+        names = set(qwen4_exp_gguf.text_sources(gguf, config)) | {
+            f"text/layers/{layer}/moe/{role}" for layer in range(2)
+            for role in ("input_signs", "middle_signs")}
+        model = SimpleNamespace(config=config, components={"text": {}}, source_layers=None,
+                                parameters={name: SimpleNamespace(direct_format="fp32")
+                                            for name in names})
+        qwen4_exp_gguf.qwen3_8_flash_next_gguf(model, Recipe(), {"gguf": gguf})
+        for layer in range(2):
+            for role, expected in (("input_signs", signs[128:]), ("middle_signs", signs[:128])):
+                format, source = assigned[f"text/layers/{layer}/moe/{role}"]
+                assert format == "fp32"
+                assert np.array_equal(source.values(0, expected.size).numpy().ravel(), expected)

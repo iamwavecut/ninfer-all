@@ -111,6 +111,13 @@ struct GgufMoeWeights {
     // the engine's permission, given to device banks only and withdrawn by --nvfp4-w4a8-int.
     bool tensor_core = false;
     std::int32_t top = 0; // 1..16, zero uses the trained count for this geometry
+    // Agention's trellis experts: device FP32 +-1 [hidden] and [width], both or neither. The routed
+    // gate and up rows then multiply H(input_signs * m) and the down rows H(middle_signs * middle),
+    // each rounded to BF16, where H is the normalized Walsh-Hadamard transform of each 128
+    // consecutive values (ops/moe_experts/expert_rotation.h); the shared expert reads m as it is. The
+    // independent oracle rotates in FP64. No expert_scales.
+    const float* input_signs  = nullptr;
+    const float* middle_signs = nullptr;
 };
 
 // `hidden` selects the geometry as GgufMoeWeights::hidden does, and `experts` is the most experts
@@ -118,7 +125,8 @@ struct GgufMoeWeights {
 [[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t hidden,
                                                            std::int32_t experts,
                                                            std::int32_t tokens,
-                                                           bool scaled = false, std::int32_t top = 0);
+                                                           bool scaled = false, std::int32_t top = 0,
+                                                           bool rotated = false);
 // A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
 // adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
@@ -133,19 +141,25 @@ void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
  * `banks`, and the shared expert when `shared` is given. add_products adds `*count` (at most
  * `max_count`) externally computed pair values, FP32 [count][hidden] with their pair indices in
  * `pairs`, weighted by `weights` and rounded per pair as the kernels round theirs; its arrays may be
- * mapped host memory. finish stores y. Adds that divide the experts (every pair of an expert in the
+ * mapped host memory. A caller that already holds what the rotated experts read (moe_experts_rotate
+ * of m) passes it as `rotated`, and begin allocates no second copy. finish stores y. Adds that divide the experts (every pair of an expert in the
  * same add) give exactly the single call's sum; external products carry their own arithmetic.
  */
 struct GgufMoeStage {
     std::int32_t tokens       = 0;
     std::int32_t hidden       = 0; // m's width and the routes a token, from begin
     std::int32_t top          = 0;
-    void* activation          = nullptr;
+    void* activation          = nullptr; // of m
+    // What the routed experts read: m and its activation, or its rotation's (input_signs).
+    const void* routed        = nullptr;
+    void* routed_activation   = nullptr;
     unsigned long long* fixed = nullptr;
 };
 
 [[nodiscard]] GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace,
-                                                  cudaStream_t stream, std::int32_t top = 0);
+                                                  cudaStream_t stream, std::int32_t top = 0,
+                                                  const float* input_signs = nullptr,
+                                                  const Tensor* rotated = nullptr);
 void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tensor& ids,
                           const Tensor& weights, const Tensor* shared,
                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
@@ -196,6 +210,7 @@ struct GgufMoeSide {
 struct GgufMoeDecode {
     std::int32_t tokens       = 0;
     std::int32_t hidden = 0, width = 0, top = 0; // the banks' geometry, from begin
+    void* routed              = nullptr; // BF16 [tokens][hidden]: m rotated (input_signs), or null
     void* middle              = nullptr; // BF16 [tokens * top][width]
     void* shared_middle       = nullptr; // BF16 [tokens][width]
     void* shared_q8           = nullptr; // shared middle codes and scales for Q8_0 down rows
@@ -218,7 +233,8 @@ struct GgufMoeDecode {
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden,
-                                                                  std::int32_t tokens, std::int32_t top = 0);
+                                                                  std::int32_t tokens, std::int32_t top = 0,
+                                                                  bool rotated = false);
 [[nodiscard]] GgufMoeDecode
 moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights& banks,
                              WorkspaceArena& workspace, cudaStream_t stream,
@@ -255,7 +271,13 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
 [[nodiscard]] std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t hidden,
                                                                 std::int32_t experts,
                                                                 std::int32_t tokens,
-                                                                bool scaled = false, std::int32_t top = 0);
+                                                                bool scaled = false, std::int32_t top = 0,
+                                                                bool rotated = false);
+/**
+ * out = H(signs * x) of each 128 consecutive values of BF16 [k, columns], rounded to BF16: what a
+ * routed expert of GgufMoeWeights::input_signs reads, for a caller that also computes experts itself.
+ */
+void moe_experts_rotate(const Tensor& x, const float* signs, Tensor& out, cudaStream_t stream);
 void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weights,
                            const Tensor* shared, const GgufMoeWeights& banks,
                            std::int32_t expert_begin, std::int32_t expert_end,

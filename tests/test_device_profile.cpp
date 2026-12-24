@@ -135,6 +135,12 @@ void test_compiled_table_names_catalog_schedules() {
     using ninfer::ops::DeviceTier;
     for (const auto tier :
          {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing, DeviceTier::Ampere}) {
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q4_0", tier) ==
+                   std::vector<std::string>{"w1"},
+               "Q4_0 single-warp schedule is available below sm_90");
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q5_0", tier) ==
+                   std::vector<std::string>{"w1"},
+               "Q5_0 single-warp schedule is available below sm_90");
         expect(ninfer::calibration::calibration_candidates("gguf_vector/q8_0", tier) ==
                    std::vector<std::string>{"w1", "aligned_w1"},
                "Q8_0 single-warp schedules are available below sm_90");
@@ -145,10 +151,12 @@ void test_compiled_table_names_catalog_schedules() {
     const auto& blackwell = ninfer::calibration::calibration_route_catalog(DeviceTier::Blackwell);
     expect(std::none_of(blackwell.begin(), blackwell.end(),
                         [](const auto& entry) {
-                            return entry.key == "gguf_vector/q8_0" ||
+                            return entry.key == "gguf_vector/q4_0" ||
+                                   entry.key == "gguf_vector/q5_0" ||
+                                   entry.key == "gguf_vector/q8_0" ||
                                    entry.key == "gguf_vector_fused/q8_0";
                         }),
-           "Blackwell keeps the compiled four-warp Q8_0 vector routes");
+           "Blackwell keeps the compiled four-warp Q4_0, Q5_0 and Q8_0 vector routes");
     const auto compiled = ninfer::runtime::parse_device_route_profiles(
         ninfer::runtime::compiled_device_route_profiles_json(), "compiled");
     for (const auto& entry : compiled) {

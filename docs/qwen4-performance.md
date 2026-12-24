@@ -317,6 +317,10 @@ hyper-connections and the sparse attention take the columns in groups of eight o
 decode step runs, and the GGUF projections run every column with the vector kernel's arithmetic, so
 each column of a round equals the decode step at its position. The lookup there proposes up to 31
 tokens by default, and the requests of a round share its 64 columns.
+
+The 2,048-wide Q6 output head multiplies up to 32 columns in one call, each with a decode step's
+bits: on an RTX 5090 (575 W) 32 columns take 0.40 ms, against 8.0 ms for one call a column, and on an
+RTX 3090 0.99 ms against 14.5 ms.
 With `--lookup-draft-tokens 32` through `63`, it starts at 31. After it accepts at least
 31 drafts without a rejection, it proposes the requested width if the entire match fits
 inside the original prompt. A miss or rejection resets the limit to 31. The wider verifier

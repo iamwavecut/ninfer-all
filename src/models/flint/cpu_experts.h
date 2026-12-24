@@ -30,6 +30,9 @@ struct CpuExpertLayer {
     bool split                = false;
     QType up                  = gate_up;
     std::int64_t up_row_bytes = 0;
+    // [experts][3]: an expert's gate, up and down factors (kernels::PairScales), or empty. The down
+    // factors are in the route weights.
+    std::vector<float> scales;
 };
 
 class CpuExperts final : public ExpertCpuProducts {

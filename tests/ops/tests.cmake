@@ -50,6 +50,8 @@ foreach(op IN LISTS ninfer_op_tests)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+target_include_directories(ninfer_moe_experts_gguf_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
 
 ninfer_add_op_test(ninfer_q8_1_value_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"

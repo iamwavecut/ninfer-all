@@ -38,7 +38,9 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import assign_matrix, expert_gate_up, fp32_source, matrix_source, table_digest
+from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, refuse_rotated,
+                          table_digest, table_source as gguf_table_source,
+                          with_stored_experts)
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
@@ -335,6 +337,7 @@ def _load_resources(root: Path, vocab: int, overrides: dict):
 
 
 def _matrix(gguf: Hy4GGUFShards, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+    refuse_rotated(gguf.kv, tensor)
     return matrix_source(gguf.file(tensor), tensor, shape)
 
 
@@ -365,9 +368,9 @@ def _resolve_table_file(gguf: Hy4GGUFShards | None, engram: GGUFFile | None) -> 
 
 
 def table_source(table: GGUFFile, total_rows: int, head_dim: int) -> LogicalSource:
-    """The Engram table's rows as the GGUF stores them: ggml blocks, or BF16."""
+    """The Engram table's rows as the GGUF stores them: ggml blocks, BF16, or FP8 codes."""
 
-    return matrix_source(table, TABLE_TENSOR, (total_rows, head_dim))
+    return gguf_table_source(table, TABLE_TENSOR, (total_rows, head_dim))
 
 
 def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram"),
@@ -383,6 +386,9 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
         raise ValueError("--components with text requires --source gguf=SHARD1.gguf")
 
     config = text_config(base.config)
+    if gguf is not None:
+        config = with_stored_experts(config, gguf, P + "expert_count", "n_routed_experts",
+                                     "num_experts_per_tok")
     constants = validate(gguf, config) if gguf is not None else {}
     has_engram = bool(config["engram_layer_ids"])
 

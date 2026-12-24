@@ -119,6 +119,8 @@ struct TextConfig {
     bool hc_prefill_inject                = false;
     bool gdn_a_is_log                     = true;
     bool expert_output_scales             = false;
+    // The text layers' routed experts multiply rotated inputs (ops::GgufMoeWeights::input_signs).
+    bool expert_rotation                  = false;
     float rms_norm_eps                    = 0;
     std::int32_t eos_token_id             = 0;
     std::vector<MixerKind> layer_types;

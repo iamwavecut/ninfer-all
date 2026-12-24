@@ -157,7 +157,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     // eight rows, the anchor and seven drafts. Three by default: a round's every visit
     // verifies each row, and seven drafts decoded slower than three where a match proposed text
     // the output did not repeat.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Inkling 2");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("Inkling 2 verifies 1 to 7 drafts a round (--draft-tokens)");
@@ -309,7 +309,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
             ? model->config().num_passes - 2
             : 0;
     executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
-    executor.lookup_tokens = lookup_drafts;
+    executor.lookup_tokens = lookups.rows;
     executor.dspine        = dspine;
     executor.dspark        = dspark;
     executor.dflash2       = dflash2;
@@ -500,11 +500,16 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            double(memory.vision_encode_bytes) / 1048576.0, vision_budget);
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Inkling 2: context-lookup speculative decoding, %u-token match, up to %u "
-                           "drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
+    } else if (lookups.rows != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Inkling 2: speculative decoding of a table's rows, up to %u drafts a "
+                           "round",
+                           lookups.rows);
     }
     if (dspine) {
         const auto& drafter = *model->dspine();
@@ -512,7 +517,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            "Inkling 2: DSpine drafter %s, up to %u drafts a round%s, ring of %u "
                            "positions; weights %.0f MiB, ring, table and workspace %.0f MiB",
                            drafter.name().c_str(), speculative.draft_tokens,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches"
+                           : lookups.rows != 0 ? " outside a table's rows"
+                                               : "",
                            models::dspine::ring_capacity(drafter.config(), options.max_context),
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
@@ -533,7 +540,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            dc.num_hidden_layers, dc.block_size,
                            speculative.draft_tokens != 0 ? speculative.draft_tokens
                                                          : dc.block_size - 1,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches"
+                           : lookups.rows != 0 ? " outside a table's rows"
+                                               : "",
                            dc.sliding_window,
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
     }
@@ -545,7 +554,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            dc.num_hidden_layers, dc.block_size,
                            speculative.draft_tokens != 0 ? speculative.draft_tokens
                                                          : dc.block_size - 1,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches"
+                           : lookups.rows != 0 ? " outside a table's rows"
+                                               : "",
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
     }
     ConstructedInkling2 out;
@@ -777,7 +788,8 @@ struct Inkling2Core::Impl {
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     // A context lookup's drafts a round (--lookup-draft-tokens), and a DSpine drafter's
     // (--draft-tokens); a block drafter's are block_drafts.
-    const std::uint32_t lookup_drafts, spine_drafts;
+    // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
+    const std::uint32_t lookup_drafts, copy_drafts, spine_drafts;
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
     const SpeculativeBackend backend; // --spec
     // --spec dspark or dflash2: the drafts the block drafter proposes a round where no lookup does
@@ -881,6 +893,8 @@ struct Inkling2Core::Impl {
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
+          copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
+                                           SpeculativeOptions::kNarrowLookupDraftTokens)),
           spine_drafts(i.executor->options().dspine ? i.executor->draft_tokens() : 0U),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           backend(options.speculative.backend),
@@ -1121,11 +1135,18 @@ struct Inkling2Core::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+            (r.words_fed ? held_drafts() : drafts) + 1, static_cast<std::uint32_t>(r.feed.size()));
         const auto from =
             r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
         r.output.allow_bad_words_rewind(from <= at &&
                                         at + ahead - from <= executor.rewind_reach(r.slot, from));
+    }
+
+    // The most drafts a round takes while a banned word may be under way: a table's rows then
+    // take no more than the drafter and a copy do, since a wider round could move the word's first
+    // token out of reach.
+    [[nodiscard]] std::uint32_t held_drafts() const noexcept {
+        return std::max({copy_drafts, spine_drafts, block_drafts});
     }
 
     // After a structured request's accepted tokens: one that decodes plainly starts its next mask
@@ -2946,7 +2967,8 @@ struct Inkling2Core::Impl {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
+            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
     }
@@ -3030,8 +3052,9 @@ struct Inkling2Core::Impl {
                 continue;
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
-                const std::uint32_t room =
-                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                const std::uint32_t room = std::min<std::uint32_t>(
+                    request->words_fed ? std::min(lookup_steps, held_drafts()) : lookup_steps,
+                    max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {

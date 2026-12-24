@@ -121,6 +121,7 @@ gguf::Epilogue bridge_epilogue(GgufEpilogue epilogue) {
 gguf::VectorOutput output(const GgufProduct& p, std::int32_t first) {
     gguf::VectorOutput out;
     out.epilogue = bridge_epilogue(p.epilogue);
+    out.scale    = p.weight->multiplier;
     if (p.f32 != nullptr) {
         out.f32           = p.f32 + std::int64_t(first) * p.f32_rows + p.row;
         out.column_stride = p.f32_rows;
@@ -239,7 +240,8 @@ void sm70_project(const Tensor& x, std::span<const GgufProduct> products, Worksp
             found = activations.end() - 1;
         }
         const auto type         = gguf_type(w.qtype);
-        const bool direct       = p.f32 != nullptr && p.epilogue == GgufEpilogue::Store;
+        const bool direct       = p.f32 != nullptr && p.epilogue == GgufEpilogue::Store &&
+                            w.multiplier == 1.0F;
         const std::int32_t slab = detail::sm70::slab_rows(w.n, k);
         for (std::int32_t first = 0; first < w.n; first += slab) {
             const std::int32_t count = std::min(slab, w.n - first);
@@ -341,6 +343,12 @@ gguf::GgmlType gguf_type(QType format) {
     case QType::GGUF_Q1_0: return gguf::GgmlType::Q1_0;
     case QType::GGUF_Q4_1: return gguf::GgmlType::Q4_1;
     case QType::GGUF_Q5_1: return gguf::GgmlType::Q5_1;
+    case QType::GGUF_TQ2_T: return gguf::GgmlType::TQ2_T;
+    case QType::GGUF_TQK6: return gguf::GgmlType::TQK6;
+    case QType::GGUF_TQK7: return gguf::GgmlType::TQK7;
+    case QType::GGUF_TQP5: return gguf::GgmlType::TQP5;
+    case QType::GGUF_TQP6: return gguf::GgmlType::TQP6;
+    case QType::GGUF_TQP7: return gguf::GgmlType::TQP7;
     default: break;
     }
     throw std::invalid_argument("gguf: not a GGUF block format");
@@ -354,6 +362,9 @@ void require_gguf(const Weight& w, const char* label) {
         w.n <= 0 || w.k <= 0 || w.k % block.elements != 0 || w.k % 32 != 0) {
         throw std::invalid_argument(std::string(label) +
                                     ": expected a resident GGUF matrix over whole blocks");
+    }
+    if (w.multiplier != 1.0F && w.qtype != QType::GGUF_NVFP4) {
+        throw std::invalid_argument(std::string(label) + ": only NVFP4 matrices take a multiplier");
     }
 }
 
@@ -433,6 +444,11 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
             (void)layout.alloc_bytes(gguf::matrix_activation_bytes(gguf::matrix_padded_k(k), t));
         }
         if (dequantized) { (void)layout.alloc_bytes(std::size_t(k) * t * 2); }
+        for (const GgufShape& shape : shapes) { // the columns' multipliers (Weight::multiplier)
+            if (shape.qtype == QType::GGUF_NVFP4) {
+                (void)layout.alloc_bytes(std::size_t(t) * sizeof(float));
+            }
+        }
         widest = std::max(widest, layout.peak_bytes(1));
     }
     return widest;
@@ -483,8 +499,9 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
         // A product whose epilogue reads an output launches alone, in its place.
         if (products[begin].out.epilogue != gguf::Epilogue::Store) {
             const Weight& w = *products[begin].weight;
-            const gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out,
-                                      w.output_rows};
+            gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out,
+                                w.output_rows};
+            job.out.scale = w.multiplier;
             launch(w, {&job, 1});
             ++begin;
             continue;
@@ -512,6 +529,7 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
                 taken[i] = true;
                 group.jobs.push_back(
                     {p.weight->qdata, p.weight->n, p.activation, p.out, p.weight->output_rows});
+                group.jobs.back().out.scale = p.weight->multiplier;
                 group.rows += p.weight->n;
             }
         }
@@ -694,6 +712,16 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                 activations.push_back({layout, shared_scales, w.input_columns, data});
                 found = activations.end() - 1;
             }
+            // The kernel multiplies the sums it stores itself; a plane takes the multiplier with its
+            // epilogue (store_plane).
+            const bool stores =
+                direct || (p.f32 == nullptr && p.epilogue != GgufEpilogue::GateProduct);
+            float* scales = nullptr;
+            if (stores && w.multiplier != 1.0F) {
+                scales = static_cast<float*>(
+                    workspace.alloc_bytes(std::size_t(t) * sizeof(float)).data);
+                gguf::fill_scales(w.multiplier, t, scales, stream);
+            }
             try {
                 if (p.f32 == nullptr &&
                     (p.epilogue == GgufEpilogue::Store || p.epilogue == GgufEpilogue::Accumulate)) {
@@ -702,11 +730,11 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                                               destination.bf16, destination.column_stride, plane,
                                               fixup, stream,
                                               p.epilogue == GgufEpilogue::Accumulate,
-                                              k % 256 != 0);
+                                              k % 256 != 0, scales);
                     continue;
                 }
                 gguf::matrix_product(type, w.qdata, row_bytes(w), w.n, k, found->data, t, out,
-                                     stride, fixup, stream, k % 256 != 0);
+                                     stride, fixup, stream, k % 256 != 0, scales);
             } catch (const std::invalid_argument& e) { refuse_matrix(e, w, t); }
         } else if (t <= kDequantizedVectorColumns) {
             for (std::int32_t first = 0; first < t; first += gguf::kMaxVectorColumns) {
@@ -727,6 +755,9 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                     workspace.alloc_bytes(std::size_t(k) * t * 2).data);
                 gguf::gather_columns(xb, k, t, w.input_columns, gathered, stream);
                 source = gathered;
+            }
+            if (w.multiplier != 1.0F) {
+                throw std::invalid_argument("gguf product: this geometry takes no multiplier");
             }
             gguf::dequantized_product(type, w.qdata, row_bytes(w), w.n, k, source, t, out, stride,
                                       scratch, kDequantizedScratchBytes, stream);
@@ -799,7 +830,7 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
             }
             gguf::vector_swiglu(gguf_type(gate.qtype), gate.qdata, row_bytes(gate), rows, gate.k,
                                 vector_input, t, static_cast<__nv_bfloat16*>(out.data), rows,
-                                stream, activation);
+                                stream, activation, gate.multiplier);
             return;
         }
         gate_rows.n = rows;
