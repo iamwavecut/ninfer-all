@@ -743,6 +743,16 @@ void test_output_session() {
                "forced call: content '" + turn.content + "'");
     }
     {
+        // The model ends the turn after a whole list and leaves out the brackets around it.
+        const auto open =
+            joined({{kCallOpen}, bytes("get_weather"), {kArgs}, bytes(R"({"city": ["Oslo"])")});
+        const Turn turn = generate(frontend, prompt, joined({bytes("Sure."), open}));
+        expect(turn.content == "Sure." && turn.calls.size() == 1 &&
+                   turn.calls[0].name == "get_weather" &&
+                   arguments_are(turn.calls[0], {{"city", {"Oslo"}}}),
+               "a call without its last bracket: content '" + turn.content + "'");
+    }
+    {
         // Without tools, [TOOL_CALLS] neither ends reasoning nor reaches the output.
         const auto plain = frontend.prepare(weather_prompt({}));
         const Turn turn  = generate(frontend, plain, joined({{kThinkOpen}, bytes("Plan"), call}));
