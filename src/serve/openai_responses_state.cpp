@@ -132,7 +132,7 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
 
     std::shared_ptr<const StoredOpenAIResponse> parent_record;
     if (request.previous_response_id) {
-        parent_record = store.get(*request.previous_response_id);
+        parent_record = store.peek(*request.previous_response_id);
         if (!parent_record) { response_not_found(*request.previous_response_id); }
         resolved.parent = parent_record->context;
     }

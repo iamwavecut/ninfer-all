@@ -325,9 +325,10 @@ Resource behavior:
 | `POST /v1/responses/compact` | explicitly fails with `compaction_not_supported` |
 
 `store:false` Responses cannot be retrieved or used as `previous_response_id`. LRU eviction and
-explicit deletion also make an ID unavailable. A single Response larger than the configured store
-capacity fails with `response_store_capacity_exceeded` rather than silently pretending it was
-stored.
+explicit deletion also make an ID unavailable; reading a Response and continuing it keep it recent.
+A Response that is larger than the whole store with its context (`--response-store-max-mib`) is
+answered without being stored: its terminal object says `store: false`, and the server log names
+`response_store_capacity_exceeded`.
 
 ### Responses input token count
 

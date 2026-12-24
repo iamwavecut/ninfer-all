@@ -77,11 +77,12 @@ OpenAIResponseContext terminal_context(OpenAIResponseContext previous,
     return append_openai_response_context(std::move(input), std::move(output_history));
 }
 
-void commit_stored_response(OpenAIResponsesStore& store, PendingResponseStorage pending,
-                            std::string id, const Json& response,
-                            std::vector<ChatTurn> output_history,
+// Whether the response is stored where its request asked for that. One larger than the whole store
+// is answered without being stored, which its `store` field then says.
+bool commit_stored_response(OpenAIResponsesStore& store, PendingResponseStorage pending,
+                            std::string id, Json& response, std::vector<ChatTurn> output_history,
                             std::optional<bool> preserve_thinking) {
-    if (!pending.enabled) { return; }
+    if (!pending.enabled) { return true; }
     if (pending.session_key.empty()) {
         throw std::logic_error("stored Response has no Engine session key");
     }
@@ -93,7 +94,19 @@ void commit_stored_response(OpenAIResponsesStore& store, PendingResponseStorage 
     stored.context           = terminal_context(std::move(pending.previous_context),
                                                 std::move(pending.input_turns), std::move(output_history));
     stored.preserve_thinking = preserve_thinking;
-    store.put(std::move(stored));
+    const bool kept          = store.put(std::move(stored));
+    if (!kept) { response["store"] = false; }
+    return kept;
+}
+
+RequestFailure store_capacity_failure() {
+    ApiError error;
+    error.status  = 500;
+    error.type    = "server_error";
+    error.code    = "response_store_capacity_exceeded";
+    error.message = "response exceeds the configured local response store capacity; answered with "
+                    "store false";
+    return make_request_failure(RequestFailurePhase::ResponseStore, error);
 }
 
 OpenAIResponsesRuntimeValues runtime_values(const PreparedRequest& prepared,
@@ -296,6 +309,11 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         return;
     }
 
+    if (request.prompt.previous_response_id) {
+        // The accepted continuation keeps its parent recent.
+        (void)openai_responses_store_.get(*request.prompt.previous_response_id);
+    }
+
     const std::int64_t created = unix_time_now();
     auto lifecycle             = begin_request(make_request_log_context(
         req_id, "openai_responses", resolved.generation, metadata, prepared));
@@ -342,8 +360,11 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         if (resolved.session_key) { storage.session_key = std::move(*resolved.session_key); }
         storage.enabled = request.store;
         try {
-            commit_stored_response(openai_responses_store_, std::move(storage), id, response->body,
-                                   std::move(response->output_history), prepared.preserve_thinking);
+            if (!commit_stored_response(openai_responses_store_, std::move(storage), id,
+                                        response->body, std::move(response->output_history),
+                                        prepared.preserve_thinking)) {
+                lifecycle->response_failure(store_capacity_failure());
+            }
         } catch (const ApiException& exception) {
             const ApiError error = responses_error(exception.error());
             lifecycle->response_failure(
@@ -473,10 +494,12 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 }
 
                 try {
-                    commit_stored_response(openai_responses_store_, std::move(stream->storage), id,
-                                           finished->response.body,
-                                           std::move(finished->response.output_history),
-                                           stream->prepared.preserve_thinking);
+                    if (!commit_stored_response(openai_responses_store_, std::move(stream->storage),
+                                                id, finished->response.body,
+                                                std::move(finished->response.output_history),
+                                                stream->prepared.preserve_thinking)) {
+                        lifecycle->response_failure(store_capacity_failure());
+                    }
                 } catch (const ApiException& exception) {
                     const ApiError error = responses_error(exception.error());
                     lifecycle->response_failure(
@@ -589,7 +612,7 @@ void HttpServer::handle_response_input_items(const httplib::Request& req, httpli
 
 void HttpServer::handle_response_cancel(const httplib::Request& req, httplib::Response& res) {
     const std::string id = path_response_id(req);
-    if (!openai_responses_store_.get(id)) {
+    if (!openai_responses_store_.peek(id)) {
         write_openai_error(res, response_not_found(id));
         return;
     }
