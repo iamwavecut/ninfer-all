@@ -1,10 +1,14 @@
 #include "core/cpu_spin_pool.h"
 
+#include "core/cgroup.h"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -15,7 +19,6 @@
 #    include <windows.h>
 #endif
 #ifdef __linux__
-#    include <fstream>
 #    include <pthread.h>
 #    include <sched.h>
 #endif
@@ -57,20 +60,6 @@ long topology(int cpu, const char* field) {
     return value;
 }
 
-// The container's CPU quota in CPUs, or 0 without one.
-double cpu_quota() {
-    double quota = -1, period = 0;
-    if (std::ifstream v2("/sys/fs/cgroup/cpu.max"); v2) {
-        std::string limit;
-        if (v2 >> limit >> period && limit != "max") { quota = std::strtod(limit.c_str(), nullptr); }
-    } else if (std::ifstream q("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
-               p("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
-               q && p) {
-        if (!(q >> quota && p >> period)) { quota = -1; }
-    }
-    return quota > 0 && period > 0 ? quota / period : 0;
-}
-
 bool pin_current(int cpu) {
     if (cpu < 0 || cpu >= CPU_SETSIZE) { return false; }
     cpu_set_t set;
@@ -104,12 +93,34 @@ bool pin_current(int) { return false; }
 
 } // namespace
 
+std::optional<double> cgroup_cpu_quota(const std::filesystem::path& cgroup_root,
+                                       std::string_view proc_self_cgroup) {
+    return cgroup_tightest(cgroup_root, proc_self_cgroup, "cpu",
+                           [](const std::filesystem::path& dir, bool v2) -> std::optional<double> {
+                               std::string quota;
+                               double period = 0;
+                               std::ifstream file(dir / (v2 ? "cpu.max" : "cpu.cfs_quota_us"));
+                               file >> quota;
+                               if (v2) {
+                                   file >> period;
+                               } else {
+                                   std::ifstream(dir / "cpu.cfs_period_us") >> period;
+                               }
+                               // "max" and -1 set none.
+                               const double limit = std::strtod(quota.c_str(), nullptr);
+                               if (limit <= 0 || period <= 0) { return std::nullopt; }
+                               return limit / period;
+                           });
+}
+
 unsigned usable_cpus() {
     unsigned count = std::max(1U, std::thread::hardware_concurrency());
 #ifdef __linux__
     count = std::min(count, unsigned(allowed_cpus().size()));
-    if (const double quota = cpu_quota(); quota > 0) {
-        count = std::min(count, std::max(1U, unsigned(quota)));
+    std::ostringstream groups;
+    groups << std::ifstream("/proc/self/cgroup").rdbuf();
+    if (const auto quota = cgroup_cpu_quota("/sys/fs/cgroup", groups.str())) {
+        count = std::min(count, std::max(1U, unsigned(*quota)));
     }
 #elif defined(_WIN32)
     count = std::max(1U, unsigned(std::popcount(allowed_group().Mask)));

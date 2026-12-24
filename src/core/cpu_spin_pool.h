@@ -42,9 +42,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -53,8 +56,14 @@
 namespace ninfer {
 
 // Logical CPUs this process may keep busy: std::thread's count, bounded by the process affinity
-// mask and on Linux by a container's CPU quota (cgroup v2 cpu.max, v1 cpu.cfs_quota_us).
+// mask and on Linux by the tightest CPU quota of its cgroup and the cgroups above it (a
+// container's, a systemd unit's).
 [[nodiscard]] unsigned usable_cpus();
+
+// That quota in CPUs (cgroup v2 cpu.max, v1 cpu.cfs_quota_us), from the contents of
+// `/proc/self/cgroup` and the cgroup mount `cgroup_root`; empty where no level sets one.
+[[nodiscard]] std::optional<double> cgroup_cpu_quota(const std::filesystem::path& cgroup_root,
+                                                     std::string_view proc_self_cgroup);
 
 // Group-local SMT siblings and Windows efficiency class (highest first).
 struct CpuCore {
