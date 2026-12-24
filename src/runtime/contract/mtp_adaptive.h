@@ -12,8 +12,11 @@
 // held for a few. Round costs are measured per batch size and width as the rounds run; a width not
 // yet run is priced from a relative cost shape scaled by the widths that have.
 
+#include "runtime/contract/draft_round.h"
+
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -114,11 +117,19 @@ private:
 };
 
 // Round cost by batch size and verification width, in seconds once measured. A width without
-// enough rounds is priced from the relative shape below, scaled by the most-run width of its batch
-// size; with nothing measured every width is priced in the shape's own units. A width's first
-// kWarmRounds rounds are left out of its cost: they run without a CUDA Graph or capture one.
+// enough rounds is priced from the times startup measured (seed), or else from the relative shape
+// below, scaled by the most-run width of its batch size; with nothing measured every width is
+// priced in the units of its startup time or of the shape. A width's first kWarmRounds rounds are
+// left out of its cost: they run without a CUDA Graph or capture one.
 class MtpRoundCostModel final {
 public:
+    // A round of `window` drafts a request, timed at startup.
+    void seed(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
+        if (valid(batch_size, window) && seconds > 0.0) {
+            seeds_[batch_size - 1U][window - 1U] = static_cast<float>(seconds);
+        }
+    }
+
     void observe(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
         if (!valid(batch_size, window) || !(seconds > 0.0)) { return; }
         const std::size_t batch = batch_size - 1U;
@@ -166,9 +177,13 @@ public:
                 reference = index;
             }
         }
-        const float shape = kRelativeCost[window - 1U];
-        if (reference == kAdaptiveMtpMaximumDrafts) { return shape; }
-        return shape * seconds[reference] / kRelativeCost[reference];
+        const auto& seeds = seeds_[batch_size - 1U];
+        if (reference == kAdaptiveMtpMaximumDrafts) {
+            return seeds[window - 1U] > 0.0F ? seeds[window - 1U] : kRelativeCost[window - 1U];
+        }
+        const bool seeded = seeds[window - 1U] > 0.0F && seeds[reference] > 0.0F;
+        const auto& shape = seeded ? seeds : kRelativeCost;
+        return shape[window - 1U] * seconds[reference] / shape[reference];
     }
 
 private:
@@ -187,6 +202,7 @@ private:
         1.388F, 1.442F, 1.496F, 1.550F, 1.604F, 1.658F, 1.712F};
 
     std::array<std::array<float, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> seconds_{};
+    std::array<std::array<float, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> seeds_{};
     std::array<std::array<std::uint16_t, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch>
         samples_{};
     std::array<std::array<float, kDriftRounds>, kAdaptiveMtpMaximumBatch> drift_{};
@@ -197,12 +213,8 @@ private:
 
 class MtpAdaptiveBatchController final {
 public:
-    // `floor_window` is the narrowest width the controller settles on while every row has that
-    // many drafts ready: 3 where narrower widths cost about as much (the Qwen3.5 Programs, whose
-    // drafts are ready before the round), 1 where each draft is a step of its own.
-    void reset(std::uint32_t maximum_window, std::uint32_t floor_window = 3) noexcept {
+    void reset(std::uint32_t maximum_window) noexcept {
         maximum_window_             = std::clamp(maximum_window, 1U, kAdaptiveMtpMaximumDrafts);
-        floor_window_               = std::clamp(floor_window, 1U, maximum_window_);
         selected_window_            = default_startup_window();
         candidate_window_           = selected_window_;
         rounds_at_window_           = 0;
@@ -213,6 +225,11 @@ public:
         selection_cohort_key_       = 0;
         last_transition_from_       = selected_window_;
         last_transition_to_         = selected_window_;
+    }
+
+    // A round of `batch_size` requests at `window`, timed at startup. Kept across reset().
+    void seed(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
+        costs_.seed(batch_size, window, seconds);
     }
 
     // Widths first..last are never chosen: a range whose rounds cost more than the width after it
@@ -236,8 +253,8 @@ public:
         last_width_execution_round_[batch][width] = execution_round_;
     }
 
-    // `available` counts each row's ready drafts, `room` its remaining tokens; a new cohort key (a
-    // different set of requests) restarts the selection from a short probe.
+    // `available` counts the drafts each row may have in the round, `room` its remaining tokens; a
+    // new cohort key (a different set of requests) restarts the selection from a short probe.
     [[nodiscard]] std::uint32_t select(std::span<const MtpAdaptiveSignal* const> signals,
                                        std::span<const std::uint32_t> available,
                                        std::span<const std::uint32_t> room,
@@ -261,19 +278,11 @@ public:
         }
         const std::uint32_t round_window = selected_window_;
 
-        const std::uint32_t minimum_window = minimum_selectable_window(available);
-        if (selected_window_ < minimum_window) {
-            selected_window_  = minimum_window;
-            candidate_window_ = minimum_window;
-            rounds_at_window_ = 0;
-            candidate_rounds_ = 0;
-        }
-
         std::uint32_t best_window = selected_window_;
         float best_score          = score(selected_window_, signals, available, room);
         const std::uint32_t upward_limit =
             selected_window_ == 1 && maximum_window_ >= 3 ? 3U : wider(selected_window_);
-        for (std::uint32_t window = minimum_window; window <= maximum_window_; ++window) {
+        for (std::uint32_t window = 1; window <= maximum_window_; ++window) {
             if (window > upward_limit || avoided(window)) { continue; }
             const float candidate = score(window, signals, available, room);
             if (candidate > best_score) {
@@ -364,6 +373,57 @@ public:
         return selected_window_;
     }
 
+    // A round of `batch_size` requests at the width of their lookups' copies, past the widths that
+    // select() chooses among.
+    void observe_copies(std::uint32_t batch_size, std::uint32_t window, double seconds) noexcept {
+        costs_.observe(batch_size, window, seconds);
+    }
+
+    // The tokens a context lookup found for a request, 0 where it found none, and the share of them
+    // expected to survive.
+    struct Copy {
+        std::uint32_t tokens = 0;
+        float survival       = 0.0F;
+    };
+
+    // The width of a round of several requests in which lookups found copies: `copy_window`, at which
+    // every request verifies as many columns as the longest copy takes, or one of select()'s widths
+    // with the copies cut to it, whichever is expected to commit the most tokens a second. A copy of
+    // one request among many rarely repays the columns of the others. `available` counts each row's
+    // drafts of its own.
+    [[nodiscard]] std::uint32_t
+    select_with_copies(std::span<const MtpAdaptiveSignal* const> signals,
+                       std::span<const std::uint32_t> available, std::span<const Copy> copies,
+                       std::uint32_t copy_window) const noexcept {
+        if (signals.empty() || signals.size() > kAdaptiveMtpMaximumBatch ||
+            signals.size() != available.size() || signals.size() != copies.size() ||
+            copy_window <= maximum_window_ || copy_window > kAdaptiveMtpMaximumDrafts) {
+            return copy_window;
+        }
+        const auto rate = [&](std::uint32_t window) {
+            float tokens = 0.0F;
+            for (std::size_t row = 0; row < signals.size(); ++row) {
+                tokens += copies[row].tokens != 0
+                              ? 1.0F + copies[row].survival *
+                                           float(std::min(copies[row].tokens, window))
+                              : signals[row]->expected_tokens(std::min(window, maximum_window_),
+                                                              available[row]);
+            }
+            return tokens / std::max(costs_.cost(signals.size(), window), 1e-6F);
+        };
+        std::uint32_t best = copy_window;
+        float best_rate    = rate(copy_window);
+        for (std::uint32_t window = 1; window <= maximum_window_; ++window) {
+            if (avoided(window)) { continue; }
+            const float candidate = rate(window);
+            if (candidate > best_rate) {
+                best_rate = candidate;
+                best      = window;
+            }
+        }
+        return best;
+    }
+
     [[nodiscard]] std::uint32_t selected_window() const noexcept { return selected_window_; }
 
     [[nodiscard]] bool transitioned() const noexcept {
@@ -384,22 +444,14 @@ private:
         return std::min(3U, maximum_window_);
     }
 
-    [[nodiscard]] std::uint32_t
-    minimum_selectable_window(std::span<const std::uint32_t> available) const noexcept {
-        if (maximum_window_ < floor_window_) { return 1; }
-        for (const std::uint32_t row_available : available) {
-            if (row_available < floor_window_) { return 1; }
-        }
-        return floor_window_;
-    }
-
     [[nodiscard]] std::uint32_t startup_window(std::span<const MtpAdaptiveSignal* const> signals,
                                                std::span<const std::uint32_t> available,
                                                std::span<const std::uint32_t> room) const noexcept {
         const std::uint32_t startup = default_startup_window();
-        std::uint32_t best_window   = minimum_selectable_window(available);
+        std::uint32_t best_window   = 1;
         float best_score            = score(best_window, signals, available, room);
         for (std::uint32_t window = best_window + 1U; window <= startup; ++window) {
+            if (avoided(window)) { continue; }
             const float candidate = score(window, signals, available, room);
             if (candidate > best_score) {
                 best_score  = candidate;
@@ -441,6 +493,8 @@ private:
                                             std::size_t batch_size) const noexcept {
         const float candidate_cost = costs_.cost(batch_size, window);
         for (std::uint32_t narrower = 1; narrower < window; ++narrower) {
+            // A width that never runs has no time of its own to compare with.
+            if (avoided(narrower)) { continue; }
             const float narrower_cost = costs_.cost(batch_size, narrower);
             const float maximum_yield_ratio =
                 static_cast<float>(window + 1U) / static_cast<float>(narrower + 1U);
@@ -460,7 +514,6 @@ private:
 
     MtpRoundCostModel costs_;
     std::uint32_t maximum_window_   = 1;
-    std::uint32_t floor_window_     = 3;
     std::uint32_t selected_window_  = 1;
     std::uint32_t candidate_window_ = 1;
     std::uint32_t avoid_first_      = 1; // an empty range
@@ -677,6 +730,61 @@ private:
     MaskedWidthSignal pooled_;
 };
 
+// The drafts each row verifies in a packed round, where every row verifies only its own anchor and
+// drafts and the round's time follows the rows in all: for every total of drafts the best split over
+// the rows (a knapsack over each row's expected tokens, whose gains shrink with depth), then the total
+// with the most expected tokens a second. Row j verifies first_of(j, limit) to `limits[j]` drafts and
+// is expected to commit tokens_of(j, e, limit) with e of them; seconds_of(d) is the time of a round
+// of d drafts in all, 0 where no round has that total. Returns the plan's expected tokens a second.
+template <typename First, typename Tokens, typename Seconds>
+float pack_drafts(std::span<const std::uint32_t> limits, std::span<std::uint32_t> extents,
+                  First&& first_of, Tokens&& tokens_of, Seconds&& seconds_of) noexcept {
+    // A deeper plan replaces a shallower one only for a rate this much better.
+    constexpr float kGain           = 1.005F;
+    constexpr std::uint32_t kDrafts = kAdaptiveMtpMaximumBatch * kAdaptiveMtpMaximumDrafts;
+    constexpr float kNone           = -1.0F;
+    const std::size_t b             = limits.size();
+    if (b == 0 || b > kAdaptiveMtpMaximumBatch || extents.size() != b) { return 0.0F; }
+    // best[j][d]: the most expected tokens of rows [0, j) verifying d drafts in all.
+    std::array<std::array<float, kDrafts + 1U>, kAdaptiveMtpMaximumBatch + 1U> best;
+    std::array<std::array<std::uint8_t, kDrafts + 1U>, kAdaptiveMtpMaximumBatch> choice{};
+    for (auto& row : best) { row.fill(kNone); }
+    best[0][0]          = 0.0F;
+    std::uint32_t total = 0;
+    for (std::size_t j = 0; j < b; ++j) {
+        const std::uint32_t limit = std::min(limits[j], kAdaptiveMtpMaximumDrafts);
+        const std::uint32_t first = first_of(j, limit);
+        for (std::uint32_t d = 0; d <= total; ++d) {
+            if (best[j][d] == kNone) { continue; }
+            for (std::uint32_t e = first; e <= limit; ++e) {
+                const float gain = tokens_of(j, e, limit);
+                if (best[j][d] + gain > best[j + 1U][d + e]) {
+                    best[j + 1U][d + e] = best[j][d] + gain;
+                    choice[j][d + e]    = static_cast<std::uint8_t>(e);
+                }
+            }
+        }
+        total += limit;
+    }
+    float rate           = 0.0F;
+    std::uint32_t chosen = 0;
+    for (std::uint32_t d = 0; d <= total; ++d) {
+        if (best[b][d] == kNone) { continue; }
+        const float seconds = seconds_of(d);
+        if (!(seconds > 0.0F)) { continue; }
+        const float candidate = best[b][d] / std::max(seconds, 1e-9F);
+        if (candidate > rate * kGain) {
+            rate   = candidate;
+            chosen = d;
+        }
+    }
+    for (std::size_t j = b; j-- > 0U;) {
+        extents[j] = choice[j][chosen];
+        chosen -= extents[j];
+    }
+    return rate;
+}
+
 // Draft extents of a packed verification, where each row verifies only its own anchor and drafts
 // and the round's cost follows the total rows verified. Given each row's ready drafts, the plan
 // keeps the extents that maximize expected committed tokens per unit of that cost: for every total
@@ -690,6 +798,8 @@ class MtpPackedPlanner final {
 public:
     static constexpr std::uint32_t kMaximumRows =
         kAdaptiveMtpMaximumBatch * (kAdaptiveMtpMaximumDrafts + 1U);
+    // The share of a lookup's drafts a plan counts on.
+    static constexpr float kLookupSurvival = 0.5F;
 
     void observe(std::uint32_t rows, double seconds) noexcept {
         if (rows == 0 || rows > kMaximumRows || !(seconds > 0.0)) { return; }
@@ -736,51 +846,19 @@ public:
     void plan(std::span<const MtpAdaptiveSignal* const> signals,
               std::span<const std::uint32_t> limits, std::span<std::uint32_t> extents) const noexcept {
         const std::size_t b = signals.size();
-        if (b == 0 || b > kAdaptiveMtpMaximumBatch || limits.size() != b || extents.size() != b) {
-            return;
-        }
-        constexpr std::uint32_t kDrafts = kAdaptiveMtpMaximumBatch * kAdaptiveMtpMaximumDrafts;
-        constexpr float kNone           = -1.0F;
-        // best[j][d]: the most expected tokens of rows [0, j) verifying d drafts in all.
-        std::array<std::array<float, kDrafts + 1U>, kAdaptiveMtpMaximumBatch + 1U> best{};
-        std::array<std::array<std::uint8_t, kDrafts + 1U>, kAdaptiveMtpMaximumBatch> choice{};
-        for (auto& row : best) { row.fill(kNone); }
-        best[0][0]          = 0.0F;
-        std::uint32_t total = 0;
-        for (std::size_t j = 0; j < b; ++j) {
-            const std::uint32_t limit = std::min(limits[j], kAdaptiveMtpMaximumDrafts);
-            const std::uint32_t first = signals[j] == nullptr ? limit
-                                        : limit != 0 && signals[j]->needs_probe() ? 1U
-                                                                                  : 0U;
-            for (std::uint32_t d = 0; d <= total; ++d) {
-                if (best[j][d] == kNone) { continue; }
-                for (std::uint32_t e = first; e <= limit; ++e) {
-                    const float gain = signals[j] == nullptr
-                                           ? 1.0F + kLookupSurvival * float(e)
-                                           : signals[j]->expected_tokens(e, limit);
-                    if (best[j][d] + gain > best[j + 1U][d + e]) {
-                        best[j + 1U][d + e] = best[j][d] + gain;
-                        choice[j][d + e]    = static_cast<std::uint8_t>(e);
-                    }
-                }
-            }
-            total += limit;
-        }
-        std::uint32_t chosen = 0;
-        float ratio          = kNone;
-        for (std::uint32_t d = 0; d <= total; ++d) {
-            if (best[b][d] == kNone) { continue; }
-            const float candidate =
-                best[b][d] / std::max(cost(static_cast<std::uint32_t>(b) + d), 1e-9F);
-            if (candidate > ratio * kGain) {
-                ratio  = candidate;
-                chosen = d;
-            }
-        }
-        for (std::size_t j = b; j-- > 0;) {
-            extents[j] = choice[j][chosen];
-            chosen -= extents[j];
-        }
+        if (limits.size() != b) { return; }
+        pack_drafts(
+            limits, extents,
+            [&](std::size_t j, std::uint32_t limit) {
+                return signals[j] == nullptr                      ? limit
+                       : limit != 0 && signals[j]->needs_probe() ? 1U
+                                                                  : 0U;
+            },
+            [&](std::size_t j, std::uint32_t e, std::uint32_t limit) {
+                return signals[j] == nullptr ? 1.0F + kLookupSurvival * float(e)
+                                             : signals[j]->expected_tokens(e, limit);
+            },
+            [&](std::uint32_t d) { return cost(static_cast<std::uint32_t>(b) + d); });
     }
 
 private:
@@ -792,10 +870,6 @@ private:
     static constexpr std::uint16_t kMeasuredRounds = 4;
     static constexpr std::uint32_t kFreshRounds    = 64;
     static constexpr float kRowShare               = 0.05F;
-    // A deeper plan replaces a shallower one only for a ratio this much better.
-    static constexpr float kGain = 1.005F;
-    // The share of a lookup's drafts a plan counts on.
-    static constexpr float kLookupSurvival = 0.5F;
 
     std::array<float, kMaximumRows> seconds_{};
     std::array<std::uint16_t, kMaximumRows> samples_{};
@@ -1042,8 +1116,26 @@ public:
         accepted_ += kAlpha * (static_cast<float>(accepted) - accepted_);
     }
 
+    // A round that left the drafts out because too few of them survive: it counts as one whose
+    // draft did as predicted, so that they are tried again.
+    void skip() noexcept {
+        if (ratio() < 1.0F) { observe(1.0F, 1); }
+    }
+
     [[nodiscard]] float ratio() const noexcept {
         return std::clamp(accepted_ / std::max(predicted_, 0.05F), 0.25F, 2.0F);
+    }
+
+    // A context lookup's drafts carry no probabilities: half of them are predicted to survive.
+    void observe_lookup(std::uint32_t drafted, std::uint32_t accepted) noexcept {
+        if (drafted != 0) {
+            observe(MtpPackedPlanner::kLookupSurvival * static_cast<float>(drafted), accepted);
+        }
+    }
+
+    // The share of a lookup's next drafts expected to survive.
+    [[nodiscard]] float lookup_survival() const noexcept {
+        return std::min(1.0F, MtpPackedPlanner::kLookupSurvival * ratio());
     }
 
 private:
@@ -1122,6 +1214,292 @@ private:
 
     static constexpr float kAlpha = 1.0F / 16.0F;
     std::array<std::array<float, kMaximumWidth>, kAdaptiveMtpMaximumBatch> seconds_{};
+};
+
+// A time that repeats: the least of its first samples, of which one loads kernels and another
+// captures a CUDA graph, then their moving average, in which a sample delayed by the host counts at
+// most twice the average.
+class RepeatedTime final {
+public:
+    void observe(double seconds, float alpha) noexcept {
+        if (!(seconds > 0.0)) { return; }
+        const auto sample = static_cast<float>(seconds);
+        if (measured()) {
+            seconds_ += alpha * (std::min(sample, 2.0F * seconds_) - seconds_);
+            return;
+        }
+        seconds_ = samples_++ == 0 ? sample : std::min(seconds_, sample);
+    }
+
+    void forget() noexcept { samples_ = 0; }
+    [[nodiscard]] bool measured() const noexcept { return samples_ >= kFirstSamples; }
+    [[nodiscard]] float seconds() const noexcept { return seconds_; }
+
+private:
+    static constexpr std::uint8_t kFirstSamples = 3;
+
+    float seconds_        = 0.0F;
+    std::uint8_t samples_ = 0;
+};
+
+// What verifying a shared round takes, by its rows in all: one of kSharedRoundTotals. The rounds that
+// run give a total its time. One that has not run, or not for kFreshRounds rounds, is scaled from the
+// nearest totals that have by the times measured at startup (seed); past those a row adds a twentieth
+// of one row's time.
+class SharedRoundCosts final {
+public:
+    void seed(std::uint32_t rows, double seconds) noexcept {
+        const std::size_t at = index(rows);
+        if (at < kTotals && seconds > 0.0) { seeds_[at] = static_cast<float>(seconds); }
+    }
+
+    void observe(std::uint32_t rows, double seconds) noexcept {
+        const std::size_t at = index(rows);
+        if (at >= kTotals) { return; }
+        ++rounds_;
+        if (rounds_ - last_[at] > kFreshRounds) { times_[at].forget(); }
+        times_[at].observe(seconds, kAlpha);
+        last_[at] = rounds_;
+    }
+
+    // 0 where no shared round has so many rows.
+    [[nodiscard]] float seconds(std::uint32_t rows) const noexcept {
+        const std::size_t at = index(rows);
+        if (at >= kTotals) { return 0.0F; }
+        if (measured(at)) { return times_[at].seconds(); }
+        std::size_t below = kTotals, above = kTotals;
+        for (std::size_t i = 0; i < at; ++i) {
+            if (measured(i)) { below = i; }
+        }
+        for (std::size_t i = kTotals; i-- > at;) {
+            if (measured(i)) { above = i; }
+        }
+        const auto scale = [&](std::size_t i) { return times_[i].seconds() / shape(i); };
+        if (below == kTotals && above == kTotals) { return shape(at); }
+        if (below == kTotals) { return shape(at) * scale(above); }
+        if (above == kTotals) { return shape(at) * scale(below); }
+        const float along = float(rows - kSharedRoundTotals[below]) /
+                            float(kSharedRoundTotals[above] - kSharedRoundTotals[below]);
+        return shape(at) * (scale(below) + along * (scale(above) - scale(below)));
+    }
+
+private:
+    static constexpr std::size_t kTotals        = kSharedRoundTotals.size();
+    static constexpr std::uint32_t kFreshRounds = 256;
+    static constexpr float kAlpha               = 0.125F;
+    static constexpr float kRowShare            = 0.05F;
+
+    [[nodiscard]] static std::size_t index(std::uint32_t rows) noexcept {
+        return static_cast<std::size_t>(
+            std::find(kSharedRoundTotals.begin(), kSharedRoundTotals.end(), rows) -
+            kSharedRoundTotals.begin());
+    }
+
+    [[nodiscard]] bool measured(std::size_t at) const noexcept {
+        return times_[at].measured() && rounds_ - last_[at] <= kFreshRounds;
+    }
+
+    // A total's time at startup, or from the nearest one's below it, or above it.
+    [[nodiscard]] float shape(std::size_t at) const noexcept {
+        const auto grown = [&](std::size_t i) {
+            return 1.0F + kRowShare * float(kSharedRoundTotals[i] - 1U);
+        };
+        for (std::size_t i = at + 1U; i-- > 0U;) {
+            if (seeds_[i] > 0.0F) { return seeds_[i] * grown(at) / grown(i); }
+        }
+        for (std::size_t i = at + 1U; i < kTotals; ++i) {
+            if (seeds_[i] > 0.0F) { return seeds_[i] * grown(at) / grown(i); }
+        }
+        return grown(at);
+    }
+
+    std::array<float, kTotals> seeds_{};
+    std::array<RepeatedTime, kTotals> times_{};
+    std::array<std::uint32_t, kTotals> last_{};
+    std::uint32_t rounds_ = 0;
+};
+
+// The drafts that each of several requests verifies in a round they share, out of those their drafter
+// made at once or their context lookups found. A drafter's draft is expected to survive with the
+// product of the drafter's probabilities up to it, a lookup's with an even chance, both times its
+// request's DraftYield, and the verification's time follows the rows in all (SharedRoundCosts, one
+// for each count of requests, whose attention cost differs): the plan spends rows where they commit
+// the most tokens a second. How many drafts pay changes with the text, the count of requests and the
+// card: Muse Glimmer's rounds on an RTX 5090 step up past 16 rows, an RTX 4090's do not. The
+// drafter's pass takes longer the more drafts each request asks of it, so every round also tells what
+// its plan would have been worth with fewer of them, and the plan asks for the number that is worth
+// the most, now and then for one more to see whether that would be better still. It compares all of
+// them, not the neighbours alone: a pass can step up between two numbers, where a kernel takes
+// another route, and the way back over the step looks worse than either side of it.
+class SharedRoundPlanner final {
+public:
+    static constexpr std::size_t kMaximumRequests = kAdaptiveMtpMaximumBatch;
+    // The drafts asked for a request in the first rounds.
+    static constexpr std::uint32_t kFirstDrafts = 3;
+
+    // One request's drafts: the probability its drafter gives each of them after the ones before, or
+    // how many its context lookup found, and the DraftYield of either.
+    struct Row {
+        std::span<const float> probabilities;
+        float yield          = 1.0F;
+        std::uint32_t copied = 0;
+
+        [[nodiscard]] std::uint32_t ready() const noexcept {
+            return copied != 0 ? copied : static_cast<std::uint32_t>(probabilities.size());
+        }
+
+        // How many of its first `drafts` are expected to survive.
+        [[nodiscard]] float expected(std::uint32_t drafts) const noexcept {
+            return copied != 0
+                       ? std::min(yield * MtpPackedPlanner::kLookupSurvival, 1.0F) * float(drafts)
+                       : BatchWidthPlanner::expected(probabilities, drafts, yield);
+        }
+    };
+
+    // The time a verification of `rows` rows in all took before the requests came.
+    void seed(std::uint32_t rows, double seconds) noexcept {
+        for (SharedRoundCosts& costs : costs_) { costs.seed(rows, seconds); }
+    }
+
+    // The drafts to ask the drafter for, for each of the `drafting` of a round's `requests`, up to
+    // `most`.
+    [[nodiscard]] std::uint32_t ask(std::size_t requests, std::size_t drafting,
+                                    std::uint32_t most) const noexcept {
+        if (most == 0 || drafting == 0 || drafting > requests || requests > kMaximumRequests) {
+            return most;
+        }
+        const Depth& depth          = depths_[requests - 1U];
+        const std::uint32_t drafts  = std::min(depth.drafts, most);
+        const auto& passes          = passes_[drafting - 1U];
+        // The first rounds time the passes that the plan compares.
+        for (std::uint32_t asked = drafts; asked != 0; --asked) {
+            if (!passes[asked - 1U].measured()) { return asked; }
+        }
+        return depth.rounds < kProbeRounds ? drafts : std::min(drafts + 1U, most);
+    }
+
+    // extents[j]: the drafts row j verifies, at most kAdaptiveMtpMaximumDrafts. `asked`: the drafts
+    // the drafter was asked for, a request.
+    void plan(std::span<const Row> rows, std::uint32_t asked,
+              std::span<std::uint32_t> extents) noexcept {
+        const std::size_t b = rows.size();
+        if (b == 0 || b > kMaximumRequests || extents.size() != b) { return; }
+        asked = std::min(asked, kAdaptiveMtpMaximumDrafts);
+        std::array<std::array<float, kAdaptiveMtpMaximumDrafts + 1U>, kMaximumRequests> tokens{};
+        std::array<std::uint32_t, kMaximumRequests> limits{};
+        std::size_t drafting = 0;
+        std::uint32_t total  = 0;
+        for (std::size_t j = 0; j < b; ++j) {
+            limits[j] = std::min(rows[j].ready(), kAdaptiveMtpMaximumDrafts);
+            total += limits[j];
+            if (rows[j].copied == 0) { ++drafting; }
+            for (std::uint32_t e = 0; e <= limits[j]; ++e) {
+                tokens[j][e] = 1.0F + rows[j].expected(e);
+            }
+        }
+        std::array<float, kMaximumRequests * kAdaptiveMtpMaximumDrafts + 1U> verify{};
+        for (std::uint32_t drafts = 0; drafts <= total; ++drafts) {
+            verify[drafts] = costs_[b - 1U].seconds(static_cast<std::uint32_t>(b) + drafts);
+        }
+        // The tokens a second of the best plan that spends at most `most` of each request's drafts.
+        const auto spend = [&](std::uint32_t most, std::span<std::uint32_t> out) {
+            std::array<std::uint32_t, kMaximumRequests> ready = limits;
+            for (std::size_t j = 0; j < b; ++j) {
+                if (rows[j].copied == 0) { ready[j] = std::min(ready[j], most); }
+            }
+            const float drafter = drafting != 0 ? pass(drafting, most) : 0.0F;
+            return pack_drafts(
+                std::span<const std::uint32_t>(ready).first(b), out,
+                [](std::size_t, std::uint32_t) { return 0U; },
+                [&](std::size_t j, std::uint32_t e, std::uint32_t) { return tokens[j][e]; },
+                [&](std::uint32_t drafts) {
+                    return verify[drafts] > 0.0F ? drafter + verify[drafts] : 0.0F;
+                });
+        };
+        std::array<float, kAdaptiveMtpMaximumDrafts + 1U> rates{};
+        rates[asked] = spend(asked, extents);
+        if (drafting == 0 || asked == 0) { return; }
+        for (std::uint32_t most = 1; most < asked; ++most) {
+            std::array<std::uint32_t, kMaximumRequests> unused{};
+            rates[most] = spend(most, std::span(unused).first(b));
+        }
+        depths_[b - 1U].weigh(std::span<const float>(rates).first(asked + 1U));
+    }
+
+    // A round of `requests` whose drafter made `asked` drafts for each of `drafting` of them in
+    // `draft_seconds`, then verified `rows` rows in all, anchors included, in `verify_seconds`.
+    void observe(std::size_t requests, std::size_t drafting, std::uint32_t asked,
+                 double draft_seconds, std::uint32_t rows, double verify_seconds) noexcept {
+        if (requests == 0 || requests > kMaximumRequests || drafting > requests) { return; }
+        costs_[requests - 1U].observe(rows, verify_seconds);
+        if (drafting != 0 && asked != 0 && asked <= kAdaptiveMtpMaximumDrafts) {
+            passes_[drafting - 1U][asked - 1U].observe(draft_seconds, kAlpha);
+        }
+    }
+
+private:
+    // The drafts asked for a request in rounds of one count of requests.
+    struct Depth {
+        std::uint32_t drafts = kFirstDrafts;
+        std::uint32_t rounds = 0; // since the last round that asked for more
+        // What the k-th draft adds to the logarithm of the rate, a mean over `seen` rounds.
+        std::array<float, kAdaptiveMtpMaximumDrafts + 1U> gain{};
+        std::array<std::uint32_t, kAdaptiveMtpMaximumDrafts + 1U> seen{};
+
+        // rates[k]: the round's rate with at most k drafts a request, up to those asked for.
+        void weigh(std::span<const float> rates) noexcept {
+            const auto asked = static_cast<std::uint32_t>(rates.size() - 1U);
+            for (std::uint32_t k = 2; k <= asked; ++k) {
+                if (!(rates[k] > 0.0F) || !(rates[k - 1U] > 0.0F)) { return; }
+                const float value = std::log(rates[k] / rates[k - 1U]);
+                seen[k]           = std::min(seen[k] + 1U, k > drafts ? kProbes : kRounds);
+                gain[k] += (value - gain[k]) / float(seen[k]);
+            }
+            rounds = asked > drafts ? 0U : rounds + 1U;
+            // A deeper pass has to be this much better.
+            float best = 0.0F, sum = 0.0F;
+            drafts = 1U;
+            for (std::uint32_t k = 2; k <= kAdaptiveMtpMaximumDrafts && seen[k] != 0; ++k) {
+                sum += gain[k];
+                if (sum > best + kGain) {
+                    best   = sum;
+                    drafts = k;
+                }
+            }
+        }
+
+        // The rounds a mean follows: every round's plans, and the few that ask for one draft more.
+        static constexpr std::uint32_t kRounds = 24;
+        static constexpr std::uint32_t kProbes = 4;
+        static constexpr float kGain           = 0.002F;
+    };
+
+    // The drafter's time for `asked` drafts of each of `drafting` requests: measured, or from the
+    // nearest measured number of drafts, growing with the rows of its pass.
+    [[nodiscard]] float pass(std::size_t drafting, std::uint32_t asked) const noexcept {
+        if (asked == 0 || asked > kAdaptiveMtpMaximumDrafts) { return 0.0F; }
+        const auto& passes = passes_[drafting - 1U];
+        if (passes[asked - 1U].measured()) { return passes[asked - 1U].seconds(); }
+        for (std::uint32_t away = 1; away < kAdaptiveMtpMaximumDrafts; ++away) {
+            const float rows = 1.0F + kRowShare * float(drafting) * float(away);
+            if (asked > away && passes[asked - away - 1U].measured()) {
+                return passes[asked - away - 1U].seconds() * rows;
+            }
+            if (asked + away <= kAdaptiveMtpMaximumDrafts && passes[asked + away - 1U].measured()) {
+                return passes[asked + away - 1U].seconds() / rows;
+            }
+        }
+        return 0.0F;
+    }
+
+    static constexpr std::uint32_t kProbeRounds = 8;
+    static constexpr float kAlpha               = 1.0F / 16.0F;
+    static constexpr float kRowShare            = 0.012F;
+
+    std::array<SharedRoundCosts, kMaximumRequests> costs_{};
+    std::array<Depth, kMaximumRequests> depths_{};
+    // passes_[n - 1][k - 1]: the drafter's time for k drafts of each of n requests.
+    std::array<std::array<RepeatedTime, kAdaptiveMtpMaximumDrafts>, kMaximumRequests> passes_{};
 };
 
 } // namespace ninfer::runtime

@@ -1,4 +1,4 @@
-// Muse Glimmer: the int8 prompt passes of --fast-prefill on a real artifact (skipped without one and
+// Muse Glimmer: the int8 prompt passes of --prefill-cublas on a real artifact (skipped without one and
 // on cards whose prompts keep their routes), on one device and, where CUDA shows two, on both, whose
 // ranks hold the int8 forms of two matrices at once:
 //   NINFER_MUSE_ARTIFACT  a .ninfer of the family with NVFP4 text blocks

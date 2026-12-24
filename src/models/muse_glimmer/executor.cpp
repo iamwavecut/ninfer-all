@@ -21,6 +21,7 @@
 #include "models/muse_glimmer/vision_kernels.h"
 #include "models/sealed_sequences.h"
 #include "ninfer/ops/batch_rows.h"
+#include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/nvfp4_decode.h"
@@ -31,11 +32,13 @@
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
+#include "runtime/contract/mtp_adaptive.h"
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <numeric>
@@ -191,10 +194,19 @@ constexpr std::uint32_t kSealedVerifyKey = 2000;
 // A verification width may occur on both sides of the INT8 pairing threshold.
 constexpr std::uint32_t kPairVerifyKey   = 3000;
 constexpr std::uint32_t kTreeVerifyKey   = 4000;
+// A divided drafter's proposal: this plus its own key (dflash2::Share::replay).
+constexpr std::uint32_t kDraftKey = 1U << 24;
 
 // The positions a sequence can take back beyond a round's drafts: its rings hold this many past
 // the window (rewind_slack()).
 constexpr std::uint32_t kRewindSlack = 64;
+
+// The most sequences a drafter's call takes.
+constexpr std::uint32_t kSpineRows = Executor::kMaxDraftedSequences;
+
+// The head columns of one FP32 plane. A divided head takes as many, since a product's route, and so
+// its rounding, follows its width.
+constexpr int kHeadRows = 64;
 
 struct GraphEntry {
     DecodeGraphDefinition definition;
@@ -219,19 +231,28 @@ struct Executor::Impl {
     std::size_t attending = 1;
     std::uint64_t page_budget = 0; // this rank's bytes of the KV page pool
     // The drafter's window and whether it taps the final-normed rows, on every rank: a prompt
-    // pass's control flow follows them, while rank 0 alone holds the drafter.
+    // pass's control flow follows them, also where rank 0 alone holds the drafter.
     std::int64_t tap_window = 0;
     bool final_tap          = false;
     // Media reach this rank: rank 0 encodes them, and every rank takes their rows.
     bool receives_media           = false;
     std::size_t media_max_patches = 0;
     [[nodiscard]] bool root() const noexcept { return rank == 0; }
+
     // The rows of the prompt pass under way (0: none), which say whether a block matrix takes its
     // int8 form for it (int8_matrix). A pass of up to kNarrowPassRows rows exchanges FP32 partial
     // sums between the ranks.
     static constexpr int kNarrowPassRows = 64;
-    int prompt_rows   = 0;
-    bool int8_prompts = false; // some matrix takes one in some pass of this rank
+    int prompt_rows                      = 0;
+    bool int8_prompts                    = false; // some matrix takes one in some pass of this rank
+
+    // Whether the pass under way takes fast_prefill_int8_cores: not one of up to kNarrowPassRows
+    // rows (the span that closes the reasoning, a short turn). The kernel pads its token tile to
+    // 128 columns, and an RTX 4090 ran passes of 16 to 64 rows slower on it than on the default
+    // route (docs/muse-glimmer.md#fast-prefill).
+    [[nodiscard]] bool int8_core_pass() const noexcept {
+        return options.fast_prefill_int8_cores && prompt_rows > kNarrowPassRows;
+    }
     // How such a pass's partial sums cross between the ranks; FP32 in every other pass.
     TensorParallelPartials partials = TensorParallelPartials::Fp32;
     struct PromptRoutes {
@@ -302,7 +323,11 @@ struct Executor::Impl {
     kernels::TokenRows embedding;
     std::optional<Weight>
         gguf_table; // the token table in a GGUF's blocks, read in place of `embedding`
+    // The head, or this rank's rows [head_first, head_first + head_rows) of it where the ranks
+    // divide it (Model::head_divided()), the first head_valid of them scored rows. Zero rows: rank
+    // 0 runs the head alone.
     ops::SingleProjectionWeight head;
+    int head_first = 0, head_rows = 0, head_valid = 0;
     const float* final_norm = nullptr;
     DeviceBuffer inv_freq;
     std::vector<std::uint32_t> positions;
@@ -331,6 +356,8 @@ struct Executor::Impl {
     std::array<bool, 2> paired_rows{}; // 8 and 16 rows
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
+    // The seconds of a round of several sequences by its rows in all, timed at startup.
+    std::vector<std::pair<std::uint32_t, double>> shared_round_seconds;
     // The DFlash2 drafter's ring and features (ExecutorOptions::dflash2): every pass stores its
     // taps of the rows it computes; a sequence's kept rows go into its lane. spine_tap_after[li]:
     // the tap block li's output is (the next block's input); spine_final_tap: the final-normed
@@ -385,9 +412,8 @@ struct Executor::Impl {
                                         std::to_string(kMaxDrafts) + " DFlash2 drafts or " +
                                         std::to_string(kMaxLookupDrafts) + " lookup drafts a round");
         }
-        if (options.dflash2 &&
-            (!model.dflash2() || options.draft_tokens == 0 ||
-             options.draft_tokens + 1 > model.dflash2_config()->block_size)) {
+        if (options.dflash2 && (!model.dflash2_config() || options.draft_tokens == 0 ||
+                                options.draft_tokens + 1 > model.dflash2_config()->block_size)) {
             throw std::invalid_argument("muse_glimmer executor: DFlash2 drafting needs the "
                                         "artifact's drafter and 1 to its block less one drafts a "
                                         "round");
@@ -449,7 +475,6 @@ struct Executor::Impl {
         }
         ring_floor.assign(options.sequences, 0);
         image_floors.assign(options.sequences);
-        const auto& w         = model.weights();
         const RankWeights& rw = model.rank_weights(rank);
         {
             // Rows gathered, never multiplied: the stored matrix itself, without an input use.
@@ -476,12 +501,15 @@ struct Executor::Impl {
             if (blocks) { gguf_table = table; }
         }
         final_norm = fp32(model, rw.final_norm, hidden);
-        if (root()) {
-            head = projection(model, {w.output_head}, true);
+        head_first = int(share.head_begin);
+        head_rows  = int(share.head_end - share.head_begin);
+        head_valid = std::clamp(vocab - head_first, 0, head_rows);
+        if (head_rows > 0) {
+            head = projection(model, {rw.output_head}, true);
             if (options.int4_int8) { route_int4_int8(head); }
-            if (head.weight.n != padded_vocab || head.weight.k != hidden) {
+            if (head.weight.n != head_rows || head.weight.k != hidden) {
                 throw std::invalid_argument("muse_glimmer: the head must be [" +
-                                            std::to_string(padded_vocab) + ", " +
+                                            std::to_string(head_rows) + ", " +
                                             std::to_string(hidden) + "]");
             }
         }
@@ -753,18 +781,19 @@ struct Executor::Impl {
         staged      = team != nullptr ? std::make_unique<CudaCompletionEvent>(device.rank(rank))
                                       : std::make_unique<CudaCompletionEvent>(device);
         if (root()) { logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2); }
-        int8_prompts = std::any_of(layers.begin(), layers.end(), [&](const LayerPlan& p) {
+        int8_prompts    = std::any_of(layers.begin(), layers.end(), [&](const LayerPlan& p) {
             const int t = int(options.prefill_chunk);
             return int8_bytes(p.gate_up, t) != 0 || int8_bytes(p.down, t) != 0 ||
-                   (kv_heads > 0 && (int8_bytes(p.output, t) != 0 ||
-                                     (options.fast_prefill_attention && int8_bytes(p.qkvg, t) != 0)));
+                   (kv_heads > 0 &&
+                    (int8_bytes(p.output, t) != 0 ||
+                     (options.fast_prefill_attention && int8_bytes(p.qkvg, t) != 0)));
         });
         workspace_bytes = std::max(plan_workspace(), vision_peak());
         {
             // What the workspace leaves room for: the drafter's state and the media rows, allocated
             // after it, and the CUDA graphs and kernels.
-            const std::size_t beside = drafter_bytes() + (receives_media ? media_io_bytes : 0) +
-                                       launch_reserve();
+            const std::size_t beside =
+                drafter_bytes() + (receives_media ? media_io_bytes : 0) + launch_reserve();
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
             if (cublas_slabs && workspace_bytes + beside > free_bytes) {
@@ -783,7 +812,7 @@ struct Executor::Impl {
             }
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
-        if (options.dflash2 && root()) { make_spine(); }
+        if (drafter() != nullptr) { make_spine(); }
         if (receives_media) { media_io = DeviceBuffer(media_io_bytes); }
         if (tower) {
             for (Media& m : media) { m.timer.emplace(device, stream); }
@@ -972,7 +1001,10 @@ struct Executor::Impl {
     // (the last window of them; with several sequences, every row of a pass of their pieces) or a
     // decode or verification call's rows of taps; and proposals for up to eight sequences at once,
     // which a decode step of more rows commits eight at a time.
-    static constexpr std::uint32_t kSpineRows = 8;
+    // What this rank runs of the drafter (none: nothing).
+    [[nodiscard]] const RankDrafter* drafter() const {
+        return options.dflash2 ? model.drafter(rank) : nullptr;
+    }
     [[nodiscard]] dspine::RuntimeOptions spine_options() const {
         const std::uint32_t ring_window = model.dflash2_config()->sliding_window;
         dspine::RuntimeOptions o;
@@ -989,6 +1021,7 @@ struct Executor::Impl {
             std::uint32_t(decode_rows()));
         const auto columns = static_cast<std::int32_t>(o.draft_tokens * o.draft_rows);
         o.head_bytes       = linear_bytes(head, std::max(columns, 1));
+        o.head_rows        = model.head_divided() ? std::uint32_t(head_rows) : 0;
         o.cuda_graphs = options.cuda_graphs;
         return o;
     }
@@ -1019,8 +1052,9 @@ struct Executor::Impl {
             // Select directly from the padded head. The public domain excludes every pad row.
             ops::linear(x, head.weight, logits, head.policy, work, on);
         };
-        spine = std::make_unique<dspine::Runtime>(*model.dflash2_config(), *model.dflash2(),
-                                                  std::move(target), spine_options());
+        const RankDrafter& own = *drafter();
+        spine = std::make_unique<dspine::Runtime>(own.config, own.operands, std::move(target),
+                                                  spine_options(), drafter_share());
         // Target layer v is block v's input, the output of the block before it; the last one,
         // num_hidden_layers, the final norm's rows.
         spine_tap_after.assign(layers.size(), -1);
@@ -1033,6 +1067,48 @@ struct Executor::Impl {
         if (spine->tap_of(0) >= 0) {
             throw std::invalid_argument("muse_glimmer DFlash2: a tap of the token rows");
         }
+    }
+
+    // This rank's part of a drafter the ranks divide (none: one rank runs it whole). The branches'
+    // partials cross as the blocks' do, and rank 0 chains the drafts from the candidates of every
+    // rank's rows of the head.
+    [[nodiscard]] dflash2::Share drafter_share() {
+        dflash2::Share share;
+        if (!model.head_divided()) { return share; }
+        share.selects = root();
+        share.partial = [this] { return team->partial(rank); };
+        share.sum     = [this](Tensor& out, cudaStream_t) {
+            team->exchange(rank, static_cast<__nv_bfloat16*>(out.data),
+                           std::int64_t(out.ne[0]) * out.ne[1], team->ranks());
+        };
+        share.replay = [this](std::uint32_t key, const std::function<void()>& work) {
+            run_graph(kDraftKey + key, work);
+        };
+        share.candidates = [this](const Tensor& x, Tensor& ids, Tensor& scores,
+                                  WorkspaceArena& work, cudaStream_t on) {
+            // The public domain excludes every pad row.
+            const auto domain          = std::int32_t(model.resources().public_token_count);
+            const std::int32_t columns = x.ne[1];
+            const std::size_t bytes    = std::size_t(columns) * 16 * sizeof(std::int64_t);
+            const auto ranks           = std::int32_t(team->ranks());
+            Tensor lists               = work.alloc(DType::I64, {16, columns, root() ? ranks : 1});
+            {
+                auto scope    = work.scope();
+                Tensor logits = work.alloc(DType::FP32, {head_rows, columns});
+                ops::linear(x, head.weight, logits, head.policy, work, on);
+                Tensor own(lists.data, DType::I64, {16, columns});
+                ops::candidate_topk_shard(logits, head_first,
+                                          std::clamp(domain - head_first, 0, head_rows), own, work,
+                                          on);
+            }
+            std::vector<void*> into(team->ranks());
+            for (std::size_t r = 1; root() && r < into.size(); ++r) {
+                into[r] = static_cast<std::uint8_t*>(lists.data) + r * bytes;
+            }
+            team->gather(rank, lists.data, root() ? 0 : bytes, into);
+            if (root()) { ops::candidate_topk_merge(lists, ids, scores, on); }
+        };
+        return share;
     }
 
     // Tap `tap` of the drafter (none when negative): rows [first, first + n) of FP32 rows [T][H]
@@ -1049,9 +1125,10 @@ struct Executor::Impl {
 
     // The state that make_spine() allocates.
     [[nodiscard]] std::size_t drafter_bytes() const {
-        if (!options.dflash2 || !root()) { return 0; }
-        return dspine::Runtime::planned_bytes(*model.dflash2_config(), *model.dflash2(),
-                                              DType::FP32, spine_options());
+        const RankDrafter* own = drafter();
+        return own == nullptr ? 0
+                              : dspine::Runtime::planned_bytes(own->config, own->operands,
+                                                               DType::FP32, spine_options());
     }
 
     // The startup check's room for the workspace and the CUDA graphs: 1.5 GiB at the full
@@ -1094,15 +1171,15 @@ struct Executor::Impl {
     }
 
     static constexpr std::size_t kStagingRegions = 5;
-    static constexpr int kHeadRows = 64;  // head columns per FP32 plane pass
     static constexpr int kMlpRows  = 512; // tokens per FP32 [gate; up] plane
 
     // Rows of a decode or verification call: a decode step of every sequence (up to
-    // ops::kMaximumDecodeRows), a verification of one sequence's anchor and drafts, or of up to
-    // three sequences' anchors and one draft each.
+    // ops::kMaximumDecodeRows), a verification of one sequence's anchor and drafts, or of several
+    // sequences' anchors and the drafts a shared round leaves each.
     [[nodiscard]] int decode_rows() const {
         return std::max<int>({int(options.sequences), int(verify_drafts) + 1,
-                              verify_drafts > 0 ? 2 * std::min<int>(int(options.sequences), 3) : 1});
+                              verify_drafts > 0 ? 2 * std::min<int>(int(options.sequences), 3) : 1,
+                              int(options.shared_rows)});
     }
 
     // Rows the staging buffers hold: a prompt chunk's tokens or a decode call's rows.
@@ -1125,6 +1202,23 @@ struct Executor::Impl {
             shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
         }
         return ops::detail::gguf_project_workspace_bytes(shapes, 1, std::max(columns, 1));
+    }
+
+    // A block projection's policy in a pass that takes fast_prefill_int8_cores.
+    [[nodiscard]] static ops::LinearPolicy int8_core_policy(const ops::SingleProjectionWeight& w) {
+        return takes_nvfp4_int8(w) ? ops::LinearPolicy::AllowNvfp4Int8 : w.policy;
+    }
+
+    // Its workspace in a pass of `columns` rows on that route.
+    [[nodiscard]] static std::size_t int8_core_bytes(const ops::SingleProjectionWeight& w,
+                                                     int columns) {
+        return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
+                                                    int8_core_policy(w), 1, std::max(columns, 1));
+    }
+
+    [[nodiscard]] std::size_t int8_core_bytes(const JointProjection& w, int columns) const {
+        return w.parts.size() == 1 ? int8_core_bytes(w.parts.front(), columns)
+                                   : linear_bytes(w, columns);
     }
 
     // Whether a prompt pass of some first..last rows multiplies block matrix w in its int8 form.
@@ -1156,7 +1250,7 @@ struct Executor::Impl {
         add(t * h * 2);                         // MLP input
         // The drafter is constructed after this plan. Only a tap at the
         // final norm needs an extra FP32 plane. Earlier taps read the residual.
-        if (options.dflash2 && root()) {
+        if (drafter() != nullptr) {
             const auto& taps = model.dflash2_config()->target_layer_ids;
             if (std::find(taps.begin(), taps.end(), layers.size()) != taps.end()) {
                 add(t * h * 4);
@@ -1178,7 +1272,12 @@ struct Executor::Impl {
             block = std::max(block, round_up(t * h * 4, kAlign) +
                                         round_up(run * std::size_t(width) * 2, kAlign) + gate_up);
         }
-        const auto logits  = root() ? std::size_t(kHeadRows) * padded_vocab * 4 : 0;
+        // The head's FP32 plane; of a divided one, beside the capped rows that cross.
+        auto logits = round_up(std::size_t(kHeadRows) * head_rows * 4, kAlign);
+        if (model.head_divided()) {
+            logits += round_up(std::size_t(kHeadRows) * (root() ? vocab : head_valid) * 2, kAlign) +
+                      team->ranks() * kAlign;
+        }
         add(std::max(block, logits));
         add(t * std::size_t(prefill_ring) * 2); // sliding-window mask
         add(t * 2 * 4);                         // its attention windows
@@ -1187,8 +1286,7 @@ struct Executor::Impl {
             add(gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads, int(t)));
         }
         std::size_t linear = 0;
-        // Rank 0 alone runs the head.
-        if (root()) { linear = linear_bytes(head, kHeadRows); }
+        if (head_rows > 0) { linear = linear_bytes(head, kHeadRows); }
         // The blocks of a GGUF differ in their formats. A rank past the KV heads runs no attention
         // projections.
         for (const LayerPlan& p : layers) {
@@ -1202,6 +1300,15 @@ struct Executor::Impl {
                 linear = std::max({linear, linear_bytes(p.qkvg, int(t)),
                                    linear_bytes(p.output, int(t))});
             }
+            if (options.fast_prefill_int8_cores) {
+                const int chunk = int(options.prefill_chunk);
+                linear = std::max({linear, int8_core_bytes(p.gate_up, std::min(chunk, kMlpRows)),
+                                   int8_core_bytes(p.down, chunk)});
+                if (kv_heads > 0) {
+                    linear = std::max(
+                        {linear, int8_core_bytes(p.qkvg, chunk), int8_core_bytes(p.output, chunk)});
+                }
+            }
             if (options.fast_prefill) {
                 // Beside a call's int8 rows; a pass in runs of rows keeps the two matrices of its
                 // loop at once.
@@ -1210,12 +1317,12 @@ struct Executor::Impl {
                            ops::detail::nvfp4_cublas_multiply_bytes(cols, int(t));
                 };
                 const auto bytes = [&](const auto& w) { return int8_bytes(w, int(t)); };
-                linear = std::max(linear, forms(bytes(p.gate_up), bytes(p.down),
-                                                std::max(hidden, width)));
+                linear = std::max(linear,
+                                  forms(bytes(p.gate_up), bytes(p.down), std::max(hidden, width)));
                 if (kv_heads > 0) {
                     const auto qkvg = options.fast_prefill_attention ? bytes(p.qkvg) : 0;
-                    linear          = std::max(linear, forms(qkvg, bytes(p.output),
-                                                             std::max(hidden, int(q_floats))));
+                    linear          = std::max(
+                        linear, forms(qkvg, bytes(p.output), std::max(hidden, int(q_floats))));
                 }
             }
         }
@@ -1347,7 +1454,9 @@ struct Executor::Impl {
         if (gemv_order && t > 1) {
             return ops::nvfp4_decode_rows(in, w.weight, o, stream);
         }
-        ops::linear(in, w.weight, o, w.policy, *workspace, stream);
+        const ops::LinearPolicy policy =
+            int8_core_pass() && &w != &head ? int8_core_policy(w) : w.policy;
+        ops::linear(in, w.weight, o, policy, *workspace, stream);
     }
 
     // The same of a joint projection: its parts' rows one after the other, the activation quantized
@@ -1424,10 +1533,12 @@ struct Executor::Impl {
         return first == nullptr ? nullptr : first + row;
     }
 
-    // Whether some prompt pass of first..last rows multiplies block projection w by BF16 rows through
-    // cuBLAS. Where fast_prefill gives the pass an int8 form of the matrix, that form goes first.
+    // Whether some prompt pass of first..last rows multiplies block projection w by BF16 rows
+    // through cuBLAS. Where fast_prefill gives the pass an int8 form of the matrix, that form goes
+    // first, and fast_prefill_int8_cores takes such passes to the int8 tensor cores.
     [[nodiscard]] bool exact_rows(const ops::SingleProjectionWeight& w, int first, int last) const {
-        return cublas_slabs && takes_exact_cublas(w, first, last);
+        return cublas_slabs && !(options.fast_prefill_int8_cores && takes_nvfp4_int8(w)) &&
+               takes_exact_cublas(w, first, last);
     }
 
     // The same for the gate and up matrix, which mlp_middle takes by slabs of rows.
@@ -1585,8 +1696,8 @@ struct Executor::Impl {
             attention_tail(p, h, y, t, mlp_x);
         }
         auto scope = workspace->scope();
-        auto* mid  = static_cast<__nv_bfloat16*>(
-            workspace->alloc_bytes(std::size_t(t) * width * 2).data);
+        auto* mid =
+            static_cast<__nv_bfloat16*>(workspace->alloc_bytes(std::size_t(t) * width * 2).data);
         {
             auto matrix  = workspace->scope();
             auto gate_up = int8_matrix(p.gate_up);
@@ -1605,19 +1716,45 @@ struct Executor::Impl {
     }
 
     // The head of `rows` final-normed rows x into logits_bf16 columns [first, first + rows), on
-    // rank 0.
+    // rank 0: with a divided head every rank calls it and sends rank 0 its rows' capped logits.
     void head_logits(const __nv_bfloat16* rows_x, int rows, int first, bool gemv_order = false) {
-        if (!root()) { return; }
+        if (head_rows == 0) { return; }
         for (int at = 0; at < rows; at += kHeadRows) {
             const int n = std::min(kHeadRows, rows - at);
             auto scope  = workspace->scope();
-            auto* plane = static_cast<float*>(
-                workspace->alloc_bytes(std::size_t(n) * padded_vocab * 4).data);
+            auto* plane =
+                static_cast<float*>(workspace->alloc_bytes(std::size_t(n) * head_rows * 4).data);
             project(rows_x + std::int64_t(at) * hidden, head, plane, n, gemv_order);
-            kernels::softcap(plane, padded_vocab, vocab, n, multiplier, cap,
-                             static_cast<__nv_bfloat16*>(logits_bf16.p) +
-                                 std::int64_t(first + at) * vocab,
-                             stream);
+            const std::size_t bytes = std::size_t(n) * head_valid * sizeof(__nv_bfloat16);
+            auto* out               = static_cast<__nv_bfloat16*>(
+                root() ? static_cast<void*>(static_cast<__nv_bfloat16*>(logits_bf16.p) +
+                                            std::int64_t(first + at) * vocab)
+                       : workspace->alloc_bytes(bytes).data);
+            kernels::softcap(plane, head_rows, head_valid, n, multiplier, cap, out,
+                             root() ? vocab : head_valid, stream);
+            if (model.head_divided()) { gather_logits(out, n, root() ? 0 : bytes); }
+        }
+    }
+
+    // `n` columns of every other rank's capped logits (`bytes` at `out`, column after column)
+    // beside rank 0's own rows in the columns at its `out`.
+    void gather_logits(__nv_bfloat16* out, int n, std::size_t bytes) {
+        // A rank's scored rows; padding rows cross nowhere.
+        const auto valid = [&](std::size_t r) {
+            const auto end = std::min<std::uint64_t>(model.share(r).head_end, std::uint64_t(vocab));
+            return std::size_t(end - std::min<std::uint64_t>(model.share(r).head_begin, end));
+        };
+        std::vector<void*> into(team->ranks());
+        for (std::size_t r = 1; root() && r < into.size(); ++r) {
+            into[r] = workspace->alloc_bytes(std::max<std::size_t>(n * valid(r) * 2, 1)).data;
+        }
+        team->gather(rank, out, bytes, into);
+        for (std::size_t r = 1; root() && r < into.size(); ++r) {
+            const std::size_t row = valid(r) * sizeof(__nv_bfloat16);
+            if (row == 0) { continue; }
+            CUDA_CHECK(cudaMemcpy2DAsync(out + model.share(r).head_begin,
+                                         std::size_t(vocab) * sizeof(__nv_bfloat16), into[r], row,
+                                         row, std::size_t(n), cudaMemcpyDeviceToDevice, stream));
         }
     }
 
@@ -1702,8 +1839,8 @@ struct Executor::Impl {
         static const LogitRows none = [](std::size_t, const Tensor&) {};
         const ScoreRows rows{.take = root() ? &take : &none, .first = first_row};
         for (std::size_t at = 0; at < tokens.size(); at += options.prefill_chunk) {
-            const auto part =
-                tokens.subspan(at, std::min<std::size_t>(options.prefill_chunk, tokens.size() - at));
+            const auto part = tokens.subspan(
+                at, std::min<std::size_t>(options.prefill_chunk, tokens.size() - at));
             const ScoreRows own = rows.from(at);
             forward(sequence, part, 0, {}, 0, 0, own.before(part.size()) ? &own : nullptr);
         }
@@ -2055,9 +2192,8 @@ struct Executor::Impl {
         // No logits: a full last block only writes its keys and values (Executor::forward),
         // unless the drafter reads its output.
         const bool kv_only =
-            score == nullptr && std::all_of(pieces.begin(), pieces.end(), [](const PassPiece& pc) {
-                return pc.logit_rows == 0;
-            });
+            score == nullptr && std::all_of(pieces.begin(), pieces.end(),
+                                            [](const PassPiece& pc) { return pc.logit_rows == 0; });
         const bool branching = !branches.empty();
         const bool several   = pieces.size() > 1;
         for (const PassPiece& pc : pieces) {
@@ -2195,7 +2331,7 @@ struct Executor::Impl {
             // its shared rows, its window there.
             const PassPiece& pc = pieces.front();
             std::size_t row     = shared;
-            for (std::size_t b = 0; b < branches.size() && root(); ++b) {
+            for (std::size_t b = 0; b < branches.size() && head_rows > 0; ++b) {
                 row += branches[b];
                 if (row - 1 == b) { continue; }
                 CUDA_CHECK(cudaMemcpyAsync(x + std::int64_t(b) * hidden,
@@ -2226,7 +2362,7 @@ struct Executor::Impl {
             for (const PassPiece& pc : pieces) {
                 if (pc.logit_rows == 0) { continue; }
                 const int row = pc.row + pc.t - 1;
-                if (row != column && root()) {
+                if (row != column && head_rows > 0) {
                     CUDA_CHECK(cudaMemcpyAsync(x + std::int64_t(column) * hidden,
                                                x + std::int64_t(row) * hidden,
                                                std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice,
@@ -2437,9 +2573,11 @@ struct Executor::Impl {
                 // Its kernels release their dependents early (pdl::arch_enter_glue), so the
                 // captured launches become programmatic dependents on an sm_90+ device.
                 const pdl::ArchScope dependents;
-                team->fork(rank);
-                body();
-                team->join(rank);
+                team->record(rank, [&] {
+                    team->fork(rank);
+                    body();
+                    team->join(rank);
+                });
             };
             if (root()) {
                 entry.definition.capture(stream, ranked);
@@ -2656,6 +2794,12 @@ struct Executor::Impl {
                                                2);
         forward(0, prompt, 1);
         warm_cublas();
+        if (options.fast_prefill_int8_cores) { // and a pass wide enough for its route
+            positions[0] = 0;
+            const std::vector<std::int32_t> wide(
+                std::min<std::uint32_t>(options.prefill_chunk, kNarrowPassRows + 1), 2);
+            forward(0, wide, 1);
+        }
         if (spine) {
             const std::uint32_t s      = 0;
             const std::int32_t anchor = 2;
@@ -2691,9 +2835,48 @@ struct Executor::Impl {
             }
             if (k == verify_drafts) { break; }
         }
+        time_shared_rounds();
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         if (pages) {
             for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
+        }
+    }
+
+    // The rounds several requests share, one of each total that the plan's first rounds choose from
+    // (runtime::kSharedRoundTotals): captured, then timed by a replay, whose time the plan starts
+    // from. A wider round is captured while serving.
+    void time_shared_rounds() {
+        const std::uint32_t most = std::min(options.sequences, Executor::kMaxDraftedSequences);
+        if (options.shared_rows == 0 || most < 2) { return; }
+        const std::uint32_t widest =
+            std::min(options.shared_rows,
+                     std::max(16U, most * (runtime::SharedRoundPlanner::kFirstDrafts + 1)));
+        for (const std::uint32_t rows : runtime::kSharedRoundTotals) {
+            // As few sequences as hold the rows, two at least.
+            const std::uint32_t n = std::max(2U, (rows + verify_drafts) / (verify_drafts + 1));
+            if (rows > widest || n > most) { break; }
+            std::vector<std::uint32_t> sequences(n), widths(n, rows / n);
+            std::iota(sequences.begin(), sequences.end(), 0U);
+            for (std::uint32_t s = 0; s < rows % n; ++s) { ++widths[s]; }
+            bool held = true;
+            for (std::uint32_t s = 0; pages && s < n; ++s) {
+                held = held && pages->reserve(s, widths[s], stream);
+            }
+            if (!(team != nullptr ? team->all(rank, held) : held)) { break; }
+            const std::vector<std::int32_t> tokens(rows, 2);
+            const std::vector<std::uint32_t> kept(n, 1U);
+            double seconds = 0.0;
+            for (int pass = 0; pass < 3; ++pass) { // eagerly, captured, timed
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                const auto start = std::chrono::steady_clock::now();
+                verify(sequences, tokens, widths);
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                seconds =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                commit(sequences, kept);
+                for (const std::uint32_t s : sequences) { positions[s] = 0; }
+            }
+            shared_round_seconds.emplace_back(rows, seconds);
         }
     }
 
@@ -2899,12 +3082,32 @@ struct Executor::Impl {
 
 namespace {
 
+// The widest block a divided drafter runs: an anchor and its drafts for each row of a proposal.
+std::size_t drafter_columns(const ExecutorOptions& options) {
+    return options.dflash2
+               ? std::size_t(options.draft_tokens + 1) * std::min(options.sequences, kSpineRows)
+               : 0;
+}
+
+// The most a rank brings to rank 0 at once: its capped logits of a head pass, or its candidate
+// lists of a proposal.
+std::size_t team_gather_bytes(const Model& model, const ExecutorOptions& options) {
+    if (!model.head_divided()) { return 0; }
+    std::size_t rows = 0;
+    for (std::size_t r = 1; r < model.ranks(); ++r) {
+        rows = std::max<std::size_t>(rows, model.share(r).head_end - model.share(r).head_begin);
+    }
+    return std::max(rows * kHeadRows * sizeof(__nv_bfloat16),
+                    drafter_columns(options) * 16 * sizeof(std::int64_t));
+}
+
 // A team's exchange: a slot holds the widest call's FP32 partial of the hidden rows.
 TensorParallelExchangeOptions team_exchange(const Model& model, const ExecutorOptions& options) {
     TensorParallelExchangeOptions exchange;
-    const std::size_t rows =
-        std::max<std::size_t>(std::min<std::uint32_t>(options.prefill_chunk, 4096),
-                              std::max<std::size_t>(ops::kMaximumDecodeRows, options.lookup_tokens + 1));
+    const std::size_t rows = std::max<std::size_t>(
+        std::min<std::uint32_t>(options.prefill_chunk, 4096),
+        std::max<std::size_t>(
+            {ops::kMaximumDecodeRows, options.lookup_tokens + 1, drafter_columns(options)}));
     exchange.slot_bytes = rows * model.config().hidden_size * sizeof(float);
     exchange.transport  = options.tensor_transport;
     exchange.rounded_partials = options.tensor_prompt_partials;
@@ -2924,7 +3127,8 @@ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions op
                                     std::to_string(model.ranks()) + " devices, the context has " +
                                     std::to_string(device.size()));
     }
-    team_ = std::make_unique<RankTeam>(device, team_exchange(model, options));
+    team_ = std::make_unique<RankTeam>(device, team_exchange(model, options),
+                                       team_gather_bytes(model, options));
     for (std::size_t r = 0; r < device.size(); ++r) {
         const RankBinding bind(device, r);
         auto impl = std::make_unique<Impl>(model, device, options, r, team_.get());
@@ -2973,9 +3177,12 @@ void Executor::each_rank(Work&& work, bool parallel) {
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 
 bool Executor::int8_prompts() const noexcept {
-    return impl_->int8_prompts ||
-           std::any_of(peers_.begin(), peers_.end(),
-                       [](const auto& peer) { return peer->int8_prompts; });
+    return impl_->int8_prompts || std::any_of(peers_.begin(), peers_.end(),
+                                              [](const auto& peer) { return peer->int8_prompts; });
+}
+
+std::span<const std::pair<std::uint32_t, double>> Executor::shared_round_seconds() const noexcept {
+    return impl_->shared_round_seconds;
 }
 
 ExecutorMemory Executor::rank_memory(std::size_t rank) const {
@@ -3008,6 +3215,7 @@ ExecutorMemory Executor::memory() const noexcept {
         memory.kv_backed_bytes += peer.kv_backed_bytes;
         memory.workspace_bytes += peer.workspace_bytes;
         memory.vision_encode_bytes += peer.vision_encode_bytes;
+        memory.drafter_bytes += peer.drafter_bytes;
     }
     return memory;
 }
@@ -3276,12 +3484,13 @@ void Executor::draft(std::span<const std::uint32_t> sequences,
                      std::span<const std::int32_t> anchors, std::uint32_t k,
                      std::span<std::int32_t> drafts, std::span<float> confidence,
                      std::span<const ops::SamplingConfig> samplers) {
-    if (team_) {
+    if (team_ && !impl_->model.head_divided()) {
         const RankBinding bind(impl_->device, 0);
         impl_->draft(sequences, anchors, k, drafts, confidence, samplers);
         return;
     }
-    impl_->draft(sequences, anchors, k, drafts, confidence, samplers);
+    each_rank([&](Impl& impl) { impl.draft(sequences, anchors, k, drafts, confidence, samplers); },
+              true);
 }
 
 void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {

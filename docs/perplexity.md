@@ -52,7 +52,7 @@ each format's size and decode speed, are in [`docs/config-calculator.html`](http
 an `fp8` cache with its in-register dequant kernel (as
 `ninfer-serve --fast-prefill-kernel` prefills); `report.json` records it as `fast_prefill_kernel`.
 `--fast-prefill` scores through the lossy prompt routes it turns on (Mistral 5's integer
-products, Muse Glimmer's int8 matrices through cuBLAS); `report.json` records it as `fast_prefill`.
+products, Muse Glimmer's int8 products); `report.json` records it as `fast_prefill`.
 `--gguf-shared-scales` scores a GGUF's products with one activation scale per 128 values;
 `report.json` records it as `gguf_shared_scales`. `--int4-w4a8` scores packed INT4 weights with INT8 activations (`int4_w4a8`).
 Use the [experimental MoE routing options](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing) to compare expert

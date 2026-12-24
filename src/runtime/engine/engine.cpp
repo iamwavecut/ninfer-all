@@ -431,6 +431,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
             "each require Muse Glimmer generation "
             "with --spec dflash2, one slot and no --adaptive-mtp");
     }
+    if (!speculative.batch_draft_tokens.empty() &&
+        (options.purpose != EnginePurpose::Generation ||
+         speculative.backend != SpeculativeBackend::DFlash2 ||
+         !runtime::is_muse_glimmer_artifact(options.artifact_path))) {
+        throw std::invalid_argument(
+            "--batch-draft-tokens requires Muse Glimmer generation with --spec dflash2");
+    }
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
         options.purpose != EnginePurpose::Generation) {
         return options;
@@ -445,17 +452,17 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         // A single request already reserves seven lookup drafts. On Volta and newer,
-        // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
-        // Up to eight slots keep four drafts each: rounds stop where plain steps of as many
-        // requests commit tokens faster (BatchSpeculationGate). With four slots a lone client's
-        // four texts decoded at 190, 277, 258 and 178 tok/s against 98 without drafts on an RTX
-        // 5090 and at 75, 106, 109 and 70 against 45 over two RTX 5060 Ti, two clients at 265
-        // against 193 and 108 against 87 together, four at 369 against 379 and 156 against 160;
-        // eight clients of eight slots at 674 against 693. The IQ3_XXS build gave 169, 278, 299 and
-        // 187 against 114, two clients 280 against 223 and four 398 against 408 on the RTX 5090. A
-        // GGUF's text model costs more a verified row up to eight rows and little more past them, so
-        // on Ampere and newer a lone request's rounds adapt between one and fifteen drafts; older
-        // cards take three. The IQ3_XXS build decoded a 4,097-token document's
+        // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile. Requests
+        // that decode together share the rows of a round as the Engine plans them
+        // (SharedRoundPlanner), and plain steps run where they commit tokens faster
+        // (BatchSpeculationGate). With eight slots, one, four and eight clients that send prompt
+        // after prompt decoded chat at temperature 1 at 160, 552 and 901 tok/s together on an RTX
+        // 5090 against 97, 374 and 701 without drafts, at 99, 348 and 538 against 56, 222 and 437
+        // on an RTX 4090 and at 70, 222 and 313 against 45, 169 and 327 on an RTX 3090; code at
+        // 283, 871 and 1,327, 165, 523 and 729, and 122, 311 and 367. A GGUF's text model costs
+        // more a verified row up to eight rows and little more past them, so on Ampere and newer a
+        // lone request's rounds adapt between one and fifteen drafts; older cards take three. The
+        // IQ3_XXS build decoded a 4,097-token document's
         // summary at 309, 281 and 268 tok/s with three, four and seven drafts on an RTX 5090, 208,
         // 216 and 216 on an RTX 4090, 135, 126 and 120 on an RTX 3090, 93, 92 and 80 on a Tesla
         // V100, 14.8, 12.8 and 10.8 on a P40; a story at 217, 214 and 190, 148, 148 and 141, 99, 91
@@ -469,8 +476,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
         const auto& components = reader.directory().components;
         if (const auto it = components.find("dflash2"); it != components.end()) {
             auto width = SpeculativeOptions::kAutomaticDFlash2Tokens;
-            if (options.max_concurrency == 1 && options.devices.size() <= 1 &&
-                !options.tensor_parallel) {
+            if (options.devices.size() <= 1 && !options.tensor_parallel) {
                 const int capability = head_compute_capability(options);
                 if (models::muse_glimmer::has_gguf_text(reader)) {
                     if (capability >= 80) {
@@ -601,8 +607,11 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (!own_family_artifact(options.artifact_path)) {
-        // A Qwen3.5-core artifact drafts while it serves one request on one Volta or newer device,
-        // with the copy proposals --spec mtp and dflash2 give. 512 tokens each of code, prose,
+        // A Qwen3.5-core artifact drafts on one Volta or newer device with up to
+        // kMaximumSpeculativeRows slots, with the copy proposals --spec mtp and dflash2 give. With
+        // several slots it drafts with the MTP block, whose rounds of several requests stay ahead
+        // of plain steps up to eight clients (docs/performance-qwen.md, "Drafts with several
+        // slots"); the choice below is for one slot. 512 tokens each of code, prose,
         // arithmetic and a file edit, thinking off, on an RTX 3090 at its stock 350 W: the 27B
         // GSQ-RCO IQ3_S decoded 139.0, 134.8, 165.7 and 171.4 tok/s greedy with five DFlash2
         // drafts against 59.8 each without drafts, 128.3, 103.0, 138.8 and 162.2 with three MTP
@@ -627,7 +636,11 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // 327.2, 358.6 and 399.1 sampled against 191.6-192.7; with disk experts, the file in the
         // page cache, 184.2, 294.1, 334.6 and 401.7, then 182.2, 305.2, 346.0 and 386.4 against
         // 190.1-192.0.
-        const int capability = options.max_concurrency == 1 && options.devices.size() <= 1
+        const bool single = options.max_concurrency == 1;
+        // --max-concurrency auto fits as many requests as the memory holds, which drafts would lower.
+        if (!single && options.max_concurrency_auto) { return options; }
+        const int capability = options.max_concurrency <= kMaximumSpeculativeRows &&
+                                       options.devices.size() <= 1
                                    ? head_compute_capability(options)
                                    : 0;
         if (capability < 70) { return options; }
@@ -644,7 +657,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
                                          models::qwen3_5::kOfficialVocabularyRows;
         const bool volta =
             capability < 75 && !models::qwen3_5::stored_as_gguf(reader, "text/layers/0/mlp/down");
-        if (dense && official_vocabulary && (volta || capability >= 80) &&
+        if (single && dense && official_vocabulary && (volta || capability >= 80) &&
             components.contains("dflash2")) {
             speculative.backend      = SpeculativeBackend::DFlash2;
             speculative.draft_tokens = volta ? SpeculativeOptions::kAutomaticVoltaDenseDFlash2Tokens
@@ -652,6 +665,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
         } else if (components.contains("mtp")) {
             speculative.backend      = SpeculativeBackend::Mtp;
             speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+            // A round of several requests drafts one to three tokens a request, whichever commits
+            // tokens fastest.
+            if (!single) { speculative.mtp_policy = MtpDraftPolicy::Adaptive; }
         } else {
             return options;
         }

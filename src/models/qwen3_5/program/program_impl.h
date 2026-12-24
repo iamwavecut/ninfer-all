@@ -633,8 +633,9 @@ struct RequestControl {
     // The request's place in the Program's order of requests: the batch gate's identity of a lone
     // request.
     std::uint64_t serial = 0;
-    // Adaptive MTP: how far this request's drafts survive.
+    // Adaptive MTP: how far this request's drafts survive, and how many of its lookups' copies do.
     MtpAdaptiveSignal mtp_signal;
+    runtime::DraftYield copy_yield;
     // Adaptive MTP with a masked drafter: what this request's rounds commit at either width.
     MaskedWidthSignal masked_signal;
     detail::PhysicalResources active_resources;

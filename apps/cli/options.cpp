@@ -289,7 +289,9 @@ std::string usage_text(const char* argv0) {
            "                                for Inkling 2; dspark for DeepSeek-V4.1 up to 2\n"
            "                                slots; dflash2 for Muse Glimmer with its\n"
            "                                drafter up to 8 slots (7 drafts for one slot\n"
-           "                                on a single Volta or newer GPU, 4 otherwise),\n"
+           "                                on a single Volta or newer GPU, 4 otherwise); on a\n"
+           "                                Volta or newer GPU dflash2 or mtp for Qwen3.8-27B\n"
+           "                                and mtp for Qwen3.6-35B-A3B),\n"
            "                                else none; dspark: the release's\n"
            "                                DSpark drafter\n"
            "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"
@@ -310,6 +312,9 @@ std::string usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --batch-draft-tokens A,B,...  Muse DFlash2: the most drafts a request in a round of\n"
+           "                                two requests, of three and so on, the last for more\n"
+           "                                (0..15; --draft-tokens by default)\n"
            "  --draft-tree N                Muse DFlash2: 1..31 nodes (one slot, F16 KV, greedy)\n"
            "  --draft-gemv-order            Muse DFlash2: keep single-token NVFP4 sums during\n"
            "                                verification (one GPU and slot, F16 KV, slower)\n"
@@ -404,8 +409,9 @@ std::string usage_text(const char* argv0) {
            "                                activations, one scale a token, as the release was\n"
            "                                trained; default BF16\n"
            "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
-           "                                core, and Muse Glimmer NVFP4 on Turing to Ada:\n"
-           "                                --prefill-cublas. Mistral 5: Q8 dense products\n"
+           "                                core, and Muse Glimmer NVFP4 on Turing and Ampere:\n"
+           "                                --prefill-cublas; Muse on Ada: the int8 tensor\n"
+           "                                cores. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
            "                                Experts: E4M3 on Ada and Blackwell, int8 on Ampere).\n"
            "                                Decode keeps its usual routes. Off by\n"
@@ -664,6 +670,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 parse_float(value(arg), "draft-confidence", 0.0F, 1.0F);
         } else if (arg == "--draft-experts") {
             options.speculative.draft_experts = parse_u32(value(arg), "draft-experts", true);
+        } else if (arg == "--batch-draft-tokens") {
+            options.speculative.batch_draft_tokens = product::parse_batch_draft_tokens(value(arg));
         } else if (arg == "--draft-tree") {
             options.speculative.draft_tree = parse_u32(value(arg), "draft-tree");
         } else if (product::switch_option(arg, "draft-gemv-order", [&](bool on) {
