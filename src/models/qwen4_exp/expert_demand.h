@@ -13,7 +13,8 @@ namespace ninfer::models::qwen4_exp {
 inline constexpr int kMaxExperts = 512;
 using RoutedExperts              = std::array<unsigned char, kMaxExperts>;
 
-// `past`: each missing expert's routes in earlier calls, by expert (rank_expert_misses).
+// `past`: each missing expert's routes in earlier calls by its miss's cost, by expert
+// (rank_expert_misses).
 inline ExpertOrder expert_demand(std::span<const std::int32_t> ids,
                                  std::span<const std::int32_t> missing,
                                  std::span<const float, kMaxExperts> past, RoutedExperts& in_use) {

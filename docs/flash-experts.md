@@ -123,8 +123,9 @@ experts (8.0 a token against 3.0 at 16% of the Qwen3.6 model's).
 The other families' caches (`core/expert_delivery`) also take a prompt's routes: a prompt chunk's
 counts join the tier's, scaled down to the sum the decode's counts settle to (four passes of a
 token's routes over 1 - 0.975), so a long prompt weighs no more than a stretch of decode. The first
-decode call after it swaps in every expert with three times the score of the one that leaves, past a
-round's limit. A routing profile seeds the counts at that sum.
+decode call after it swaps in every expert with three times the score of the one that leaves (the
+[costs of their misses](#host-experts-that-do-not-all-fit) left out), past a round's limit. A
+routing profile seeds the counts at that sum.
 
 These caches copy a round's candidates on the side stream after each decode or verification call,
 the oldest first, 4 MiB a call (one expert at least). The copies share the card's copy engine with
@@ -329,7 +330,21 @@ cache, decoded 303.8 tok/s from the shared slots against 325.2 from staging with
 146.5 against 140.9 with 4,304 MiB.
 
 With per-layer staging, experts outside the block remain host experts. The cache, its misses, the CPU share and
-the prompt buffers work as above. One of them is copied from the locked block, or read from the
+the prompt buffers work as above, and a miss on such an expert weighs more in the score that keeps
+an expert in the [cache](#the-expert-cache): twice a pinned one's when ordinary host memory holds it, four
+times when only the files do. The disk stream's shared slots weigh theirs the same way, and so do
+the caches of the other families. Replayed on the two models' recorded routes, with the
+cost of a miss in copies from pinned memory:
+
+| Cache, pinned share of the experts | A file read costs | Flash-Next, a token | Qwen3.6-35B-A3B, 160 experts, a token |
+|---|---|---|---|
+| 16%, 30% | 1.5 | 108.6 to 101.1 | 164.7 to 163.9 |
+| 16%, 30% | 8 | 341.2 to 248.4 | 694.5 to 611.2 |
+| 33%, 50% | 1.25 | 28.1 to 25.1 | 69.7 to 71.2 |
+| 33%, 50% | 3 | 48.1 to 37.8 | 118.9 to 103.8 |
+| 33%, 50% | 8 | 105.2 to 73.8 | 259.3 to 196.8 |
+
+An expert outside the block is copied from the locked block, or read from the
 artifact's files through the OS page cache past it, when a call needs it and no cache slot holds it. The expert profile
 (`--expert-profile`, embedded v4 counts or the built-in counts) keeps such reads rare: the block takes first the most
 routed experts past those the device cache will hold, since a miss falls on them, then the cached

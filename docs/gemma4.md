@@ -786,7 +786,7 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   as any other, so a model of mixed formats spends no slot bytes on room its experts lack. A miss
   the GPU copies takes a free slot of its pool, or the slot of the coldest expert of that pool the
   call does not route, by routes and age, and every four decode passes a round swaps in the warmest
-  experts that the CPU computed, copied behind the calls. A prompt chunk evicts nothing
+  missing experts, copied behind the calls. A prompt chunk evicts nothing
   itself: it promotes its most routed experts from the bank into free slots by device copies, up to
   each layer's share of its pool, and its routes join the tier's counts scaled down to the sum a
   decode settles to, so the first decode call after it swaps in the experts the prompt calls for

@@ -814,6 +814,17 @@ struct ExpertDelivery::Impl {
             layer_pools.push_back(layer.pool);
         }
         tier = std::make_unique<ExpertTier>(widths, layer_pools, options.tier);
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (std::size_t e = 0; e < widths[li]; ++e) {
+                float cost = 1.0F;
+                for (const auto& blob : layers[li].source.experts[e]) {
+                    for (const auto& extent : blob.extents) {
+                        cost = std::max(cost, extent.memory ? kStagedMissCost : kFileMissCost);
+                    }
+                }
+                tier->weigh(li, std::int32_t(e), cost);
+            }
+        }
         set_free();
         if (disk && !direct) {
             round_staging = std::make_unique<PinnedHostBuffer>(
@@ -1757,7 +1768,7 @@ struct ExpertDelivery::Impl {
             if (held >= 0 && bank_state[std::size_t(held)].valid[std::size_t(e)]) { continue; }
             order.emplace_back(int(needed[e] & kCountMask), e);
         }
-        rank_expert_misses(order, [&](std::int32_t e) { return tier->count(li, e); });
+        rank_expert_misses(order, [&](std::int32_t e) { return tier->weight(li, e); });
         std::size_t count = 0;
         if (options.cpu.balance) {
             std::vector<int> pairs;

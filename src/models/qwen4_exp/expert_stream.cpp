@@ -220,10 +220,15 @@ struct ExpertStream::Impl {
         // expert's score (core/expert_tier.h), so the steps after a prompt soon count more than it.
         std::vector<float> share;
         std::vector<std::uint32_t> last; // the call that last routed to each expert
+        std::vector<float> cost;         // of a miss on each, by where its bytes lie
         std::uint32_t calls = 0;
 
+        [[nodiscard]] float weight(std::size_t expert) const {
+            return share[expert] * cost[expert];
+        }
+
         [[nodiscard]] float score(std::size_t expert) const {
-            return share[expert] / float(calls - last[expert] + 1);
+            return weight(expert) / float(calls - last[expert] + 1);
         }
         // As the calls of other layers found it, until the layer's shares or residents change.
         Coldest coldest;
@@ -313,6 +318,12 @@ struct ExpertStream::Impl {
             layer.slot_of.assign(experts, -1);
             layer.share.assign(experts, 0.0F);
             layer.last.assign(experts, 0);
+            layer.cost.assign(experts, 1.0F);
+            for (const auto& bank : spec.experts) {
+                for (std::size_t e = 0; e < experts; ++e) {
+                    layer.cost[e] = std::max(layer.cost[e], bank[e].miss_cost());
+                }
+            }
             for (auto& mirror : layer.mirror) {
                 mirror.assign(experts * layer.entry_size, std::byte{0});
             }
@@ -1257,8 +1268,8 @@ bool ExpertStream::admit(std::size_t layer, std::int32_t expert,
 void ExpertStream::counts(std::size_t layer, std::span<const std::int32_t> experts,
                           std::span<float> out) const {
     std::lock_guard lock(impl_->mutex);
-    const auto& share = impl_->layers.at(layer).share;
-    for (const std::int32_t e : experts) { out[std::size_t(e)] = share[std::size_t(e)]; }
+    const auto& own = impl_->layers.at(layer);
+    for (const std::int32_t e : experts) { out[std::size_t(e)] = own.weight(std::size_t(e)); }
 }
 
 bool ExpertStream::prefetch(std::size_t layer, std::size_t keep, cudaStream_t copies,

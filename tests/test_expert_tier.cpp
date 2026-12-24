@@ -97,7 +97,12 @@ void tier_rounds() {
             "a round leaves the bus to the misses that entered themselves, except in a pool that "
             "none enters");
     capped.admitted(0, 1);
+    capped.admitted(1, 1);
     require(capped.end_pass().empty(), "both pools have misses that enter themselves now");
+    capped.admitted(0, 4);
+    const auto stopped = capped.end_pass();
+    require(stopped.size() == 1 && stopped[0].layer == 1,
+            "a pool that no miss entered since the last round has the round again");
     require(capped.end_pass().size() == 1, "each round counts its own admissions");
     capped.admitted(0, 1);
     capped.set_free(1, 1);
@@ -230,15 +235,16 @@ void tier_settle() {
 // swaps until the first one that does not gain, the best of them over all pools.
 struct PlainTier {
     std::vector<std::uint32_t> pool_of; // by entry
+    std::vector<float> costs;           // of a miss, by entry
     std::vector<float> counts, listed;  // listed: the score as the pass ended, -1 for one not held
     std::vector<std::uint32_t> last;
     std::vector<ExpertTier::State> states;
     std::vector<std::uint32_t> free;
     ExpertTierOptions options;
     std::uint32_t pass = 0, admitted = 0;
-    std::array<bool, 2> admits{}; // whether a miss entered the pool on its own
+    std::array<bool, 2> admits{}; // whether a miss entered the pool since the last round
 
-    float score(std::size_t i) const { return counts[i] / float(pass - last[i] + 1); }
+    float score(std::size_t i) const { return counts[i] * costs[i] / float(pass - last[i] + 1); }
 
     void refresh() {
         for (std::size_t i = 0; i < counts.size(); ++i) {
@@ -310,6 +316,7 @@ struct PlainTier {
             }
             swaps    = std::move(kept);
             admitted = 0;
+            admits   = {};
             for (auto& count : counts) { count *= options.decay; }
         }
         refresh();
@@ -329,7 +336,11 @@ void tier_matches_plain_search() {
     PlainTier plain;
     plain.options = options;
     for (std::uint32_t l = 0; l < kLayers; ++l) {
-        for (std::uint32_t e = 0; e < kExperts; ++e) { plain.pool_of.push_back(l < 2 ? 0 : 1); }
+        for (std::uint32_t e = 0; e < kExperts; ++e) {
+            plain.pool_of.push_back(l < 2 ? 0 : 1);
+            plain.costs.push_back(e % 5 == 0 ? kFileMissCost : e % 5 == 1 ? kStagedMissCost : 1.0F);
+            tier.weigh(l, std::int32_t(e), plain.costs.back());
+        }
     }
     const std::size_t entries = plain.pool_of.size();
     plain.counts.assign(entries, 0);
@@ -636,6 +647,43 @@ void rows() {
     require(row_tasks({}, 8, 16).empty(), "no rows, no tasks");
 }
 
+// Equal routes: the expert whose miss reads a file stays and enters first, also after a reset().
+void miss_costs() {
+    using State = ExpertTier::State;
+    ExpertTier tier({6}, {0}, plain(4, 1));
+    tier.weigh(0, 1, kFileMissCost);
+    tier.weigh(0, 4, kFileMissCost);
+    tier.weigh(0, 3, kStagedMissCost);
+    for (int again = 0; again < 2; ++again) {
+        tier.reset();
+        for (const int e : {0, 1}) { tier.set(0, e, State::Held); }
+        tier.seed(0, std::vector<std::uint64_t>{5, 5, 5, 5, 5, 5}, 0);
+        require(tier.count(0, 1) == 5 && tier.weight(0, 1) == 5 * kFileMissCost &&
+                    tier.score(0, 3) == 5 * kStagedMissCost,
+                "a cost weighs the score and leaves the count");
+        const auto victim = tier.admission_victim(0, std::vector<unsigned char>(6, 0));
+        require(victim.expert == 0, "the expert that pinned memory holds leaves first");
+        std::vector<ExpertTier::Swap> round;
+        for (int pass = 0; pass < 4; ++pass) { round = tier.end_pass(); }
+        require(round.size() == 1 && round[0].in == 4 && round[0].out == 0,
+                "the costliest candidate replaces the cheapest victim");
+    }
+    // A settle asks for three times the routes, whatever the misses cost: expert 1's file does not
+    // bring it in for expert 0, and expert 5, behind it by score, comes.
+    ExpertTier after({6}, {0}, plain(4, 1));
+    after.weigh(0, 1, kFileMissCost);
+    after.set(0, 0, State::Held);
+    after.prompt(0, std::vector<std::uint32_t>{4, 11, 0, 0, 0, 13}, 8);
+    const auto settled = after.settle();
+    require(settled.size() == 1 && settled[0].in == 5 && settled[0].out == 0,
+            "a settle counts the routes, not the cost of a miss");
+    bool refused = false;
+    try {
+        tier.weigh(0, 0, 0.0F);
+    } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "a miss without a cost is refused");
+}
+
 } // namespace
 
 int main() {
@@ -644,6 +692,7 @@ int main() {
         tier_admission();
         tier_matches_plain_search();
         tier_settle();
+        miss_costs();
         split();
         pool();
         rows();

@@ -613,7 +613,8 @@ void located(DeviceContext& device) {
     require(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking) == cudaSuccess, "a stream");
     cache.lend(
         std::vector<ExpertCache::Loan>{{.rank = 0, .base = buffer.p, .bytes = buffer.bytes}});
-    // Expert e of 0..15 routes 60 - 3e times a pass, so the order of the counts is the order of e.
+    // Expert e of 0..15 routes 60 - 3e times a pass. A miss on one in the files costs four times
+    // a pinned one's (0, 3, 6, ...), so the files' warmest eight score above every pinned expert.
     std::vector<std::int32_t> ids;
     for (int e = 0; e < 16; ++e) { ids.insert(ids.end(), std::size_t(60 - 3 * e), e); }
     const auto until = [&](std::size_t l, std::size_t size, const std::string& label) {
@@ -631,21 +632,22 @@ void located(DeviceContext& device) {
         cache.observe(0, ids, true);
         cache.adapt();
     }
-    require(until(0, 8, "a round from the files") == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7}),
-            "a round fills the slots from both places, the most routed experts first");
+    const std::vector<int> costly{1, 2, 4, 5, 7, 8, 10, 11};
+    require(until(0, 8, "a round from the files") == costly,
+            "a round fills the slots with the experts whose misses would cost the most");
     require(files.read_bytes() >= 5 * 10240 && cache.stats().admitted == 8,
             "the files serve the experts without pinned bytes");
 
-    // A wide pass takes the lent half back; its return refills it from both places.
+    // A wide pass takes the lent half back; its return refills it.
     cache.reclaim(0, transfer);
     require(cudaMemsetAsync(buffer.p, 0xab, buffer.bytes, transfer) == cudaSuccess &&
                 cudaStreamSynchronize(transfer) == cudaSuccess,
             "a wide pass writes the buffer");
-    require(model.cached(0, "reclaimed") == std::vector<int>({0, 1, 2, 3}),
-            "the most routed experts stay");
+    require(model.cached(0, "reclaimed") == std::vector<int>({1, 2, 4, 5}),
+            "the costliest experts stay");
     cache.give_back(0, transfer);
-    require(until(0, 8, "a refill from the files") == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7}),
-            "the returned slots take the most routed experts again");
+    require(until(0, 8, "a refill from the files") == costly,
+            "the returned slots take the costliest experts again");
 
     // An admission taken back leaves its slot and a null entry; a pinned expert's is its bytes.
     cache.hand_over(1);

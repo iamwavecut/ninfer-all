@@ -3,6 +3,7 @@
 // Where the routed experts of a Qwen3.8-Flash-Next layer sit in the artifact's files, for disk
 // residency. The model binds these at load; the miss service reads by them.
 
+#include "core/expert_tier.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 
@@ -41,6 +42,11 @@ struct ExpertLocation {
     std::uint64_t      scale_bytes = 0;
     const std::byte* pinned_scales = nullptr;
     const std::byte* locked_scales = nullptr;
+
+    // What a miss on the expert costs a device cache (core/expert_tier.h).
+    [[nodiscard]] float miss_cost() const noexcept {
+        return pinned != nullptr ? 1.0F : locked != nullptr ? kStagedMissCost : kFileMissCost;
+    }
 };
 
 } // namespace ninfer::models::qwen4_exp

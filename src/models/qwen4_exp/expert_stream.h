@@ -121,7 +121,7 @@ public:
     // next call (tables()).
     bool admit(std::size_t layer, std::int32_t expert, std::span<const unsigned char> in_use,
                Admitted& out);
-    // The share of its layer's routes of each of `experts`, by expert.
+    // The share of its layer's routes of each of `experts` by its miss's cost, by expert.
     void counts(std::size_t layer, std::span<const std::int32_t> experts,
                 std::span<float> out) const;
     // Takes back admissions whose copies could not be made (a failed read) and whose table entries

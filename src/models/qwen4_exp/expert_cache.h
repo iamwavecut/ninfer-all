@@ -193,7 +193,7 @@ public:
     // miss until the next observe.
     bool admit(std::size_t layer, std::int32_t expert, std::span<const unsigned char> in_use,
                Admitted& out);
-    // The tier's count of each of `experts`, by expert.
+    // The tier's count of each of `experts` by its miss's cost, by expert.
     void counts(std::size_t layer, std::span<const std::int32_t> experts,
                 std::span<float> out) const;
     // As admit, but only into a free slot: no expert leaves the cache. A wide prompt call's slot

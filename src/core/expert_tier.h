@@ -4,7 +4,9 @@
 // and verification calls route to them, for every MoE family with host or disk experts. Each such
 // call adds one to the count of every (token, expert) pair it routes. An expert's score is its
 // count over the passes since a call last routed to it, plus one (LFRU: least frequently and
-// recently used), and the held expert of the lowest score is the coldest.
+// recently used), and the held expert of the lowest score is the coldest. Where host memory pins
+// only a part of the experts, a miss on another one costs more, and its score counts by that cost
+// (weigh()).
 //
 // A miss the GPU copies anyway takes the slot of the coldest expert its call does not route: its
 // copy crosses the bus either way. A miss the CPU computes moves no expert bytes and enters only
@@ -46,6 +48,11 @@ struct ExpertTierOptions {
     float settle_ratio  = 3.0F;
 };
 
+// What a miss costs by where the expert's bytes lie, against one that a copy reads from pinned
+// memory: from ordinary host memory, which passes a staging buffer, and from the artifact's files.
+inline constexpr float kStagedMissCost = 2.0F;
+inline constexpr float kFileMissCost   = 4.0F;
+
 class ExpertTier {
 public:
     enum class State : std::uint8_t { Out, Pending, Held };
@@ -61,9 +68,14 @@ public:
     void route(std::size_t layer, std::span<const std::int32_t> ids);
     void route(std::size_t layer, std::int32_t expert, float pairs);
 
+    // What a miss on the expert costs, 1 by default; before the first route. reset() keeps it.
+    void weigh(std::size_t layer, std::int32_t expert, float cost);
+
     void set(std::size_t layer, std::int32_t expert, State state);
     [[nodiscard]] State state(std::size_t layer, std::int32_t expert) const;
     [[nodiscard]] float count(std::size_t layer, std::int32_t expert) const;
+    // The count by the miss's cost, and the score.
+    [[nodiscard]] float weight(std::size_t layer, std::int32_t expert) const;
     [[nodiscard]] float score(std::size_t layer, std::int32_t expert) const;
     // Free slots of `pool` a round may fill without a victim.
     void set_free(std::uint32_t pool, std::uint32_t slots);
@@ -108,9 +120,9 @@ public:
     [[nodiscard]] std::vector<Swap> end_pass();
     // Every swap the counts call for now, best gain first, without the round's cap and without a
     // pass or a decay: after a prompt has joined its routes (prompt()), the cache its reply starts
-    // with. A candidate needs `settle_ratio` times its victim's score: a prompt routes to nearly
-    // every expert, which evens out their ages, and each swap's slot serves nobody until its copy
-    // has landed.
+    // with. A candidate needs `settle_ratio` times its victim's score, the costs of their misses
+    // left out: a prompt routes to nearly every expert, which evens out their ages, and each
+    // swap's slot serves nobody until its copy has landed.
     [[nodiscard]] std::vector<Swap> settle();
 
 private:
@@ -120,10 +132,13 @@ private:
         State state        = State::Out;
     };
 
-    [[nodiscard]] float score(const Entry& entry) const noexcept {
-        return entry.count / float(pass_ - entry.last + 1);
+    [[nodiscard]] float score_of(std::size_t i) const noexcept {
+        const Entry& entry = entries_[i];
+        return entry.count * costs_[i] / float(pass_ - entry.last + 1);
     }
     void refresh_cold();
+    // The swaps that gain, at most `cap`; those that evict need a candidate of `ratio` times its
+    // victim's count by age.
     [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap, float ratio) const;
     [[nodiscard]] std::size_t index(std::size_t layer, std::int32_t expert) const;
 
@@ -131,6 +146,7 @@ private:
     std::vector<std::uint32_t> experts_, pools_;
     std::vector<std::size_t> offset_; // first entry of each layer
     std::vector<Entry> entries_;
+    std::vector<float> costs_;        // by entry
     std::vector<std::uint32_t> free_; // by pool
     // By pool: held entries with their scores as the last pass ended, coldest first (lower entry
     // first among equal scores), and the first one still held. Within a pass a score only rises (a
@@ -143,7 +159,7 @@ private:
     static constexpr std::size_t kColdOrdered = 512;
     void order_cold(std::uint32_t pool, std::size_t at);
     std::vector<std::uint32_t> layer_of_; // by entry
-    std::vector<unsigned char> admits_;   // by pool: whether a miss entered it since reset()
+    std::vector<unsigned char> admits_;   // by pool: whether a miss entered it since the last round
     std::uint32_t pass_ = 0, admitted_ = 0; // admitted_: since the last round
 };
 

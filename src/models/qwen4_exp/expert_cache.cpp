@@ -257,6 +257,18 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
     }
     staging_ = std::make_unique<PinnedHostBuffer>(std::max<std::size_t>(staging_bytes, 64));
     tier_    = std::make_unique<ExpertTier>(experts_per_layer, pools, tier);
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        const auto& banks = layers_[index].banks;
+        for (std::size_t e = 0; e < experts_per_layer[index]; ++e) {
+            float cost = 1.0F;
+            for (const auto* bank : {&banks.gate, &banks.up, &banks.down}) {
+                if (bank->host[e] == nullptr) {
+                    cost = std::max(cost, bank->located[e].miss_cost());
+                }
+            }
+            tier_->weigh(index, std::int32_t(e), cost);
+        }
+    }
     if (last_is_mtp && !layers_.empty()) { mtp_ = layers_.size() - 1; }
     if (profile != nullptr) { profile_ = *profile; }
     for (std::size_t index = 0; index < layers_.size(); ++index) {
@@ -628,7 +640,7 @@ void ExpertCache::hand_over(std::size_t index) {
 void ExpertCache::counts(std::size_t index, std::span<const std::int32_t> experts,
                          std::span<float> out) const {
     std::lock_guard lock(mutex_);
-    for (const std::int32_t e : experts) { out[std::size_t(e)] = tier_->count(index, e); }
+    for (const std::int32_t e : experts) { out[std::size_t(e)] = tier_->weight(index, e); }
 }
 
 bool ExpertCache::admit(std::size_t index, std::int32_t expert,

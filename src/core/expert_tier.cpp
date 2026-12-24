@@ -21,6 +21,7 @@ ExpertTier::ExpertTier(std::vector<std::uint32_t> experts, std::vector<std::uint
         offset_.push_back(entries_.size());
         entries_.resize(entries_.size() + experts_[l]);
         layer_of_.resize(entries_.size(), std::uint32_t(l));
+        costs_.resize(entries_.size(), 1.0F);
         pool_count = std::max(pool_count, pools_[l] + 1);
     }
     free_.assign(pool_count, 0);
@@ -54,6 +55,13 @@ void ExpertTier::route(std::size_t layer, std::int32_t expert, float pairs) {
     entry.last = pass_;
 }
 
+void ExpertTier::weigh(std::size_t layer, std::int32_t expert, float cost) {
+    if (!std::isfinite(cost) || cost <= 0) {
+        throw std::invalid_argument("expert tier: a miss costs more than nothing");
+    }
+    costs_[index(layer, expert)] = cost;
+}
+
 void ExpertTier::set(std::size_t layer, std::int32_t expert, State state) {
     entries_[index(layer, expert)].state = state;
 }
@@ -66,8 +74,13 @@ float ExpertTier::count(std::size_t layer, std::int32_t expert) const {
     return entries_[index(layer, expert)].count;
 }
 
+float ExpertTier::weight(std::size_t layer, std::int32_t expert) const {
+    const std::size_t i = index(layer, expert);
+    return entries_[i].count * costs_[i];
+}
+
 float ExpertTier::score(std::size_t layer, std::int32_t expert) const {
-    return score(entries_[index(layer, expert)]);
+    return score_of(index(layer, expert));
 }
 
 void ExpertTier::set_free(std::uint32_t pool, std::uint32_t slots) { free_.at(pool) = slots; }
@@ -137,7 +150,7 @@ void ExpertTier::refresh_cold() {
     for (auto& list : cold_) { list.clear(); }
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         if (entries_[i].state == State::Held) {
-            cold_[pools_[layer_of_[i]]].emplace_back(score(entries_[i]), i);
+            cold_[pools_[layer_of_[i]]].emplace_back(score_of(i), i);
         }
     }
     // Most passes admit a few misses: the coldest few hundred serve every scan of a pass.
@@ -175,7 +188,7 @@ ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer,
         const auto e          = std::int32_t(i - offset_[l]);
         if (entries_[i].state != State::Held) { continue; }
         if (l == layer && std::size_t(e) < busy.size() && busy[std::size_t(e)] != 0) { continue; }
-        const float now = score(entries_[i]);
+        const float now = score_of(i);
         if (coldest.expert < 0 || now < least) {
             coldest = {l, e};
             least   = now;
@@ -194,9 +207,9 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap, float rat
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         const std::uint32_t pool = pools_[layer_of_[i]];
         if (entries_[i].state == State::Held) {
-            victims[pool].emplace_back(score(entries_[i]), i);
+            victims[pool].emplace_back(score_of(i), i);
         } else if (entries_[i].state == State::Out && entries_[i].count >= options_.min_count) {
-            candidates[pool].emplace_back(-score(entries_[i]), i);
+            candidates[pool].emplace_back(-score_of(i), i);
         }
     }
     const auto split = [&](std::size_t i) {
@@ -218,7 +231,12 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap, float rat
             }
             if (next == std::min(out.size(), cap)) { break; }
             const float gain = -in[c].first - out[next].first;
-            if (gain <= 0 || -in[c].first < ratio * out[next].first) { break; }
+            if (gain <= 0) { break; }
+            // The ratio compares the routes alone: a dear miss is no reason to copy sooner.
+            if (-in[c].first / costs_[in[c].second] <
+                ratio * out[next].first / costs_[out[next].second]) {
+                continue;
+            }
             const auto [victim_layer, victim] = split(out[next++].second);
             swaps.push_back({layer, expert, victim_layer, victim, gain});
         }
@@ -243,8 +261,9 @@ std::vector<ExpertTier::Swap> ExpertTier::end_pass() {
     std::vector<Swap> result;
     ++pass_;
     if (options_.every != 0 && pass_ % options_.every == 0) {
-        result    = round_swaps(options_.swaps, 1.0F);
+        result    = round_swaps(options_.swaps, 0.0F);
         admitted_ = 0;
+        std::fill(admits_.begin(), admits_.end(), 0);
         for (auto& entry : entries_) { entry.count *= options_.decay; }
     }
     refresh_cold();
