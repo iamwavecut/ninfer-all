@@ -10,7 +10,7 @@ Divide the work inside each layer by heads, rows or experts.
 instead of dealing layers out. It targets decode: each card reads only its share of the weights for
 every token. Qwen3.8-Flash-Next divides its layers too ([tensor parallelism of
 Qwen3.8-Flash-Next](#tensor-parallelism-of-qwen38-flash-next)); Gemma 4, Flint,
-DeepSeek-V4.1-Flash and Inkling 2 divide only their routed experts ([expert parallelism of the
+DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash divide only their routed experts ([expert parallelism of the
 other MoE families](#expert-parallelism-of-the-other-moe-families)).
 
 - **The shares.** Rank r holds a contiguous range of GDN key heads with the value heads that read
@@ -615,7 +615,9 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   down rows and the FP32 sum of the expert parts round differently than one device, so logits are
   close to one device's, not identical.
 - **Refused.** Host or disk experts and native expert banks (`--expert-residency device` with GGUF
-  banks only), `--kv-resident` and `--stage-layers`.
+  banks only), `--embedding-residency host` and `--stage-layers`. `--kv-resident` below the context
+  length runs only on two devices with Qwen4-35B-A3B without a loop adapter: one request,
+  `--kv-dtype int8`, and plain decoding or 1 to 15 MTP drafts without lookup or sampled drafts.
 - **Measured** (2026-10-27; GSQ-RCO Q2_0 with `--no-ngram-table`, the workload of [the
   measurements above](#tensor-parallelism), against two pipeline stages and master's expert
   parallelism). It is a decode trade: every layer crosses the bus twice per step, which a long
@@ -699,7 +701,8 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
 
 ### Expert parallelism of the other MoE families
 
-Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano and Inkling 2 keep every layer on rank 0 and divide only the
+Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash (with device experts
+only) keep every layer on rank 0 and divide only the
 routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
 `--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
 `[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint, Inkling 2 and Mistral 5 Nano with device experts) each block's experts
@@ -707,9 +710,11 @@ ranked by a routing profile's counts (`--expert-profile`, then embedded v4 count
 lower id first on a tie) are dealt in rank order, so rank 0 holds the block's most routed
 (`models::place_experts`); the startup line then gives each rank's count and its share of the
 profile's routes. Rank 0 runs attention, the
-router, the shared expert, the head, the drafters and Vision, as one device does (Inkling 2 also
+router, the shared expert, the drafters and Vision, as one device does (Inkling 2 also
 its depth mixes and controllers; it has no shared expert, and its pairs' expert scales travel with
-the weights). Inkling 2's decode text over two RTX 3090s equals one card's byte for byte, and its
+the weights). It also runs the head, except that Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2
+divide the rows of a GGUF head over the ranks for calls of up to eight tokens where every other card
+has room for its rows (`models::DividedHead`). Inkling 2's decode text over two RTX 3090s equals one card's byte for byte, and its
 DSpark rounds draft there by default ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#measurements)).
 
 - **A MoE call** (`ExpertParallelExchange`, `core/expert_parallel.h`). Rank 0 routes the call, then

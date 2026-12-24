@@ -92,8 +92,9 @@ their ggml blocks kept as stored.
 It shares the Qwen3.5 frontend (tokenizer, chat template, output channels and Gemma's tool-call
 markup), runs one to 64 sequences in prompt chunks of 2048 tokens (narrower where memory is
 short) with an F16 KV cache or any
-`--kv-dtype` format, drafts with the release's multi-token-prediction assistant (the artifact's
-`mtp` component, `--spec mtp`),
+`--kv-dtype` format but `bf16p`, `mxfp8` and the sealed ones, drafts with the release's
+multi-token-prediction assistant (the artifact's `mtp` component, `--spec mtp`), a DSpine drafter
+(`--spec dspine`) or, on the 31B, a DFlash or DSpark one (the `dflash` and `dspark` components),
 encodes images and video with the release's vision tower (the artifact's `vision` component, from
 its llama.cpp mmproj; resident, streamed from pinned memory, or FP32 on CPU threads), and has no
 pipeline stages; several GPUs divide the 26B's routed experts (`--tensor-parallel`), and the 31B,
@@ -103,8 +104,8 @@ family converted from a llama.cpp GGUF of Recursive's release (Unsloth's UD-Q4_K
 blocks kept as stored. It shares the Qwen3.5 frontend in a Flint dialect (its pre-tokenizer, the
 role-marker chat template, reasoning the model opens itself, GLM-4.7 tool calls), runs one to 64
 sequences in prompt chunks of 2048 tokens with an F16 KV cache (or its full-attention blocks in
-`int8`, `rk8v4` or `rk4v4` planes or sealed pages), drafts by context lookup only (`--lookup-ngram`; Recursive
-publishes no draft model), and has no vision, rotation scaling or pipeline stages; several GPUs
+any `--kv-dtype` format but `bf16p`), drafts with a DSpine drafter (`--spec dspine`) or by context
+lookup (`--lookup-ngram`; Recursive publishes no draft model), and has no vision, rotation scaling or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
 DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`; `src/models/deepseek_v41`,
 `runtime/engine/deepseek_v41_core`) is a fifth explicit family converted from ISTA-DASLab's
@@ -113,8 +114,9 @@ Qwen3.5 frontend in a DeepSeek dialect (the converter's transcription of the rel
 its chat template, DSML tool calls, reasoning opened by the prompt), runs one to 64 sequences in
 prompt chunks of 2048 tokens with FP8/FP4 caches, keeps the release's FP8/FP4 attention roundings,
 drafts with the release's DSpark drafter (the `dspark` component, from beamster's STQ pack or
-Unsloth's GGUF; `--spec dspark`) or by context lookup, and keeps its routed experts in pinned host
-memory or in the artifact's files (read into bounded buffers, never mapped), CPU threads computing a
+Unsloth's GGUF; `--spec dspark`), a DSpine drafter (`--spec dspine`) or by context lookup, and keeps
+its routed experts on the GPU, in pinned host memory or in the artifact's files (read into bounded
+buffers, never mapped), CPU threads computing a
 share of a decode call's misses from the stored IQ1/IQ2 blocks while the GPU copies the rest. Its
 Engram table is embedded or a separate table artifact (`--ngram-table`), read a row at a time or
 held in RAM. It encodes images with the release's vision tower (the artifact's `vision` component,
@@ -131,9 +133,9 @@ layers run as 48 visits, the core layers three times with the same weights, each
 keys, values and convolution histories. It shares the Qwen3.5 frontend in an Inkling dialect (the
 release's message blocks, reasoning and JSON tool-call blocks that the model opens itself), runs
 one to 64 sequences in prompt chunks of 2048 tokens with its full-attention visits' KV in MXFP8
-(the default), `int8`, `rk8v4` or `rk4v4` planes, sealed pages or F16, the windowed rings F16, drafts with the
-release's DSpark drafter (the `dspark` component; without `--spec` while one request runs) or by
-context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-omega`), encodes
+(the default), F16 or any other `--kv-dtype` format but `bf16p`, the windowed rings F16, drafts with the
+release's DSpark drafter (the `dspark` component; without `--spec` while one request runs), a
+DFlash2 one (the `dflash2` component), a DSpine one (`--spec dspine`) or by context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-omega`), encodes
 images with the release's vision tower (the `vision` component; resident or streamed from pinned
 memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
@@ -146,8 +148,8 @@ experts of width 768, ten a token. It shares the Qwen3.5 frontend in a Mistral d
 the release's template, `[THINK]` reasoning, v15 tool calls), runs one to 64 sequences in prompt
 chunks of 8192 tokens (spans of up to 65,536) with its
 attention rows in E4M3 (`fp8`, the default), BF16, six lossy formats or sealed pages, drafts with its
-MTP block (one to three drafts; without `--spec` two while one request runs, beside a context lookup
-of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
+MTP block (one to three drafts; without `--spec` two at one request, or up to two requests with host
+experts, beside a context lookup of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
 pinned memory), and keeps its routed experts on the GPU, in pinned host memory or in the artifact's
 files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`, on the devices or from host or disk). Flash
@@ -160,8 +162,8 @@ IQ3_XXS) in the GGUF's own blocks: 52 blocks, three of each four over a 2048-tok
 rotary positions and the fourth over the whole context without them, gated attention and capped
 logits. It shares the Qwen3.5 frontend in a Muse dialect (messages that name their recipient,
 reasoning in `self` messages, ATEM tool calls, reasoning efforts), runs one to 64 sequences in
-prompt chunks of 2048 tokens with its full-attention blocks' KV in F16 or `int8`, `rk8v4` or
-`rk4v4` planes or sealed pages, the sliding rings F16, drafts with the release's DFlash2 drafter
+prompt chunks of 2048 tokens with its full-attention blocks' KV in F16 or any
+other `--kv-dtype` format but `bf16p`, the sliding rings F16, drafts with the release's DFlash2 drafter
 (the `dflash2` component) or by context lookup, encodes images and video with the release's vision
 tower (the `vision` component, resident or streamed from pinned memory), applies OpenUncensored's
 runtime ablation where the artifact carries it (the `ablation` component), and runs without rotation
@@ -212,10 +214,12 @@ places by remaining work), no active-request preemption, and one compact decode 
 Tensor parallelism (`--tensor-parallel`) divides the GDN heads, the attention's KV heads with their
 cache and the dense FFN rows or routed experts of a Qwen3.5-core model over the devices
 in shares sized to each card (`--tensor-split`, or measured bandwidth and free memory), with the
-head, the shared expert and MTP on the first; Qwen3.8-Flash-Next divides its GDN key heads,
-sparse-attention KV heads and routed experts the same way, every device keeping the
-hyper-connection stack; the other MoE families divide only their routed experts (expert
-parallelism, an exact fixed-point sum of the devices' parts).
+shared expert on the first, and divides the rows of the output and proposal heads and MTP's
+attention and dense FFN in decode; Qwen3.8-Flash-Next divides its GDN key heads, sparse-attention
+KV heads, shared and routed experts and head rows the same way, every device keeping the
+hyper-connection stack; the other MoE families divide their routed experts (expert parallelism, an
+exact fixed-point sum of the devices' parts), and Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2
+also the rows of a GGUF head in calls of up to eight tokens where the other cards have room.
 Generation and offline CausalScoring use the same public `.ninfer` Engine route. Delivered
 capabilities and commands are documented in `README.md`, the product guides, and executable
 `--help`. New mathematical architectures, execution platforms, large-scale/preemptive continuous

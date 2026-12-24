@@ -163,7 +163,8 @@ overlay's defaults (two passes, no LoopCD, `prev` when not given):
 
 ```bash
 hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash --revision fd4a69459657a8198257ce1c171ab2e52b606562 \
-  --include 'loop.json' 'entry.safetensors' 'core/*' 'coda/*' 'checkpoints/r5a-000250/*' \
+  --include 'loop.json' --include 'entry.safetensors' --include 'core/*' --include 'coda/*' \
+  --include 'checkpoints/r5a-000250/*' \
   --local-dir loop-dsv41
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 config.json --local-dir DeepSeek-V4.1-Flash-1017
 python3 -m tools.convert --model DeepSeek-V4.1-Flash-1017 --recipe loop_adapter --components loop \
@@ -181,9 +182,11 @@ releases' loader takes them without the file:
 
 ```bash
 hf download 0xMagnus/Looped-DeepSeek-V4.1-Flash-1214 --revision 6f869ec5cbde21527b6e0b90abc17cdbf73b33f1 \
-  --include 'loop.json' 'entry.safetensors' 'halt_head.*' 'core/*' 'coda/*' --local-dir loop-1214-magnus
+  --include 'loop.json' --include 'entry.safetensors' --include 'halt_head.*' \
+  --include 'core/*' --include 'coda/*' --local-dir loop-1214-magnus
 hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214 --revision ff3424b7825e0ddbb5646e75cbdd5dd76516df62 \
-  --include 'loop.json' 'entry.safetensors' 'halt_head.*' 'core/*' 'coda/*' --local-dir loop-1214-titus
+  --include 'loop.json' --include 'entry.safetensors' --include 'halt_head.*' \
+  --include 'core/*' --include 'coda/*' --local-dir loop-1214-titus
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 config.json --local-dir DeepSeek-V4.1-Flash-1214
 python3 -m tools.convert --model DeepSeek-V4.1-Flash-1214 --recipe loop_adapter --components loop \
   --source loop=loop-1214-magnus --loop-passes 3 --loop-cd-omega 0.3 --device cpu \

@@ -112,9 +112,9 @@ GGUF, byte for byte, and nothing is requantized. The one exception is the GDN co
 (`ssm_alpha`, `ssm_beta`), which the Engine takes in BF16: an export that stores them as Q8_0
 blocks, as Underdog-Saluki's releases do, has their values rounded to BF16.
 `--source mtp=HEAD.safetensors` replaces the file's MTP head with another one, such as the looped
-release's calibrated head, whose projections take the official recipe's Q8 rows. An untied BF16
-output head, which some community builds keep beside their blocks, is stored as `bf16` with the same
-words; no other unquantized type is accepted. Every block type that llama.cpp multiplies is supported
+release's calibrated head, whose projections take the official recipe's Q8 rows. BF16, F16
+and F32 matrices, such as the untied BF16 output head of some community builds, are stored as
+`bf16`; an F16 or F32 value that BF16 does not hold stops the conversion. Every block type that llama.cpp multiplies is supported
 ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)). The recipe undoes llama.cpp's Qwen3.5 exporter
 conventions the same way `bonsai2_27b_ternary` does, by row gathers and exact small-tensor
 transforms. The one convention a row copy cannot undo is the tiled value-head order of the GDN
@@ -332,8 +332,8 @@ earlier layout of ISTA-DASLab's llama.cpp branch. It checks the GGUF's metadata 
 (the block geometry, the compression ratios, the hyper-connections, the expert widths and scale,
 the Engram blocks and the ranges of their hash constants) and imports every row as stored. A build
 with fewer routed experts per block than the release, such as the Coder, converts with its GGUF's
-expert count. The release ships no Jinja chat
-template: the recipe stores its own transcription of the release's encoder and generation defaults
+expert count. The release's own `chat_template.jinja`
+is not NInfer's: the recipe stores its own transcription of the release's encoder and generation defaults
 ([`templates/deepseek_v41`](../tools/convert/templates/deepseek_v41)) unless `--model` or
 `--resource` provides them. `--components text` stores the model alone, naming its table by the
 SHA-256 of its rows, and `engram` that table artifact, the layout the published conversions use;

@@ -115,8 +115,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 
 Not built for this family: the `--kv-dtype` formats (the caches hold the release's FP8/FP4 codes), MTP, DFlash
 and n-gram copy drafts, DSpark drafts while three or more requests decode, rotation scaling
-(`--rope-yarn`, `--rope-scaling-factor`: the compressed blocks carry the release's own YaRN), video
-and the CPU vision tower, pipeline stages, and of the context cache the shared paged KV pool.
+(`--rope-yarn`, `--rope-scaling-factor`: the compressed blocks carry the release's own YaRN), video,
+the CPU vision tower and pipeline stages.
 Several GPUs divide the routed experts instead (`--devices 0,1
 --tensor-parallel` with host or disk experts: each device its own banks, cache, copies and CPU
 share (each device's CPU pool on cores of its own; the pools share the threads one device's pool takes alone, the default or `--expert-cpu-threads`), prompts in [spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) as on one device; the [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
@@ -160,8 +160,9 @@ instead of 613-616 tokens/s with the synchronous loop, with the same perplexity.
 
 The converter reads the weights from the GGUF shards, the Engram GGUF, the drafter of beamster's
 Sushi STQ pack and the vision tower's mmproj, and the tokenizer and configuration from the base
-release. The release ships no Jinja chat template; the converter stores its own transcription of
-the release's encoder (`tools/convert/templates/deepseek_v41`).
+release. The converter stores its own transcription of the release's encoder
+(`tools/convert/templates/deepseek_v41`) as the chat template. Leave the release's
+`chat_template.jinja` out of the `--model` directory: a template found there replaces NInfer's.
 
 ```bash
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 config.json tokenizer.json tokenizer_config.json \
@@ -307,7 +308,7 @@ matrix it answers nonsense. The IQ2_XXS artifact and the table convert with thes
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 8108c1f477ea07125394e8be834696f6f9b13cfe \
   --exclude 'assets/*' --exclude 'inference/examples/*' --local-dir models/ds1214/release
 hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \
-  --revision ba936ab8c9ed1702ff31a9425c25d002c1fb5de1 --include 'IQ2_XXS/*' SHA256SUMS \
+  --revision ba936ab8c9ed1702ff31a9425c25d002c1fb5de1 --include 'IQ2_XXS/*' --include SHA256SUMS \
   --local-dir models/ds1214/atomic
 hf download beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw \
   --revision 46af6eb13ef4033b1b698fcd4b743772dbb64562 --include config.json \
@@ -587,8 +588,8 @@ cache and its rounds):
 ## The CPU share
 
 A decode or verification call of up to eight tokens, or one of 9 to 64 tokens whose
-experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)) and that routes to fewer than
-half the block's experts, leaves part of its missing experts to CPU threads, which compute them from
+experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)), leaves
+part of its missing experts to CPU threads, which compute them from
 the stored blocks while the GPU copies and runs the rest; the GPU then adds the CPU's sums to its
 own:
 
@@ -612,8 +613,7 @@ own:
   with three quarters of them and 17.2 with half. So `auto` copies every miss of disk experts; a
   share below `1` still gives the CPU its part.
 
-A call routing to half the block's experts or more, a call on the matrix kernel and every prompt
-chunk copy every miss.
+A call on the matrix kernel and every prompt chunk copy every miss.
 
 ## The Engram table
 

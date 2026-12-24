@@ -355,5 +355,4 @@ selections and the width gates are on the
 
 Qualification: the e4m3 fragment and codec tests against an independent FP32 accumulator (bound
 2^-10 of magnitude), the five production shapes through their real dispatch against the same
-oracle, and the perplexity A/B above. The A16 build for the comparison is a full reconfigure with
-the option off, verified by the macro's absence from its compile commands.
+oracle, and the perplexity A/B above.

@@ -201,7 +201,7 @@ case "$model_key/$profile" in
         default_context=262144; default_concurrency=2; default_chunk=2048
         spec_label="MTP${NINFER_DRAFT_TOKENS:-3} + draft head, Q6 head, two lanes" ;;
       none)
-        spec_args=()
+        spec_args=(--spec none)
         memory_args=()
         default_context=262144; default_concurrency=2; default_chunk=2048
         spec_label='no speculation' ;;
@@ -230,7 +230,7 @@ case "$model_key/$profile" in
     case "$SPEC" in
       mtp)  spec_args=(--spec mtp --draft-tokens "${NINFER_DRAFT_TOKENS:-3}" --lm-head-draft --mtp-experts-q4)
             spec_label="MTP${NINFER_DRAFT_TOKENS:-3} + draft head" ;;
-      none) spec_args=(); spec_label='no speculation' ;;
+      none) spec_args=(--spec none); spec_label='no speculation' ;;
       *) printf 'NINFER_SPEC must be mtp or none, got %s\n' "$SPEC" >&2; exit 2 ;;
     esac
     # rk4v4 fits three lanes at the full context even beside a desktop (2026-09-24; four fall 48 MB

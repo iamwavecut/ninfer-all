@@ -19,9 +19,6 @@ to the build inputs (`scripts/check-host-compile.py`), but that host check build
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
 without the Toolkit on `PATH`. It has no GPU and does not qualify inference or performance.
-The October 22 [dual-CUDA release run](https://github.com/iamwavecut/ninfer-all/actions/runs/39741764110)
-completed native linking, device-image checks, startup checks, archive verification and upload
-for both variants.
 The Windows-only DirectStorage option below has not been run.
 
 MSVC builds delay-load `nvcuda.dll`, so `--help` can run without an NVIDIA driver.
@@ -69,12 +66,14 @@ Ninja generator, and builds into `build-ninja`:
 .\scripts\build.ps1                       # configure and build
 .\scripts\build.ps1 -Test                 # then run the test suite
 .\scripts\build.ps1 -Target ninfer-serve  # one target
-.\scripts\build.ps1 -Arch 89              # another architecture (75, 80, 86 or 89)
+.\scripts\build.ps1 -Arch 89              # another architecture (60, 61, 70, 75, 80, 86 or 89)
 ```
 
 The same build by hand:
 
 ```powershell
+cmake '-DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources' '-DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS' `
+  -P cmake/FetchMediaSources.cmake
 cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DCMAKE_TOOLCHAIN_FILE=C:\path\to\vcpkg\scripts\buildsystems\vcpkg.cmake `
   -DVCPKG_TARGET_TRIPLET=x64-windows -DCMAKE_CUDA_ARCHITECTURES=86
@@ -284,10 +283,7 @@ package into the same folder and extract the first with 7-Zip. Keep the backend 
 images. Archive names use the platform, CUDA version, GPU architectures and 12-character source commit,
 for example `ninfer-windows-x64-cuda13.4-sm75-80-86-89-120a-0123456789ab.7z.001`.
 
-The previous static-EXE layout produced CUDA 13.4 executables of about 1.95 GB each, plus a 313 MB
-GGML DLL. Its package was 6.73 GB unpacked and 6.37 GB archived. The shared-runtime layout removes
-this duplication between commands. Its actual linked sizes and GPU behavior still require native
-validation. The packager reads each device module's `SizeOfImage` and rejects one above
+The packager reads each device module's `SizeOfImage` and rejects one above
 `0x77000000`. Archive splitting only addresses GitHub's asset limit.
 
 The universal name is `ninfer-windows-x64-cuda12.9-13.4-<commit12>`. Each small EXE chooses one backend

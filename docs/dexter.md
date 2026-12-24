@@ -137,7 +137,7 @@ answer = msgpack.unpackb(session.post("http://127.0.0.1:8765/v1/step",
   `step_status` is `none`, `complete` or `impossible`, `inference_ms` the server's own time.
 
 A frame of a size the model was not trained on is refused with the largest crop it takes. Errors
-are `{"error": {"message": …, "code": …}}` with status 400, 401 or 500.
+are `{"error": {"message": …, "code": …}}` with status 400, 401, 404 (no such session) or 500.
 
 A call costs what the WebSocket does. With INT8, calls back to back over one connection take 29.3 ms
 on a new screen, 16.9 ms when the cursor moved and 5.0 ms on a still screen on an RTX 3090, 13.0, 7.7

@@ -78,9 +78,10 @@ A value that is not a whole number of seconds fails startup.
 
 ## Context and memory
 
-The registered model IDs have a native context limit of 262,144 tokens. `--max-context` accepts up
-to four times that, 1,048,576 tokens, with plain RoPE or YaRN (`--rope-yarn`) past the native
-window. Every family rotates by the exact product of a position and its FP32 frequency, which a
+The Qwen models and Gemma 4 have a native context limit of 262,144 tokens, and their
+`--max-context` goes up to four times that, 1,048,576 tokens, with plain RoPE or YaRN
+(`--rope-yarn`) past the native window. Mistral 5 Nano's native limit is 1,048,576 tokens. It and
+Muse Glimmer refuse a context past their native window. Every family rotates by the exact product of a position and its FP32 frequency, which a
 rounded FP32 product misses by up to 0.03 radians at a million positions. What fits depends on the
 card, the artifact, the media workload, the output budget and the KV format. The artifact describes
 its model configuration and weight representations;
@@ -303,7 +304,7 @@ before the current one stay INT8, so what the model reads most loses least.
 | `sk4v2` | 4 / 2 | 214 | -24% |
 | `sk2v2` | 2 / 2 | 150 | -46% |
 
-Each sequence state also holds its INT8 rows: 129 KiB a layer and KV head, 8.3 MiB in all on
+Each sequence state also holds its INT8 rows: 129 KiB a layer and KV head, 8.1 MiB in all on
 Qwen3.8-27B (16 layers of 4 KV heads).
 
 Measured with Qwen3.8-27B GSQ-RCO IQ3_S on an RTX 3090, one run each (2026-12-16). The perplexities

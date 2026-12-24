@@ -55,7 +55,7 @@ these passes as `shared_prefill_passes`. Requests that arrive together share the
 the others arrive. A branched read, the decision and rerank endpoints' reads of one request, runs
 its state's last chunk and its branches as blocks of these passes, up to 64 blocks a pass.
 
-Gemma 4, Flint, Inkling 2, DeepSeek-V4.1, Mistral 5 Nano and Muse Glimmer share prompt passes too. The prompt step of the
+Gemma 4, Flint, Inkling 2, DeepSeek-V4.1, Hy4-Flash, Mistral 5 Nano and Muse Glimmer share prompt passes too. The prompt step of the
 request with the shortest remaining prompt takes the next steps of other text prompts that are
 prefilling, shortest remaining first, while they fit `--prefill-chunk` tokens together; a step that
 does not end its prompt may take the room that is left, 64 tokens at least. Every layer's products,
@@ -154,15 +154,16 @@ Use `1` through `8` to enable the limit. The default `0` disables it. Other mode
 families ignore the option. Different batch shapes can change rounding.
 
 Input memory is bounded by the outstanding-request count and the per-request
-`--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting
-media request retains the same cancellation and timeout deadline. Model output is bounded by the
+`--max-request-mib` limit. Requests that prepare media also share `--media-live-mib`, in arrival
+order. One that waits for room there keeps the same cancellation and timeout deadline. Model output is bounded by the
 same finite request count and each request's effective output-token limit; output callbacks and
 network serialization run outside the GPU executor and do not delay formation of the next batch.
 
 `--max-context` is each sequence's logical ceiling. `--kv-capacity` fixes the shared Main Text KV
 pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
-and leaves 1 GiB of sizing headroom; omitting the option makes it follow `--max-context`. An
-explicit capacity leaves 64 MiB of each device free: CUDA loads a kernel on its first launch, and a
+and leaves 1 GiB of sizing headroom. Without the option, the hybrid prefix cache and any server
+with more than eight requests at once take `auto`; the checkpoint catalog with up to eight follows
+`--max-context`. An explicit capacity leaves 64 MiB of each device free: CUDA loads a kernel on its first launch, and a
 request can reach kernels that startup did not launch, such as the last chunk of a long prompt. The
 CUDA Graph driver-state allowance reserved against that budget is computed from the enabled
 graph profiles and concurrency unless `--cuda-graph-allowance-mib` supplies an explicit total; a
@@ -184,7 +185,9 @@ decode-round boundary, so a client that asks for far more output than it generat
 the prefix cache out of the pool. When the pool cannot extend the window, idle retained cache
 owners are released least recently used first; if that is not enough, a request is parked.
 
-The families with an Engine core of their own reserve one `--max-context` cache per sequence unless
+The families with an Engine core of their own reserve one `--max-context` cache per sequence. With
+host or disk experts, sequences whose caches do not all fit
+[share the room there is](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches).
 `ninfer-serve --kv-page-budget N` puts the caches in one pool. There, admission grants a request
 its prompt, effective output and one speculative round's drafts before it starts, idle sequences
 give their pages back least recently used first, and a request that still does not fit waits in
@@ -305,8 +308,8 @@ a following compatible turn can reuse it. Output-limit and context-capacity fini
 `length`/ `max_tokens`; ordinary model or string stops map to `stop`/ `end_turn`.
 
 Function tools are rendered into the model prompt and generated calls are parsed into protocol
-responses. NInfer does not execute tools or constrain their arguments. Final JSON responses can
-use [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output).
+responses. NInfer does not execute tools. With `--structured-output` it constrains the arguments of
+tools marked `strict`. Final JSON responses can also use [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output).
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
 from accepted output token IDs, including a stop token whose decoded text may be withheld.

@@ -94,7 +94,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
 ```
 
 The API is available at `http://127.0.0.1:8080/v1`. `docker build --build-arg ARCHS=86 -t ninfer .`
-builds a separate Ubuntu image from source with the `sm_86` build alone; the [README](https://iamwavecut.github.io/ninfer-all/docs/docker.html)
+builds a separate Ubuntu image from source with the `sm_86` build alone; the [Docker guide](https://iamwavecut.github.io/ninfer-all/docs/docker.html)
 covers the container's commands, volumes and compose file, and the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html)
 the command for each published artifact.
 
@@ -154,6 +154,7 @@ build-sm86/apps/ninfer
 build-sm86/apps/ninfer-serve
 build-sm86/apps/ninfer-calibrate
 build-sm86/apps/ninfer-perplexity
+build-sm86/apps/ninfer-ngram-profile
 ```
 
 ## Turing (sm_75)
@@ -299,8 +300,8 @@ On a 16 GB card the official Qwen3.8-27B artifact loads with `--embedding-q4 --l
 Q8 embedding and output head stored as Q4 while loading, 14.7 GiB of weights). What else fits is in
 the [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html#models-on-a-16-gb-card).
 
-The V100-SXM2-16GB and V100-SXM2-32GB device route profiles are built in; another V100 part
-calibrates at first start, in about nine seconds (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+The device route profiles of the V100-SXM2 and V100 PCIe (16 and 32 GB) and of the V100-FHHL-16GB
+are built in; another V100 part calibrates at first start, in about 12 seconds (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
 ## Pascal (sm_60, sm_61)
 
@@ -348,8 +349,8 @@ tensor cores or >48 KiB shared memory:
   Mixing Pascal (`sm_60`/`sm_61`, CUDA 12 only) with Blackwell (`sm_120a`, CUDA 13 only) in one
   process is refused by the launcher because no single CUDA toolkit compiles both targets.
 
-The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in (55 routed keys
-each); other Pascal cards calibrate once at first start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in (55 and 58
+routed keys); other Pascal cards calibrate once at first start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 `sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
 compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
 
@@ -369,9 +370,9 @@ CMake configure command as `-DNAME=VALUE`.
 | `NINFER_CUDA_LINEINFO=ON` | nvcc records each kernel's source lines (`-lineinfo`), so `compute-sanitizer` reports name the file and line and Nsight Compute shows the source beside the SASS; the machine code stays the same, and the kernel images grow about 3.5 times, so the packages grow and their modules load more slowly |
 | `NINFER_WEBUI_DIR=PATH` | compiles the WebUI in that directory (an `index.html` or `index.html.gz` at its root) into the server |
 | `NINFER_SM120_NATIVE=ON` | on a `120a` build, compiles upstream's native routes instead of the `mma.sync` path (every `120a` build compiles the FP8 A8 and NVFP4 W4A4 units) |
-| `NINFER_PDL=ON` | on a `120a` build of the `mma.sync` path, launches the Qwen3.5-core decode-graph kernels as programmatic dependents, so a kernel stages its weights while the one before it finishes (the native routes always do; Gemma 4, Flint, Inkling 2 and the Flash-Next family do on every sm_90+ card without the option) |
+| `NINFER_PDL=ON` | on a `120a` build of the `mma.sync` path, launches the Qwen3.5-core decode-graph kernels as programmatic dependents, so a kernel stages its weights while the one before it finishes (the native routes always do; Gemma 4, Flint, Inkling 2, Muse Glimmer and the Flash-Next family do on every sm_90+ card without the option) |
 | `NINFER_TMA_STAGING=ON` | passes the NVFP4 TMA descriptors through device memory with a capturable staging kernel, as Windows builds must, so that path can be tested on Linux (`120a`) |
-| `NINFER_MULTICALL=ON` | Linux: links `ninfer`, `ninfer-serve`, `ninfer-calibrate` and `ninfer-perplexity` into one executable, `apps/ninfer-multicall`, with the four names as symlinks to it, so the kernel image (about 0.5 GB per architecture) is there once instead of four times; the container image is built this way |
+| `NINFER_MULTICALL=ON` | Linux: links `ninfer`, `ninfer-serve`, `ninfer-calibrate`, `ninfer-perplexity` and `ninfer-ngram-profile` into one executable, `apps/ninfer-multicall`, with the five names as symlinks to it, so the kernel image (about 0.5 GB per architecture) is there once instead of five times; an image built from the source `Dockerfile` uses it |
 | `NINFER_MEDIA_SOURCES_DIR=PATH` | reads the release archives `cmake/MediaSources.cmake` pins (FFmpeg and dav1d on Linux, Mbed TLS everywhere) from that directory instead of `third_party/media-sources` (`scripts/fetch-media-sources.sh PATH` fills it) |
 | `NINFER_MEDIA_NATIVE_PNG=ON` | decodes PNG images natively instead of through FFmpeg, as Windows builds do by default, so that decoder can be tested on Linux |
 | `NINFER_DIRECTSTORAGE=ON` | Windows: fetches the DirectStorage 1.3 runtime and offers `--disk-kv-directstorage` for disk-tier restores |
@@ -391,7 +392,6 @@ At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchr
 `scripts/` holds the download script, the launcher and the packager, each with a Windows twin.
 The download script saves models under `scripts/models` by default and checks their size and
 SHA-256. Select a key from the [catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html). The script also downloads each required table or base model.
-In a checkout, the Bash downloader saves files in `scripts/models/` by default.
 Set `NINFER_MODEL_DIR` to use the same `models/` directory as direct launches with `--config`.
 
 ```bash

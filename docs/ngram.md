@@ -88,7 +88,7 @@ and SQL inserts and stop at 3,000 tokens.
 
 Qwen4-35B-A3B's row also holds its [wide output head](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#wide-verifications),
 without which the JSON array ran at 988 tok/s. The gain grows with the drafts a round can verify: 31
-on Muse Glimmer and the Flash-Next family, 15 on Qwen3.8-27B, 7 on the others. Replies without a
+on Muse Glimmer and Qwen4-35B-A3B, 15 on Qwen3.8-27B, 7 on the others. Replies without a
 table (a comparison, an essay, code, Russian and a proof) kept their text and ran 3% slower to 5%
 faster on the six models measured; Gemma and Flint ran the tables only.
 

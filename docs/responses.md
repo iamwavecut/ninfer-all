@@ -71,7 +71,7 @@ wire response contains typed `output` Items.
 | `text.format` | `text`, `json_object`, or flat `json_schema`; see [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output) |
 | `tools` | direct function definitions or namespace groups containing function definitions; see below |
 | `tool_choice` | `auto`, `none`, a named function, `required` over a single callable tool, or function-only `allowed_tools` in either mode; a namespaced selection carries both `namespace` and `name` |
-| `parallel_tool_calls` | `true` by default; `false` is accepted only when no effective tool is callable |
+| `parallel_tool_calls` | `true` by default; `false` keeps the first tool call of the response and drops the rest |
 | `max_tool_calls` | non-negative integer accepted as a hosted-tool no-op; NInfer does not execute hosted tools |
 | `truncation` | omitted or `disabled`; overlong input fails instead of silently dropping Items |
 | `top_logprobs` | integer in `[0,20]`; a nonzero value also asks for [token log probabilities](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#token-log-probabilities) |
@@ -197,7 +197,8 @@ call, with `forced_call_closed` set.
 A function's `strict:true` constrains its arguments to its schema on a server started with
 `--structured-output` and is refused without it, unless `--unconstrained-response-format` lets it
 run non-strict (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)). NInfer does not execute functions,
-so hosted tools, remote MCP tools, and custom free-form tools are rejected. Deferred
+so a hosted or remote MCP tool declaration is dropped (the model is never told of it), and
+custom free-form tools are rejected. Deferred
 loading, output schemas, and caller restrictions that exclude direct invocation are also rejected
 because their semantics cannot be honored.
 
@@ -346,6 +347,6 @@ curl http://127.0.0.1:8080/v1/responses/input_tokens \
 
 Unsupported Create fields include Conversations, prompt templates, context management,
 `access_programs`, hosted moderation, `include` values other than
-`reasoning.encrypted_content`, background execution, compaction, files/audio, and
-OpenAI-hosted/MCP/custom tools. Except for the two explicitly documented placeholders,
+`reasoning.encrypted_content` and `message.output_text.logprobs`, background execution, compaction,
+files/audio, and custom tools. Except for the two explicitly documented placeholders,
 these are compatibility boundaries rather than silently accepted approximations.

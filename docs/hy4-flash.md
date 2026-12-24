@@ -26,8 +26,8 @@ its first prefill step a request can reuse a longer prefix that another request 
   clamped SwiGLU (`limit = 10.0`), projecting `[1536 -> 3072]`, and adding 1 unclamped shared
   expert (`[3072, 1536]`).
 - **Engram:** 4 blocks at 0-based layers `[1, 11, 21, 31]` (`ngram_size = 3`, `heads_per_ngram = 8`,
-  `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in `Q4_0`,
-  `IQ4_NL`, or `Q8_0` rows, read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
+  `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in the GGUF's
+  own rows (`Q4_0`, `IQ4_NL`, `Q8_0` and other blocks that fill a row, FP8 or BF16), read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
   The rows stay in the file by default, so prefer a `Q8_0` Engram shard where one is available; the
   4-bit ones are for machines short of disk space
   ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
@@ -86,9 +86,9 @@ To change the number of routed experts per token, see
   --ngram-table models/hy4-flash-engram-q4_0.ninfer \
   --expert-residency host --max-context 32768
 
-# Two GPUs, routed experts in host memory and Engram in the model artifact.
+# Two GPUs that hold the model together, routed experts divided, Engram in the model artifact.
 ./build/apps/ninfer-serve models/hy4-flash-q2km.ninfer \
-  --tensor-parallel --devices 0,1 --expert-residency host --max-context 32768
+  --tensor-parallel --devices 0,1 --max-context 32768
 ```
 
 The full Q2_K_M model with the Q4_0 table ran on one RTX 3090 (24 GB, 350 W). With a 512 MiB

@@ -212,14 +212,14 @@ dense products of more than 64 columns.
   formats and lost up to 34% in `Q8_0`, so other architectures keep one launch. The sums may differ
   in their last bits from one launch's.
 
-  `IQ1_M` has no such kernel for
+  `IQ1_M` and `MXFP4` have no such kernel for
   dense matrices, whose products of up to 64 columns take the vector kernel in groups of eight and
   wider ones dequantize to BF16 and run cuBLAS. A dense matrix of any format whose rows are no whole
   number of the kernel's 128-row tiles (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
   rows) takes the same route. Routed experts in `IQ1_M`
   take that kernel with NInfer's tile loader for the format once a call routes more than 16 rows to
   each expert on average for gate and up products and 6 for down products, the vector kernel in
-  groups of eight columns below that (`--iq1m-experts`,
+  groups of eight columns below that and always on Volta (`--iq1m-experts`,
   [DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#iq1_m-experts-in-prompt-chunks)).
 - **NVFP4 activations on Blackwell.** On a card that runs the 120a code (the RTX 50 series and the
   RTX PRO Blackwell cards), the matrix kernel of NVFP4 routed experts (Inkling 2's UD builds,
@@ -260,7 +260,9 @@ dense products of more than 64 columns.
   fitted on an RTX 3090 (`gguf::moe_vector_call_pays`) gives the vector kernel's time over the matrix
   kernel's for the format, the expert shape, the call's pairs and the layer's experts, and the call
   takes the vector kernels when the gate-and-up and down ratios weighted by their weights' bytes come
-  to at most 1. Other cards take the RTX 3090's table. A host or disk call on the vector kernels
+  to at most 1. DeepSeek-V4.1 compares each product by itself and takes the vector kernels only where
+  no product is faster on the matrix kernel (`IQ1_M` by the row limits above). Other cards take the
+  RTX 3090's table. A host or disk call on the vector kernels
   leaves part of its misses to the CPU share, also one that routes to half the layer's experts or
   more (a round of many requests), and copies the rest into the layer's bank without bringing in the
   next layer's bank; a call on the matrix kernel copies every miss and, when it routes half the

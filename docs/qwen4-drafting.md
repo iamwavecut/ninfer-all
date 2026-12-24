@@ -165,8 +165,9 @@ answers. The batch gate can choose an ordinary step when it measures higher thro
 
 RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an
 SGLang release of BF16 safetensors (790 MB), drafts a block of tokens from the features of five of
-the model's layers ([the drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#qwen4-35b-a3b)). The GSQ-RCO artifacts carry
-it, and QUASAR IQ2_S [a drafter trained on from it](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s); `attach_dflash2.py` appends it
+the model's layers ([the drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#qwen4-35b-a3b)). GSQ-RCO IQ2_S, IQ3_S
+and IQ3_XXS Uncensored carry it, and QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S, NVFP4 and Uncensored
+DealignAI Q4_K_M [a drafter trained on from it](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s); `attach_dflash2.py` appends it
 to the others:
 
 ```bash
@@ -218,7 +219,7 @@ With the experts in host memory (`--expert-residency host`; the AIME and greedy 
 | Drafts | AIME, thinking | Code | Greedy prose | Code, thinking |
 |---|---:|---:|---:|---:|
 | none | 142.6 | 135.7 | 139.2 | 141.4 |
-| MTP, 3, floor 0.5 (automatic) | 246.3 (2.95) | 193.9 (2.37) | 174.2 (1.86) | 205.4 (2.24) |
+| MTP, 3, floor 0.5 (then automatic) | 246.3 (2.95) | 193.9 (2.37) | 174.2 (1.86) | 205.4 (2.24) |
 | DFlash2 BF16, 4, floor 0.7 | 302.2 (4.09) | 224.8 (3.00) | 159.7 (1.75) | 201.3 (2.33) |
 | DFlash2 Q8_0, 4, floor 0.7 | 310.2 (4.12) | 225.9 (3.02) | 163.4 (1.72) | 208.5 (2.38) |
 

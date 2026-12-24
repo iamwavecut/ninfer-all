@@ -88,7 +88,7 @@ them), and `ram-hot` reads only the rows a hot-row profile ranks most used, as m
 `--ngram-ram-mib` holds beside their index (a bit per table row, 40 MiB), and reads the rest from
 the file as `disk` does. Rows that exceed the memory the host, or the container's limit, has
 available are refused before any is read. A row depends on its token and the two before it and nothing else, so a
-profile is counted from text alone, without running the model:
+profile is counted from text alone, without running the model (commands below).
 
 The selected table artifact may carry a profile in `ngram.resources.hot_profile`.
 `ram-hot` uses it when `--ngram-hot-profile` is absent; an explicit file overrides it.
@@ -228,7 +228,7 @@ The model was trained with its n-gram embedding, so the engine refuses a model w
 cannot find. `--no-ngram-table` starts it anyway, without the PLE injection (exactly what an
 all-zero table gives), and warns at startup: this is a non-standard, experimental mode with no
 practical use. On the Q2_0 release it nearly doubles WikiText-2 perplexity, 2.66 to 5.01 over the
-fourteen windows of the comparison below; short factual answers survive, but nothing measured
+fourteen windows of [the comparison with llama.cpp](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#against-llamacpp); short factual answers survive, but nothing measured
 improves.
 
 ## Import a Qwen4 PLE table

@@ -180,7 +180,7 @@ Qwen4Exp uses A16 on that rank. Blackwell keeps its native routes with either se
 The unified shapes' A8 TMA schedules
 stay `120a`-only (`cp.async.bulk.tensor`, block-scaled MMA); a card without the `120a` image
 routes FP8 A8 through the legacy table's plain schedules at every width for the registered
-shapes (`ops/linear/common/route_table.h`). NVFP4 has no `sm_89` path and stays `120a`-only. The
+shapes (`ops/linear/common/route_table.h`). NVFP4's W4A4 route has no `sm_89` form and stays `120a`-only. The
 runtime-shape A8 route (a tensor-parallel rank's share of a projection, `fp8_general_a8`) is the
 unified TMA route alone, so Ada uses A16 for those shapes.
 

@@ -90,12 +90,13 @@ normal multi-component conversion, though each component needs its own wiring:
   a small enough draft head that a plain Safetensors checkpoint for it is the
   normal way to get one, and `tools.convert` already reads that natively via
   `--source dflash2=PATH` plus `--components ...,dflash2` -- the same mechanism
-  `qwen3_8_27b_nvfp4`'s example in this doc already uses. An override recipe
+  the `dflash2` commands in
+  [Weight conversion](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#start-with-an-official-recipe) use. An override recipe
   only needs to touch `dflash2/*` parameters if you actually have a GGUF export
   of the draft head to source them from instead.
 
-All three name maps above were checked against a real checkpoint/GGUF pair on
-this machine the same way `qwen35_linear_attention_name_map` was (see its
+All three name maps above were checked against a real checkpoint/GGUF pair
+the same way `qwen35_linear_attention_name_map` was (see its
 docstring): every tensor's dequantized GGUF value was compared back to the
 original Safetensors value. MTP's own norm tensors turned out to need **no**
 +1 shift (unlike the base model's layers -- verified, not assumed), vision

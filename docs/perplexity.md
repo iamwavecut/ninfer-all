@@ -1,6 +1,6 @@
 # Perplexity evaluation
 
-`ninfer-perplexity` measures the causal perplexity produced by a v3 `.ninfer` artifact.
+`ninfer-perplexity` measures the causal perplexity produced by a v3 or v4 `.ninfer` artifact.
 It uses the artifact's tokenizer, Text model, selected Main KV representation, final normalization,
 and main output head. It is an offline evaluator, not a serving endpoint or a logits-export API.
 Only Text weights and resources are loaded; Vision and speculative components are not required.
@@ -65,7 +65,7 @@ The evaluator also takes the server's `--devices` (one pipeline stage per GPU, o
 GPU),
 `--invariant-attention`, its
 MoE residency options (`--expert-residency`, `--expert-cache-mib`) for native Qwen, Gemma 4, Flint,
-DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next, `--expert-route-bias` (which here biases every
+DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano and Qwen3.8-Flash-Next, `--expert-route-bias` (which here biases every
 scored chunk, where the CLI and server bias only decode and verification calls:
 [route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)), its Qwen3.8-Flash-Next n-gram options (`--ngram-table`,
 `--ngram-residency`, `--ngram-io`, `--ngram-io-depth`, `--ngram-hot-profile`, `--ngram-ram-mib`,
@@ -87,7 +87,7 @@ scale.
 ```
 
 A window runs in calls of up to 512 tokens (256 for Gemma 4, Flint, Hy4-Flash, Inkling 2,
-DeepSeek-V4.1 and Muse Glimmer), the rows one call of the output head takes. Where the model runs its prompts in
+DeepSeek-V4.1, Mistral 5 Nano and Muse Glimmer), the rows one call of the output head takes. Where the model runs its prompts in
 [spans](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution), a window does too: each layer takes a span's calls
 one after another, so its experts in host memory or on disk cross the bus once a span, and the calls'
 widths, and with them the results, stay the same.

@@ -239,7 +239,7 @@ width: at 15 drafts each, DSpine keeps 5.43 tokens a round against DFlash2's 5.1
 RTX 5090 a round of 15 drafts costs 2.3 ms more than one of seven for one request and 12.5 ms more
 for eight, whose verification of 128 columns is bound by compute (a Q4 [34816, 5120] projection
 takes 65.5 µs at 8 columns and 81.9 µs at 16 in graph replay), so seven drafts decode 1.26 times as
-fast as 15 at eight requests. At temperature 1 the drafters keep 0.89-0.93 times their greedy
+fast as 15 at eight requests. At temperature 1 the drafters keep 0.91-0.93 times their greedy
 tokens a round, the ratio the card reports. A run of eight requests ends on its slowest answers,
 so its aggregate tok/s varies with the longest one; the round times compare the drafters more
 closely. The fused layer routes and the one-pass candidate head ([DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html)) cut
@@ -305,7 +305,7 @@ pair has no peer access ([tensor parallelism](https://iamwavecut.github.io/ninfe
 With MTP 3 the same server decodes 207.7 tok/s for one request and 697.7 for four (92.0 and 335.6
 without drafts, 207.6 and 712.8 with MTP 3 at `--max-concurrency 8`). Past eight requests a round
 runs without drafts plus the MTP layer over each request's token: 46.1 ms at 64 requests against
-45.6 ms without drafts, 1.1% fewer tok/s at 64 and 0.8% at 48. That start, with the token table on
+45.6 ms without drafts, 0.9% fewer tok/s at 64 and at 48. That start, with the token table on
 the device, held 54,272 tokens of KV against 173,760 without drafts: the table's 1.3 GiB, MTP's
 0.8 GiB of weights and the CUDA graphs and workspace of its rounds of up to eight requests. With MTP
 the server now keeps the table in host memory past eight requests (`--embedding-residency auto`):

@@ -120,9 +120,8 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 Not built for this family: `--kv-dtype bf16p` (its packing keeps BF16 values, and the cache holds
 F16 ones; [KV cache](#kv-cache)), MTP, DFlash and n-gram copy drafts, rotation scaling (`--rope-yarn`, `--rope-scaling-factor`: the
 full-attention blocks have no rotation to scale), strict tool arguments and structured output beside
-tools (Flint's tool markup has no grammar here), images and video (Flint reads text only), pipeline
-stages, and of the context cache the shared paged KV pool, whose options the server refuses at
-startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Several
+tools (Flint's tool markup has no grammar here), images and video (Flint reads text only), and pipeline
+stages. Several
 GPUs divide the routed experts instead (`--devices 0,1 --tensor-parallel`, experts on the devices;
 [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 

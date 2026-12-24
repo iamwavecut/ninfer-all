@@ -41,7 +41,7 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
 - **Every row-coded KV-cache format of the engine.** `--kv-dtype` keeps the caches in F16 (`bf16`, the
   default, or `fp16`) or in int8, fp8, rk8v4, nvfp4, k8v4, rk4v4, rk4v4-e8 or rk2v4-e8, the engine's own
   codecs; see [below](#kv-cache-formats). `bf16p` packs BF16 rows, so Gemma, whose plain cache
-  is F16, refuses it. The [sealed formats](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) are refused
+  is F16, refuses it, and `mxfp8` is not built for it. The [sealed formats](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) are refused
   as well.
 - **Speculative decoding with the release's assistant.** The multi-token-prediction drafter Google
   publishes beside the model (`Gemma4AssistantForCausalLM`, four blocks of width 1024 that read the
@@ -131,8 +131,7 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
 - **Sampling defaults.** The release's `generation_config.json`: temperature 1.0, top-k 64, top-p
   0.95.
 
-Not built for this family: DFlash and ngram copy drafts, pipeline stages over several GPUs, and of
-the context cache the shared paged KV pool. Several GPUs divide
+Not built for this family: n-gram copy drafts and pipeline stages over several GPUs. Several GPUs divide
 the routed experts of the MoE model instead (`--devices 0,1 --tensor-parallel`, experts on the
 devices; [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 
@@ -555,7 +554,7 @@ Inkling 2. Through `ninfer-serve`, a request with a tool and the follow-up after
 response return the same call and the same answer with `--spec none` and with either drafter at 3
 and 7 drafts.
 
-Ten chat requests one at a time to `ninfer-serve` (code in Python and C++, an explanation, a
+The 26B-A4B with its assistant: ten chat requests one at a time to `ninfer-serve` (code in Python and C++, an explanation, a
 summary of a 1,000-token source excerpt, a factual question, a translation, a math word problem, a
 story, a Russian answer, and a 13,600-token source excerpt to describe), 384 generated tokens each,
 on the same RTX 3090. Every configuration generates the same tokens (3,664 greedy, 3,672 sampled):

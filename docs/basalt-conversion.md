@@ -1,6 +1,7 @@
 # Basalt Flash-Next packs
 
-Convert a local Qwen3.8-Flash-Next `BASALTMF` v1/v2 pack into NInfer v3. The converter reads the
+Convert a local Qwen3.8-Flash-Next `BASALTMF` v1/v2 pack into a `.ninfer` artifact (v4, or v3
+with `--artifact-version 3`). The converter reads the
 pack's effective dense weights, routed experts, PLE table, and any included MTP and Vision
 components. It uses the pack itself, including its tokenizer and chat template, as the source.
 
@@ -80,7 +81,8 @@ consume those planes; remaining activation and state representations retain NInf
 See [native FP16 KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv).
 
 Some settings have different semantics. Elastic allocation is not a fixed capacity reservation.
-Flash-Next Vision is resident in NInfer;
+Flash-Next Vision runs on the GPU in NInfer, resident or streamed from pinned host memory
+(`--vision-residency`);
 expert-cache sizing and host residency have their own allocation policies. These differences are
 reported rather than used to silently lower context, change precision, or select a new drafter.
 

@@ -11,8 +11,8 @@ head's candidates into drafts.
 
 NInfer runs a DSpine drafter as its own artifact beside the model: `--spec dspine --draft-model
 PATH` (`draft-model` in a launch file). The Qwen3.5 core (dense and MoE releases), Qwen3.8-Flash-Next
-with its Edge0 form, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 take one; Hy4-Flash and Mistral 5
-Nano refuse it. A
+with its Edge0 form, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 take one; Hy4-Flash, Mistral 5
+Nano and Muse Glimmer refuse it. A
 drafter is trained for one target, and startup refuses a drafter whose hidden width, vocabulary or
 target layer count differs from the model's (Inkling 2's vocabulary: the head's 201,024 stored
 rows, of which it scores 200,058; the drafter reads zero logits in the others). Tencent publishes one drafter, for Qwen3.8-27B
