@@ -24,11 +24,6 @@ using Json = RequestJson;
 // as "activate_fallback_mcp_<server>_<tool>", past 64 bytes.
 constexpr std::size_t kMaxToolNameLength = kMaximumToolNameLength;
 
-enum class ParsePurpose {
-    Messages,
-    CountTokens,
-};
-
 [[noreturn]] void invalid_tool_history(std::string message) {
     bad_request(std::move(message), "messages", "invalid_tool_history");
 }
@@ -84,13 +79,18 @@ CacheBoundary explicit_cache_boundary(CacheBoundary::Ttl ttl) {
                          .ttl      = ttl};
 }
 
-std::string require_tool_name(const Json& object, const char* param) {
+// The charset binds definitions and references. A tool_use block of the history keeps the name the
+// model wrote, which any reply may hold.
+std::string require_tool_name(const Json& object, const char* param, bool definition = true) {
     if (!object.contains("name") || !object.at("name").is_string()) {
         bad_request("tool name must be a string", param);
     }
     std::string name = object.at("name").get<std::string>();
-    if (!valid_tool_name(name, kMaxToolNameLength)) {
-        bad_request("tool name must match [A-Za-z0-9_-]{1,128}", param);
+    if (name.empty()) { bad_request("tool name must not be empty", param); }
+    if (definition && !valid_tool_name(name, kMaxToolNameLength)) {
+        bad_request("tool name must match [A-Za-z0-9_-]{1," + std::to_string(kMaxToolNameLength) +
+                        "}",
+                    param);
     }
     return name;
 }
@@ -248,7 +248,7 @@ std::vector<ContentPart> parse_tool_result_content(const Json& block) {
 ToolCall parse_tool_use(const Json& block) {
     ToolCall call;
     call.id   = require_tool_history_id(block, "id", "tool_use block");
-    call.name = require_tool_name(block, "messages");
+    call.name = require_tool_name(block, "messages", false);
     if (!block.contains("input") || !block.at("input").is_object()) {
         bad_request("tool_use blocks must contain an input object", "messages");
     }
@@ -893,13 +893,11 @@ bool thinking_display_omitted(const Json& body) {
            (thinking.at("display") == "omitted" || thinking.at("display") == "updates");
 }
 
-void parse_effort(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
+void parse_effort(const Json& body, GenerationRequest& request) {
     if (!body.contains("output_config") || body.at("output_config").is_null()) { return; }
     const Json& config = body.at("output_config");
     if (!config.is_object()) { bad_request("output_config must be an object", "output_config"); }
-    // count_tokens counts the prompt only; the output format does not change it.
-    if (purpose == ParsePurpose::Messages && config.contains("format") &&
-        !config.at("format").is_null()) {
+    if (config.contains("format") && !config.at("format").is_null()) {
         request.structured_output =
             parse_structured_output(config.at("format"), false, "output_config.format");
         request.structured_output_param = "output_config.format";
@@ -1032,12 +1030,12 @@ void apply_anthropic_prompt_cache_policy(const Json& body, GenerationRequest& re
                       .ttl      = *automatic_ttl};
 }
 
-void parse_common_prompt(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
+void parse_common_prompt(const Json& body, GenerationRequest& request) {
     lower_tools(body, request);
     parse_system(body, request);
     parse_messages(body, request);
     parse_thinking(body, request);
-    parse_effort(body, request, purpose);
+    parse_effort(body, request);
     apply_anthropic_prompt_cache_policy(body, request);
     if (body.contains("container") && !body.at("container").is_null()) {
         bad_request("container requires an external execution environment that NInfer does not "
@@ -1083,7 +1081,7 @@ AnthropicMessagesRequest parse_anthropic_messages_request(const Json& body,
         apply_default_output_limit(result.generation, limits);
     }
 
-    parse_common_prompt(body, result.generation, ParsePurpose::Messages);
+    parse_common_prompt(body, result.generation);
     result.hide_thinking = thinking_display_omitted(body);
     parse_generation_fields(body, result.generation);
     return result;
@@ -1094,7 +1092,7 @@ AnthropicCountTokensRequest parse_anthropic_count_tokens_request(const Json& bod
     AnthropicCountTokensRequest result;
     result.model                           = parse_model(body);
     result.generation.tool_name_max_length = kMaxToolNameLength;
-    parse_common_prompt(body, result.generation, ParsePurpose::CountTokens);
+    parse_common_prompt(body, result.generation);
     return result;
 }
 
