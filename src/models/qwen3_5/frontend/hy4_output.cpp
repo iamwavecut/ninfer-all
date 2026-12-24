@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <stdexcept>
 #include <utility>
@@ -42,31 +43,58 @@ std::size_t partial_suffix(std::string_view text, std::string_view marker) {
     return 0;
 }
 
-bool parse_one_call(std::string_view region, const ToolCallOutputContract& contract,
-                    GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics) {
-    const std::size_t first = region.find(kHy4KeyOpen);
-    std::string_view name   = region.substr(0, first);
+constexpr std::array kValueOpens{kHy4ValueOpen};
+constexpr std::array kValueCloses{kHy4ValueClose};
+constexpr std::array kNextArguments{kHy4KeyOpen};
+constexpr std::array kCallCloses{kHy4CallClose};
+constexpr std::array kCallOpens{kHy4CallOpen};
+constexpr ArgumentValueTags kValueTags{.open       = kValueOpens,
+                                       .close      = kValueCloses,
+                                       .next       = kNextArguments,
+                                       .call_close = kCallCloses,
+                                       .call_open  = kCallOpens};
+
+// One call at `at`, moving `at` past its close.
+CallBlockState parse_one_call(std::string_view region, std::size_t& at, std::string_view forced,
+                              const ToolCallOutputContract& contract, bool quotes,
+                              GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics) {
+    if (!region.substr(at).starts_with(kHy4CallOpen)) { return CallBlockState::Malformed; }
+    at += kHy4CallOpen.size();
+    // The name runs to the first argument or to the call's close.
+    const std::size_t name_end =
+        std::min(region.find(kHy4KeyOpen, at), region.find(kHy4CallClose, at));
+    if (name_end == std::string_view::npos) { return CallBlockState::Malformed; }
+    std::string_view name = region.substr(at, name_end - at);
+    at                    = name_end;
     while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front())) != 0) {
         name.remove_prefix(1);
     }
     while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back())) != 0) {
         name.remove_suffix(1);
     }
-    if (name.empty() || name.find('<') != std::string_view::npos) { return false; }
+    if (name.empty() || name.find('<') != std::string_view::npos ||
+        (!forced.empty() && name != forced)) {
+        return CallBlockState::Malformed;
+    }
     std::vector<std::pair<std::string_view, std::string_view>> arguments;
-    std::size_t at = first == std::string_view::npos ? region.size() : first;
     for (;;) {
         skip_space(region, at);
-        if (at == region.size()) { break; }
-        std::string_view key, value;
-        if (!take_tagged(region, at, kHy4KeyOpen, kHy4KeyClose, key) ||
-            !take_tagged(region, at, kHy4ValueOpen, kHy4ValueClose, value) || key.empty()) {
-            return false;
+        if (region.substr(at).starts_with(kHy4CallClose)) { break; }
+        std::string_view key;
+        if (!take_tagged(region, at, kHy4KeyOpen, kHy4KeyClose, key) || key.empty()) {
+            return CallBlockState::Malformed;
         }
-        arguments.emplace_back(key, value);
+        skip_space(region, at);
+        if (!region.substr(at).starts_with(kHy4ValueOpen)) { return CallBlockState::Malformed; }
+        at += kHy4ValueOpen.size();
+        const auto end = find_argument_value_end(region, at, kValueTags, quotes);
+        if (!end) { return CallBlockState::Open; }
+        arguments.emplace_back(key, region.substr(at, end->first - at));
+        at = end->first + end->second;
     }
+    at += kHy4CallClose.size();
     out = normalize_untyped_tool_call(name, arguments, contract, diagnostics);
-    return true;
+    return CallBlockState::Read;
 }
 
 using Json = nlohmann::ordered_json;
@@ -79,26 +107,52 @@ Json sequence(Json::array_t elements) {
     return Json{{"type", "sequence"}, {"elements", std::move(elements)}};
 }
 
-// What one call to `tool` holds after its opener and name: its arguments, the call close and the
-// whitespace after it.
-Json::array_t call_after_name(const ToolCallOutputContract::Tool& tool) {
-    if (!tool.unambiguous) {
-        throw std::invalid_argument("structured output requires unambiguous tool definitions");
+// One argument from its key on, after `<arg_key:opensource>` when `key_opened`, and the whitespace
+// after it.
+Json argument_format(const ToolCallOutputContract::Parameter& parameter, bool key_opened) {
+    if (parameter.name.empty() || parameter.name.find('<') != std::string::npos) {
+        throw std::invalid_argument("tool parameter cannot be represented in Hy4 markup");
     }
     const Json value{{"type", "any_text"},
                      {"excludes", Json::array({kHy4ValueClose, kHy4ValueOpen, kHy4KeyOpen,
                                                kHy4CallClose, kHy4CallsClose})}};
-    Json::array_t elements = {whitespace_format()};
-    for (const auto& parameter : tool.parameters) {
-        if (parameter.name.empty() || parameter.name.find('<') != std::string::npos) {
-            throw std::invalid_argument("tool parameter cannot be represented in Hy4 markup");
+    return sequence({literal((key_opened ? std::string() : std::string(kHy4KeyOpen)) +
+                             parameter.name + std::string(kHy4KeyClose)),
+                     whitespace_format(), literal(kHy4ValueOpen), value, literal(kHy4ValueClose),
+                     whitespace_format()});
+}
+
+// What one call to `tool` holds after its opener and name, and after its first argument's
+// `<arg_key:opensource>` when `key_opened`: its arguments, the call close and the whitespace after
+// it.
+Json::array_t call_after_name(const ToolCallOutputContract::Tool& tool, bool key_opened = false) {
+    if (!tool.unambiguous) {
+        throw std::invalid_argument("structured output requires unambiguous tool definitions");
+    }
+    const auto arguments_from = [&](std::size_t first) {
+        Json::array_t arguments;
+        for (std::size_t i = first; i < tool.parameters.size(); ++i) {
+            arguments.push_back(Json{{"type", "optional"},
+                                     {"content", argument_format(tool.parameters[i], false)}});
         }
-        elements.push_back(
-            Json{{"type", "optional"},
-                 {"content", sequence({literal(std::string(kHy4KeyOpen) + parameter.name +
-                                               std::string(kHy4KeyClose)),
-                                       whitespace_format(), literal(kHy4ValueOpen), value,
-                                       literal(kHy4ValueClose), whitespace_format()})}});
+        return arguments;
+    };
+    Json::array_t elements;
+    if (key_opened) {
+        // Any parameter may be the first, then those declared after it.
+        Json::array_t starts;
+        for (std::size_t i = 0; i < tool.parameters.size(); ++i) {
+            Json::array_t start = {argument_format(tool.parameters[i], true)};
+            for (Json& argument : arguments_from(i + 1)) { start.push_back(std::move(argument)); }
+            starts.push_back(sequence(std::move(start)));
+        }
+        if (starts.empty()) {
+            throw std::invalid_argument("a tool requires a parameter that it does not declare");
+        }
+        elements.push_back(Json{{"type", "or"}, {"elements", std::move(starts)}});
+    } else {
+        elements.push_back(whitespace_format());
+        for (Json& argument : arguments_from(0)) { elements.push_back(std::move(argument)); }
     }
     elements.push_back(literal(kHy4CallClose));
     elements.push_back(whitespace_format());
@@ -121,8 +175,8 @@ std::string hy4_structured_tool_call_format(const ToolCallOutputContract& contra
         elements = {whitespace_format(), literal(kHy4CallsOpen), whitespace_format(),
                     Json{{"type", "plus"}, {"content", call}}};
     } else {
-        // The prompt ends inside the forced call, after its name.
-        elements = call_after_name(forced_tool(contract));
+        // The prompt ends inside the forced call.
+        elements = call_after_name(forced_tool(contract), forced_call_opens_argument(contract));
         elements.push_back(Json{{"type", "star"}, {"content", call}});
     }
     elements.push_back(literal(kHy4CallsClose));
@@ -138,31 +192,46 @@ Hy4Markers Hy4Markers::from(const Tokenizer& tokenizer) {
     return out;
 }
 
-bool parse_hy4_calls(std::string_view region, const ToolCallOutputContract& contract,
-                     std::vector<GeneratedToolCall>& out, ToolCallParseDiagnostics& diagnostics) {
+CallBlockState parse_hy4_calls(std::string_view region, std::string_view forced,
+                               const ToolCallOutputContract& contract, bool quotes,
+                               std::vector<GeneratedToolCall>& out,
+                               ToolCallParseDiagnostics& diagnostics) {
     std::vector<GeneratedToolCall> parsed;
-    std::size_t at = 0;
+    ToolCallParseDiagnostics counted = diagnostics;
+    std::size_t at                   = 0;
     for (;;) {
         skip_space(region, at);
         if (at == region.size()) { break; }
-        std::string_view body;
-        if (!take_tagged(region, at, kHy4CallOpen, kHy4CallClose, body)) { return false; }
         GeneratedToolCall call;
-        if (!parse_one_call(body, contract, call, diagnostics)) { return false; }
+        const CallBlockState state =
+            parse_one_call(region, at, parsed.empty() ? forced : std::string_view{}, contract,
+                           quotes, call, counted);
+        if (state != CallBlockState::Read) { return state; }
         parsed.push_back(std::move(call));
     }
-    if (parsed.empty()) { return false; }
+    if (parsed.empty()) { return CallBlockState::Malformed; }
+    diagnostics = counted;
+    diagnostics.structured_call_count += static_cast<std::uint32_t>(parsed.size());
     for (auto& call : parsed) { out.push_back(std::move(call)); }
-    return true;
+    return CallBlockState::Read;
 }
 
 Hy4ToolCallDecoder::Hy4ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract)
     : contract_(std::move(contract)) {
     if (contract_ == nullptr || contract_->forced_tool_name.empty()) { return; }
-    region_                  = std::string(kHy4CallOpen) + contract_->forced_tool_name;
+    region_ = std::string(kHy4CallOpen) + contract_->forced_tool_name;
+    if (forced_call_opens_argument(*contract_)) { region_.append(kHy4KeyOpen); }
     seeded_bytes_            = region_.size();
     in_block_                = true;
     diagnostics_.marker_seen = true;
+}
+
+std::string_view Hy4ToolCallDecoder::forced_name() const noexcept {
+    return seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name) : std::string_view{};
+}
+
+CallBlockState Hy4ToolCallDecoder::read_region(std::string_view region, bool quotes) {
+    return parse_hy4_calls(region, forced_name(), *contract_, quotes, calls_, diagnostics_);
 }
 
 std::string Hy4ToolCallDecoder::feed(std::string_view text) {
@@ -193,11 +262,15 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
         }
         region_.append(pending_, 0, close);
         pending_.erase(0, close + kHy4CallsClose.size());
-        in_block_ = false;
-        const std::size_t before = calls_.size();
-        if (parse_hy4_calls(region_, *contract_, calls_, diagnostics_)) {
-            diagnostics_.structured_call_count += calls_.size() - before;
-        } else {
+        const CallBlockState state = read_region(region_, quotes_);
+        if (state == CallBlockState::Open && quotes_) {
+            region_.append(kHy4CallsClose);
+            holds_close_ = true;
+            continue;
+        }
+        in_block_    = false;
+        holds_close_ = false;
+        if (state != CallBlockState::Read) {
             diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
             if (seeded_bytes_ == 0) { published.append(kHy4CallsOpen); }
             published.append(region_, seeded_bytes_, std::string::npos);
@@ -211,14 +284,29 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
 Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish() {
     Terminal out;
     if (in_block_) {
-        region_.append(pending_);
-        std::string closed_region = region_;
-        if (seeded_bytes_ != 0 && closed_region.find(kHy4CallClose) == std::string::npos) {
-            closed_region.append(kHy4CallClose);
+        // A forced turn may end after its last argument, without the call's close.
+        const auto read_unclosed = [&](bool quotes) {
+            std::string closed = region_;
+            if (seeded_bytes_ != 0 && closed.find(kHy4CallClose) == std::string::npos) {
+                closed.append(kHy4CallClose);
+            }
+            return read_region(closed, quotes) == CallBlockState::Read;
+        };
+        region_.append(std::exchange(pending_, {}));
+        bool read = read_unclosed(true);
+        if (!read && holds_close_) {
+            // No quote after all: the first closing marker ended its block.
+            const std::string text = region_.substr(seeded_bytes_);
+            region_.resize(seeded_bytes_);
+            holds_close_ = false;
+            quotes_      = false;
+            out.content  = feed(text);
+            if (in_block_) { region_.append(std::exchange(pending_, {})); }
         }
-        const std::size_t before = calls_.size();
-        if (parse_hy4_calls(closed_region, *contract_, calls_, diagnostics_)) {
-            diagnostics_.structured_call_count += calls_.size() - before;
+        read = read || !in_block_ || read_unclosed(false);
+        if (!in_block_) {
+            out.content.append(pending_);
+        } else if (read) {
             if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
         } else {
             diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
@@ -232,6 +320,8 @@ Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish() {
     region_.clear();
     seeded_bytes_   = 0;
     in_block_       = false;
+    holds_close_    = false;
+    quotes_         = true;
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;

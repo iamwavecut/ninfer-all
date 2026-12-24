@@ -532,6 +532,96 @@ void test_prompt_and_output() {
         }
     }
     {
+        // An empty message to a function that requires no parameter is a call without arguments.
+        // One that requires some, or that nobody declared, is nothing; so is a message cut at its
+        // start.
+        auto input               = user_prompt("Ping, then read.");
+        input.options.tool_jsons = {
+            R"({"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"note":{"type":"string"}}}}})",
+            R"({"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})"};
+        const auto tools = frontend.prepare(std::move(input));
+        const auto empty = [&](std::string_view name) { return joined({to(name), {kMessageId}}); };
+        for (const bool streamed : {false, true}) {
+            Turn turn = generate(frontend, tools, empty("ping"), streamed);
+            expect(turn.content.empty() && turn.calls.size() == 1 && turn.calls[0].name == "ping" &&
+                       turn.calls[0].arguments_json == "{}",
+                   "an empty message is a call: [" + turn.content + "]");
+            turn = generate(frontend, tools,
+                            joined({to("self"),
+                                    {kMessageId},
+                                    bytes("Ping."),
+                                    {kEomId},
+                                    next_header(),
+                                    empty("ping"),
+                                    bytes("\n"),
+                                    {kEomId},
+                                    next_header(),
+                                    empty("ping")}),
+                            streamed);
+            expect(turn.reasoning == "Ping." && turn.content.empty() && turn.calls.size() == 2,
+                   "empty messages after reasoning: [" + turn.reasoning + "] [" + turn.content +
+                       "]");
+            for (const std::string_view name : {"read", "other"}) {
+                turn = generate(frontend, tools, empty(name), streamed);
+                expect(turn.content.empty() && turn.calls.empty(),
+                       "an empty message to " + std::string(name) + " is no call");
+            }
+            turn = generate(frontend, tools,
+                            joined({empty("ping"), bytes("\n" + atem_call("ping", ""))}), streamed);
+            expect(turn.content.empty() && turn.calls.size() == 1,
+                   "a call with its markup is one call: [" + turn.content + "]");
+            // The next message's header without its <|start|>, with and without `assistant`; text
+            // that is no header is content.
+            for (const std::string_view opener : {"", "assistant"}) {
+                turn = generate(frontend, tools,
+                                joined({to("commentary"),
+                                        {kMessageId},
+                                        bytes("One."),
+                                        {kEomId},
+                                        bytes(opener),
+                                        to("ping"),
+                                        {kMessageId},
+                                        bytes(atem_call("ping", "")),
+                                        {kEomId},
+                                        bytes(opener),
+                                        to("user"),
+                                        {kMessageId},
+                                        bytes("Two.")}),
+                                streamed);
+                expect(turn.content == "One.\n\nTwo." && turn.calls.size() == 1,
+                       "a header without <|start|>: [" + turn.content + "]");
+            }
+            turn = generate(
+                frontend, tools,
+                joined({to("self"), {kMessageId}, bytes("Ping."), {kEomId}, empty("ping")}),
+                streamed);
+            expect(turn.reasoning == "Ping." && turn.content.empty() && turn.calls.size() == 1,
+                   "a header without <|start|> after reasoning: [" + turn.reasoning + "] [" +
+                       turn.content + "]");
+            turn = generate(
+                frontend, tools,
+                joined({to("user"), {kMessageId}, bytes("One."), {kEomId}, bytes(" too late")}),
+                streamed);
+            expect(turn.content == "One. too late", "text after a message: " + turn.content);
+        }
+        auto session = frontend.make_output_session(
+            tools, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        const auto cut = empty("ping");
+        (void)session.preview_model(cut, static_cast<std::uint32_t>(cut.size()),
+                                    ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        expect(session.take_tool_calls().empty(), "a message the output limit cut is no call");
+        // A caller's stop token ends the output, not the message.
+        ninfer::StopPolicy stop;
+        stop.token_ids = {'\n'};
+        auto stopped   = frontend.make_output_session(
+            tools, stop, ninfer::OutputOptions{.tool_name_max_length = 64});
+        (void)stopped.preview_model(joined({cut, bytes("\n")}), 256,
+                                    ninfer::FinishReason::OutputLimit);
+        (void)stopped.commit_preview();
+        expect(stopped.take_tool_calls().empty(), "a caller's stop token ends no message");
+    }
+    {
         // A forced call: the prompt ends inside the invoke, the model writes its parameters.
         auto input                     = user_prompt("Weather in Paris?");
         input.options.enable_thinking  = false;
@@ -755,6 +845,42 @@ void test_tool_calls() {
                "values and names: " + streamed);
     }
     {
+        // Tags without the colon of their names, as low-bit checkpoints write them now and then:
+        // one close, every tag, and the close of the first of two values. A value may hold the
+        // slip's bytes.
+        const auto without_colons = [](std::string text) {
+            for (std::size_t at = 0; (at = text.find("atem:", at)) != std::string::npos;) {
+                text.erase(at + 4, 1);
+            }
+            return text;
+        };
+        const std::string slip = "<atem:parameter name=\"city\">Oslo</atemparameter>\n";
+        const std::string days = "<atem:parameter name=\"days\">3</atem:parameter>\n";
+        for (const std::string& text : {atem_call("get_weather", slip + days),
+                                        without_colons(atem_call("get_weather", city + days)),
+                                        atem_call("get_weather", days + slip)}) {
+            std::string streamed;
+            const auto terminal = run("a" + text + "b", streamed);
+            expect(streamed == "ab" && terminal.tool_calls.size() == 1 &&
+                       Json::parse(terminal.tool_calls[0].arguments_json) ==
+                           Json({{"city", "Oslo"}, {"days", 3}}),
+                   "tags without colons: " + streamed);
+        }
+        std::string streamed;
+        const auto terminal =
+            run(atem_call("get_weather",
+                          "<atem:parameter name=\"city\">a </atemparameter> b</atem:parameter>\n"),
+                streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   Json::parse(terminal.tool_calls[0].arguments_json) ==
+                       Json({{"city", "a </atemparameter> b"}}),
+               "a value with the slip's bytes: " + streamed);
+        streamed.clear();
+        const std::string broken = "<atemfunction_calls>text</atemfunction_calls>";
+        expect(run(broken, streamed).tool_calls.empty() && streamed == broken,
+               "an unreadable block returns to content with its own tags: " + streamed);
+    }
+    {
         // A namespaced name is the declared tool, its values read by that tool's types.
         std::string streamed;
         const auto terminal = run(
@@ -819,6 +945,13 @@ void test_tool_calls() {
                    fi::muse_block_for("") == fi::MuseBlock::Content &&
                    fi::muse_block_for("get_weather") == fi::MuseBlock::Call,
                "recipients");
+        for (const std::string_view header : {"", " ", "ass", "assistant", "assistant to",
+                                              " to=", " to=get_weather", " to=user\n"}) {
+            expect(fi::muse_header_begins(header), "a header begins: " + std::string(header));
+        }
+        for (const std::string_view text : {"x", "assistants", " too", " to=user Hi"}) {
+            expect(!fi::muse_header_begins(text), "no header: " + std::string(text));
+        }
     }
 }
 

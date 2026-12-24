@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <stdexcept>
 #include <utility>
@@ -45,25 +46,38 @@ std::size_t partial_suffix(std::string_view text, std::string_view marker) {
 const std::string kSeparatedOpen =
     std::string(kDeepSeekCallsSeparator) + std::string(kDeepSeekCallsOpen);
 
+constexpr std::array kParameterOpens{kDeepSeekParameterOpen};
+constexpr std::array kParameterCloses{kDeepSeekParameterClose};
+constexpr std::array kInvokeCloses{kDeepSeekInvokeClose};
+constexpr std::array kInvokeOpens{kDeepSeekInvokeOpen};
+constexpr ArgumentValueTags kValueTags{.open       = kParameterOpens,
+                                       .close      = kParameterCloses,
+                                       .next       = kParameterOpens,
+                                       .call_close = kInvokeCloses,
+                                       .call_open  = kInvokeOpens};
+
 // One `<｜DSML｜ invoke ...>...</｜DSML｜ invoke>` at `at` as a call.
-bool parse_invoke(std::string_view region, std::size_t& at, GeneratedToolCall& out,
-                  ToolCallParseDiagnostics& diagnostics) {
+CallBlockState parse_invoke(std::string_view region, std::size_t& at, bool quotes,
+                            GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics) {
     std::string_view name;
     if (!consume(region, at, kDeepSeekInvokeOpen) || !take_until(region, at, "\">", name) ||
         name.empty() || name.find_first_of("<\"\n") != std::string_view::npos) {
-        return false;
+        return CallBlockState::Malformed;
     }
     nlohmann::ordered_json arguments = nlohmann::ordered_json::object();
     for (;;) {
         skip_space(region, at);
         if (consume(region, at, kDeepSeekInvokeClose)) { break; }
-        std::string_view key, flag, value;
+        std::string_view key, flag;
         if (!consume(region, at, kDeepSeekParameterOpen) || !take_until(region, at, "\"", key) ||
             key.empty() || !consume(region, at, " string=\"") ||
-            !take_until(region, at, "\">", flag) || (flag != "true" && flag != "false") ||
-            !take_until(region, at, kDeepSeekParameterClose, value)) {
-            return false;
+            !take_until(region, at, "\">", flag) || (flag != "true" && flag != "false")) {
+            return CallBlockState::Malformed;
         }
+        const auto end = find_argument_value_end(region, at, kValueTags, quotes);
+        if (!end) { return CallBlockState::Open; }
+        const std::string_view value = region.substr(at, end->first - at);
+        at                           = end->first + end->second;
         nlohmann::ordered_json parsed;
         if (flag == "true") {
             parsed = std::string(value);
@@ -83,7 +97,7 @@ bool parse_invoke(std::string_view region, std::size_t& at, GeneratedToolCall& o
         arguments[field] = std::move(parsed);
     }
     out = GeneratedToolCall{.name = std::string(name), .arguments_json = arguments.dump()};
-    return true;
+    return CallBlockState::Read;
 }
 
 using Json = nlohmann::ordered_json;
@@ -157,9 +171,9 @@ DeepSeekMarkers DeepSeekMarkers::from(const Tokenizer& tokenizer) {
     return out;
 }
 
-bool parse_deepseek_calls(std::string_view region, const ToolCallOutputContract& contract,
-                          std::vector<GeneratedToolCall>& out,
-                          ToolCallParseDiagnostics& diagnostics) {
+CallBlockState parse_deepseek_calls(std::string_view region, const ToolCallOutputContract& contract,
+                                    bool quotes, std::vector<GeneratedToolCall>& out,
+                                    ToolCallParseDiagnostics& diagnostics) {
     (void)contract; // DSML types its values itself
     std::vector<GeneratedToolCall> calls;
     ToolCallParseDiagnostics counted = diagnostics;
@@ -168,15 +182,16 @@ bool parse_deepseek_calls(std::string_view region, const ToolCallOutputContract&
         skip_space(region, at);
         if (at == region.size()) { break; }
         GeneratedToolCall call;
-        if (!parse_invoke(region, at, call, counted)) { return false; }
+        const CallBlockState state = parse_invoke(region, at, quotes, call, counted);
+        if (state != CallBlockState::Read) { return state; }
         calls.push_back(std::move(call));
     }
-    if (calls.empty()) { return false; }
+    if (calls.empty()) { return CallBlockState::Malformed; }
     diagnostics = counted;
     diagnostics.structured_call_count += static_cast<std::uint32_t>(calls.size());
     out.insert(out.end(), std::make_move_iterator(calls.begin()),
                std::make_move_iterator(calls.end()));
-    return true;
+    return CallBlockState::Read;
 }
 
 DeepSeekToolCallDecoder::DeepSeekToolCallDecoder(
@@ -224,8 +239,16 @@ std::string DeepSeekToolCallDecoder::feed(std::string_view text) {
         }
         region_.append(pending_, 0, close);
         pending_.erase(0, close + kDeepSeekCallsClose.size());
-        in_block_ = false;
-        if (!parse_deepseek_calls(region_, *contract_, calls_, diagnostics_)) {
+        const CallBlockState state =
+            parse_deepseek_calls(region_, *contract_, quotes_, calls_, diagnostics_);
+        if (state == CallBlockState::Open && quotes_) {
+            region_.append(kDeepSeekCallsClose);
+            holds_close_ = true;
+            continue;
+        }
+        in_block_    = false;
+        holds_close_ = false;
+        if (state != CallBlockState::Read) {
             diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
             restore(published);
             published.append(kDeepSeekCallsClose);
@@ -248,8 +271,25 @@ void DeepSeekToolCallDecoder::restore(std::string& content) const {
 DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish() {
     Terminal out;
     if (in_block_) {
-        region_.append(pending_);
-        if (parse_deepseek_calls(region_, *contract_, calls_, diagnostics_)) {
+        const auto read_region = [&](bool quotes) {
+            return parse_deepseek_calls(region_, *contract_, quotes, calls_, diagnostics_) ==
+                   CallBlockState::Read;
+        };
+        region_.append(std::exchange(pending_, {}));
+        bool read = read_region(true);
+        if (!read && holds_close_) {
+            // No quote after all: the first closing marker ended its block.
+            const std::string text = region_.substr(seeded_bytes_);
+            region_.resize(seeded_bytes_);
+            holds_close_ = false;
+            quotes_      = false;
+            out.content  = feed(text);
+            if (in_block_) { region_.append(std::exchange(pending_, {})); }
+        }
+        read = read || !in_block_ || read_region(false);
+        if (!in_block_) {
+            out.content.append(pending_);
+        } else if (read) {
             // A turn that ends after its last invoke is a complete block missing only its closing
             // marker. Supplying that marker invents no argument byte; anything less complete does
             // not parse and stays text.
@@ -266,6 +306,8 @@ DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish() {
     seeded_bytes_   = 0;
     separated_      = false;
     in_block_       = false;
+    holds_close_    = false;
+    quotes_         = true;
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;

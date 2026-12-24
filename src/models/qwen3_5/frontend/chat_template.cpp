@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -63,7 +64,8 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         // [TOOL_CALLS] and [ARGS] are control tokens; the call's JSON arguments follow [ARGS].
         return {.head = std::string(kMistral5CallOpen), .tail = kMistral5Arguments};
     case ToolCallSyntax::Flint:
-        // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly.
+        // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly
+        // (render_as opens the first where the function requires one).
         return {.head = std::string(kFlintCallOpen), .tail = {}};
     case ToolCallSyntax::DeepSeek:
         // The calls block after the closed reasoning, then the call's invoke tag; its parameters
@@ -970,7 +972,16 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         // The syntax's call opens with the function name; everything the model produces after
         // this can only continue that call. The name is caller text, so it is a literal span like
         // any other user-sourced bytes.
-        const ForcedCallOpener opener = forced_call_opener(options.tool_call_syntax);
+        ForcedCallOpener opener = forced_call_opener(options.tool_call_syntax);
+        if (options.tool_call_syntax == ToolCallSyntax::Flint ||
+            options.tool_call_syntax == ToolCallSyntax::Hy4) {
+            const auto contract =
+                build_tool_call_output_contract(options.tool_jsons, true, options.forced_tool_name);
+            if (forced_call_opens_argument(*contract)) {
+                opener.tail =
+                    options.tool_call_syntax == ToolCallSyntax::Flint ? kFlintKeyOpen : kHy4KeyOpen;
+            }
+        }
         output.text.append(opener.head);
         const std::size_t name_begin = output.text.size();
         output.text.append(options.forced_tool_name);

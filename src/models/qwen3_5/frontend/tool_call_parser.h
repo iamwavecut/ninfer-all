@@ -55,6 +55,8 @@ struct ToolCallOutputContract {
         std::string name;
         std::vector<Parameter> parameters;
         bool unambiguous = true;
+        // Its schema requires a parameter, so a call without arguments is not a whole one.
+        bool requires_arguments = false;
         // Declared `strict: true`: its arguments are generated under its parameters' JSON Schema
         // (schema_json) rather than as free text.
         bool strict = false;
@@ -126,10 +128,38 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
     std::string_view name, std::span<const std::pair<std::string_view, std::string_view>> arguments,
     const ToolCallOutputContract& contract, ToolCallParseDiagnostics& diagnostics);
 
+// The tags around a call's argument values in a syntax that writes them raw, without escapes
+// (Flint's, Hy4's, DeepSeek's and Muse's).
+struct ArgumentValueTags {
+    std::span<const std::string_view> open;       // a value's opener, up to its attributes
+    std::span<const std::string_view> close;      // its closers
+    std::span<const std::string_view> next;       // what opens the next argument
+    std::span<const std::string_view> call_close; // the call's closers; empty: the text's end
+    std::span<const std::string_view> call_open;  // what opens the next call
+};
+
+// How a block of calls reads: `Open` when a value has no end yet, so that the block's closing tag
+// may be a quoted one and the block go on after it.
+enum class CallBlockState : std::uint8_t { Read, Open, Malformed };
+
+// The closer that ends the value at `at`, as its position and size. A value may quote the tags
+// themselves, a whole call included, so the closer of a quoted opener ends nothing, and one that
+// neither the next argument nor the call's end follows is the value's text. Nothing when no closer
+// ends the value: one that quotes an opener alone reads with `quotes` off, where the first closer
+// with a fitting successor ends it, or the first one of all.
+[[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>>
+find_argument_value_end(std::string_view text, std::size_t at, const ArgumentValueTags& tags,
+                        bool quotes);
+
 // The tool whose call the prompt opened; std::invalid_argument when the contract does not declare
 // it.
 [[nodiscard]] const ToolCallOutputContract::Tool&
 forced_tool(const ToolCallOutputContract& contract);
+
+// Whether the prompt opens the first argument of the forced call as well as its name, in a syntax
+// where only that markup ends the name (Flint's and Hy4's): a tool that requires a parameter. The
+// model may otherwise continue the name into another one.
+[[nodiscard]] bool forced_call_opens_argument(const ToolCallOutputContract& contract) noexcept;
 
 // Native Qwen tool-call envelope for a structured final-response request. A strict tool's
 // arguments follow its parameters' JSON Schema; another's remain non-strict values, with each

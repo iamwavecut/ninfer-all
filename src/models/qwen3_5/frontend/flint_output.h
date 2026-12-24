@@ -17,6 +17,7 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
+enum class CallBlockState : std::uint8_t;
 struct ToolCallOutputContract;
 
 // The reasoning markers and the call opener, single tokens of Flint's vocabulary; -1 where the
@@ -43,9 +44,11 @@ inline constexpr std::string_view kFlintValueClose = "</arg_value>";
 // arguments the request's declared parameter types read (as Qwen's untyped arguments are read).
 // An unterminated or unreadable call returns to content at the end.
 //
-// A forced call is one the prompt already opened: it ends with `<tool_call>NAME`, so generation
-// resumes after the function name and the decoder starts in that call. The model never emits those
-// bytes, so they join the call but never the content a failed call returns.
+// A forced call is one the prompt already opened: it ends with `<tool_call>NAME`, and with
+// `<arg_key>` after it for a function that requires a parameter, so generation resumes there and
+// the decoder starts in that call. The model never emits those bytes, so they join the call but
+// never the content a failed call returns. A call whose name the model continued into another one
+// is a failed call.
 class FlintToolCallDecoder {
 public:
     struct Terminal {
@@ -60,6 +63,11 @@ public:
     [[nodiscard]] Terminal finish();
 
 private:
+    // The function of the call being read when the prompt opened it, else empty.
+    [[nodiscard]] std::string_view forced_name() const noexcept;
+    // Reads region_ as a call into calls_.
+    [[nodiscard]] CallBlockState read_region(bool quotes);
+
     std::shared_ptr<const ToolCallOutputContract> contract_;
     std::string pending_;
     std::string region_;
@@ -67,14 +75,20 @@ private:
     // only while the region being read is the forced call.
     std::size_t seeded_bytes_ = 0;
     bool in_call_             = false;
+    // Whether region_ holds a closing marker that a value still open may quote, and whether the
+    // calls are read again after that proved wrong: the first marker then ends its call.
+    bool holds_close_ = false;
+    bool quotes_      = true;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };
 
-// `NAME<arg_key>...` (the text between the call markers) as a structured call; false when
-// unreadable.
-[[nodiscard]] bool parse_flint_call(std::string_view region,
-                                    const ToolCallOutputContract& contract, GeneratedToolCall& out,
-                                    ToolCallParseDiagnostics& diagnostics);
+// `NAME<arg_key>...` (the text between the call markers) as a structured call; malformed when
+// unreadable, or when `forced` (empty for none) is another function. `quotes` is
+// find_argument_value_end's.
+[[nodiscard]] CallBlockState parse_flint_call(std::string_view region, std::string_view forced,
+                                              const ToolCallOutputContract& contract, bool quotes,
+                                              GeneratedToolCall& out,
+                                              ToolCallParseDiagnostics& diagnostics);
 
 } // namespace ninfer::models::qwen3_5::frontend
