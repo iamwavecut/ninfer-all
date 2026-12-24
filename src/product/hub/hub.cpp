@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -126,8 +127,31 @@ std::string follow(const Url& from, const std::string& location) {
            location;
 }
 
+// The address family of the connections to a host, found at the first one: IPv4 where it answers.
+// The client tries a host's addresses in the system's order, IPv6 first, and gives up at the first
+// one that lets its timeout pass, so a machine whose IPv6 packets go nowhere never got to IPv4.
+int address_family(const Url& url) {
+    static std::mutex guard;
+    static std::map<std::string, int> found;
+    const std::lock_guard<std::mutex> lock(guard);
+    const auto [entry, fresh] = found.try_emplace(url.host + ":" + std::to_string(url.port), AF_UNSPEC);
+    if (fresh) {
+        constexpr time_t kSeconds = 3;
+        auto error                = httplib::Error::Success;
+        const socket_t probe      = httplib::detail::create_client_socket(
+            url.host, {}, url.port, AF_INET, false, false, nullptr, kSeconds, 0, kSeconds, 0, kSeconds,
+            0, {}, error, nullptr);
+        if (probe != INVALID_SOCKET) {
+            httplib::detail::close_socket(probe);
+            entry->second = AF_INET;
+        }
+    }
+    return entry->second;
+}
+
 std::unique_ptr<httplib::SSLClient> client_for(const Url& url) {
     auto client = verifying_https_client(url.host, url.port);
+    client->set_address_family(address_family(url));
     client->set_follow_location(false);
     client->set_path_encode(false);
     client->set_decompress(false);
