@@ -4,6 +4,9 @@
 #include "ops/linear/nvfp4/nvfp4_dispatch_unified.h"
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
+#include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -19,6 +22,20 @@ const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPoli
     for (const auto* shape : kShapes)
         if (shape->n == n && shape->k == k) return *shape;
     throw std::invalid_argument("nvfp4 linear: unsupported shape");
+}
+
+// The A16 product of a geometry no table names: BF16 rows through cuBLAS where the device profile
+// sends the width there and the caller's workspace has room for the slab, else the runtime-shape
+// kernels.
+void general_a16(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena* workspace,
+                 cudaStream_t stream) {
+    const std::int32_t tokens = x.ne[1];
+    if (workspace != nullptr && nvfp4_cublas_exact_takes(weight.n, weight.k, tokens, tokens) &&
+        nvfp4_cublas_exact_fits(*workspace, weight.n, weight.k)) {
+        return nvfp4_cublas_exact(x, weight, 0, weight.n, out.data, out.dtype, weight.n, *workspace,
+                                  stream);
+    }
+    nvfp4_general_a16(x, weight, out, stream);
 }
 } // namespace
 
@@ -61,12 +78,16 @@ std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k
         [&](LinearRouteTable table, std::int32_t first, std::int32_t last) -> std::size_t {
             // A geometry no table names runs the general runtime-shape route whenever the policy
             // allows one: A4 above its crossover (a tensor-parallel share's rows), A16 below it
-            // and for every A16 request, which needs no scratch. This holds on either table --
-            // the runtime shape is the route a geometry with no row answers on.
+            // and for every A16 request, which needs scratch only for the BF16 slabs of the widths
+            // that a device profile sends to cuBLAS. This holds on either table -- the runtime
+            // shape is the route a geometry with no row answers on.
             if (!registered) {
-                return allows_a4(policy) && nvfp4_general_uses_a4(k, last)
-                           ? unified::nvfp4_a4_workspace_capacity_bytes(last, k)
-                           : 0;
+                const std::size_t a4 = allows_a4(policy) && nvfp4_general_uses_a4(k, last)
+                                           ? unified::nvfp4_a4_workspace_capacity_bytes(last, k)
+                                           : 0;
+                return std::max(a4, nvfp4_cublas_exact_takes(n, k, first, last)
+                                        ? nvfp4_cublas_exact_bytes(n, k)
+                                        : 0);
             }
             return table == LinearRouteTable::Unified
                        ? unified::nvfp4_linear_workspace_capacity_bytes(n, k, policy, first, last)
@@ -104,7 +125,8 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
                 throw std::invalid_argument("nvfp4 A4 linear requires caller workspace");
             return nvfp4_general_a4(x, weight, out, *workspace, stream);
         }
-        return nvfp4_general_a16(x, weight, out, stream);
+        return registered ? nvfp4_general_a16(x, weight, out, stream)
+                          : general_a16(x, weight, out, workspace, stream);
     }
     // A geometry no table names runs the general runtime-shape route whatever table its width
     // resolves to: a tensor-parallel share's rows, whole runtime-shape tiles, A4 above the
@@ -116,7 +138,7 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
                 throw std::invalid_argument("nvfp4 A4 linear requires caller workspace");
             return nvfp4_general_a4(x, weight, out, *workspace, stream);
         }
-        return nvfp4_general_a16(x, weight, out, stream);
+        return general_a16(x, weight, out, workspace, stream);
     }
     // A registered row whose width resolves to the unified table is the unified dispatcher's.
     if (unified_table) {

@@ -41,6 +41,7 @@
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
+#include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 #include "ops/moe_experts/dense_rows.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 
@@ -344,11 +345,12 @@ struct Family {
     std::function<void()> reset;
     bool exact_f32 = false;
     bool exact_bf16 = false;
+    bool near_f32   = false; // FP32 values, within the tolerance of BF16 ones
 };
 
 std::vector<float> checked_output(const Family& family, std::int32_t width) {
     const auto output = family.output(width);
-    if (family.exact_f32) {
+    if (family.exact_f32 || family.near_f32) {
         std::vector<float> values(output.second);
         CUDA_CHECK(ninfer::copy_and_wait(values.data(), output.first, values.size() * sizeof(float),
                                          cudaMemcpyDeviceToHost));
@@ -2257,7 +2259,11 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
     const auto wanted = [&](std::string_view key) { return key.starts_with(options.only); };
     for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
         const bool prefill = ops::detail::nvfp4_general_measures_prefill(shape);
-        if (!wanted(shape.mid) && !(prefill && wanted(shape.prefill))) { continue; }
+        const bool cublas  = !shape.cublas.empty();
+        if (!wanted(shape.mid) && !(prefill && wanted(shape.prefill)) &&
+            !(cublas && wanted(shape.cublas))) {
+            continue;
+        }
         const int most           = prefill ? 4096 : 64;
         SyntheticWeight weight   = block_scale_nvfp4_weight(shape.rows, shape.k);
         const DeviceBuffer input = bf16_buffer(std::size_t(shape.k) * most);
@@ -2272,12 +2278,32 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
         };
         std::vector<Family> families = {{std::string(shape.mid), {24, 32, 40, 48, 56, 64}, run,
                                          result, {}, true}};
+        // The profile's own choice among the kernels, then BF16 rows through cuBLAS against it: a
+        // sum in another order, so near the kernels' bits and not equal to them.
+        WorkspaceArena workspace(
+            cublas ? ops::detail::nvfp4_cublas_exact_bytes(shape.rows, shape.k) : 256);
+        const auto run_linear = [&](std::int32_t cols, cudaStream_t stream) {
+            const Tensor x(input.p, DType::BF16, {shape.k, cols});
+            Tensor out(output.p, DType::FP32, {shape.rows, cols});
+            ops::detail::nvfp4_dispatch(x, weight.weight, out, ops::LinearPolicy::A16Only,
+                                        &workspace, stream);
+        };
         if (prefill) {
             families.push_back({std::string(shape.prefill), {256, 512, 1024, 2048, 4096}, run,
                                 result, {}, true});
         }
+        if (cublas) {
+            families.push_back({std::string(shape.cublas), {256, 512, 1024, 2048, 4096},
+                                run_linear, result, {}, false, false, true});
+        }
         for (const Family& family : families) {
-            auto bands = sweep(family, timer, options);
+            // cuBLAS competes with the kernel that the card's profile chooses, so a calibration of
+            // its key alone measures that choice first.
+            CalibrationOptions family_options = options;
+            if (cublas && wanted(shape.cublas) && family.key == shape.prefill) {
+                family_options.only.clear();
+            }
+            auto bands = sweep(family, timer, family_options);
             if (bands.empty()) { continue; }
             profile.routes[family.key] = std::move(bands);
             ops::install_device_route_profile(

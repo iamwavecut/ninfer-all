@@ -160,4 +160,25 @@ struct CublasProjection {
 void w4_cublas_projection_launch(const Tensor& x, const CublasProjection* parents, int parent_count,
                                  WorkspaceArena& workspace, cudaStream_t stream);
 
+// The exact product of an NVFP4 matrix through cuBLAS. BF16 holds a code times its block scale
+// exactly, so rows of the matrix are widened a slab at a time into `workspace` and multiplied with
+// FP32 sums, over the source matrix's divisor. The sums' order is cuBLAS's own. Every call writes
+// its slabs, which takes enough tokens to pay for: nvfp4_cublas_exact_takes()
+// (cublas_prefill_gate.h) names them.
+
+[[nodiscard]] bool nvfp4_cublas_supported(const Weight& weight);
+
+// The most a call over up to `rows` rows takes from `workspace`, and whether that much is left in it.
+// A plan may leave these bytes out where memory is short, and another Engine's start may install a
+// profile that this one's plan did not see: a caller asks for the room before each call and keeps
+// its kernels without it.
+[[nodiscard]] std::size_t nvfp4_cublas_exact_bytes(std::int32_t rows, std::int32_t cols);
+[[nodiscard]] bool nvfp4_cublas_exact_fits(const WorkspaceArena& workspace, std::int32_t rows,
+                                           std::int32_t cols);
+
+// out [T][leading] at `out` (FP32 or BF16) = rows [first, first + rows) of `weight` by x [T][K].
+void nvfp4_cublas_exact(const Tensor& x, const Weight& weight, std::int32_t first,
+                        std::int32_t rows, void* out, DType dtype, std::int32_t leading,
+                        WorkspaceArena& workspace, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

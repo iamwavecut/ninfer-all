@@ -40,8 +40,8 @@ ninfer-serve "$model" --port 8080
 
 On a 24 GB RTX 4090 the weights take 17.8 GiB of the device with the vision tower and the
 drafter (1.7 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
-memory). With one sequence, an F16 cache of 65,536 tokens leaves 3.05 GiB free, one of 131,072
-tokens (`configs/muse-glimmer.ini`) 1.98 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.70 GiB
+memory). With one sequence, an F16 cache of 65,536 tokens leaves 2.96 GiB free, one of 131,072
+tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.61 GiB
 (`--memory-plan`). On an RTX 5090, one sequence of 8,192 tokens with prompt chunks of 2,048 takes
 508 MiB of workspace without drafts.
 
@@ -862,7 +862,8 @@ is the same, and on an RTX 5090 and an RTX 3090 every rate stays within 0.6% of 
 
 The W4A16 products take their kernel from the number of tokens, and the matrix's K (4,096, 6,656 or
 19,968) is known to the kernel. Every schedule of a width keeps that width's order of FP32 sums, so
-the choice between them never changes the output.
+the choice between them never changes the output. Prompts through cuBLAS are the exception
+([below](#nvfp4-prompts-through-cublas)).
 
 | Tokens | Kernel |
 |---|---|
@@ -875,7 +876,48 @@ the choice between them never changes the output.
 Ampere and Ada cards widen each pair of weights with its scale in BF16, where the product is exact.
 The card's [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)
 chooses among the schedules of 17–64 tokens (`nvfp4_general_mid`) and of prompts
-(`nvfp4_general_prefill`).
+(`nvfp4_general_prefill`), and sends a prompt's products to cuBLAS (`nvfp4_cublas`).
+
+#### NVFP4 prompts through cuBLAS
+
+Where the card's device profile measured it faster, a prompt pass of more than 128 rows widens the
+rows of a block's W4A16 matrix to BF16, up to 128 MiB of them at a time, and multiplies them with
+cuBLAS. BF16 holds every E2M1 code times its E4M3 scale exactly, and the sums are FP32, so the
+products lose nothing. cuBLAS adds in an order of its own: the last bits of a sum can differ from
+the kernels' above, and with them a greedy text. Over 95,557 tokens of WikiText in windows of 4,096
+the perplexity went from 5.87644 to 5.87674 on an RTX 4090 and from 5.87663 to 5.87641 on an
+RTX 3090.
+
+Tokens a pass must have before a matrix takes the route, by the built-in profiles:
+
+| Matrix (rows x K) | RTX 4090 | RTX 3090 | RTX A5000 |
+|---|---:|---:|---:|
+| gate and up, 39,936 x 6,656 | 1,025 | 513 | 257 |
+| down, 6,656 x 19,968 | 513 | 513 | 257 |
+| attention input, 8,704 x 6,656 | 2,049 | 1,025 | 513 |
+| attention output, 6,656 x 4,096 | 1,025 | 2,049 | 257 |
+
+`ninfer-calibrate` measures the route on any card from Ampere on. The workspace grows by up to
+128 MiB, and a start that lacks the memory for them keeps NInfer's kernels. Startup runs one
+product, because cuBLAS sets up a data type at its first one, for about 0.1 s. A rank's share under
+`--tensor-parallel` has other shapes and keeps NInfer's kernels, unless a split gives it exactly one
+of those above: two RTX 3090 read 4,081 and 15,991 tokens at 1,800–1,950 tok/s either way.
+
+An RTX 5090 runs its MLPs W4A4, so its profile takes the route for the gate, up and down matrices
+under `--nvfp4-w4a16` alone, from 1,025 tokens on. Its attention output (W4A16 by default) read
+prompts 1% faster this way, too little for the start's 0.1 s, and keeps the kernels.
+
+Prompt tok/s without drafts, F16 KV, stock power limits, Linux, CUDA 13.4, both runs of each:
+
+| Prompt | RTX 4090, 450 W | RTX 3090, 350 W | RTX A5000, 230 W | RTX 5090, 600 W, `--nvfp4-w4a16` |
+|---|---:|---:|---:|---:|
+| 4,080 tokens, NInfer's kernels | 2,410 / 2,390 | 1,120 / 1,110 | 989 / 940 | 3,500 / 3,500 |
+| 4,080 tokens, cuBLAS | 2,460 / 2,450 | 1,180 / 1,170 | 1,300 / 1,300 | 3,760 / 3,760 |
+| 15,995 tokens, NInfer's kernels | 2,370 / 2,370 | 1,100 / 1,090 | 939 / 927 | 3,500 / 3,500 |
+| 15,995 tokens, cuBLAS | 2,520 / 2,520 | 1,220 / 1,220 | 1,350 / 1,360 | 3,850 / 3,850 |
+
+The replies to the shorter prompt were the same text; to the longer one they differed on the
+RTX 4090 and the RTX A5000. The device had 0.13 GiB less free after startup.
 
 #### Batched NVFP4 projections
 

@@ -109,6 +109,28 @@ bool device_route_measured(std::string_view key, std::int32_t width) {
            width <= entry->second.back().last;
 }
 
+bool device_route_takes(std::string_view key, std::string_view schedule, std::int32_t first,
+                        std::int32_t last) {
+    if (first > last) { return false; }
+    if (const Forced* forced = forced_route(); forced != nullptr && forced->key == key) {
+        return forced->schedule == schedule;
+    }
+    const int device = current_device();
+    if (device < 0 || device >= kMaxDevices) { return false; }
+    const DeviceRouteProfile* profile =
+        installed_pointers()[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
+    if (profile == nullptr) { return false; }
+    const auto entry = profile->routes.find(key);
+    if (entry == profile->routes.end()) { return false; }
+    std::int32_t after = 0; // the band's widths are after + 1 .. band.last
+    for (const DeviceRouteBand& band : entry->second) {
+        if (after >= last) { break; }
+        if (band.last >= first && band.schedule == schedule) { return true; }
+        after = band.last;
+    }
+    return false;
+}
+
 DeviceRouteForce::DeviceRouteForce(std::string key, std::string schedule) {
     delete forced_route();
     forced_route() = new Forced{std::move(key), std::move(schedule)};

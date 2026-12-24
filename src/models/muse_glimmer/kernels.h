@@ -194,8 +194,10 @@ struct TailArgs {
 };
 void tail(const TailArgs& args, cudaStream_t stream);
 
-// out[t][r] = bf16(silu(x[t][r]) * x[t][width + r]) for rows of [2 * width] FP32 values.
-void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, cudaStream_t stream);
+// out[t][r] = bf16(silu(x[t][r]) * x[t][width + r]) for rows of [2 * width] FP32 values and
+// [stride] outputs.
+void swiglu(const float* x, int tokens, int width, __nv_bfloat16* out, int stride,
+            cudaStream_t stream);
 
 // The capped logits of `columns` head planes (FP32 [columns][stride]):
 // out[c][i] = bf16(cap * tanh(plane[c][i] * multiplier / cap)) for i < vocab.

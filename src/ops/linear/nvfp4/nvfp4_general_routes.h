@@ -1,13 +1,15 @@
 #pragma once
 
 // Device-profile routes of the runtime-shape NVFP4 products (nvfp4_general.cu), per measured
-// shape. A geometry without an entry of its own takes the measured shape nearest to it, so a
-// tensor-parallel share or another model's projection follows the card's measurement too.
+// shape. A geometry without an entry of its own takes the kernels of the measured shape nearest to
+// it, so a tensor-parallel share or another model's projection follows the card's measurement too.
 //
 // `nvfp4_general_mid/<rows>x<k>`, 17 to 64 columns: `c24` to `c64` stage two 16-row tiles a block
 // over that many columns. `nvfp4_general_prefill/<rows>x<k>`, more than 128 columns: `packed` runs
 // the wide tile with one activation stage and three blocks an SM. Both keep the compiled route's
-// reduction order.
+// reduction order. `nvfp4_cublas/<rows>x<k>`, more than 128 columns of exactly that shape: `bf16`
+// widens the matrix to BF16 slab by slab for cuBLAS (linear_swiglu/q4cublas/w4_cublas_prefill.h),
+// whose FP32 sums have an order of their own.
 
 #include <array>
 #include <cmath>
@@ -18,21 +20,22 @@ namespace ninfer::ops::detail {
 
 struct Nvfp4GeneralShape {
     std::int32_t rows, k;
-    std::string_view mid, prefill;
+    std::string_view mid, prefill, cublas; // cublas: empty where that route is not measured
 };
 
-#define NINFER_NVFP4_GENERAL_SHAPE(rows, k) \
-    { rows, k, "nvfp4_general_mid/" #rows "x" #k, "nvfp4_general_prefill/" #rows "x" #k }
+#define NINFER_NVFP4_GENERAL_SHAPE(rows, k, cublas) \
+    { rows, k, "nvfp4_general_mid/" #rows "x" #k, "nvfp4_general_prefill/" #rows "x" #k, cublas }
 // Muse Glimmer's projections and head, then a rank's half of a 27B's attention input and down
-// projections.
+// projections. The head's rows run a round at a time, too few for cuBLAS, and two RTX 3090 read a
+// 27B's prompts no faster with their halves there.
 inline constexpr std::array<Nvfp4GeneralShape, 7> kNvfp4GeneralShapes = {{
-    NINFER_NVFP4_GENERAL_SHAPE(8704, 6656),
-    NINFER_NVFP4_GENERAL_SHAPE(39936, 6656),
-    NINFER_NVFP4_GENERAL_SHAPE(202112, 6656),
-    NINFER_NVFP4_GENERAL_SHAPE(6656, 4096),
-    NINFER_NVFP4_GENERAL_SHAPE(6656, 19968),
-    NINFER_NVFP4_GENERAL_SHAPE(7168, 5120),
-    NINFER_NVFP4_GENERAL_SHAPE(5120, 8704),
+    NINFER_NVFP4_GENERAL_SHAPE(8704, 6656, "nvfp4_cublas/8704x6656"),
+    NINFER_NVFP4_GENERAL_SHAPE(39936, 6656, "nvfp4_cublas/39936x6656"),
+    NINFER_NVFP4_GENERAL_SHAPE(202112, 6656, ""),
+    NINFER_NVFP4_GENERAL_SHAPE(6656, 4096, "nvfp4_cublas/6656x4096"),
+    NINFER_NVFP4_GENERAL_SHAPE(6656, 19968, "nvfp4_cublas/6656x19968"),
+    NINFER_NVFP4_GENERAL_SHAPE(7168, 5120, ""),
+    NINFER_NVFP4_GENERAL_SHAPE(5120, 8704, ""),
 }};
 #undef NINFER_NVFP4_GENERAL_SHAPE
 

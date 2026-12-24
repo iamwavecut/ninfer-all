@@ -418,7 +418,7 @@ Meta's NVFP4 weights with the vision tower and the DFlash2 drafter as one artifa
 hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer \
   --local-dir models
 
-# One request over a 128K-token context with images and DFlash2 drafts: 1.98 GiB of an
+# One request over a 128K-token context with images and DFlash2 drafts: 1.90 GiB of an
 # RTX 4090 stay free.
 ninfer-serve --config configs/muse-glimmer.ini
 ```

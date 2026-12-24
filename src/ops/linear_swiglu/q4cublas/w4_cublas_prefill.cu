@@ -11,6 +11,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -106,6 +108,65 @@ __global__ void dequantise_row_to_int8(const std::uint8_t* __restrict__ codes,
             *reinterpret_cast<const std::uint32_t*>(bytes);
         reinterpret_cast<std::uint32_t*>(o_row + base)[1] =
             *reinterpret_cast<const std::uint32_t*>(bytes + 4);
+    }
+}
+
+// 1.5 * 2^23. An integer of up to 2^22 put into its low bits is a float once the constant is taken
+// off, at an addition's rate; the conversion runs at an eighth of it.
+constexpr float kIntegerShift = 12582912.0F;
+
+__device__ __forceinline__ float small_integer_as_float(int value) {
+    return __uint_as_float(__float_as_uint(kIntegerShift) + static_cast<unsigned>(value)) -
+           kIntegerShift;
+}
+
+// An unsigned E4M3 block scale as FP32.
+__device__ __forceinline__ float e4m3_scale(std::uint8_t storage) {
+    const std::uint32_t exponent = storage >> 3, mantissa = storage & 7u;
+    return exponent != 0 ? __uint_as_float(((exponent + 120u) << 23) | (mantissa << 20))
+                         : static_cast<float>(mantissa) * 0.001953125F;
+}
+
+// Twice the magnitude of an E2M1 code: 0, 1, 2, 3, 4, 6, 8 or 12.
+__device__ __forceinline__ float e2m1_doubled_magnitude(std::uint32_t code) {
+    return small_integer_as_float(static_cast<int>((0xC8643210u >> (4u * (code & 7u))) & 15u));
+}
+
+// Rows [first, first + the grid) of an NVFP4 plane as BF16, codes times their block scales, and
+// what takes the source matrix's divisor off the product: factor[0], beside a zero for cuBLAS's
+// beta.
+__global__ void nvfp4_rows_to_bf16(const std::uint8_t* __restrict__ codes,
+                                   const std::uint8_t* __restrict__ scales,
+                                   const float* __restrict__ divisors, int divisor_rows,
+                                   float divisor, int k, int first, std::uint16_t* __restrict__ out,
+                                   float* __restrict__ factor) {
+    const int row     = first + blockIdx.x;
+    const auto* c_row = reinterpret_cast<const std::uint32_t*>(
+        codes + static_cast<std::size_t>(row) * (k / 2));
+    const std::uint8_t* s_row = scales +
+                                static_cast<std::size_t>(row / 128) * (k / 64) * 512 +
+                                (row & 31) * 16 + ((row & 127) >> 5) * 4;
+    auto* o_row = reinterpret_cast<uint4*>(out + static_cast<std::size_t>(blockIdx.x) * k);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        factor[0] = 1.0F / (divisors != nullptr ? divisors[row / divisor_rows] : divisor);
+        factor[1] = 0.0F;
+    }
+    for (int w = threadIdx.x; w < k / 8; w += kThreads) {
+        const std::uint32_t packed = c_row[w];
+        const int group            = w / 2;
+        const float block =
+            0.5F * e4m3_scale(s_row[static_cast<std::size_t>(group >> 2) * 512 + (group & 3)]);
+        std::uint32_t pairs[4] = {0, 0, 0, 0};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const std::uint32_t code = packed >> (4 * j);
+            // Six significant bits at most: the low half of the FP32 word is zero.
+            const std::uint32_t word =
+                (__float_as_uint(e2m1_doubled_magnitude(code) * block) >> 16) |
+                ((code & 8u) << 12);
+            pairs[j / 2] |= word << (16 * (j % 2));
+        }
+        o_row[w] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
     }
 }
 
@@ -534,6 +595,86 @@ void w4_cublas_projection_launch(const Tensor& x, const CublasProjection* parent
             }
             CUDA_CHECK(cudaGetLastError());
         }
+    }
+}
+
+bool nvfp4_cublas_supported(const Weight& weight) {
+    return weight.qtype == QType::NVFP4 && weight.qdata != nullptr && weight.scales != nullptr &&
+           weight.n % 128 == 0 && weight.k % kGroup == 0 &&
+           (weight.weight_divisors == nullptr || weight.weight_divisor_rows > 0);
+}
+
+namespace {
+
+// A slab of whole 128-row tiles of at most this many bytes, or one tile.
+constexpr std::size_t kExactSlabBytes = std::size_t{128} << 20;
+
+std::int32_t exact_slab_most(std::int32_t cols) {
+    const auto most = kExactSlabBytes / (static_cast<std::size_t>(cols) * 2) / 128 * 128;
+    return static_cast<std::int32_t>(std::max<std::size_t>(most, 128));
+}
+
+// The slab of a call over `rows` rows, which takes as few as fit, alike in size.
+std::int32_t exact_slab_rows(std::int32_t rows, std::int32_t cols) {
+    const auto fits  = exact_slab_most(cols);
+    const auto slabs = (rows + fits - 1) / fits;
+    return ((rows + slabs - 1) / slabs + 127) / 128 * 128;
+}
+
+} // namespace
+
+std::size_t nvfp4_cublas_exact_bytes(std::int32_t rows, std::int32_t cols) {
+    // A call over fewer rows may take a larger slab than one over all of them.
+    const auto slab = std::min((rows + 127) / 128 * 128, exact_slab_most(cols));
+    return aligned_256(static_cast<std::size_t>(slab) * cols * 2) + aligned_256(2 * sizeof(float));
+}
+
+bool nvfp4_cublas_exact_fits(const WorkspaceArena& workspace, std::int32_t rows,
+                             std::int32_t cols) {
+    const auto used = aligned_256(workspace.used());
+    return workspace.capacity() >= used &&
+           workspace.capacity() - used >= nvfp4_cublas_exact_bytes(rows, cols);
+}
+
+void nvfp4_cublas_exact(const Tensor& x, const Weight& weight, std::int32_t first,
+                        std::int32_t rows, void* out, DType dtype, std::int32_t leading,
+                        WorkspaceArena& workspace, cudaStream_t stream) {
+    const std::int32_t k = weight.k, tokens = x.ne[1];
+    if (!nvfp4_cublas_supported(weight) || x.ne[0] != k || x.dtype != DType::BF16 || tokens <= 0 ||
+        first % 128 != 0 || rows % 128 != 0 || first < 0 || rows <= 0 || first + rows > weight.n ||
+        leading < rows || (dtype != DType::FP32 && dtype != DType::BF16)) {
+        throw std::invalid_argument("cuBLAS NVFP4 exact product: unsupported shape");
+    }
+    auto scope       = workspace.scope();
+    const int most   = exact_slab_rows(rows, k);
+    const auto plane = [&](std::size_t bytes) {
+        return workspace.alloc_bytes(aligned_256(bytes)).data;
+    };
+    auto* slab   = static_cast<std::uint16_t*>(plane(static_cast<std::size_t>(most) * k * 2));
+    auto* factor = static_cast<float*>(plane(2 * sizeof(float)));
+    const bool stacked = weight.weight_divisors != nullptr;
+    for (std::int32_t row = first; row < first + rows;) {
+        // One source matrix a slab.
+        std::int32_t count = std::min(most, first + rows - row);
+        if (stacked) {
+            const std::int32_t source = weight.weight_divisor_rows;
+            count                     = std::min(count, source - row % source);
+        }
+        nvfp4_rows_to_bf16<<<count, kThreads, 0, stream>>>(
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales),
+            static_cast<const float*>(weight.weight_divisors), weight.weight_divisor_rows,
+            weight.weight_scale_divisor, k, row, slab, factor);
+        CUDA_CHECK(cudaGetLastError());
+        auto* to = static_cast<std::byte*>(out) +
+                   static_cast<std::size_t>(row - first) * dtype_size(dtype);
+        const CublasCall blas(stream, {.scalars = CUBLAS_POINTER_MODE_DEVICE});
+        check_blas(cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, count, tokens, k, factor,
+                                slab, CUDA_R_16BF, k, x.data, CUDA_R_16BF, k, factor + 1, to,
+                                dtype == DType::FP32 ? CUDA_R_32F : CUDA_R_16BF, leading,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                   "cublasGemmEx");
+        row += count;
     }
 }
 
