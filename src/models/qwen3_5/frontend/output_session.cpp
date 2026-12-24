@@ -329,8 +329,6 @@ struct DecoderState {
     // Open tool-call tracking (when tools are declared and output is not raw): suppresses caller
     // stop strings inside an open tool call and exposes `in_tool_call()` for penalty exemption.
     bool in_tool_call = false;
-    // Inkling and Muse: the message that opened the call ended without closing it.
-    bool call_cut = false;
     std::string tool_tag_pending;
     // Where the call stands in an argument's value (ToolCallGuard), which may quote the markup of
     // calls: in one, or how deep in Mistral 5's JSON; and the bytes that may begin its next tag.
@@ -683,7 +681,6 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
                                    emitted);
             state.in_tool_call = true;
             state.tool_tag_pending.clear();
-            state.call_cut   = false;
             state.value_open = false;
             state.value_pending.clear();
             remaining.remove_prefix(tag_new);
@@ -828,8 +825,7 @@ DecoderState terminal_state(DecoderState state) {
 // Whether the text being written is no prose: a call's argument, or an answer that a response
 // format constrains.
 bool in_data(const DecoderState& state) {
-    const bool in_call =
-        state.in_tool_call && !state.call_cut && (!state.tracks_values || state.value_open);
+    const bool in_call = state.in_tool_call && (!state.tracks_values || state.value_open);
     return in_call || (state.formatted && state.content_started);
 }
 
@@ -868,13 +864,13 @@ std::string_view gemma_shown_header(DecoderState& state) {
     return state.gemma_shown;
 }
 
-// Inkling and Muse: a message ended or another began.
+// Inkling and Muse: a message ended or another began, and with it a call that is still open.
 void begin_message(DecoderState& decoder, bool tools) {
     decoder.markdown_code = {};
     decoder.shown_openers = 0;
     decoder.line          = {};
     if (tools) {
-        decoder.call_cut = decoder.in_tool_call;
+        if (std::exchange(decoder.in_tool_call, false)) { decoder.tool_tag_pending.clear(); }
         decoder.message_starts.push_back(decoder.content_fed);
     }
 }
@@ -936,8 +932,8 @@ void end_muse_message(DecoderState& decoder, const fi::ToolCallOutputContract* t
 }
 
 // What an ending Muse message still puts into the content: the call that one without a body stands
-// for (muse_empty_call), as the call decoder reads it, unless an earlier block is still open and
-// would take it in; or the text after the last message that could have begun a header.
+// for (muse_empty_call), as the call decoder reads it; or the text after the last message that
+// could have begun a header.
 std::string_view muse_message_end(DecoderState& decoder, const fi::ToolCallOutputContract* tools) {
     end_muse_message(decoder, tools);
     if (decoder.muse_block == fi::MuseBlock::None && !decoder.in_reasoning) {
@@ -945,7 +941,7 @@ std::string_view muse_message_end(DecoderState& decoder, const fi::ToolCallOutpu
         return decoder.muse_shown;
     }
     if (decoder.muse_block != fi::MuseBlock::Call || decoder.muse_recipient.empty() ||
-        decoder.in_tool_call || tools == nullptr) {
+        tools == nullptr) {
         return {};
     }
     decoder.muse_shown = fi::muse_empty_call(decoder.muse_recipient, *tools);
@@ -1175,7 +1171,7 @@ public:
              ++start) {
             const auto before = static_cast<std::size_t>(*start - content_read);
             published += decoder.feed(text.substr(0, before));
-            decoder.begin_message();
+            published += decoder.begin_message();
             text.remove_prefix(before);
             content_read = *start;
         }
@@ -1191,16 +1187,19 @@ public:
                          preview_output, count, nullptr);
     }
 
-    // The output ended: a message that ended at its last content byte has no more to feed.
-    void end_messages() {
+    // The output ended: a message that ended at its last content byte has no more to feed. Returns
+    // the text of a call that ended with it and could not be read.
+    [[nodiscard]] std::string end_messages() {
+        std::string published;
         end_muse_message(state, muse_contract());
         const bool ended =
             !state.message_starts.empty() && state.message_starts.front() <= content_read;
         if (inkling_tools && (ended || state.inkling_end == content_read)) {
-            inkling_tools->begin_message();
+            published += inkling_tools->begin_message();
         }
-        if (muse_tools && ended) { muse_tools->begin_message(); }
+        if (muse_tools && ended) { published += muse_tools->begin_message(); }
         state.message_starts.clear();
+        return published;
     }
 
     std::uint64_t content_read = 0; // content bytes that feed_messages has read
@@ -2635,7 +2634,7 @@ PublishedOutput OutputSession::commit_tokens() {
         const bool ended_by_model =
             impl_->preview_finish_reason == FinishReason::StopToken && impl_->model_ended_turn;
         fi::ToolCallOutputDecoder::Terminal terminal;
-        impl_->end_messages();
+        const std::string last_message = impl_->end_messages();
         if (impl_->gemma_tools) {
             auto gemma           = impl_->gemma_tools->finish(ended_by_model);
             terminal.content    = std::move(gemma.content);
@@ -2681,6 +2680,7 @@ PublishedOutput OutputSession::commit_tokens() {
                                                                   : impl_->preview_finish_reason,
                                                       impl_->open_reasoning);
         }
+        terminal.content.insert(0, last_message);
         if (impl_->foreign_calls) {
             terminal.content = impl_->foreign_calls->feed(terminal.content);
             auto foreign     = impl_->foreign_calls->finish_foreign(!terminal.tool_calls.empty());

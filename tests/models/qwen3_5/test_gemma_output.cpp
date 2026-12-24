@@ -940,9 +940,12 @@ int main() {
     {
         // Less than a complete call is never completed: the model's own bytes return as content,
         // without the prompt's `<|tool_call>call:NAME{`.
-        const std::vector<std::string> unfinished = {
-            "caption:" + q + "x" + q + ",cou", "caption:" + q + "x", "caption:" + q + "x" + q + ",",
-            "a:{b:1}", std::string{}, "caption:" + q + "x" + q + ",opts:{a:1}"};
+        const std::vector<std::string> unfinished = {"caption:" + q + "x" + q + ",cou",
+                                                     "caption:" + q + "x",
+                                                     "caption:" + q + "x" + q + ",",
+                                                     "a:{b:1",
+                                                     std::string{},
+                                                     "caption:" + q + "x" + q + ",opts:{a:1"};
         for (const std::string& text : unfinished) {
             std::string streamed;
             const auto terminal = run({text}, streamed, "draw_image");
@@ -953,6 +956,15 @@ int main() {
                        terminal.diagnostics.fallback_reason ==
                            ToolCallParseFallbackReason::MalformedStructure,
                    "unfinished forced call reports malformed_structure: '" + text + "'");
+        }
+        // Behind a whole object only the brackets of the call can be missing.
+        for (const std::string text : {"a:{b:1}", "a:[{b:1}"}) {
+            std::string streamed;
+            const auto terminal = run({text}, streamed, "draw_image");
+            expect(terminal.tool_calls.size() == 1 && streamed.empty() &&
+                       terminal.diagnostics.forced_call_closed &&
+                       terminal.diagnostics.recovered_call_count == 1,
+                   "a forced call without its last brackets: '" + text + "'");
         }
         // A terminated region that does not read keeps the model's closing marker.
         std::string streamed;
