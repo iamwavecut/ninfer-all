@@ -1816,7 +1816,8 @@ struct ExpertDelivery::Impl {
                 file_bytes += in_memory(blob) ? 0 : blob.bytes;
             }
         }
-        cpu_bytes.resize(std::size_t(file_bytes));
+        // Grown only: a vector that shrinks and grows again writes zeros over the bytes read next.
+        if (cpu_bytes.size() < file_bytes) { cpu_bytes.resize(std::size_t(file_bytes)); }
         std::uint64_t at = 0;
         for (std::size_t i = 0; i < cpu.size(); ++i) {
             for (const auto& blob : layer.source.experts[std::size_t(cpu[i])]) {
