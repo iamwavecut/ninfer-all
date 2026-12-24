@@ -3476,6 +3476,57 @@ int test_structured_tool_output() {
     return failures;
 }
 
+// A call behind a backtick that the model left unpaired is the turn's call when the model ends its
+// turn after it. A caller's stop token or the output limit may have cut the closing backtick.
+int test_tool_call_behind_unpaired_backtick() {
+    const Frontend frontend = make_frontend(resources());
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    const auto prompt         = frontend.prepare(std::move(input));
+    const ninfer::TokenId eos = frontend.default_stop_policy().token_ids.front();
+    const std::string call =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+        "</tool_call>";
+    const std::string generated               = "Line 4 (`b), let's verify:" + call;
+    const std::vector<ninfer::TokenId> tokens = fixture_tokenizer().encode(generated);
+    const ninfer::TokenId callers_stop        = fixture_tokenizer().encode("Q").front();
+
+    int failures = 0;
+
+    struct End {
+        const char* name;
+        std::optional<ninfer::TokenId> token;
+        bool called;
+    };
+
+    for (const End& end :
+         {End{"the model's end", eos, true}, End{"a caller's stop token", callers_stop, false},
+          End{"the output limit", std::nullopt, false}}) {
+        ninfer::StopPolicy policy;
+        policy.token_ids.push_back(callers_stop);
+        auto session = frontend.make_output_session(
+            prompt, policy, ninfer::OutputOptions{.tool_name_max_length = 64});
+        std::vector<ninfer::TokenId> turn = tokens;
+        if (end.token) { turn.push_back(*end.token); }
+        (void)session.preview_model(turn, static_cast<std::uint32_t>(turn.size()),
+                                    ninfer::FinishReason::OutputLimit);
+        const std::string content =
+            channel_text(session.commit_preview(), ninfer::OutputChannel::Content);
+        const std::vector<ninfer::GeneratedToolCall> calls = session.take_tool_calls();
+        failures += check(
+            end.called ? calls.size() == 1 && calls.front().name == "bash" &&
+                             calls.front().arguments_json == R"({"command":"ls"})" &&
+                             content == "Line 4 (`b), let's verify:"
+                       : calls.empty() && content == generated,
+            (std::string("a call behind an unpaired backtick was misread at ") + end.name).c_str());
+    }
+    return failures;
+}
+
 // Structured output: the constraint's masks follow the committed output and each speculative
 // prefix, reasoning stays unconstrained until it closes, and the session refuses a token the
 // grammar forbids. The fixture tokenizer has one token per byte, so the oracle is the JSON syntax
@@ -6282,6 +6333,7 @@ int main() {
     failures += test_raw_stop_token_record(frontend);
     failures += test_terminal_flush(frontend);
     failures += test_structured_tool_output();
+    failures += test_tool_call_behind_unpaired_backtick();
     failures += test_open_reasoning_tool_recovery();
     failures += test_forced_tool_call(frontend);
     failures += test_tool_marker_after_quoted_marker();

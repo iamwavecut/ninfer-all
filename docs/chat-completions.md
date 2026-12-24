@@ -141,10 +141,14 @@ nested parameter opener; either makes the call malformed.
 A marker inside Markdown code is a quoted example and stays text: inside a fenced block (a run of
 three or more backticks or tildes, closed by a run of the same character at least as long on a line
 of its own) or inside inline code (an odd number of backticks earlier in the same paragraph; a
-blank line or a fence ends the paragraph). Only the text before the marker decides, so streamed and
-complete responses agree, and quoted examples stream as they arrive. A marker after a closed fence
-still opens a call. Strict tools' grammar completes a call the model opens inside code, and that
-call is still returned as text.
+blank line or a fence ends the paragraph). A marker after a closed fence still opens a call.
+
+A backtick that the model left unpaired opens no inline code. A call in the template's form behind
+one (`<tool_call>`, a line break, `<function=NAME>`) is therefore held back until what follows
+settles it: it is a call when the model ends its turn after it, and text when a closing backtick or
+other text follows, or when the output is cut. Everything else quoted in code streams as it arrives,
+and streamed and complete responses agree. Strict tools' grammar completes a call the model opens
+inside code; it is returned by the same rules.
 
 Generated prose can quote tool-call markup before the real call. Unless the first marker's region
 opens with a complete call, each marker is tried in order, and the first complete region that

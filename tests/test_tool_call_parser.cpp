@@ -1405,6 +1405,61 @@ int test_markdown_quoted_calls() {
     }
     failures += check(outcome(call + "\n" + call) == Outcome({args, args}, ""),
                       "two top-level calls did not both fire");
+    // Inline code exists only where its closing backtick follows, so a call behind an unpaired one
+    // is the turn's call when nothing follows it.
+    for (const std::string lead : {"line 435 (`\\`b_int`), let's verify:",
+                                   "Let me open the `config file.\n", "A ` here. "}) {
+        const std::string content = lead.substr(0, lead.find_last_not_of(" \n") + 1);
+        failures += check(outcome(lead + call) == Outcome({args}, content),
+                          "a call behind an unpaired backtick stayed text: " + lead);
+        failures +=
+            check(outcome(lead + call + "\n" + call + "\n") == Outcome({args, args}, content),
+                  "two calls behind an unpaired backtick did not both fire: " + lead);
+        // A closing backtick or prose after it makes it a quoted example.
+        for (const std::string tail : {"`", "\n` is the form.", " runs the tool."}) {
+            failures += check(outcome(lead + call + tail) == Outcome({}, lead + call + tail),
+                              "a call quoted behind a backtick became a call: " + tail);
+            failures += check(outcome(lead + call + tail + "\n\n" + call) ==
+                                  Outcome({args}, lead + call + tail),
+                              "the call after a quoted one did not fire: " + tail);
+        }
+        // A cut can have taken the closing backtick, so the call stays text.
+        fi::ToolCallOutputDecoder cut(contract, 64);
+        std::string text = cut.feed(lead + call);
+        auto terminal    = cut.finish(ninfer::FinishReason::OutputLimit);
+        failures += check(terminal.tool_calls.empty() && text + terminal.content == lead + call,
+                          "a cut turn ran a call behind an unpaired backtick: " + lead);
+    }
+    {
+        // The file such a call writes quotes a call after a blank line: only the outer call runs,
+        // and a cut runs neither.
+        const std::string document = "Call it so:\n\n" + call + "\n\nThat is all.";
+        const std::string outer    = tool_call("write", {{"path", document}});
+        const std::string body     = "A ` here: " + outer;
+        failures += check(outcome(body) == Outcome({Json{{"path", document}}.dump()}, "A ` here:"),
+                          "a call quoted in the value of a call behind a backtick ran");
+        for (const std::string end : {"That is", " all."}) {
+            const std::string half = body.substr(0, body.find(end));
+            fi::ToolCallOutputDecoder cut(contract, 64);
+            const std::string text = cut.feed(half);
+            const auto terminal    = cut.finish(ninfer::FinishReason::OutputLimit);
+            failures += check(terminal.tool_calls.empty() && text + terminal.content == half,
+                              "a call quoted in a cut call behind a backtick ran");
+        }
+    }
+    {
+        // What is settled as quoted streams: a marker alone at the next byte, a call at the byte
+        // after it.
+        fi::ToolCallOutputDecoder decoder(contract, 64);
+        const std::string marker = "The `<tool_call>` tag, `<tool_call><function=x>` too. ";
+        std::string text         = decoder.feed(marker + "x");
+        failures += check(text == marker + "x", "a marker quoted in inline code was held");
+        text = decoder.feed(" `" + call);
+        failures += check(text == " `", "a call behind an unpaired backtick was not held");
+        text = decoder.feed("` and");
+        failures += check(text == call + "` and", "a call quoted in inline code was held");
+        failures += check(decoder.finish().tool_calls.empty(), "a quoted call fired");
+    }
     {
         // A quoted example streams as it arrives instead of waiting for the end of the turn.
         const std::string body = "Format:\n```xml\n" + call + "\n```\nDone.";
