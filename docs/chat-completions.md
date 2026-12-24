@@ -128,11 +128,13 @@ text remains in `content`.
 Across Chat Completions, Responses, and Anthropic Messages, a parameter's declared types decide how
 the untyped argument text of Qwen, Flint, Hy4-Flash and Muse Glimmer calls is read. They come from
 `type`, `enum` and `const`, through local `$ref`s, `allOf`, `anyOf` and `oneOf`, for the parameters
-that the tool's schema declares itself, refers to or combines. A value stays a string where the
-schema admits strings; where it lists them (`enum`, `const`) beside another type, text that is none
-of them is read as that type. Other declared types are decoded as JSON without coercion, and a
-parameter without one takes JSON where the text is JSON. NInfer does not validate generated
-arguments against the full JSON Schema.
+that the tool's schema declares itself, refers to or combines. Where the schema admits strings, a
+value stays a string, but a whole JSON array, object, `true` or `false` is read as such if the
+schema admits that type too. Numbers stay text there, since they may be identifiers. Where the
+schema lists its strings (`enum`, `const`) beside another type, text that is none of them is read as
+that type. Other declared types are decoded as JSON without coercion, and a parameter without one
+takes JSON where the text is JSON. NInfer does not validate generated arguments against the full
+JSON Schema.
 
 Tool calls are read in the Qwen form (`<tool_call>` around `<function=NAME>` with
 `<parameter=NAME>` values) and in the forms agent harnesses write: `<function name="NAME">`,
