@@ -648,8 +648,9 @@ build (the image has one); `sm_86` and `sm_89` builds refuse the file. On an RTX
 The windows the [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) page measured, checked again in
 November 2026: the server started with `--max-concurrency 1` and answered a request. These three
 cards and most others of this size start with a built-in device profile (the
-[GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks them); another card calibrates once at its first
-start, in about two to six minutes.
+[GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks them); another card
+[calibrates once](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#where-profiles-come-from) at its first start, in
+about four to eight minutes if it is a Turing card or newer.
 
 ```bash
 # 8 GB (RTX 3060 Ti): Ternary Bonsai 2 with 24,576 tokens of rk4v4 and no drafter. MTP does not fit.
@@ -669,6 +670,7 @@ ninfer-serve --config configs/qwen3.8-27b-iq3s-12gb.ini
 - **Qwen3.8-Flash-Next** runs on 8 and 12 GB with `configs/qwen3.8-flash-next-host.ini` or
   `qwen3.8-flash-next-disk.ini` (32,768 tokens of context, no other change). It keeps 2.83 GiB of dense weights on
   the GPU and fills the rest of the card with an expert cache.
+- **Inkling 2 Mini** runs on 8 and 12 GB with its [experts in RAM or on disk](#inkling-2-mini).
 - **Qwen4-35B-A3B** can [move experts to RAM or disk](#qwen4-35b-a3b).
 - **Muse Glimmer 1.5 30B** runs on 12 GB with `configs/muse-glimmer-iq2_xs.ini` (65,536 tokens) or
   `configs/muse-glimmer-iq2_s.ini` (32,768), drafts included ([Muse Glimmer](#muse-glimmer-15)).

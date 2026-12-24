@@ -893,26 +893,36 @@ the kernels' above, and with them a greedy text. Over 95,557 tokens of WikiText 
 the perplexity went from 5.87644 to 5.87674 on an RTX 4090 and from 5.87663 to 5.87641 on an
 RTX 3090.
 
-Tokens a pass must have before a matrix takes the route, by the built-in profiles:
+Tokens a pass must have before a matrix takes the route, for the cards with 24 GB or more whose
+[built-in profile](https://github.com/iamwavecut/ninfer-all/blob/master/src/runtime/engine/device_profiles.json)
+has thresholds:
 
-| Matrix (rows x K) | RTX 4090 | RTX 3090 | RTX A5000 |
-|---|---:|---:|---:|
-| gate and up, 39,936 x 6,656 | 1,025 | 513 | 257 |
-| down, 6,656 x 19,968 | 513 | 513 | 257 |
-| attention input, 8,704 x 6,656 | 2,049 | 1,025 | 513 |
-| attention output, 6,656 x 4,096 | 1,025 | 2,049 | 257 |
+| GPU | Gate and up | Down | Attention input | Attention output |
+|---|---:|---:|---:|---:|
+| Rows x K | 39,936 x 6,656 | 6,656 x 19,968 | 8,704 x 6,656 | 6,656 x 4,096 |
+| RTX PRO 6000 Blackwell, Workstation and Server | 513 | 257 | 1,025 | 257 |
+| RTX 5090 | 1,025 | 1,025 | never | 257–512, or 1,025 |
+| RTX 4090 | 1,025 | 513 | 2,049 | 1,025 |
+| RTX 3090 | 513 | 513 | 1,025 | 2,049 |
+| RTX A5000 | 257 | 257 | 513 | 257 |
+| A40 | 513 | 1,025 | 1,025 | 1,025 |
 
-`ninfer-calibrate` measures the route on any card from Ampere on. The workspace grows by up to
-128 MiB, and a start that lacks the memory for them keeps NInfer's kernels. Startup runs one
-product, because cuBLAS sets up a data type at its first one, for about 0.1 s. A rank's share under
-`--tensor-parallel` has other shapes and keeps NInfer's kernels, unless a split gives it exactly one
-of those above: two RTX 3090 read 4,081 and 15,991 tokens at 1,800–1,950 tok/s either way.
+A pass holds up to 2,048 tokens by default, so a matrix that needs 2,049 takes the route only with a
+wider `--prefill-chunk`. Many smaller cards have thresholds too. A card whose profile has none keeps
+NInfer's kernels; `ninfer-calibrate` measures the route on any card from Ampere on.
 
-An RTX 5090 runs its MLPs W4A4, so its profile takes the route for the gate, up and down matrices
-under `--nvfp4-w4a16` alone, from 1,025 tokens on. Its attention output (W4A16 by default) read
-prompts 1% faster this way, too little for the start's 0.1 s, and keeps the kernels.
+The workspace grows by up to 128 MiB, and a start that lacks the memory for them keeps NInfer's
+kernels. Startup runs one product, because cuBLAS sets up a data type at its first one, for about
+0.1 s. A rank's share under `--tensor-parallel` has other shapes and keeps NInfer's kernels, unless a
+split gives it exactly one of those above: two RTX 3090 read 4,081 and 15,991 tokens at
+1,800–1,950 tok/s either way.
 
-Prompt tok/s without drafts, F16 KV, stock power limits, Linux, CUDA 13.4, both runs of each:
+Blackwell cards run the MLPs W4A4, so the thresholds of their gate, up and down matrices apply under
+`--nvfp4-w4a16` alone. Their attention matrices are W4A16 by default; with the attention output alone
+on this route an RTX 5090 read prompts 1% faster.
+
+Prompt tok/s without drafts, F16 KV, stock power limits, Linux, CUDA 13.4, both runs of each (the
+RTX 5090 with its attention output on NInfer's kernels):
 
 | Prompt | RTX 4090, 450 W | RTX 3090, 350 W | RTX A5000, 230 W | RTX 5090, 600 W, `--nvfp4-w4a16` |
 |---|---:|---:|---:|---:|

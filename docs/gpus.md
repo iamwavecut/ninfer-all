@@ -87,8 +87,8 @@ RTX 3090, UD-IQ1_S without drafts, 2,048 tokens, three alternating pairs: 185.5 
 
 ## Cards
 
-Desktop, workstation and data-center cards with 8 GB or more; a laptop GPU is listed only when the
-binary carries its device profile.
+Desktop, workstation and data-center cards with 8 GB or more; a smaller card or a laptop GPU is
+listed only when the binary carries its device profile.
 ✅ ran the models listed: measured by the project, or reported by a user in a
 [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html) · ⬜ no result yet. **Profile:** ✓ the binary carries a
 [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) measured on this card (or on the variant named); a card with

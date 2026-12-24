@@ -619,8 +619,9 @@ A call on the matrix kernel and every prompt chunk copy every miss.
 ## The Engram table
 
 The two Engram blocks read 24 rows per token each (the 2-, 3- and 4-grams ending at the position,
-hashed per head), IQ4_NL rows of 256 values. The table is published only in IQ4_NL, so
-the model has no larger one to prefer ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
+hashed per head), rows of 256 values. The [published tables](https://iamwavecut.github.io/ninfer-all/docs/models.html#n-gram-tables) hold them in IQ4_NL,
+and a model reads only the table it names, so there is no larger one to choose
+([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
 Before each pass the executor reads the rows it addresses and copies them to the device:
 
 - **Where it is stored.** In its own artifact: the model names the table by digest, and
