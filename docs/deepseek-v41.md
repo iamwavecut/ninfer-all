@@ -292,8 +292,8 @@ build come from the release:
   differ from 1017's, so it is a table artifact of its own with its own digest. The hot-row profile
   depends only on the tokens and the Engram hash, which 1214 keeps, so the table carries the 1017
   table's broad profile.
-- **The DSpark drafter.** The release's drafter, quantized by Unsloth's 1017
-  `dspark-...-Q8_0` map: Q8_0 matrices, the release's MXFP4 routed experts.
+- **The DSpark drafter.** beamster's [STQ encoding](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-stq-drafter) of the
+  release's drafter, 3.6 GiB, as in the [IQ1_M artifact](#gsq-rco-iq1_m).
 - **The vision tower.** The release's, as llama.cpp's BF16 mmproj.
 
 Unsloth's 1017 `UD-IQ1_M` types applied to 1214 give a file of the same size (138.7 GiB) that is
@@ -309,22 +309,18 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 8108c1f477ea07125394
 hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \
   --revision ba936ab8c9ed1702ff31a9425c25d002c1fb5de1 --include 'IQ2_XXS/*' SHA256SUMS \
   --local-dir models/ds1214/atomic
-# The drafter's per-tensor type map, as the GGUF repository publishes it.
-hf download WaveCut/DeepSeek-V4.1-Flash-1214-GGUF recipe/dspark-Q8_0.tensor-types.txt \
-  --local-dir models/ds1214
-# llama.cpp: the Engram table alone, the drafter and the tower.
+hf download beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw \
+  --revision 46af6eb13ef4033b1b698fcd4b743772dbb64562 --include config.json \
+  --include model.safetensors.index.json --include 'model-mtp-*.safetensors' \
+  --local-dir models/ds1214/stq
+# llama.cpp: the Engram table alone and the tower.
 python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --ple-only \
   --outfile models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-BF16.gguf
-python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --dspark \
-  --outfile models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf
 python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --mmproj \
   --outfile models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
 llama-quantize --tensor-type per_layer_token_embd.weight=iq4_nl \
   models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-BF16.gguf \
   models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf IQ4_NL
-llama-quantize --allow-requantize --tensor-type-file models/ds1214/recipe/dspark-Q8_0.tensor-types.txt \
-  models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf \
-  models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf Q8_0
 
 # NInfer: the release's config and tokenizer only (its chat_template.jinja is not NInfer's).
 mkdir -p models/ds1214/hf
@@ -333,10 +329,10 @@ python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf \
   --components text,dspark,vision \
   --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
   --source engram=models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
-  --source dspark=models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf \
+  --source dspark=models/ds1214/stq \
   --source vision=models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf \
   --name DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS \
-  --out models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --device cpu
+  --out models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninferall-v4.ninfer --device cpu
 python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf --components engram \
   --source engram=models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
   --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
@@ -345,11 +341,23 @@ python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf --co
   --out models/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --device cpu
 ```
 
-The model file is 147,464,226,048 bytes (137.3 GiB), of which the routed experts take 123.0 GiB,
-and the table's 110,940,717,600 bytes (103.3 GiB); on a 27-CPU host the model converts in 10 minutes
-at a peak of 3.5 GB of memory, the table in 12 minutes at 4.7 GB. On an RTX 4090 with host experts
-it decodes 20.5 tokens/s with the GPU copying every expert miss, 23.9 with the CPU share and 24.4
-with the DSpark drafter (3.83 tokens a round).
+The model file is 143,342,354,176 bytes (133.5 GiB), of which the routed experts take 123.0 GiB,
+and the table's 110,940,717,600 bytes (103.3 GiB); on a 96-CPU host the model converts in 9 minutes
+at a peak of 3.2 GB of memory, on a 27-CPU host the table in 12 minutes at 4.7 GB.
+
+On December 24, 2026 an RTX 4090 (500 W, PCIe 4.0 x16, EPYC 7B13) with host experts, a 65,536-token
+context and 512 greedy tokens a request decoded, in tok/s, the text of a column the same in each row:
+
+| Drafter | Code | Prose | Proof | JSON | File edit | After 4,086 tokens | After 63,986 tokens | Code and prose at once |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| STQ, the published file | 35.6 | 32.3 | 41.6 | 48.2 | 38.1 | 36.1 | 34.2 | 35.3 |
+| none | 31.6 | 31.8 | 35.3 | 38.9 | 31.6 | 33.5 | 32.9 | |
+| Q8_0 and MXFP4, the file before December 24 | 34.6 | 30.2 | 38.8 | 39.0 | 36.1 | 31.3 | 30.6 | 31.2 |
+
+The STQ drafter leaves the device cache 703 experts, the Q8_0 one 37, so prompt spans stay at 16,384
+tokens instead of 4,096: the first token after 63,986 tokens came in 22.4 s against 39.1 s. The
+earlier file, `...-ninfer-v3.ninfer`, stays in the repository for the launchers of releases up to
+2026-12-24.5, which name it.
 
 1214's encoder takes the control tokens only from the template: a special token's spelling inside a
 message is text. NInfer's frontend reads special-token spellings in any part of the rendered prompt
@@ -481,19 +489,19 @@ python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf \
   --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
   --source engram=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf \
   --source edit=models/ds1214/uncensored-edit.safetensors \
-  --source dspark=models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf \
+  --source dspark=models/ds1214/stq \
   --source vision=models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf \
   --name DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS \
-  --out models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --device cpu
+  --out models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninferall-v4.ninfer --device cpu
 ```
 
-The conversion took 10 minutes and 3.4 GB of memory on CPU threads. The 62 Q8_0 matrices differ
+The conversion took 10 minutes and 3.2 GB of memory on CPU threads. The 62 Q8_0 matrices differ
 from the edit's decoded values by 0.54-0.63% of each matrix's norm, and make the file 636 MB larger
-than the base artifact: 148,100,252,928 bytes. On one RTX 4090 with the 1214 table, greedy and
-thinking off, one coding prompt gave the same answer with the GPU copying every miss, the automatic
-CPU share, disk experts and DSpark drafts; decode ran at 23.2, 33.6 and 46.6 tok/s against the base
-artifact's 23.7, 34.3 and 41.1 on the same host (the two answers differ, and DSpark accepted 86% and
-75% of its drafts). The perplexity of the first 16 KB of wikitext is 1.8496, the base artifact's
+than the base artifact: 143,978,381,056 bytes. With the Q8_0 drafter both files had before December 24,
+one RTX 4090 with the 1214 table, greedy and thinking off, gave one coding prompt the same answer with
+the GPU copying every miss, the automatic CPU share, disk experts and DSpark drafts; decode ran at 23.2,
+33.6 and 46.6 tok/s against the base artifact's 23.7, 34.3 and 41.1 on the same host (the two answers
+differ, and DSpark accepted 86% and 75% of its drafts). The perplexity of the first 16 KB of wikitext is 1.8496, the base artifact's
 1.848. Of six requests the release tends to refuse, sent through `ninfer-serve`, the base artifact
 refused 4 and the Uncensored artifact none.
 
