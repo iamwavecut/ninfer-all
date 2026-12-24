@@ -446,6 +446,18 @@ void test_thinking_control() {
     const auto prompt = frontend.prepare(std::move(input));
     expect(frontend.thinking_control_token_count() > 1, "Flint has an early-close control span");
     {
+        // Raw output does not follow the reasoning that the model opens itself.
+        const auto raw = [&](const ninfer::ThinkingControlOptions& thinking) {
+            try {
+                (void)frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.raw = true},
+                                                   thinking);
+            } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        expect(raw({.budget = 4}) && raw({.loop = ninfer::ReasoningLoopAction::Stop}) && !raw({}),
+               "raw output takes no thinking budget and no loop guard");
+    }
+    {
         auto session = frontend.make_output_session(
             prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
             ninfer::ThinkingControlOptions{.budget = 4});

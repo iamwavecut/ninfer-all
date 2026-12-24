@@ -870,11 +870,15 @@ public:
         early_close_available     = thinking.early_close_available;
         answer_now                = thinking.answer_now;
         state.in_reasoning        = split_reasoning;
-        if (deepseek && deepseek->think_close >= 0) {
-            close_token = deepseek->think_close;
-        } else if (hy4 && hy4->think_close >= 0) {
-            close_token = hy4->think_close;
-        } else if (!output.raw) {
+        // Raw output has no dialect (its pointers above are null and the arguments still hold the
+        // markers), but its thinking tokens are counted up to the same close.
+        const fi::DeepSeekMarkers* deepseek_close = deepseek ? deepseek.get() : deepseek_.get();
+        const fi::Hy4Markers* hy4_close           = hy4 ? hy4.get() : hy4_.get();
+        if (deepseek_close != nullptr && deepseek_close->think_close >= 0) {
+            close_token = deepseek_close->think_close;
+        } else if (hy4_close != nullptr && hy4_close->think_close >= 0) {
+            close_token = hy4_close->think_close;
+        } else {
             close_token = compact_close;
         }
         prefix_execution.tracking    = starts_in_reasoning;

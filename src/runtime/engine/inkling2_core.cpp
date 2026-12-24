@@ -282,6 +282,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
                                  .vision_max_merged_tokens = options.vision_max_merged_tokens,
+                                 .thinking_budget_message  = options.thinking_budget_message,
                                  .steering                 = directions ? steering : nullptr}),
         .executor = nullptr,
         .capacity = options.max_context});

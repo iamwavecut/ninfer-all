@@ -2541,7 +2541,15 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         filter  = vocabulary->filter(words);
         grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
     }
-    if (output.raw) { policy.publish_stop_token = true; }
+    if (output.raw) {
+        // These models open their reasoning themselves, which raw output does not follow.
+        if ((impl_->gemma || impl_->flint || impl_->inkling || impl_->muse) &&
+            (thinking.budget || thinking.loop != ReasoningLoopAction::Off)) {
+            throw std::invalid_argument("raw output of a model that opens its reasoning itself "
+                                        "takes no thinking budget and no reasoning-loop guard");
+        }
+        policy.publish_stop_token = true;
+    }
     // The Muse message the prompt leaves open: a forced call's body, the header of a new turn's
     // first message (`<|start|>assistant`), or else a continued content body.
     std::optional<fi::MuseBlock> muse_start;
