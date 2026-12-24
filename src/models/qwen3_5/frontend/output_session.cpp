@@ -934,6 +934,9 @@ public:
         }
         if (tool_guard.active() && !tool_call_output_->forced_tool_name.empty()) {
             state.in_tool_call = true;
+        } else if (tool_guard.active() && !qwen_tools_active) {
+            foreign_calls =
+                fi::ToolCallOutputDecoder::foreign(tool_call_output_, output.tool_name_max_length);
         }
     }
 
@@ -1109,6 +1112,8 @@ public:
     std::vector<TokenLogprob> preview_logprobs;
     std::vector<TokenLogprob> committed_logprobs;
     fi::ToolCallOutputDecoder tool_call_output;
+    // Behind a family's own decoder: the calls its answer writes in the XML forms instead.
+    std::optional<fi::ToolCallOutputDecoder> foreign_calls;
     // The declared tools, for the names of the calls of every dialect (declared_tool_name).
     std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_contract;
     std::vector<GeneratedToolCall> tool_calls;
@@ -2341,6 +2346,7 @@ PublishedOutput OutputSession::commit_tokens() {
                          : impl_->hy4_tools  ? impl_->hy4_tools->feed(delta.text)
                          : impl_->muse_tools ? impl_->feed_messages(*impl_->muse_tools, delta.text)
                                              : impl_->tool_call_output.feed(delta.text);
+            if (impl_->foreign_calls) { delta.text = impl_->foreign_calls->feed(delta.text); }
         } else if (delta.channel == OutputChannel::Reasoning && impl_->collect_open_reasoning) {
             impl_->open_reasoning.append(delta.text);
         }
@@ -2398,6 +2404,15 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal = impl_->tool_call_output.finish(caller_stop ? FinishReason::StopString
                                                                   : impl_->preview_finish_reason,
                                                       impl_->open_reasoning);
+        }
+        if (impl_->foreign_calls) {
+            terminal.content = impl_->foreign_calls->feed(terminal.content);
+            auto foreign     = impl_->foreign_calls->finish_foreign(!terminal.tool_calls.empty());
+            terminal.content += foreign.content;
+            if (!foreign.tool_calls.empty()) {
+                terminal.tool_calls  = std::move(foreign.tool_calls);
+                terminal.diagnostics = foreign.diagnostics;
+            }
         }
         impl_->tool_calls                            = std::move(terminal.tool_calls);
         if (impl_->tool_call_output_contract) {

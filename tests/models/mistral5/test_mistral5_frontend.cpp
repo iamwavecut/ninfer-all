@@ -723,6 +723,20 @@ void test_output_session() {
                    turn.content + "'");
     }
     {
+        // A call in the XML notation of agent harnesses.
+        const Turn turn = generate(
+            frontend, prompt,
+            joined({{kThinkOpen},
+                    bytes("Plan"),
+                    {kThinkClose},
+                    bytes("Sure.\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Oslo"
+                          "</parameter>\n</invoke>")}));
+        expect(turn.reasoning == "Plan" && turn.content == "Sure." && turn.calls.size() == 1 &&
+                   arguments_are(turn.calls[0], {{"city", "Oslo"}}),
+               "an XML call: content '" + turn.content + "', calls " +
+                   std::to_string(turn.calls.size()));
+    }
+    {
         // v11's call id between the name and the arguments.
         const Turn turn = generate(frontend, prompt,
                                    joined({{kCallOpen},

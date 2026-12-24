@@ -619,6 +619,38 @@ void test_prompt_and_output() {
     }
     const std::string call = R"({"name":"get_weather","args":{"city":"Paris","days":3}})";
     {
+        // A call that a text block writes in the XML notation of agent harnesses.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools      = frontend.prepare(std::move(input));
+        const std::string xml = "<function_calls>\n<invoke name=\"get_weather\">\n<parameter "
+                                "name=\"city\">Paris</parameter>\n<parameter name=\"days\">3"
+                                "</parameter>\n</invoke>\n</function_calls>";
+        for (const bool streamed : {false, true}) {
+            Turn turn = generate(
+                frontend, tools,
+                joined({{kModelId, kTextId}, bytes("Checking.\n" + xml), {kEndId}}), streamed);
+            expect(turn.content == "Checking." && turn.calls.size() == 1 &&
+                       turn.calls[0].name == "get_weather" &&
+                       Json::parse(turn.calls[0].arguments_json) ==
+                           Json({{"city", "Paris"}, {"days", 3}}),
+                   "an XML call: [" + turn.content + "] " + std::to_string(turn.calls.size()));
+            // Beside a call of its own it is text.
+            turn = generate(frontend, tools,
+                            joined({{kModelId, kTextId},
+                                    bytes(xml),
+                                    {kEndId, kModelId},
+                                    bytes("get_weather"),
+                                    {kCallId},
+                                    bytes(call),
+                                    {kEndId}}),
+                            streamed);
+            expect(turn.content == xml && turn.calls.size() == 1,
+                   "an XML call beside a JSON one: [" + turn.content + "] " +
+                       std::to_string(turn.calls.size()));
+        }
+    }
+    {
         // Calls after the reasoning and a text block: the text, the calls structured.
         auto input = user_prompt("Weather in Paris?");
         input.options.tool_jsons.push_back(kTool);

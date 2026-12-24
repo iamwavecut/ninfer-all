@@ -2397,6 +2397,71 @@ int test_wide_numbers() {
                  "Qwen: the digits of a number changed");
 }
 
+// The answers of a model with another call syntax: complete calls to declared tools that end the
+// answer are its calls in any of the XML forms, everything else is text and keeps streaming.
+int test_foreign_calls() {
+    const auto contract = output_contract_for(
+        "write", Json{{"path", Json{{"type", "string"}}}, {"lines", Json{{"type", "integer"}}}});
+    const std::string open  = "<invoke name=\"write\">\n";
+    const std::string body  = "<parameter name=\"path\">a</parameter>\n"
+                              "<parameter name=\"lines\">2</parameter>\n";
+    const std::string call  = open + body + "</invoke>";
+    const std::string qwen  = "<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>\n"
+                              "<parameter=lines>\n2\n</parameter>\n</function>\n</tool_call>";
+    const std::string block = "<function_calls>\n" + call + "\n" + call + "\n</function_calls>";
+
+    struct Case {
+        std::string text, content;
+        std::size_t calls;
+    };
+
+    const std::vector<Case> cases{
+        {call, "", 1},
+        {"Writing it.\n\n" + call + "\n", "Writing it.", 1},
+        {"Writing it.\n" + block, "Writing it.", 2},
+        {"See `" + open + "`.\n" + qwen, "See `" + open + "`.", 1},
+        {"The <invoke name=\"other\"> tag.\n" + call, "The <invoke name=\"other\"> tag.", 1},
+        // Text: a quoted call, an undeclared name, a call that text follows or that breaks off.
+        {"```xml\n" + call + "\n```", "```xml\n" + call + "\n```", 0},
+        {"<invoke name=\"other\"></invoke>", "<invoke name=\"other\"></invoke>", 0},
+        {call + "\nruns it.", call + "\nruns it.", 0},
+        {open + body, open + body, 0},
+        {"<function_calls> hold the calls.", "<function_calls> hold the calls.", 0},
+        {"a <tool_call>write", "a <tool_call>write", 0},
+        {"x <", "x <", 0},
+    };
+    int failures = 0;
+    for (const Case& test : cases) {
+        for (const std::size_t step : {std::size_t{1}, std::size_t{7}, test.text.size()}) {
+            for (const bool native : {false, true}) {
+                auto decoder = fi::ToolCallOutputDecoder::foreign(contract, 64);
+                std::string content;
+                for (std::size_t at = 0; at < test.text.size(); at += step) {
+                    content += decoder.feed(std::string_view(test.text).substr(at, step));
+                }
+                const auto terminal = decoder.finish_foreign(native);
+                content += terminal.content;
+                bool same = content == (native ? test.text : test.content) &&
+                            terminal.tool_calls.size() == (native ? 0 : test.calls) &&
+                            terminal.diagnostics.recovered == (!native && test.calls > 0);
+                for (const auto& read : terminal.tool_calls) {
+                    same = same && read.name == "write" &&
+                           read.arguments_json == R"({"path":"a","lines":2})";
+                }
+                failures += check(same, "a foreign answer [" + test.text + "] in steps of " +
+                                            std::to_string(step) + ": [" + content + "], " +
+                                            std::to_string(terminal.tool_calls.size()) + " calls");
+            }
+        }
+    }
+    // Text that opens no call to a declared tool is not held.
+    auto decoder           = fi::ToolCallOutputDecoder::foreign(contract, 64);
+    const std::string text = "<function_calls>\n<invoke name=\"other\">a <tool_call>b";
+    const std::string seen = decoder.feed(text);
+    failures += check(seen == text, "an opener without a declared tool waits: [" + seen + "]");
+    return failures;
+}
+
 int test_quoted_values_of_tagged_syntaxes() {
     return check_quoted_values<fi::FlintToolCallDecoder>(
                {.name        = "Flint",
@@ -2678,6 +2743,7 @@ int main() {
     failures += test_declared_json_types();
     failures += test_boolean_boundary();
     failures += test_exact_integer_boundary();
+    failures += test_foreign_calls();
     failures += test_wide_numbers();
     failures += test_composed_schema_types();
     failures += test_types_through_references_and_lists();
