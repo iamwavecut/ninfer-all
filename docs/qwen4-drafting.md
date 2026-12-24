@@ -177,7 +177,7 @@ python3.11 -m scripts.pods.attach_dflash2 \
   --safetensors models/Qwen4-35B-A3B-Dflash2/model.safetensors \
   --config models/Qwen4-35B-A3B-Dflash2/config.json \
   --source repo=RadixArk/Qwen4-35B-A3B-Dflash2 \
-  --output models/Qwen4-35B-A3B-UD-IQ4_XS-dflash2-ninfer-v3.ninfer
+  --output models/Qwen4-35B-A3B-UD-IQ4_XS-dflash2-ninferall-v4.ninfer
 ```
 
 The drafter keeps its BF16 words; `--matrix-format q8_0` stores its projections as Q8_0 blocks,
