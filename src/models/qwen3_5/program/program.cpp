@@ -452,7 +452,7 @@ std::uint64_t Program::device_state_backing_bytes() const noexcept {
     return impl_->device_state_backing_bytes();
 }
 
-bool Program::shutdown_persists() const noexcept { return impl_->shutdown_persists(); }
+bool Program::shutdown_reads_device() const noexcept { return impl_->shutdown_reads_device(); }
 
 std::uint64_t Program::persistent_capacity_bytes() const noexcept {
     std::uint64_t bytes = impl_->persistent.capacity();

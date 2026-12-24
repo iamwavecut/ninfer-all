@@ -267,8 +267,10 @@ without it requests fail with `503` and `GET /health` reports the server unavail
 resume (the device no longer has the memory, say) fails the requests waiting on it, leaves the
 model suspended with its state intact and reports `last_error`; the next request or `resume`
 retries. Session save, restore and erase resume the model first, under the same rule. Stopping a
-suspended server resumes it to save the prefix cache and the disk tier when `auto_resume` is set;
-otherwise it exits without saving what only the device held.
+suspended server, or unloading a sleeping model of a [router](https://iamwavecut.github.io/ninfer-all/docs/routing.html),
+writes the prefix cache file (`--prefix-cache-file`) from host memory and leaves the GPU alone. With
+the disk tier (`--disk-kv-path`) the stop resumes the model when `auto_resume` is set; otherwise it
+exits without saving what only the device held.
 
 | Option | Effect |
 |---|---|
