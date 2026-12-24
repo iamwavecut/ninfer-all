@@ -256,6 +256,13 @@ void test_route_coverage() {
         profile.routes.erase("gguf_vector/q4_k");
         profile.routes.erase("moe_route/bf16/2048");
         expect(coverage(profile).lacking == 2, "each measured key that the profile misses counts");
+        if (card.compute_capability < 75) { continue; }
+        profile.routes.erase("attn_prompt_split");
+        profile.routes["attn_prompt_fast"] = {{1, ""}};
+        expect(coverage(profile).lacking == 2,
+               "the splits of a prompt kernel that the card does not run are not measured");
+        profile.routes["attn_prompt_fast"] = {{1, "on"}};
+        expect(coverage(profile).lacking == 3, "where the kernel runs, its splits count");
     }
     ninfer::ops::DeviceRouteProfile ampere;
     for (const auto& entry : calibration_route_catalog(DeviceTier::Ampere)) {

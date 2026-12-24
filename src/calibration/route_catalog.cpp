@@ -313,12 +313,19 @@ RouteCoverage route_coverage(const ops::DeviceRouteProfile& profile, ops::Device
     const bool clusters   = compute_capability >= 90;
     // A 12.0 card measures the same keys whichever tier runs it.
     const auto& catalog = calibration_route_catalog(clusters ? ops::DeviceTier::Blackwell : tier);
+    // Calibration times the splits of the fast prompt kernel only where that kernel serves prompts.
+    const auto fast             = profile.routes.find("attn_prompt_fast");
+    const bool prompts_run_fast = fast == profile.routes.end() ||
+                                  std::ranges::any_of(fast->second, [](const auto& band) {
+                                      return band.schedule == "on";
+                                  });
     RouteCoverage coverage;
     for (const RouteCatalogEntry& entry : catalog) {
         // Keys of the catalog that calibrate_device_routes() leaves out on this card.
         if (entry.key.starts_with("gguf_shared_middle/") ||
             (!clusters && entry.key.starts_with("hyper_connection/")) ||
-            (pre_turing && entry.key.starts_with("fractional_q4/"))) {
+            (pre_turing && entry.key.starts_with("fractional_q4/")) ||
+            (!prompts_run_fast && entry.key == "attn_prompt_split")) {
             continue;
         }
         ++coverage.measured;
