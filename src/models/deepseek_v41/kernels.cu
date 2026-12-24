@@ -2,6 +2,7 @@
 #include "models/deepseek_v41/kernels.h"
 
 #include "core/device_launch.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/radix_select.cuh"
 #include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
@@ -10,7 +11,6 @@
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
-#include <cublas_v2.h>
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -341,23 +341,6 @@ void check_blas(cublasStatus_t status, const char* what) {
         throw std::runtime_error(std::string("deepseek_v41: cuBLAS ") + what + " failed (" +
                                  std::to_string(static_cast<int>(status)) + ")");
     }
-}
-
-// One handle per device, created on first use and kept: the stream is set per call.
-cublasHandle_t blas_handle() {
-    static constexpr int kMaxDevices = 16;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("deepseek_v41: device index out of range");
-    }
-    if (handles[device] == nullptr) {
-        check_blas(cublasCreate(&handles[device]), "create");
-        // FP32 products: no TF32.
-        check_blas(cublasSetMathMode(handles[device], CUBLAS_PEDANTIC_MATH), "math mode");
-    }
-    return handles[device];
 }
 
 // ---- Hyper-connections ------------------------------------------------------------------------
@@ -1917,10 +1900,11 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
         check_launch("gemv");
         return;
     }
-    const cublasHandle_t handle = blas_handle();
-    check_blas(cublasSetStream(handle, stream), "set stream");
+    // FP32 products: no TF32.
+    const ops::detail::CublasCall blas(stream, {.math = CUBLAS_PEDANTIC_MATH});
     const float one = 1.0f, zero = 0.0f;
-    check_blas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, k, x, k, &zero, out, m),
+    check_blas(cublasSgemm(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, k, x, k, &zero,
+                           out, m),
                "SGEMM");
 }
 
