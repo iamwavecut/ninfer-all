@@ -897,7 +897,45 @@ python3.11 -m tools.artifact.pack repack NemoChonk-Nano-95B-A7B-Preview-MXFP4-ni
 
 `--expert-layout rows` turns such an artifact back into rows, which releases before 2026-12-24.3 need.
 
-The same command converts a release with the Preview's tensors and files, such as
+### From a GGUF
+
+`mistral5_gguf` converts a llama.cpp GGUF of Nano or Flash, such as
+[ISTA-DASLab's GSQ-RCO files](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)
+of Nano: 39.97 GB in IQ3_S, 34.05 GB in IQ2_S and 28.14 GB in IQ2_XXS, where the release's weights
+take 56.46 GB. `--model` names a folder with the release's `params.json` and `tekken.json`; the
+converter reads no weights from it. The MTP block and the vision tower are GGUFs of their own
+(llama.cpp's converter writes the text with `--no-mtp` and the block with `--mtp`), and an artifact
+made without one has no drafts from the block, or no images.
+
+```bash
+python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
+  --recipe mistral5_gguf --device cpu --rows-per-chunk 4096 --artifact-version 4 \
+  --source gguf=NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --source mtp=mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --source mmproj=mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf \
+  --name 'NemoChonk Nano 95B A7B Preview GSQ-RCO IQ3_S' --out nano-iq3_s.ninfer
+```
+
+Matrices and routed experts keep the blocks of the file, of any
+[type that llama.cpp multiplies](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats).
+llama.cpp stores the rows of the mixers' keys, values and betas by reflection and then by head; the
+converter puts them back into the release's order. It also inverts the functions that llama.cpp
+applies to the residual streams' gates and the recurrence's decay: the result is the release's BF16
+value, or one the engine computes the same from. A file whose `hc_*_mix` tensors are BF16, from an
+early version of llama.cpp's converter, has lost those values and is refused.
+
+The engine multiplies such matrices and experts as [llama.cpp does](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products),
+over inputs quantized to 8 bits. A layer whose two expert projections are both MXFP4 keeps the
+products described [above](#model-execution), which read the inputs as they are. The experts may
+stay on the GPU, in host memory or on disk, on one device or [several](#expert-parallelism). CPU
+threads compute their share of the misses with the GPU's bits, except in a layer with MXFP4 in one
+projection and another type in the other, whose misses all go to the GPU.
+[`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill) leaves
+matrices and experts in ggml blocks as they are.
+
+### Edited releases
+
+The `mistral5_mxfp4` command above converts a release with the Preview's tensors and files, such as
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
 its [artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all)
 comes from the edit's v2 weights (revision `ebe02149`), with `w2` in [column tiles](#expert-columns). The

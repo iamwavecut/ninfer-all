@@ -142,7 +142,8 @@ divide its routed experts (`--tensor-parallel`).
 Mistral 5 Nano (`Mistral5ForCausalLM`, NemoChonk Nano 95B-A7B Preview; `src/models/mistral5`,
 `runtime/engine/mistral5_core`, `docs/mistral5.md`) is a seventh explicit family, converted from
 Mistral's release (`mistral5_mxfp4`) with its MXFP4 routed experts kept as stored, the matrices the
-release scales per 32 values as MXFP8 and other dense words in 12 bits: gated delta product mixers
+release scales per 32 values as MXFP8 and other dense words in 12 bits, or from a llama.cpp GGUF of
+it (`mistral5_gguf`) in the GGUF's own blocks: gated delta product mixers
 and eight NoPE sparse-attention layers with an indexer on three residual streams, 512 sigmoid-routed
 experts of width 768, ten a token. It shares the Qwen3.5 frontend in a Mistral dialect (Tekken v15,
 the release's template, `[THINK]` reasoning, v15 tool calls), runs one to 64 sequences in prompt

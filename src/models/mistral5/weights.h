@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/qtype.h"
 #include "core/weight.h"
 
 #include <cstdint>
@@ -57,12 +58,15 @@ using Weight = const void*;
 // A matrix in BF16 words, in the same words in 12 bits each (QType::BF16_C12_G256), or in MXFP8
 // (QType::MXFP8, RowSplit): an E4M3 code a value at `data`, then at `scales` one E8M0 exponent a
 // row's 32 values, the Nano release's quantization of its MQA, indexer query, dense and
-// shared-expert matrices.
+// shared-expert matrices. An artifact converted from a GGUF keeps ggml blocks (`blocks`), which the
+// shared GGUF products multiply (Core::block_products).
 struct Matrix {
     Weight data{};
     bool coded          = false;
     std::int64_t values = 0; // rows times columns
     Weight scales{};         // MXFP8 only
+    const ninfer::Weight* blocks = nullptr; // the model's, with its format
+    std::int64_t row_bytes       = 0;       // of a row of blocks
 
     explicit operator bool() const { return data; }
 
@@ -88,6 +92,11 @@ struct Layer {
     Weight shortcut{}, pre_norm{}, bias{}, latent_norm{};
     Weight w1{}, w2{};
     bool tiled = false; // w2 in column tiles
+    // The routed experts' ggml blocks. Two MXFP4 projections take the kernels of experts.cu, any
+    // other pair those of experts_gguf.cu.
+    QType up_format = QType::GGUF_MXFP4, down_format = QType::GGUF_MXFP4;
+
+    bool gguf() const { return up_format != QType::GGUF_MXFP4 || down_format != QType::GGUF_MXFP4; }
 };
 
 } // namespace ninfer::models::mistral5

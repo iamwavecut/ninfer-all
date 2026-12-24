@@ -561,7 +561,7 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
         for (unsigned threads : {1U, 5U, 12U, 16U}) {
             if (threads > 5 && ids.host.size() != std::size_t(routes)) { continue; }
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(G::latent, G::width, routes, tiled, backend);
+            CpuExperts cpu(G::latent, G::width, routes, tiled, {}, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),
@@ -591,7 +591,7 @@ void single_expert_scales() {
     const std::int32_t ids[] = {0};
     std::vector<B> x(32, B(0.0F)), y(32);
     x[0] = B(0x1p-30F);
-    CpuExperts cpu(32, 32, 1, false, Backend::Avx2);
+    CpuExperts cpu(32, 32, 1, false, {}, Backend::Avx2);
     cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
                  reinterpret_cast<std::byte*>(y.data()), nullptr});
     for (int r = 0; r < 32; ++r) {

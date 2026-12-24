@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "ninfer/model_enums.h"
 
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -26,6 +27,7 @@ struct Model {
     ExpertResidency placement{};
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
+    std::optional<ninfer::Weight> table; // the embedding's, where it is in ggml blocks
     Matrix head{};
     // Flash's geometry (weights.h), Nano's otherwise.
     bool flash = false;
@@ -65,6 +67,9 @@ struct Model {
 
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
+    // The matrices in ggml blocks (Matrix::blocks), of an artifact converted from a GGUF.
+    std::deque<ninfer::Weight> blocks;
+    bool gguf_experts = false; // some layer's routed experts take the GGUF kernels (Layer::gguf)
     std::vector<ExpertBanks> banks;
     bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
     int recurrent = 0, attention = 0, routed = 0;
