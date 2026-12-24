@@ -59,8 +59,9 @@ struct SpeculativeOptions {
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
     // when the Engine chooses Flash-Next MTP (automatic; kAutomaticLongDraftMinP for
-    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDFlash2MinP when it chooses Flash-Next's
-    // DFlash2 and kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
+    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDenseGemmaDraftMinP when it chooses a
+    // drafter of the Gemma 4 31B, kAutomaticDFlash2MinP when it chooses Flash-Next's DFlash2 and
+    // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // Muse DFlash2 can apply a floor to the product of successive edge confidences.
     std::optional<float> draft_min_joint_p;
@@ -132,9 +133,11 @@ struct SpeculativeOptions {
     // its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
     // kAutomaticDraftMinP, at max_concurrency 1 on one device beside a lookup for the rows of
     // tables alone (lookup_rows_only), a round of several requests with a CPU share verifying at
-    // most the
-    // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
-    // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
+    // most the tokens of the widest call the CPU shares (64 with GGUF host experts), with device
+    // experts at max_concurrency 1 with either drafter on one device and with DFlash2 over tensor
+    // parallelism, Edge0's form with device experts at max_concurrency 1 and with disk experts at
+    // max_concurrency 1 on one device with at least kAutomaticLatentDiskDraftMemory bytes,
+    // Qwen4-35B-A3B also with device experts at
     // max_concurrency up to kMaximumMtpRows on one device, with device or host experts
     // kAutomaticLongDraftTokens a round ending at the first draft at or below
     // kAutomaticLongDraftMinP, with its MTP block also where the artifact carries a DFlash2
@@ -143,7 +146,10 @@ struct SpeculativeOptions {
     // at max_concurrency 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram
     // is set; the Gemma 4 26B-A4B with its assistant, kAutomaticLongDraftTokens and
     // kAutomaticLongDraftMinP, with host or disk experts and, beside the context lookup, with
-    // device experts at max_concurrency 1 on one device; Inkling 2 at
+    // device experts at max_concurrency 1 on one device; the dense Gemma 4 31B at max_concurrency 1
+    // on one device with its assistant, or with its DSpark drafter without one,
+    // kAutomaticDenseGemmaDraftTokens and kAutomaticDenseGemmaDraftMinP, or kAutomaticDraftTokens
+    // without a floor on Volta and Turing; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP, a lookup of kAutomaticLookupNgram tokens beside it for the rows of
@@ -178,7 +184,10 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticLongDraftMinP             = 0.9F;
     static constexpr float kAutomaticNanoDraftMinP             = 0.5F;
     static constexpr float kAutomaticNanoTuringDraftMinP       = 0.8F;
+    static constexpr std::uint32_t kAutomaticDenseGemmaDraftTokens = 7;
+    static constexpr float kAutomaticDenseGemmaDraftMinP           = 0.7F;
     static constexpr std::size_t kAutomaticDiskDraftMemory     = std::size_t{30} << 30;
+    static constexpr std::size_t kAutomaticLatentDiskDraftMemory   = std::size_t{40} << 30;
     static constexpr std::uint32_t kAutomaticHostDraftConcurrency     = 2;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;

@@ -454,7 +454,9 @@ With `--spec mtp --draft-min-p P`, verification keeps the prefix through the fir
 absolute probability under the assistant is at most P. For sampled proposals this uses the
 chosen token's probability under the original logits. A single row with a single-device draft head
 in a CUDA graph skips the remaining assistant steps on the GPU. Eager execution, batched rows and
-a divided draft head trim the prefix after drafting. The default floor is zero.
+a divided draft head trim the prefix after drafting. With `--spec mtp` the floor is zero unless
+`--draft-min-p` sets one; drafting that the engine chooses itself has a floor of its own
+([26B-A4B](#speculative-decoding-with-the-assistant), [31B](#drafting-by-default)).
 
 On an RTX 3090 at 350 W, the QAT Q4_0 26B-A4B model served 14 requests, one at a time, of up
 to 400 output tokens with an 8-token context lookup. For two greedy drafts, throughput in the
@@ -596,8 +598,9 @@ drafts, no floor), 246.7 (3, 0.5), 260.5 (4, 0.9), 253.2 (6, 0.8) and 269.0 (6, 
 six drafts and 0.9 than at three.
 
 With device experts it also uses `--lookup-ngram 8`, which cost 0.5% on the 14 prompts below
-(640.8-641.2 against 637.5 tok/s on an RTX 5090, the same answers); it was not measured on the 31B
-or with host or disk experts, whose default adds none. The assistant takes device memory that a
+(640.8-641.2 against 637.5 tok/s on an RTX 5090, the same answers); it was not measured with host
+or disk experts, whose default adds none, nor on the 31B, whose [default](#drafting-by-default) has
+no lookup. The assistant takes device memory that a
 start without it leaves to the context; `--spec none` leaves it out.
 
 26B-A4B, 14 prompts of up to 400 greedy output tokens, int8 KV, one request on one GPU,
@@ -850,7 +853,8 @@ The dense 31B converts and runs as the 26B-A4B does, with these differences:
   21,504 and no routed experts. The weights are the GGUF's Q4_0 blocks with a Q6_K token table,
   16.4 GiB on the GPU.
 - **Its own assistant.** Google's QAT assistant for the 31B (four blocks of width 1024 reading the
-  target's 5376-wide states), in Unsloth's Q4_0 GGUF (280 MB), drafts as the 26B's does.
+  target's 5376-wide states), in Unsloth's Q4_0 GGUF (280 MB), drafts as the 26B's does, and
+  [without `--spec`](#drafting-by-default) when the engine serves one request.
 - **One GPU.** With no routed experts there is nothing to place in host memory or on disk and
   nothing to divide: `--expert-residency host|disk` and `--tensor-parallel` refuse the model.
 - **Four times the cache.** Twice the sliding blocks with twice the key/value heads, and twice the
@@ -917,6 +921,69 @@ decodes 61.8 tok/s after an 8,192-token prompt of the bench corpus (acceptance 0
 chat answers of 229 to 384 tokens decode at 42.1 to 42.2 tok/s plainly, 72.3 to 77.6 with one
 draft, 94.8 to 109.5 with two and 98.0 to 132.4 with three (acceptance 59% to 96%), each answer
 byte for byte the plain one. llama.cpp was not measured on the 31B.
+
+### Drafting by default
+
+Without `--spec` a server of one request (`--max-concurrency 1`) drafts with the assistant or, for an
+artifact that carries [block drafters](#dflash-and-dspark-drafters-for-the-31b) instead, with DSpark.
+A round drafts up to seven tokens and ends at the first draft at or below probability 0.7; on Volta
+and Turing cards it drafts three. `--spec none` decodes without drafts, and drafts that leave the
+window too little device memory give way: the engine warns and loads again without them.
+
+Greedy decode speed in tok/s, 256 tokens after each prompt, one request, one run a cell, December 24,
+2026. Every drafted answer is the answer without drafts. The prompts ask for Python code, an English
+explanation, a Russian story, a proof and a JSON array; the last two are documents of 4,097 and
+32,027 tokens to summarize. The ratio is the geometric mean over the seven prompts and, in brackets,
+the lowest of them.
+
+| Card, artifact | Drafts | Code | Prose | Story | Proof | JSON | 4K | 32K | Ratio |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 Server Edition, QAT | none | 75.5 | 75.6 | 75.7 | 75.8 | 74.9 | 70.5 | 63.6 | |
+| | **7, floor 0.7** | 252.4 | 181.4 | 138.8 | 355.4 | 242.7 | 182.3 | 127.3 | 2.74 (1.83) |
+| RTX 5090, QAT | none | 84.4 | 84.4 | 84.3 | 84.3 | 83.6 | 78.4 | 70.2 | |
+| | 3 | 231.7 | 192.4 | 169.7 | 280.9 | 222.0 | 185.6 | 143.8 | 2.46 (2.01) |
+| | **7, floor 0.7** | 279.6 | 193.2 | 165.6 | 385.7 | 274.2 | 202.6 | 136.2 | 2.73 (1.94) |
+| RTX 4090, QAT | none | 50.4 | 50.4 | 50.3 | 50.3 | 49.8 | 47.0 | 42.8 | |
+| | 3 | 140.9 | 123.6 | 96.9 | 171.1 | 138.1 | 117.6 | 100.6 | 2.57 (1.93) |
+| | **7, floor 0.7** | 182.7 | 128.2 | 94.7 | 270.9 | 180.6 | 136.9 | 101.7 | 3.03 (1.88) |
+| A40, QAT | none | 29.2 | 29.1 | 29.1 | 29.2 | 29.0 | 27.6 | 25.5 | |
+| | 3 | 84.4 | 71.4 | 54.3 | 101.4 | 81.5 | 66.6 | 48.0 | 2.49 (1.87) |
+| | **7, floor 0.7** | 90.6 | 66.1 | 51.9 | 122.2 | 89.7 | 66.6 | 44.6 | 2.54 (1.75) |
+| Quadro RTX 8000, QAT | none | 30.3 | 30.3 | 30.2 | 30.2 | 29.9 | 28.1 | 24.2 | |
+| | **3** | 73.8 | 60.9 | 49.0 | 86.2 | 67.7 | 52.0 | 38.0 | 2.04 (1.57) |
+| | 7, floor 0.7 | 73.6 | 55.7 | 49.2 | 93.8 | 70.4 | 48.3 | 32.7 | 1.99 (1.35) |
+| Tesla V100 32 GB, QAT | none | 38.1 | 38.0 | 38.0 | 38.1 | 37.8 | 35.9 | 32.2 | |
+| | **3** | 89.5 | 74.8 | 59.5 | 105.1 | 84.4 | 69.5 | 49.0 | 2.01 (1.52) |
+| | 7, floor 0.7 | 85.5 | 65.9 | 59.2 | 110.1 | 90.2 | 66.7 | 43.7 | 1.94 (1.36) |
+| Tesla P40, QAT | none | 5.2 | 5.2 | 5.2 | 5.2 | 5.2 | 4.8 | 3.6 | |
+| | 3 | 10.2 | 8.5 | 6.9 | 12.1 | 9.8 | 7.6 | 4.0 | 1.65 (1.11) |
+| | **7, floor 0.7** | 11.4 | 8.3 | 7.1 | 14.8 | 11.4 | 7.7 | 3.6 | 1.74 (1.00) |
+| RTX PRO 6000 Server Edition, heretic | none | 75.9 | 75.9 | 75.9 | 76.0 | 75.0 | 70.8 | 64.0 | |
+| | **7, floor 0.7** | 205.8 | 141.4 | 89.7 | 276.8 | 238.6 | 153.5 | 102.1 | 2.19 (1.18) |
+| RTX 5090, heretic | none | 85.3 | 85.3 | 85.3 | 85.3 | 84.5 | 79.5 | 70.9 | |
+| | 3 | 210.9 | 156.4 | 98.8 | 225.0 | 233.8 | 156.3 | 106.8 | 1.97 (1.16) |
+| | **7, floor 0.7** | 244.3 | 161.6 | 101.7 | 287.4 | 315.3 | 167.9 | 110.6 | 2.22 (1.19) |
+| RTX 4090, heretic | none | 52.5 | 52.6 | 52.5 | 52.5 | 51.9 | 48.6 | 44.5 | |
+| | 3 | 130.5 | 102.3 | 59.5 | 141.2 | 145.1 | 101.8 | 71.6 | 2.02 (1.13) |
+| | **7, floor 0.7** | 146.7 | 103.9 | 59.5 | 199.0 | 207.2 | 111.1 | 76.7 | 2.33 (1.13) |
+| A40, heretic | none | 30.9 | 30.9 | 30.9 | 30.9 | 30.6 | 29.1 | 26.7 | |
+| | 3 | 65.1 | 49.1 | 31.0 | 68.8 | 71.4 | 49.2 | 34.5 | 1.68 (1.00) |
+| | **7, floor 0.7** | 75.2 | 55.2 | 35.1 | 96.5 | 102.5 | 56.3 | 38.0 | 2.03 (1.14) |
+| Quadro RTX 8000, heretic | none | 31.1 | 31.1 | 31.1 | 31.0 | 30.8 | 28.9 | 24.8 | |
+| | **3** | 62.0 | 47.3 | 29.2 | 65.8 | 67.7 | 44.2 | 27.3 | 1.56 (0.94) |
+| | 7, floor 0.7 | 56.9 | 37.9 | 28.1 | 65.6 | 69.6 | 40.6 | 23.9 | 1.44 (0.90) |
+| Tesla P40, heretic | none | 6.7 | 6.7 | 6.7 | 6.7 | 6.7 | 6.1 | 4.2 | |
+| | 3 | 12.3 | 9.2 | 6.5 | 12.9 | 11.3 | 8.4 | 3.7 | 1.39 (0.89) |
+| | **7, floor 0.7** | 12.2 | 8.7 | 6.7 | 13.7 | 11.7 | 8.5 | 3.9 | 1.41 (0.92) |
+
+Bold rows are the defaults. "QAT" is the published artifact with Google's assistant, "heretic" the
+one with the DSpark drafter. Two of its answers decode slower with the default drafts: the Russian
+story on the Quadro RTX 8000 by 6% and the summary of 32,027 tokens on the P40 by 8%. Against three
+drafts every round, seven with the floor lose up to 7% on some prose and after long documents on
+Ampere and newer cards (10% on the P40) and gain up to 58% on predictable text (RTX 4090, the proof).
+On the A40, seven drafts with the floor 0.5 gave 2.45, six with 0.9 gave 2.44, six with 0.7 gave 2.37
+and seven with `--adaptive-mtp` 2.36. Several requests at once decode without drafts, which were not
+measured for them.
 
 Numerical checks on the 31B artifact:
 
