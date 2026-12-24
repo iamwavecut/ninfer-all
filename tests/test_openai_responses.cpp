@@ -321,7 +321,9 @@ int test_typed_items_and_cache_markers() {
                                       {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}},
                                  Json{{"type", "input_image"},
                                       {"image_url", "data:image/png;base64,AA=="},
-                                      {"detail", "low"}}})}},
+                                      {"detail", "low"}},
+                                 Json{{"type", "input_video"},
+                                      {"video_url", "data:video/mp4;base64,AA=="}}})}},
               Json{{"id", "msg_refusal"},
                    {"type", "message"},
                    {"role", "assistant"},
@@ -346,13 +348,14 @@ int test_typed_items_and_cache_markers() {
                           request.prompt.input_turns[0].tool_calls.size() == 1,
                       "reasoning and function call form one assistant turn");
     failures += check(request.prompt.input_turns[1].role == ninfer::ChatRole::Tool &&
-                          request.prompt.input_turns[1].content.size() == 2 &&
+                          request.prompt.input_turns[1].content.size() == 3 &&
                           request.prompt.input_turns[1].content[0].cache_boundary_after &&
                           request.prompt.input_turns[1].content[0].cache_boundary_after->kind ==
                               ninfer::PromptCacheMarkerKind::SharedStablePrefix &&
                           request.prompt.input_turns[1].content[1].kind == ContentKind::Image &&
                           request.prompt.input_turns[1].content[1].image_detail ==
-                              ninfer::ImageDetail::Low,
+                              ninfer::ImageDetail::Low &&
+                          request.prompt.input_turns[1].content[2].kind == ContentKind::Video,
                       "typed multimodal tool output and explicit cache marker preserved");
     Json unknown_detail = body;
     unknown_detail["input"][2]["output"][1]["detail"] = "original";
