@@ -1,3 +1,4 @@
+#include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/common/route_table.h"
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -219,6 +221,19 @@ void test_compiled_table_names_catalog_schedules() {
                ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Volta) !=
                    ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing),
            "the Pascal, Volta, Turing and Ampere catalogs differ");
+}
+
+// Calibration judges the products that one key steers by their summed time.
+void test_replaces_compiled() {
+    const auto replaces = [](std::vector<double> compiled, std::vector<double> candidate) {
+        return ninfer::calibration::replaces_compiled(compiled, candidate, 0.03);
+    };
+    expect(replaces({100, 120}, {86, 122}), "a product may take slightly longer where the sum wins");
+    expect(!replaces({100, 120}, {70, 125}), "no product may take over 3 % longer");
+    expect(!replaces({100, 120}, {98, 118}), "a sum within the margin keeps the compiled route");
+    expect(!replaces({100, 120}, {80, std::numeric_limits<double>::infinity()}),
+           "a schedule that one product cannot run is not taken");
+    expect(replaces({100}, {96}) && !replaces({100}, {98}), "one product answers to the margin alone");
 }
 
 // The cards that ship a measured profile, by the name and compute capability the driver reports, so
@@ -530,6 +545,7 @@ int main() {
     test_rejects_other_documents();
     test_compiled_table_parses();
     test_compiled_table_names_catalog_schedules();
+    test_replaces_compiled();
     test_builtin_parts();
     test_layering();
     test_file_lookup();

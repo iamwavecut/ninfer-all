@@ -9,11 +9,14 @@
 // forced to one candidate at a time (ops::DeviceRouteForce), on synthetic weights of the registered
 // model shapes and with L2 flushed before every sample. A candidate replaces the compiled choice
 // only where it is faster by more than `margin`, so a profile records measured wins rather than
-// noise.
+// noise. Where one key steers several products of a model, their summed time decides.
 
 #include "ops/common/device_route.h"
 
+#include <cmath>
+#include <cstddef>
 #include <functional>
+#include <span>
 #include <string>
 
 namespace ninfer::calibration {
@@ -31,6 +34,20 @@ struct CalibrationOptions {
     std::string only;       // calibrate only the families whose key starts with this
     std::function<void(const std::string&)> log;
 };
+
+// Whether a schedule replaces the compiled route, given the time of every product the key steers
+// under both: their sum falls by more than `margin` and no product takes over 3 % longer.
+[[nodiscard]] inline bool replaces_compiled(std::span<const double> compiled,
+                                            std::span<const double> candidate, double margin) {
+    double before = 0.0;
+    double after  = 0.0;
+    for (std::size_t i = 0; i < compiled.size(); ++i) {
+        if (!(candidate[i] <= compiled[i] * 1.03)) { return false; }
+        before += compiled[i];
+        after += candidate[i];
+    }
+    return std::isfinite(after) && after < before * (1.0 - margin);
+}
 
 [[nodiscard]] ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& options);
 
