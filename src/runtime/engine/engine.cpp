@@ -427,7 +427,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         // A single request already reserves seven lookup drafts. On Volta and newer,
         // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
-        // Two requests share their prompt passes with the drafter and keep four drafts each. A
+        // Up to eight slots keep four drafts each: rounds stop where plain steps of as many
+        // requests commit tokens faster (BatchSpeculationGate). With four slots a lone client's
+        // four texts decoded at 190, 277, 258 and 178 tok/s against 98 without drafts on an RTX
+        // 5090 and at 75, 106, 109 and 70 against 45 over two RTX 5060 Ti, two clients at 265
+        // against 193 and 108 against 87 together, four at 369 against 379 and 156 against 160;
+        // eight clients of eight slots at 674 against 693. The IQ3_XXS build gave 169, 278, 299 and
+        // 187 against 114, two clients 280 against 223 and four 398 against 408 on the RTX 5090. A
         // GGUF's text model costs more a verified row up to eight rows and little more past them, so
         // on Ampere and newer a lone request's rounds adapt between one and fifteen drafts; older
         // cards take three. The IQ3_XXS build decoded a 4,097-token document's
@@ -436,8 +442,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // V100, 14.8, 12.8 and 10.8 on a P40; a story at 217, 214 and 190, 148, 148 and 141, 99, 91
         // and 77, 69, 62 and 54, 11.2, 9.7 and 8.0; code at 250, 259 and 241, 174, 190 and 192,
         // 110, 109 and 93, 76, 73 and 63, 12.6, 11.6 and 9.1.
-        if (options.max_concurrency > 2) { return options; }
-        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+        if (options.max_concurrency > kMaximumSpeculativeRows) { return options; }
+        if (speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
         const artifact::Reader reader(options.artifact_path);

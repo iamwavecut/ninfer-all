@@ -285,7 +285,7 @@ std::string usage_text(const char* argv0) {
            "                                with 3 adapting for Inkling 2 serving one\n"
            "                                request at a time whose artifact has its\n"
            "                                drafter, dflash2 for Muse Glimmer with its\n"
-           "                                drafter up to 2 slots (7 drafts for one slot\n"
+           "                                drafter up to 8 slots (7 drafts for one slot\n"
            "                                on a single Volta or newer GPU, 4 otherwise),\n"
            "                                else none; dspark: the release's\n"
            "                                DSpark drafter\n"

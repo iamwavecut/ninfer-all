@@ -117,6 +117,12 @@ reasoning. A [thinking budget](https://iamwavecut.github.io/ninfer-all/docs/opti
 masks `=self` in the next recipient. The sampler takes the release's temperature 1, top-p 0.95
 and top-k 64.
 
+The effort and the tools stand in the system message, ahead of the conversation. A request with
+another effort, with thinking off or with `tool_choice` `none` is a different prompt from there on
+and reuses nothing stored after that line, so a one-token request that warms the
+[context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) needs the settings of
+the chat it prepares. `ninfer-serve` logs both (`thinking`, `tools`) when a request starts.
+
 Tool calls follow the release's ATEM markup. The tools are declared in the system prompt; each call
 is a message of its own, addressed to the tool:
 
@@ -154,8 +160,9 @@ Ampere or newer GPU [adapts the width](#gsq-rco-iq3_xxs) of each round between 1
 (`--adaptive-mtp`), and an older one uses 3.
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
-has no drafter. At
-`--max-concurrency 2` the Engine uses 4 drafts without the lookup. Above 2 it chooses no drafter.
+has no drafter. At `--max-concurrency` 2 to 8 the Engine uses 4 drafts a request beside the same
+lookup, and decodes without drafts while as many requests commit tokens faster that way
+([below](#drafts-with-several-slots)). Above 8 it chooses no drafter.
 The drafter's block size minus one limits the number of drafts in all cases.
 
 Use `--spec dflash2 --draft-tokens N` for 1 to 15 drafts, or `--spec none` to turn drafting off.
@@ -178,6 +185,25 @@ the sampled story 384 at temperature 0.7 and seed 7. Seven drafts change these r
 22 December 2026), 4 and 7 drafts decode a 4,097-token summary at 37.9 and 38.3 tok/s, code at 52.0 and
 59.4 and a story at 31.9 and 33.1, with the same text. The [workload measurements](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/workloads.csv)
 hold other widths, cutoffs and INT8 KV.
+
+#### Drafts with several slots
+
+One to four clients of a server with four slots, 400 greedy tokens each, reasoning effort `none`,
+INT8 KV and a 16,384-token context (23 December 2026): decode tok/s of a lone client on four
+prompts, then of all clients together. NVFP4 unless named.
+
+| Server | Drafts | B-tree | Code | Mathematics | Essay | 2 clients | 4 clients |
+|---|---|---:|---:|---:|---:|---:|---:|
+| RTX 5090, 575 W | `--spec none` | 98.0 | 98.1 | 97.5 | 97.2 | 192.6 | 379.4 |
+| | 4 and the lookup | 190.0 | 276.6 | 257.8 | 178.0 | 265.3 | 369.2 |
+| RTX 5090, 575 W, IQ3_XXS | `--spec none` | 114.4 | 114.2 | 114.2 | 113.3 | 222.6 | 408.1 |
+| | 4 and the lookup | 168.8 | 278.4 | 298.9 | 186.7 | 279.6 | 398.0 |
+| Two RTX 5060 Ti, 180 W, PCIe 3.0 x8 | `--spec none` | 45.4 | 45.4 | 45.5 | 45.8 | 86.5 | 159.5 |
+| | 4 and the lookup | 75.3 | 105.5 | 108.6 | 69.8 | 107.8 | 155.8 |
+
+Eight clients of eight slots decoded 674.3 tok/s on the RTX 5090 against 692.8 without drafts. The
+drafter and its state take 2.1 GiB there at four slots and 2.4 GiB at eight; a server whose memory
+does not hold them starts without drafts.
 
 Drafted runs on two RTX 4090 hosts ended with non-finite logits or a CUDA memory access error
 ([#1169](https://github.com/iamwavecut/ninfer-all/issues/1169)); the cause is not known. Prompt
@@ -712,7 +738,7 @@ A separate P40 with application clocks set to 544 MHz instead of 1,303 MHz gave 
 ninfer-serve "$MODEL" --max-context 1024 --max-concurrency 64 --no-prefix-reuse
 ```
 
-The server automatically disables drafting above two slots, even for the one-client column.
+With 64 slots the server chooses no drafter, also for the one-client column.
 With prefix reuse the 3090 lacked memory for 64 slots at both 1,024 and 512 tokens per slot.
 All cards used the same settings. Some server tests used another unit of the same GPU model
 at the same power limit as the document tests.
