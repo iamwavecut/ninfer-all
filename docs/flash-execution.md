@@ -154,7 +154,7 @@ Trace the model and its buffers through a forward pass.
   W), the UD-IQ2_XS release with device experts and no n-gram table decoded a 300-token greedy
   answer at 131.2 instead of 118.9 tok/s, with MTP and 4 drafts at 171.3 instead of 153.0, and with
   disk experts at 70.6 instead of 67.5, the same bytes (November 10, 2026).
-- The expert cache counts the routes each forward pass took (decayed per token) and, between
+- The expert cache counts the routes each forward pass took (decayed every four passes) and, between
   passes, copies the experts it needed most into its slots and points the tables at them: for
   every layer with mapped misses, and after a prompt chunk with staged ones. With disk experts the
   cache works per layer instead: once a layer has routed its tokens, the experts it lacks are read

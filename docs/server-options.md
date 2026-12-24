@@ -370,7 +370,7 @@ Host experts the pinned block does not hold: keep at most `N` MiB of them, in th
 
 `--expert-misses staged|mapped` · **Default** `staged`
 
-Qwen3.8-Flash-Next only, GGUF host experts: copy each missing expert to the device while the cached experts run, into a cache slot when the [expert tier](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) admits it (`staged`), or let the expert kernels read the missing ones across the bus (`mapped`).
+Qwen3.8-Flash-Next only, GGUF host experts: copy each missing expert to the device while the cached experts run, into a slot of the [expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) (`staged`), or let the expert kernels read the missing ones across the bus (`mapped`).
 
 #### `--expert-dma-share`
 

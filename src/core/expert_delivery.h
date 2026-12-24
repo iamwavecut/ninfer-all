@@ -124,8 +124,8 @@ struct ExpertDeliveryOptions {
     // one halves their memory and gives that up. Two fall back to one when memory is short.
     std::uint32_t banks = 2;
     // Between wide calls the banks serve as cache slots: once two narrow passes have run without a
-    // wide call, each bank holds whole slots for the narrow calls' misses the tier does not admit,
-    // and the next wide call takes its bank back.
+    // wide call, each bank holds whole slots for the narrow calls' misses that find no free cache
+    // slot and no colder expert in one, and the next wide call takes its bank back.
     bool lend_banks = true;
     bool suspendable = false; // existing VmmRegion allocations, fixed virtual addresses
     // The cache reserves addresses for every expert and backs only the slots it has, so its owner
@@ -230,28 +230,29 @@ struct ExpertDeliveryMemory {
 // comes with the CPU's operands (decode, verification) leaves a share of its missing experts to the
 // CPU when the family computes them there (ExpertCpuOptions): those cross no bus and take no slot.
 // A narrow call's other misses enter a free cache slot, else the slot of the coldest expert the
-// call does not route when the expert tier admits them, else a layer bank. The tier counts the narrow calls' routes; a call to a layer
-// below the last narrow call's ends a pass, and every few passes a round swaps the most routed
-// experts the cache lacks into the slots of the least routed ones, copied on a side stream a few
-// at a time after the calls' own work, each candidate's entries moved once its copy has landed.
+// call does not route (core/expert_tier.h), else a layer bank. The tier counts the narrow calls'
+// routes; a call to a layer below the last narrow call's ends a pass, and every few passes a round
+// swaps the warmest experts the cache lacks into the slots of its coldest ones, as far as the
+// misses did not fill it themselves, copied on a side stream a few at a time after the calls' own
+// work, each candidate's entries moved once its copy has landed.
 // A wide call (half the layer's experts or more: a prompt chunk, a decode round of many requests)
 // brings its misses into a layer bank, laid out like a resident bank (expert e of blob b at a fixed
 // stride) with one copy per run of consecutive experts (repeated wide calls to one layer, a prompt
 // span's chunks, fill only what its bank lacks). One without the CPU's operands starts the bank of
 // the other layer whose wide call followed its last wide call (narrow calls between prompts do not
 // change that order); one with them leaves the next layer's misses to the CPU and the bus by the
-// measured split instead of bringing in the whole layer. A wide call promotes its most routed experts
-// from the bank by device copies: into free cache slots up to the layer's share, then, with top_k,
-// into the slots of colder experts under the tier's rule, its routes joining the tier's counts
-// scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache its
-// reply starts with, and a long one never outweighs the reply's own routes.
-// While only narrow calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks):
-// a narrow call's miss that no cache slot takes enters a free slot of a lent bank, else the slot of
-// its least routed expert the call does not route, and stays there for later calls. A round
-// candidate that a narrow call routes from a lent slot moves to its cache slot only at a later call,
-// so no miss of the call takes the slot its cached pairs read. A wide call treats the lent slots as
-// misses and takes back the bank it fills. A call that routes every expert without CPU
-// operands also takes back the second bank when a previous pass identified the next layer.
+// measured split instead of bringing in the whole layer. A wide call promotes its most routed
+// experts from the bank by device copies: into free cache slots up to the layer's share, then, with
+// top_k, into the slots of colder experts by the tier's scores, its routes joining the tier's
+// counts scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache
+// its reply starts with, and a long one never outweighs the reply's own routes. While only narrow
+// calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks): a narrow call's
+// miss that no free cache slot takes enters a free slot of a lent bank, else the slot of the
+// coldest expert of both that the call does not route, and stays there. A round candidate that a
+// narrow call routes from a lent slot moves to its cache slot only at a later call, so no miss of
+// the call takes the slot its cached pairs read. A wide call treats the lent slots as misses and
+// takes back the bank it fills. A call that routes every expert without CPU operands also takes
+// back the second bank when a previous pass identified the next layer.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,

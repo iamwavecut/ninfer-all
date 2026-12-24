@@ -7,20 +7,34 @@ Choose a cache size and divide work between the CPU and GPU.
 ## Slots of the expert stream
 
 Disk experts, and FP8 experts under both placements, stream through one pool of slots per device.
-A read takes an empty slot first, then that of the expert with the smallest share of its layer's
-routes. The share is an average over the layer's calls in which a route weighs 1/256, so a token of
-eight experts counts about 3%, and a call half at most: the end of a prompt counts more than its
-start, and the steps after it soon count more than the prompt.
+A read takes an empty slot first, then that of the coldest expert: the one with the smallest share
+of its layer's routes, divided by one more than the layer's calls since it last had one. The share is
+an average over the layer's calls in which a route weighs 1/1024 and a call half at most, so the end
+of a prompt counts more than its start. The division lets the steps after a prompt soon count more
+than the prompt.
 
 A prompt span runs the layers one after another, and each of them routes to nearly all its experts,
 so an order by recent use alone evicts the experts the next layers are about to need. In a span the
 layers that already ran therefore give their experts first, beginning with what a layer holds beyond
 three quarters of an equal part of the slots, and then the layers still to run, the last one first.
 
+Experts read a decoded token, replayed through this order from recorded routes: 383 tokens of
+Flash-Next over three texts, and ten replies of 700 tokens after prompts of up to 8,083 tokens by a
+Qwen3.6-35B-A3B with 160 experts a layer. The share alone, with a route weighing 1/256, against the
+share and the age. The prompts read the same number of experts within 0.5%.
+
+| Slots, share of the experts | Flash-Next | Qwen3.6-35B-A3B, 160 experts |
+|---|---|---|
+| 16% | 94.8 to 91.3 | 124.9 to 111.5 |
+| 26% | 46.5 to 43.6 | 80.9 to 74.5 |
+| 33% | 28.1 to 26.0 | 59.6 to 56.2 |
+| 42% | 14.2 to 13.3 | 39.1 to 38.1 |
+| 60% | 2.4 to 2.4 | 15.7 to 15.2 |
+
 Experts read on an RTX 3090 (24 GB) with the automatic cache, replayed from the traces of five
 requests (four for Q8_0) or one scored text, by order:
 
-| Experts | CLOCK | this order | least possible |
+| Experts | CLOCK | share alone, 1/256 | least possible |
 |---|---:|---:|---:|
 | Qwen4-35B-A3B Q8_0 from disk, chunks of 1,024 tokens | 46,388 | 28,593 | 23,108 |
 | the same, 2,048 tokens | 37,310 | 24,209 | 18,625 |
@@ -29,7 +43,7 @@ requests (four for Q8_0) or one scored text, by order:
 | the same, scoring | 285,767 | 197,942 | 194,028 |
 
 Flash-Next UD-IQ3_XXS from disk on that card (350 W, files in the page cache, `--spec none`, BF16 KV,
-one run each, equal tokens), CLOCK and this order:
+one run each, equal tokens), CLOCK and the share alone:
 
 | Prompt + output, tokens | Prompt, tok/s | Decode, tok/s |
 |---|---:|---:|
@@ -65,36 +79,52 @@ A smaller cache can increase file traffic. To isolate CPU computation, set
 
 With host experts the device cache's slots follow the expert tier that every MoE family with host or
 disk experts shares (`core/expert_tier.h`), one pool of slots per layer. Each decode or verification
-call adds one to the count of every (token, expert) pair it routes; every four decode passes a round
-swaps up to 64 of the most routed experts the cache lacks into the slots of the least routed ones it
-holds, best gain first, each only when its count reaches 1.5 times the victim's plus 2 (and at least
-2), then multiplies every count by 0.95. Each pass until the next round starts up to 16 of those
-swaps (a quarter of the limit), best gain first: their victims leave the tables at once, and their
+call adds one to the count of every (token, expert) pair it routes, and an expert's score is its
+count divided by one more than the passes since a call last routed to it. A text layer's miss that
+the GPU copies anyway takes a free slot at once, or that of the cached expert with the lowest score
+which its call does not route (a prompt chunk of more than 64 tokens, which copies into a slot pool,
+only a free one). A miss the CPU computes moves no expert bytes and enters only through a round, and
+so does every miss of the MTP block.
+
+Every four decode passes a round swaps the missing experts with the highest scores (and a count of at
+least 2) into the slots with the lowest ones while the score grows, best gain first, up to 32. The
+swaps that evict from a pool whose misses enter by themselves number at most 32 less the misses that
+did since the last round. Then every count is multiplied by 0.975. Each pass until
+the next round starts up to 8 of those swaps: their victims leave the tables at once, and their
 candidates' copies run on a side stream beside the draft, ahead of the next verification, whose
 missing experts would otherwise queue on the bus behind a whole round. The candidates' table entries
-move to their slots once the copies have landed. A miss the GPU copies anyway takes a slot at once
-when one is free, or under the same rule against the coldest cached expert its call does not route
-(a prompt chunk of more than 64 tokens, which copies into a slot pool, only a free one); a miss the
-CPU computes moves no expert bytes and enters only through a round. Prompt chunks feed the
-statistics only. A routing profile (`--expert-profile`, then embedded v4 counts, then the built-in profile for the family)
-fills the slots at startup and, ranking its counts over every layer, gives each text layer the slots
+move to their slots once the copies have landed. Of a call's misses with equally many pairs the GPU
+copies those with the highest counts, whose copies the cache is the likeliest to use again, and the
+CPU computes the rest.
+
+Prompt chunks feed the statistics only. A routing profile (`--expert-profile`, then embedded v4
+counts, then the built-in profile for the family) fills the slots and seeds the counts at startup
+and, ranking its counts over every layer, gives each text layer the slots
 its most routed experts take; the MTP block keeps an even share. A run without the MTP block (no
-drafts, DFlash2, perplexity) takes the text layers' counts of a profile recorded with it. The slow
-decay and the ratio keep the cache from trading experts whose counts differ by a few routes: against
-the earlier constants (Strata's: up to 96 swaps, decay 0.7, the victim's count plus 1.5), 512-token
-replies after a 2K prompt with host experts decoded 0.9% faster here on an RTX 3060, Flint 4.5%,
-Inkling 2 1.8% and Gemma 4 26B-A4B 0.4% faster on the same card, and Qwen3.6-35B-A3B 14.9% faster
-on an RTX 5090 with a 6 GiB cache, the same texts (November 24, 2026). Mistral 5 Nano multiplies
-its counts by 0.5 instead: with host experts and two drafts a round, 256-token replies after a
-64,000-token prompt decoded 9.5% faster on an RTX 3090 (91.5 to 100.2 tok/s), 512-token replies
-after 4,096 tokens 3.6% faster (101.9 to 105.6), the same texts (December 18, 2026).
+drafts, DFlash2, perplexity) takes the text layers' counts of a profile recorded with it.
+
+The constants come from replaying recorded routes through the tier's own code: 383 tokens of
+Flash-Next over three texts with a pool of slots per layer, and ten replies of 700 tokens by a
+Qwen3.6-35B-A3B with 160 experts a layer and one pool. Misses a token when the GPU copies every one
+of them, against a tier without the age, whose misses enter only with 1.5 times the count of an
+expert that leaves:
+
+| Slots, share of the experts | Flash-Next | Qwen3.6-35B-A3B, 160 experts |
+|---|---|---|
+| 16% | 125.1 to 95.2 | 150.2 to 123.3 |
+| 26% | 63.0 to 48.9 | 104.3 to 82.2 |
+| 33% | 38.5 to 30.9 | 80.2 to 62.1 |
+| 42% | 19.0 to 16.6 | 55.8 to 42.3 |
+| 60% | 4.4 to 4.3 | 24.2 to 17.2 |
+
+With every miss on the CPU the two miss alike, within 3%, and the rounds copy up to 2.7 times as many
+experts (8.0 a token against 3.0 at 16% of the Qwen3.6 model's).
 
 The other families' caches (`core/expert_delivery`) also take a prompt's routes: a prompt chunk's
 counts join the tier's, scaled down to the sum the decode's counts settle to (four passes of a
-token's routes over 1 - 0.95), so a long prompt weighs no more than a stretch of decode; the first
-decode call after it swaps in every expert those counts call for, past a round's limit. A routing
-profile seeds the counts at that sum, so the experts it placed keep their slots until the
-conversation's own routes beat them.
+token's routes over 1 - 0.975), so a long prompt weighs no more than a stretch of decode. The first
+decode call after it swaps in every expert with three times the score of the one that leaves, past a
+round's limit. A routing profile seeds the counts at that sum.
 
 These caches copy a round's candidates on the side stream after each decode or verification call,
 the oldest first, 4 MiB a call (one expert at least). The copies share the card's copy engine with
@@ -113,9 +143,9 @@ uncached experts into (`--expert-prefill-buffers`), the stack of a prompt span (
 token: 0.63 GiB for sixteen 1,024-token chunks) and the workspace that only the span's expert calls
 reach (1.6 GiB of the 2.3 GiB a 16,384-token call takes) are cache slots between prompts: every layer
 gets the same share of them, free until misses and rounds fill them. A prompt pass takes them
-back: the most routed of the experts they hold move into the slots of colder ones in the cache's
+back: the warmest of the experts they hold move into the slots of colder ones in the cache's
 own memory, the rest leave, and the copies into the buffers wait for the moves. The next decode
-or verification pass returns them zeroed and refills them at once with the most routed experts the
+or verification pass returns them zeroed and refills them at once with the warmest experts the
 cache lacks (those the tier counts at least twice), copied on the side stream as a round's are and
 serving once a layer's copies have landed, so the decode after a prompt does not wait for many
 rounds to fill them again; buffers' slots left over stay free. On an RTX 4090 with the IQ3_S
@@ -150,9 +180,9 @@ hold nothing. Startup allocates everything at the full `--max-context` first, so
 starts always fits, then gives the memory past what each sequence holds to the cache as more slots
 (one granule of CUDA virtual memory, 2 MiB, at a time, the experts the profile ranks next). Before a
 pass runs past what its sequence has reached, the cache returns the memory of the next 4,096
-positions: the most routed experts in those slots move into the slots of colder ones, the rest
+positions: the warmest experts in those slots move into the slots of colder ones, the rest
 leave. A reset sequence's memory goes back to the cache with its next short pass, which fills the
-slots with the most routed experts the cache lacks. Disk experts neither move nor come ahead: the
+slots with the warmest experts the cache lacks. Disk experts neither move nor come ahead: the
 slots the cache returns are emptied, and later calls read what they route to into the slots it gets.
 With several sequences, one that has been idle for ten seconds while another decodes moves to the
 [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) in host memory, and the next prompt

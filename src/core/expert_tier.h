@@ -1,20 +1,25 @@
 #pragma once
 
-// Which routed experts a device expert cache holds, decided by how often decode and verification
-// calls route to them, for every MoE family with host or disk experts. Each such call adds one to
-// the count of every (token, expert) pair it routes. Every `every` decode passes a round swaps the
-// most routed experts the cache lacks into the slots of the least routed ones it holds, at most
-// `swaps` of them over all layers, best gain first, each only when its candidate's count reaches
-// `gain_ratio` times the victim's plus `min_gain` (and at least `min_count`); then every count is
-// multiplied by `decay`, so the cache follows the conversation and forgets what it stopped routing.
-// A miss the GPU copies anyway may also take a slot at once, under the same rule against the
-// coldest expert its call does not route; a miss the CPU computes enters only through a round, so
-// the CPU's share of the misses moves no expert bytes across the bus.
+// Which routed experts a device expert cache holds, decided by how often and how recently decode
+// and verification calls route to them, for every MoE family with host or disk experts. Each such
+// call adds one to the count of every (token, expert) pair it routes. An expert's score is its
+// count over the passes since a call last routed to it, plus one (LFRU: least frequently and
+// recently used), and the held expert of the lowest score is the coldest.
+//
+// A miss the GPU copies anyway takes the slot of the coldest expert its call does not route: its
+// copy crosses the bus either way. A miss the CPU computes moves no expert bytes and enters only
+// through a round: every `every` decode passes a round swaps the missing experts of the highest
+// scores into the slots of the coldest held ones, best gain first, each candidate counted at least
+// `min_count` times. A round makes at most `swaps` swaps over all layers, and evicts at most that
+// many less the misses that entered on their own since the last one (admitted()), so rounds serve
+// the caches whose misses the CPU computes and leave the bus to the others' copies. Pools that no
+// miss enters on its own (Flash-Next's MTP block) and free slots keep the whole budget. Then every
+// count is multiplied by `decay`, so the cache follows the conversation and forgets what it
+// stopped routing.
 //
 // A layer's counts settle near a steady sum: `every` passes of a token's routes between rounds,
-// over 1 - decay (steady()). A routing profile seeds them at that sum (seed()), so the experts it
-// placed keep their slots until the conversation's own routes beat them; a prompt's routes join
-// them scaled down to that sum (prompt()), so a prompt places the cache its reply starts with and
+// over 1 - decay (steady()). A routing profile seeds them at that sum (seed()); a prompt's routes
+// join them scaled down to it (prompt()), so a prompt places the cache its reply starts with and
 // its thousands of tokens never outweigh the reply's routes.
 //
 // Slots of one pool are interchangeable: a candidate replaces a victim of its own pool (one pool
@@ -23,12 +28,7 @@
 // reports each expert's state and carries the swaps out: a victim leaves at once (the CPU or a copy
 // serves it from then on), a candidate is pending until its copy has landed.
 //
-// The constants: a round every four decode passes, up to 64 swaps, decay 0.95, a candidate's count
-// at least 1.5 times its victim's plus 2. Measured with host experts and 512-token replies after a
-// 2K prompt against Strata's earlier ones (every four, 96 swaps, decay 0.7, plus 1.5, no ratio):
-// Qwen3.6-35B-A3B +14.9% (RTX 5090, 6 GiB cache), Flint +4.5%, Inkling 2 +1.8%, Qwen3.8-Flash-Next
-// +0.9%, Gemma 4 26B +0.4% (RTX 3060); the slow decay and the ratio stop the cache from trading
-// experts whose counts differ by a token's routes.
+// The constants were chosen by replaying recorded routes (docs/flash-experts.md#the-expert-cache).
 
 #include <cstddef>
 #include <cstdint>
@@ -40,11 +40,10 @@ namespace ninfer {
 
 struct ExpertTierOptions {
     std::uint32_t every = 4;  // decode passes between rounds; 0: no rounds
-    std::uint32_t swaps = 64; // swaps a round, at most, over every pool
-    float decay         = 0.95F;
-    float min_gain      = 2.0F;
+    std::uint32_t swaps = 32; // swaps a round, at most, over every pool
+    float decay         = 0.975F;
     float min_count     = 2.0F;
-    float gain_ratio    = 1.5F;
+    float settle_ratio  = 3.0F;
 };
 
 class ExpertTier {
@@ -65,6 +64,7 @@ public:
     void set(std::size_t layer, std::int32_t expert, State state);
     [[nodiscard]] State state(std::size_t layer, std::int32_t expert) const;
     [[nodiscard]] float count(std::size_t layer, std::int32_t expert) const;
+    [[nodiscard]] float score(std::size_t layer, std::int32_t expert) const;
     // Free slots of `pool` a round may fill without a victim.
     void set_free(std::uint32_t pool, std::uint32_t slots);
     // Forgets every count and state: nothing held, no free slots, no passes.
@@ -83,12 +83,16 @@ public:
         std::uint32_t layer = 0;
         std::int32_t expert = -1; // -1: none qualifies
     };
-    // For a miss of `layer` the GPU copies anyway, with `pairs` routes in its call: among the
-    // coldest held experts of its pool as the last pass, seed or prompt ended (the first 32 still
-    // held), the first that `busy` (a flag per expert of `layer`, the call's routes) does not mark
-    // and whose count, times gain_ratio plus min_gain, the candidate's with these pairs reaches.
-    [[nodiscard]] Victim admission_victim(std::size_t layer, std::int32_t expert, float pairs,
-                                          std::span<const unsigned char> busy);
+
+    // For a miss of `layer` the GPU copies anyway: the coldest held expert of its pool that
+    // `busy` (a flag per expert of `layer`, the call's routes) does not mark.
+    [[nodiscard]] Victim admission_victim(std::size_t layer, std::span<const unsigned char> busy);
+
+    // `experts` misses of `layer` entered the owner's slots with their calls' copies.
+    void admitted(std::size_t layer, std::uint32_t experts) {
+        admitted_ += experts;
+        admits_[pools_.at(layer)] = 1;
+    }
 
     struct Swap {
         std::uint32_t layer = 0;
@@ -96,23 +100,31 @@ public:
         // The victim (of the same pool), or out == -1 for a free slot.
         std::uint32_t out_layer = 0;
         std::int32_t out        = -1;
-        float gain              = 0;
+        float gain              = 0; // the candidate's score less the victim's
     };
+
     // Ends a decode pass. Every `every` passes: the round's swaps, best gain first, and the counts'
-    // decay. The caller carries them out and reports the states.
+    // decay. The caller carries the swaps out and reports the states.
     [[nodiscard]] std::vector<Swap> end_pass();
-    // Every swap the counts call for now, best gain first, by the round's rule without its cap,
-    // and no pass or decay: after a prompt has joined its routes (prompt()), the cache its reply
-    // starts with.
+    // Every swap the counts call for now, best gain first, without the round's cap and without a
+    // pass or a decay: after a prompt has joined its routes (prompt()), the cache its reply starts
+    // with. A candidate needs `settle_ratio` times its victim's score: a prompt routes to nearly
+    // every expert, which evens out their ages, and each swap's slot serves nobody until its copy
+    // has landed.
     [[nodiscard]] std::vector<Swap> settle();
 
 private:
     struct Entry {
-        float count = 0;
-        State state = State::Out;
+        float count        = 0;
+        std::uint32_t last = 0; // the pass that routed to it, or placed it with a seed or a prompt
+        State state        = State::Out;
     };
+
+    [[nodiscard]] float score(const Entry& entry) const noexcept {
+        return entry.count / float(pass_ - entry.last + 1);
+    }
     void refresh_cold();
-    [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap) const;
+    [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap, float ratio) const;
     [[nodiscard]] std::size_t index(std::size_t layer, std::int32_t expert) const;
 
     ExpertTierOptions options_;
@@ -120,17 +132,19 @@ private:
     std::vector<std::size_t> offset_; // first entry of each layer
     std::vector<Entry> entries_;
     std::vector<std::uint32_t> free_; // by pool
-    // By pool: held entries with their counts as the last pass ended, coldest first (lower entry
-    // first among equal counts), and the first one still held. A pass orders only the first
-    // kColdOrdered of them; a scan that reaches past the ordered ones orders the rest by the same
-    // counts (cold_ordered_), so the order is a whole sort's at the cost of a selection.
+    // By pool: held entries with their scores as the last pass ended, coldest first (lower entry
+    // first among equal scores), and the first one still held. Within a pass a score only rises (a
+    // route raises the count and ends the age), so a scan stops at the first listed score that is
+    // no lower than the lowest current one it met. A pass orders only the first kColdOrdered of
+    // them; a scan that reaches past the ordered ones orders the rest by the same scores
+    // (cold_ordered_), so the order is a whole sort's at the cost of a selection.
     std::vector<std::vector<std::pair<float, std::size_t>>> cold_;
     std::vector<std::size_t> cold_next_, cold_ordered_;
-    static constexpr std::size_t kScan        = 32;
     static constexpr std::size_t kColdOrdered = 512;
     void order_cold(std::uint32_t pool, std::size_t at);
     std::vector<std::uint32_t> layer_of_; // by entry
-    std::uint32_t passes_ = 0;
+    std::vector<unsigned char> admits_;   // by pool: whether a miss entered it since reset()
+    std::uint32_t pass_ = 0, admitted_ = 0; // admitted_: since the last round
 };
 
 } // namespace ninfer

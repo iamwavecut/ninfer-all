@@ -1126,16 +1126,30 @@ struct ExpertMisses::Impl {
         return need;
     }
 
+    // Each missing expert's routes in earlier calls as the slots' owner counts them, by expert;
+    // zeros for a layer whose misses take no slots.
+    [[nodiscard]] std::array<float, kMaxExperts>
+    past_routes(std::size_t index, std::span<const std::int32_t> missing) const {
+        std::array<float, kMaxExperts> past{};
+        if (!layers[index].admit) { return past; }
+        if (cache != nullptr) {
+            cache->counts(index, missing, past);
+        } else if (stream != nullptr) {
+            stream->counts(index, missing, past);
+        }
+        return past;
+    }
+
     // Host expert `e` straight into a cache slot when the cache's tier admits it: copied on the
     // rank's copy stream (by the copy kernel with `kernel`), read by the second stage there, and
     // patched into the cache's tables (with the victim's entries back to host memory) by
     // patch_kernel. One in the files passes through `file_staging`, which keeps `reserve` bytes for
     // the request's staged experts. False when not admitted.
     bool admit_expert(const MissLayer& layer, std::uint32_t layer_index, Rank& rank, bool kernel,
-                      std::int32_t e, int uses,
-                      const std::array<unsigned char, kMaxExperts>& in_use, const void** tables,
-                      TablePatch* patches, int& patch_count, std::byte* file_staging,
-                      std::uint64_t& file_used, std::uint64_t reserve, std::uint64_t& bytes) {
+                      std::int32_t e, const std::array<unsigned char, kMaxExperts>& in_use,
+                      const void** tables, TablePatch* patches, int& patch_count,
+                      std::byte* file_staging, std::uint64_t& file_used, std::uint64_t reserve,
+                      std::uint64_t& bytes) {
         const bool pinned = std::all_of(
             layer.projections.begin(), layer.projections.end(),
             [&](const auto& p) { return pinned_source(p, e, kernel) != nullptr; });
@@ -1149,7 +1163,7 @@ struct ExpertMisses::Impl {
         std::array<const void*, 3> victim_entry{};
         if (cache) {
             ExpertCache::Admitted admitted;
-            if (!cache->admit(layer_index, e, uses, {in_use.data(), in_use.size()}, admitted)) {
+            if (!cache->admit(layer_index, e, {in_use.data(), in_use.size()}, admitted)) {
                 return false;
             }
             slot         = admitted.slot;
@@ -1264,9 +1278,11 @@ struct ExpertMisses::Impl {
         auto* file_staging =
             disk ? static_cast<std::byte*>(rank.file_staging->data()) + half * file_half_bytes
                  : nullptr;
-        // Experts with the most pairs go to the GPU; the CPU takes its share from the rest.
+        // Experts with the most pairs go to the GPU, then those routed most so far; the CPU takes
+        // its share from the rest.
         RoutedExperts in_use{};
-        auto order = expert_demand({ids, pairs}, {list, missing}, in_use);
+        auto order            = expert_demand({ids, pairs}, {list, missing},
+                                              past_routes(layer_index, {list, missing}), in_use);
         std::size_t cpu_count = 0;
         if (cpu_capable(layer)) {
             cpu_count = options.cpu_balance
@@ -1293,9 +1309,8 @@ struct ExpertMisses::Impl {
             for (std::size_t i = 0; i < gpu_count; ++i) {
                 const std::int32_t e   = order[i].second;
                 on_gpu[std::size_t(e)] = true;
-                if (admit_expert(layer, layer_index, rank, kernel, e, order[i].first, in_use,
-                                 tables, patches, patch_count, file_staging, file_used, 0,
-                                 staged_bytes)) {
+                if (admit_expert(layer, layer_index, rank, kernel, e, in_use, tables, patches,
+                                 patch_count, file_staging, file_used, 0, staged_bytes)) {
                     copies = true;
                     ++staged;
                     ++admitted_count;
@@ -1623,7 +1638,8 @@ struct ExpertMisses::Impl {
         int patch_count            = 0;
         // The cache is offered the most used first, as a narrow call offers them.
         RoutedExperts in_use{};
-        auto order = expert_demand({ids, pairs}, {list, missing}, in_use);
+        auto order = expert_demand({ids, pairs}, {list, missing},
+                                   past_routes(index, {list, missing}), in_use);
         // The CPU's share: of the experts with at most kGgufMoeVectorPairs pairs, which the GPU
         // would run on the vector products, the last of the order. The others reach the device.
         std::size_t cpu_count = 0;
@@ -1665,9 +1681,9 @@ struct ExpertMisses::Impl {
         std::uint64_t admitted_files = 0;
         forget_files();
         for (std::size_t i = 0; i < gpu_count; ++i) {
-            const auto [uses, e] = order[i];
-            if (admit_expert(layer, std::uint32_t(index), rank, false, e, uses, in_use, tables,
-                             patches, patch_count,
+            const std::int32_t e = order[i].second;
+            if (admit_expert(layer, std::uint32_t(index), rank, false, e, in_use, tables, patches,
+                             patch_count,
                              disk ? static_cast<std::byte*>(rank.file_staging->data()) : nullptr,
                              admitted_files, half_bytes, bytes)) {
                 round_of[std::size_t(e)] = 0;

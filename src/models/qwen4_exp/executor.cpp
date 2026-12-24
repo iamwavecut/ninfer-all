@@ -5702,7 +5702,7 @@ struct Executor::Impl {
         for (std::size_t r = 0; r < bytes.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += cache->base_bytes(r);
         }
-        if (profile) { cache->seed(*profile); }
+        if (profile) { cache->seed(*profile, float(config.num_experts_per_tok)); }
         if (staged) { allocate_misses(); }
     }
 
@@ -11693,7 +11693,7 @@ struct Executor::Impl {
         if (cache) {
             // The new slots take the next most routed experts of the profile, as construction's
             // did.
-            if (cache_profile) { cache->seed(*cache_profile); }
+            if (cache_profile) { cache->seed(*cache_profile, float(config.num_experts_per_tok)); }
             if (!loans.empty()) {
                 lent_ranks.assign(device.size(), 0);
                 for (const auto& loan : loans) { lent_ranks[loan.rank] = 1; }

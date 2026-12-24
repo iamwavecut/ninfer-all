@@ -756,9 +756,9 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   every expert of every layer, so a longer prompt runs its chunks in spans (below) and the expert
   bank crosses the bus about once per span; prompts take the resident chunks of up to 2048 tokens.
   Between prompts the banks serve as cache slots: once two passes have run without a prompt chunk,
-  a decode or verification miss that the cache does not admit enters a free slot of a lent bank,
-  else the slot of its least routed expert the call does not route, and stays there for later
-  calls. The next prompt chunk reads those slots as misses and takes back the bank it fills.
+  a decode or verification miss that finds no free cache slot enters a free slot of a lent bank,
+  else the slot of the coldest expert of both that the call does not route, and stays there for
+  later calls. The next prompt chunk reads those slots as misses and takes back the bank it fills.
   When a call routes every expert without CPU operands and the engine has seen the next layer
   in an earlier pass, it also takes back the other bank to start that layer's transfers.
 - **Prompt spans.** A prompt step of host or disk experts runs up to eight chunks (16,384 tokens),
@@ -785,8 +785,8 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   of expert: the layers whose experts need the same room share one, each layer about as many slots
   as any other, so a model of mixed formats spends no slot bytes on room its experts lack. A miss
   the GPU copies takes a free slot of its pool, or the slot of the coldest expert of that pool the
-  call does not route when its routes beat that expert's, and every four decode passes a round
-  swaps the most routed missing experts in, copied behind the calls. A prompt chunk evicts nothing
+  call does not route, by routes and age, and every four decode passes a round swaps in the warmest
+  experts that the CPU computed, copied behind the calls. A prompt chunk evicts nothing
   itself: it promotes its most routed experts from the bank into free slots by device copies, up to
   each layer's share of its pool, and its routes join the tier's counts scaled down to the sum a
   decode settles to, so the first decode call after it swaps in the experts the prompt calls for
@@ -818,7 +818,7 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   256-position tiles, on devices with CUDA virtual memory management), and the cache takes the rest
   of the device. When the next positions need memory the device lacks beside its 320 MiB graph
   reserve (256 MiB for kernel loading when the graphs are off), the cache gives slots back: it keeps
-  its most routed experts, moved by device copies into the slots that stay, and the others leave. A
+  its warmest experts, moved by device copies into the slots that stay, and the others leave. A
   reset sequence's rows go back to the device, and the cache takes what is free beyond 256 MiB of
   headroom for the next positions. Startup still checks that every sequence's whole context fits
   beside the layer banks, so a context never runs out of memory: the cache can shrink to no slots.
