@@ -152,6 +152,20 @@ template <class Impl>
     return tokens;
 }
 
+// The KV pages the slots' sequences hold (RuntimeStats::device_main_kv_occupied_pages), those
+// granted and not yet written included; 0 where the sequences keep caches of their own. On the
+// worker.
+template <class Impl>
+[[nodiscard]] std::uint32_t device_kv_pages(const Impl& impl) {
+    const auto& executor = *impl.instance.executor;
+    if (!executor.paged_kv()) { return 0; }
+    std::uint32_t pages = 0;
+    for (std::size_t s = 0; s < impl.slots.size(); ++s) {
+        pages += executor.held_pages(static_cast<std::uint32_t>(s));
+    }
+    return pages;
+}
+
 // The positions the slots' device KV holds (MemorySummary::kv_capacity): each sequence keeps a
 // cache of its own for max_context positions, or the sequences share fewer.
 template <class Impl>

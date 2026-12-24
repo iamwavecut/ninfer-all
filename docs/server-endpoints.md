@@ -209,9 +209,11 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
 - `occupancy` reports current Main KV pages (and tokens), Device and Host StateImage slots, and Host
   KV bytes in use. Main KV occupancy includes retained reusable prefixes, which the resource planner
   may evict under pressure, so a full pool does not by itself mean new requests will wait. The
-  families other than the Qwen3.5-core models keep their device KV without pages
-  (`kv_capacity_pages` 0): their `device_main_kv_tokens` is the sum of their sequences' cached
-  lengths, a retained conversation's included, and their pages and StateImage slots stay 0.
+  families other than the Qwen3.5-core models have StateImage slots of 0, and their
+  `device_main_kv_tokens` is the sum of their sequences' cached lengths, a retained conversation's
+  included. They keep their device KV without pages (`kv_capacity_pages` 0) unless
+  `--kv-page-budget` gives them a pool; `device_main_kv_pages` then counts the pages their sequences
+  hold, those granted to a request and not yet written included.
 - `counters` are monotonic since startup; derive rates by differencing two polls.
   `computed_prefill_tokens` excludes prefix-reused prompt tokens (reported separately in
   `reused_prompt_tokens`). `committed_decode_tokens` counts tokens committed by decode rounds and
@@ -438,7 +440,7 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d` |
 | `ninfer:context_transfer_seconds_total` | counter | time admissions waited for context-cache transfers |
 | `ninfer:context_historical_fork_hits_total` | counter | admissions that forked a historical checkpoint instead of the latest endpoint |
-| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (every family but the Qwen3.5-core models) has only `device_kv_tokens` and `host_kv_bytes` |
+| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (every family but the Qwen3.5-core models, unless `--kv-page-budget` gives it a pool) has only `device_kv_tokens` and `host_kv_bytes` |
 | `ninfer:gpu_utilization_percent{device}` | gauge | share of NVML's last sample period in which a kernel ran, 0-100 |
 | `ninfer:gpu_memory_utilization_percent{device}` | gauge | share of that period in which device memory was read or written, 0-100 |
 | `ninfer:gpu_memory_used_bytes{device}`, `ninfer:gpu_memory_total_bytes{device}` | gauge | device memory in use by all processes, and the device's total |

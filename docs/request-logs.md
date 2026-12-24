@@ -200,8 +200,8 @@ before its last chunk), whose anchors were published as a continuation without a
 feasible: unlike `captures.aborted` it has no other trace, so it is the counter for silent retention
 loss. `occupancy.device_main_kv_lease_pages` and `device_backend_kv_lease_pages` are the part of
 `device_main_kv_pages` and `device_backend_kv_pages` that active requests hold as reservation but
-have not yet written. `occupancy.device_kv_tokens` is the device KV's tokens of an Engine without KV
-pages (0 where pages count it).
+have not yet written. `occupancy.device_kv_tokens` is the device KV's tokens in the families other
+than the Qwen3.5-core models (0 there, where pages count it).
 
 With the hybrid prefix cache, `context_cache.hybrid` is present once the cache has inserted a
 block or holds a snapshot. `device_blocks` (Device-resident 64-token KV blocks), `evictable_blocks`
