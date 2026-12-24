@@ -965,9 +965,24 @@ void test_tool_calls() {
                        "repaired call arguments: " + terminal.tool_calls[0].arguments_json);
             }
         }
+        std::string streamed;
+        for (const std::string bare : {R"({"name":"get_weather","args":{city":"Oslo"}})",
+                                       R"({"name":"get_weather", "args": { city":"Oslo"})"}) {
+            // The opening quote of a declared parameter is supplied as well.
+            streamed.clear();
+            const auto terminal = run(open + bare + close, streamed);
+            expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                       terminal.tool_calls[0].arguments_json == R"({"city":"Oslo"})" &&
+                       terminal.diagnostics.recovered_call_count == 1,
+                   "a call without a name's opening quote is read: " + streamed);
+        }
+        const std::string other = open + R"({"name":"get_weather","args":{town":"Oslo"}})" + close;
+        streamed.clear();
+        expect(run(other, streamed).tool_calls.empty() && streamed == other,
+               "an undeclared name stays as written: " + streamed);
         // The same JSON cut off before the model closed the call stays content: generation
         // stopped, so its arguments may be incomplete.
-        std::string streamed;
+        streamed.clear();
         const std::string cut = body.substr(0, body.size() - 1);
         const auto terminal   = run(open + cut, streamed);
         expect(terminal.tool_calls.empty() && streamed == open + cut,

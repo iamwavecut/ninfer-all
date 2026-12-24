@@ -513,7 +513,8 @@ void test_prompt() {
 
 std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_view forced = {}) {
     const std::vector<std::string> tools = {
-        R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})"};
+        R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})",
+        R"({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}}}}})"};
     return fi::build_tool_call_output_contract(tools, true, forced);
 }
 
@@ -643,6 +644,90 @@ void test_decoder() {
             expect(terminal.tool_calls.empty() && streamed == "[TOOL_CALLS]f[ARGS]" + broken,
                    "arguments that end inside a value return to content: " + streamed);
         }
+    }
+    {
+        // The model leaves out opening quotes of parameter names, an odd and an even number of
+        // them.
+        const std::string open = "[TOOL_CALLS]read_file[ARGS]";
+        std::string streamed;
+        const auto terminal =
+            run(open + R"({"path": "a.html", start_line": 1, end_line": 100})" + open +
+                    R"({"path": "b.js", start_line": 145, "end_line": 180})" + open +
+                    R"({ path": "c, start_line\": 2", "end_line": 9})" + open +
+                    R"({"path": "d.css", "start_line": 330, "end_line": 450})",
+                streamed);
+        const std::vector<Json> expected{
+            {{"path", "a.html"}, {"start_line", 1}, {"end_line", 100}},
+            {{"path", "b.js"}, {"start_line", 145}, {"end_line", 180}},
+            {{"path", "c, start_line\": 2"}, {"end_line", 9}},
+            {{"path", "d.css"}, {"start_line", 330}, {"end_line", 450}}};
+        bool same = terminal.tool_calls.size() == expected.size();
+        for (std::size_t call = 0; same && call < expected.size(); ++call) {
+            same = terminal.tool_calls[call].name == "read_file" &&
+                   arguments_are(terminal.tool_calls[call], expected[call]);
+        }
+        expect(same && streamed.empty() && terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 3 &&
+                   terminal.diagnostics.structured_call_count == 4,
+               "calls without some opening quotes are read: " + streamed);
+        // Only a declared parameter gets its quote.
+        for (const std::string broken :
+             {open + R"({"path": "a", line": 1, x": 2})",
+              open + R"({"path": {start_line": 1, a": 2}})",
+              "[TOOL_CALLS]f[ARGS]" + std::string(R"({path": "a", b": 1})")}) {
+            streamed.clear();
+            const auto kept = run(broken, streamed);
+            expect(kept.tool_calls.empty() && streamed == broken,
+                   "an undeclared name stays as written: " + streamed);
+        }
+    }
+    {
+        // A quote left open runs into the calls behind it, which are calls all the same.
+        const std::string good = R"([TOOL_CALLS]get_weather[ARGS]{"city": "Oslo"})";
+        for (const std::string broken :
+             {std::string(R"([TOOL_CALLS]read_file[ARGS]{"path": "a, "end_line": 3})"),
+              std::string(R"([TOOL_CALLS]get_weather[ARGS]{"town": 1, town": 2})")}) {
+            std::string streamed;
+            auto terminal = run("Hm. " + broken + good + "\n" + good, streamed);
+            expect(streamed == "Hm. " + broken && terminal.tool_calls.size() == 2 &&
+                       arguments_are(terminal.tool_calls[0], {{"city", "Oslo"}}) &&
+                       arguments_are(terminal.tool_calls[1], {{"city", "Oslo"}}) &&
+                       terminal.diagnostics.fallback_reason ==
+                           ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                   "the calls behind a broken one are read: " + streamed);
+            // Cut at the output limit, the open string may be the argument itself.
+            streamed.clear();
+            terminal = run(broken + good, streamed, {}, false);
+            expect(terminal.tool_calls.empty() && streamed == broken + good,
+                   "a cut call keeps its text: " + streamed);
+        }
+        // Closers left out before a further call.
+        std::string streamed;
+        auto terminal = run(R"([TOOL_CALLS]f[ARGS]{"a": {"b": [1]})" + good + good, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 3 &&
+                   arguments_are(terminal.tool_calls[0], Json::parse(R"({"a": {"b": [1]}})")),
+               "a call without its last bracket before others: " + streamed);
+        // Calls that an argument quotes are text, whether the call is whole or broken.
+        for (const std::string arguments :
+             {std::string(R"({\"city\": \"Rome\"})"), std::string("{}")}) {
+            const std::string quoted =
+                R"([TOOL_CALLS]read_file[ARGS]{"path": "{} [TOOL_CALLS]get_weather[ARGS])" +
+                arguments + R"(")";
+            streamed.clear();
+            terminal = run(quoted + "}" + good, streamed);
+            expect(streamed.empty() && terminal.tool_calls.size() == 2,
+                   "a quoted call: " + streamed);
+            streamed.clear();
+            terminal = run(quoted + ", x: 1}", streamed);
+            expect(terminal.tool_calls.empty() && streamed == quoted + ", x: 1}",
+                   "a quoted call in a broken one: " + streamed);
+        }
+        const std::string bare =
+            R"([TOOL_CALLS]f[ARGS]{"a": "say "hi" {} [TOOL_CALLS]get_weather[ARGS]{"city": "Rome"}"})";
+        streamed.clear();
+        terminal = run(bare, streamed);
+        expect(terminal.tool_calls.empty() && streamed == bare,
+               "a call quoted without escapes: " + streamed);
     }
     {
         // A forced call: the prompt holds `[TOOL_CALLS]get_weather[ARGS]`.

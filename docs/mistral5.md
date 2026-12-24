@@ -180,8 +180,10 @@ assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call 
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
 answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
 are not one JSON object, or that the output limit cuts off, stays in the content. Where the model ends
-the turn itself after a whole object or list and leaves out only the closing brackets around it, the
-server supplies them. With
+a call itself after a whole object or list and leaves out only the closing brackets around it, or
+leaves out the opening quote of a declared parameter's name (`{"path": "a.txt", line": 1}`), the
+server supplies them. Any other broken call stays in the content alone: the calls behind it are still
+returned, also when a quote it left open runs into them. With
 `--structured-output`, strict tools, a forced function and a response format beside tools constrain
 the calls with a grammar; a response format leaves no room for a reasoning block. Without it, Chat
 Completions runs strict tools non-strict and refuses a response format

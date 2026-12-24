@@ -1459,6 +1459,61 @@ std::optional<std::string> close_trailing_containers(std::string_view json) {
     return closed;
 }
 
+bool CallJson::take(char byte) {
+    text_.push_back(byte);
+    if (in_string_) {
+        if (escaped_) {
+            escaped_ = false;
+        } else if (byte == '\\') {
+            escaped_ = true;
+        } else if (byte == '"') {
+            in_string_ = false;
+        }
+        return false;
+    }
+    if (key_ == Key::Expected && !is_format_whitespace(byte)) {
+        key_  = Key::Bare;
+        bare_ = text_.size() - 1;
+    }
+    switch (byte) {
+    case '"':
+        if (key_ == Key::Bare && text_.size() - 1 != bare_) {
+            const std::string_view name =
+                std::string_view(text_).substr(bare_, text_.size() - 1 - bare_);
+            if (find_parameter_contract(*tool_, name) != nullptr) {
+                text_.insert(bare_, 1, '"');
+                repaired_ = true;
+                key_      = Key::None;
+                return false;
+            }
+        }
+        in_string_ = true;
+        key_       = Key::None;
+        return false;
+    case '{':
+    case '[':
+        ++depth_;
+        key_ = byte == '{' && tool_ != nullptr && depth_ == arguments_depth_ ? Key::Expected
+                                                                             : Key::None;
+        return false;
+    case '}':
+    case ']':
+        key_ = Key::None;
+        return depth_ != 0 && --depth_ == 0;
+    case ',':
+        key_ = tool_ != nullptr && depth_ == arguments_depth_ ? Key::Expected : Key::None;
+        return false;
+    default:
+        return false;
+    }
+}
+
+const ToolCallOutputContract::Tool* declared_tool(std::string_view name,
+                                                  const ToolCallOutputContract* contract) {
+    return contract == nullptr ? nullptr
+                               : find_tool_contract(*contract, declared_tool_name(name, *contract));
+}
+
 std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
                                 std::string_view forced_tool_name) {
