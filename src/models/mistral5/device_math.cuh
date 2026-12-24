@@ -118,6 +118,51 @@ __device__ __forceinline__ void widen16(uint4 codes, unsigned e, uint4& lo, uint
     hi = make_uint4(out[4], out[5], out[6], out[7]);
 }
 
+// A lane's part of a step of 64 columns of a column tile (kDownTile rows; QuantLayout::ColumnTiles)
+// in the grouped kernels that hold a weight a byte: lane 16 b + 8 h + c of warp g takes columns
+// 4 c ... 4 c + 3 of the step's block b for the four rows from 8 g + 4 h, one nibble of a word a
+// column (after `shift`, which waits for the load), and those rows' scales, a byte a row.
+struct TileBytes {
+    static constexpr int kBlockBytes = kDownTile * 17;
+
+    struct Codes {
+        unsigned column[4], scales;
+    };
+
+    int block, row, first, shift;
+
+    __device__ __forceinline__ TileBytes(int warp, int lane)
+        : block(lane >> 4), row(8 * warp + (lane >> 1 & 4)), first(4 * (lane & 7)),
+          shift(lane >> 1 & 4) {}
+
+    __device__ __forceinline__ Codes fetch(const unsigned char* tile, int step) const {
+        const auto* at    = tile + std::int64_t(2 * step + block) * kBlockBytes;
+        const auto* codes = at + kDownTile + first * (kDownTile / 2) + (row & ~7) / 2;
+        Codes c;
+        c.scales = *reinterpret_cast<const unsigned*>(at + row);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            c.column[i] = *reinterpret_cast<const unsigned*>(codes + i * (kDownTile / 2));
+        }
+        return c;
+    }
+
+    // The columns' values v, four rows a word, to their rows.
+    template <int Rows, int Pitch>
+    __device__ __forceinline__ void put(unsigned char (&rows)[Rows][Pitch],
+                                        const unsigned (&v)[4]) const {
+        const unsigned a = __byte_perm(v[0], v[1], 0x5140), b = __byte_perm(v[0], v[1], 0x7362);
+        const unsigned c = __byte_perm(v[2], v[3], 0x5140), d = __byte_perm(v[2], v[3], 0x7362);
+        const auto four  = [&](int i, unsigned word) {
+            *reinterpret_cast<unsigned*>(&rows[row + i][32 * block + first]) = word;
+        };
+        four(0, __byte_perm(a, c, 0x5410));
+        four(1, __byte_perm(a, c, 0x7632));
+        four(2, __byte_perm(b, d, 0x5410));
+        four(3, __byte_perm(b, d, 0x7632));
+    }
+};
+
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int i = 16; i; i >>= 1) { x += __shfl_xor_sync(0xffffffff, x, i); }

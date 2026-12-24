@@ -429,11 +429,12 @@ do not establish a speed change for a full generation.
 An expert's second matrix `w2` multiplies the squared ReLU of the first one's outputs, and most of
 those are zero: 86% over 10,536 recorded decode calls of Nano with its experts in RAM. The
 converter stores Nano's `w2` in [column tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#61-column_tiles_m64_v1),
-where the codes of a column lie together, and the products of a decode step or a verification read
-the scales and the columns with other inputs only. Every sum still takes its terms in the same
-order, and a zero term leaves it as it is, so the results are those of the rows bit for bit. The
-file, the experts and the GPU cache keep their sizes. A prompt chunk's products read every column,
-as they do from rows, and those of the CPU's experts skip the zero columns on every AVX2 processor.
+where the codes of a column lie together, and the products of a call of up to 15 tokens, a decode
+step or a verification, read the scales and the columns with other inputs only. Every sum still
+takes its terms in the same order, and a zero term leaves it as it is, so the results are those of
+the rows bit for bit. The file, the experts and the GPU cache keep their sizes. A wider call, a
+prompt chunk or a round of many requests, reads every column, as it does from rows. The CPU's
+products skip the zero columns in every call.
 
 On an RTX 3090 and an RTX 3060 (PCIe 4.0 x8 each) with the experts in RAM, MTP drafts and the
 OpenUncensored adapter, means of two runs; the products on the recorded inputs of real calls:
@@ -447,18 +448,48 @@ OpenUncensored adapter, means of two runs; the products on the recorded inputs o
 | prose, 1,200 tokens, seeds 1 / 2 | 94.2 / 95.8 tok/s | 97.8 / 99.5 tok/s | +3.9 / +3.9% |
 | reading 6.7K / 120K / 193K tokens | 3,667 / 3,737 / 3,514 tok/s | 3,715 / 3,770 / 3,546 tok/s | +1.3 / +0.9 / +0.9% |
 
-RTX 30, RTX 40 and A100 class cards read the layout with the experts on the GPU, in RAM or on
-disk; it was measured on the RTX 3090 and the RTX 3060. Other cards refuse such an artifact at
-load and take one in rows, which every card still reads: the [repacker](#convert) writes either
-from the other. Flash's experts stay in rows. With `--fast-prefill` the routed experts of an
-artifact in column tiles keep their default lossless products, because the lossy ones read rows.
+Every card reads the layout, with the experts on the GPU, in RAM or on disk. Both products of a
+call's experts from synthetic weights, 14% of `w2`'s inputs other than zero, rows → column tiles:
+medians of 24 calls over 384 experts (320 on the RTX 5060 Ti, 192 on the GTX 1080 Ti) at stock power
+limits.
+
+| Tokens | 3 | 16 | 128 | 2,048 | 8,192 |
+|---|---:|---:|---:|---:|---:|
+| RTX 5060 Ti | 240 → 172 µs | 2.71 → 2.44 ms | 6.52 → 5.90 ms | 10.2 → 9.78 ms | 30.8 → 30.4 ms |
+| RTX 4090 | 104 → 81 µs | 1.22 → 0.80 ms | 3.31 → 2.16 ms | 4.08 → 2.75 ms | 9.31 → 8.96 ms |
+| RTX 3090 | 148 → 116 µs | 1.61 → 1.50 ms | 4.13 → 3.84 ms | 6.33 → 5.87 ms | 21.2 → 20.8 ms |
+| Quadro RTX 6000 | 223 → 159 µs | 2.68 → 2.33 ms | 7.52 → 6.53 ms | 12.2 → 11.0 ms | 34.5 → 32.0 ms |
+| Tesla V100 | 223 → 175 µs | 2.23 → 1.45 ms | 5.85 → 3.78 ms | 12.4 → 10.3 ms | 33.7 → 30.9 ms |
+| GTX 1080 Ti | 406 → 301 µs | 8.15 → 4.02 ms | 15.2 → 7.27 ms | 34.8 → 34.6 ms | 124 → 131 ms |
+
+`--fast-prefill`'s products give the bits they give from rows. Calls of 16 to 8,192 tokens took 5 to
+14% less time on the RTX 4090, from 18% less to 3% more on the RTX 3090 and from 3% less to 3% more
+on the RTX 5060 Ti. The layout costs time in two cases. A chunk of 8,192 tokens took 6% longer on
+the GTX 1080 Ti. Where few inputs are zero, half of them other than zero, calls of 1 to 15 tokens
+took up to 14% longer on the Quadro RTX 6000, 11% on the GTX 1080 Ti, 9% on the RTX 3090 and 7% on
+the Tesla V100.
+
+Both products of a decode call's ten experts a token on the CPU, a Ryzen 7 9800X3D reading 512
+synthetic experts from RAM, rows → column tiles, medians of 1,500 calls (300 on one thread):
+
+| Tokens | 1 | 2 | 3 | 1, one thread |
+|---|---:|---:|---:|---:|
+| AVX-512 | 580 → 480 µs | 1,057 → 874 µs | 1,514 → 1,261 µs | 1,730 → 1,412 µs |
+| AVX2 | 630 → 510 µs | 1,136 → 929 µs | 1,633 → 1,345 µs | 3,278 → 2,380 µs |
+
+A processor with AVX-512 takes its products, also where it has AVX-VNNI (Zen 5, Xeon since Sapphire
+Rapids).
+
+Releases before 2026-12-24 refuse an artifact in this layout. The [repacker](#convert) turns it back
+into rows, which every release reads. Flash's experts stay in rows.
 
 ### AVX2 host experts
 
 For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
 codes. F16C widens the exact half values to FP32 before the scale multiplication. Two to
-four inputs share a scaled lookup table as before. Both paths use the same FP32 sums,
-activation and BF16 rounding as the GPU. The AVX2 backend already requires F16C.
+four inputs of a matrix in rows share a scaled lookup table; column tiles are read once for each
+input. All paths use the same FP32 sums, activation and BF16 rounding as the GPU. The AVX2 backend
+already requires F16C.
 
 Reduction in median time for one matrix on one CPU core. Each of twelve alternating pairs
 uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
@@ -701,9 +732,9 @@ matrices make a long prompt run in such spans too, of up to 65,536 tokens in chu
 multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts take
 the same chunks.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
-them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta the GGUF families' FP16 kernel
-multiplies them: every E2M1 value times its block's scale is an FP16 value, and each token's input
-is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them in a kernel of
+them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta FP16 products multiply them,
+rows in the GGUF families' kernel and column tiles in one of their own: every E2M1 value times its
+block's scale is an FP16 value, and each token's input is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them in a kernel of
 their own: its E2M1 values are FP16 values, and each input row, a token's or an intermediate one,
 becomes FP16 times the power of two that brings its largest value below 2^15. The recurrence runs
 token by token in FP32: a block of 16 or 32 rows of a head's state takes eight tokens at a time
@@ -725,8 +756,7 @@ which keep their FP16 tensor cores, and the A100 class and cards whose
 [profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) names BF16 (RTX A6000), which keep BF16.
 The first device runs the dense products, including with expert parallelism. The
 routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
-int8 products on Ampere (including both the RTX 3090 and the RTX A6000), unless their artifact is in
-[column tiles](#expert-columns)
+int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
@@ -856,7 +886,7 @@ python3.11 -m tools.artifact.pack repack NemoChonk-Nano-95B-A7B-Preview-MXFP4-ni
   NemoChonk-Nano-95B-A7B-Preview-MXFP4-tiles.ninfer --expert-layout tiles
 ```
 
-`--expert-layout rows` turns such an artifact back into rows, which every card reads.
+`--expert-layout rows` turns such an artifact back into rows, which releases before 2026-12-24 need.
 
 The same command converts a release with the Preview's tensors and files, such as
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):

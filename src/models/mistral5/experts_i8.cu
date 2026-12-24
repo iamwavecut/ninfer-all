@@ -1,7 +1,7 @@
 // --fast-prefill's routed experts on the Ampere tier's int8 tensor cores (sm_80, sm_86 and the
-// cards that run their code), apart from experts.cu. The weights' layout is experts.cu's: 17-byte blocks of
-// 32 columns, an E8M0 scale and 32 E2M1 codes, the low nibble of code byte j column j and its high
-// nibble column j + 16.
+// cards that run their code), apart from experts.cu. The weights' layout is experts.cu's: 17-byte
+// blocks of 32 columns, an E8M0 scale and 32 E2M1 codes, the low nibble of code byte j column j and
+// its high nibble column j + 16, or for the down products column tiles (TileBytes).
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
@@ -49,13 +49,42 @@ __device__ __forceinline__ void i8_table(int s, unsigned& lo, unsigned& hi) {
     }
 }
 
-// The codes in the low nibbles of four bytes as four int8 values through the tables.
-__device__ __forceinline__ unsigned i8_codes(unsigned nibbles, unsigned lo, unsigned hi) {
+// The magnitudes of the codes in the low nibbles of four bytes, through the tables.
+__device__ __forceinline__ unsigned i8_magnitudes(unsigned nibbles, unsigned lo, unsigned hi) {
     const unsigned pick = nibbles & 0x07070707u;
     const unsigned sel  = __byte_perm(pick | (pick >> 4), 0, 0x4420) & 0x7777u;
-    const unsigned mag  = __byte_perm(lo, hi, sel);
-    const unsigned neg  = ((nibbles >> 3) & 0x01010101u) * 0xFFu;
-    return __vsub4(mag ^ neg, neg);
+    return __byte_perm(lo, hi, sel);
+}
+
+// Those magnitudes with the codes' signs.
+__device__ __forceinline__ unsigned i8_signed(unsigned magnitudes, unsigned nibbles) {
+    const unsigned neg = ((nibbles >> 3) & 0x01010101u) * 0xFFu;
+    return __vsub4(magnitudes ^ neg, neg);
+}
+
+// The codes in the low nibbles of four bytes as four int8 values through the tables.
+__device__ __forceinline__ unsigned i8_codes(unsigned nibbles, unsigned lo, unsigned hi) {
+    return i8_signed(i8_magnitudes(nibbles, lo, hi), nibbles);
+}
+
+// i8_codes of four rows' codes of one column, each row's block `below` its group's largest by a
+// byte of binades.
+__device__ __forceinline__ unsigned i8_rows(unsigned nibbles, unsigned below) {
+    if ((below & 0xFCFCFCFCu) == 0u) { // every magnitude times 2^(kShift - below), at most 96
+        const unsigned up = 0x01010101u * kShift - below;
+        unsigned mag      = i8_magnitudes(nibbles, 0x03020100u, 0x0C080604u);
+        mag += mag & (up & 0x01010101u) * 0xFFu;
+        mag += (mag & (up >> 1 & 0x01010101u) * 0xFFu) * 3u;
+        return i8_signed(mag, nibbles);
+    }
+    unsigned mag = 0u;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        unsigned lo, hi;
+        i8_table(kShift - int(below >> 8 * r & 0xFFu), lo, hi);
+        mag |= i8_magnitudes(nibbles, lo, hi) & 0xFFu << 8 * r;
+    }
+    return i8_signed(mag, nibbles);
 }
 
 // The factor of a group whose largest block exponent is `ref`: 2^(ref - 127 - 1 - kShift).
@@ -99,8 +128,8 @@ constexpr int i8_stage_bytes() {
 // pairs, 128 at a time for 64 rows and 64 for 128; a step takes two blocks of 32 columns, the
 // weights through registers two steps ahead and the inputs' codes in three cp.async stages. The up
 // products (128 rows, the middle's scale) write the middle's u8 codes and scales, the down products
-// BF16 rows.
-template <int K, int N, bool Up, int Rows>
+// BF16 rows. Tiled, the rows are a column tile (TileBytes).
+template <int K, int N, bool Up, int Rows, bool Tiled = false>
 __global__ void __launch_bounds__(kWarps * 32, 2)
     i8_grouped_kernel(Weight base, const void* const* table, int count,
                       const int* __restrict__ bounds, const int* __restrict__ sorted,
@@ -115,11 +144,15 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     constexpr int kLoads  = (kTile * kChunks + kWarps * 32 - 1) / (kWarps * 32);
     constexpr int kSteps = K / kCols, kStride = K / 32 * kBlock;
     static_assert(N % Rows == 0 && K % kGroup == 0 && kGroupSteps % 2 == 0 && (!Up || Rows == 128));
+    static_assert(!Tiled || (!Up && Rows == kDownTile));
     if (int(blockIdx.y) >= *active_count) { return; }
     __shared__ __align__(16) unsigned char ws[2][Rows][kPitch];
     extern __shared__ __align__(16) unsigned char stages[];
     auto& xs = *reinterpret_cast<unsigned char (*)[kStages][kTile][kPitch]>(stages);
-    __shared__ unsigned char refs[Rows][kGroups];
+    __shared__ __align__(4) unsigned char refs[Tiled ? kGroups : Rows][Tiled ? Rows : kGroups];
+    const auto ref_of = [&](int row, int group) -> unsigned char& {
+        return refs[Tiled ? group : row][Tiled ? row : group];
+    };
     __shared__ float amax_s[Up ? kRowWarps : 1][Up ? kTile : 1];
     __shared__ int scale_at[kTile];
     const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
@@ -128,11 +161,26 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     const int own = tid >> 2, quarter = tid & 3;
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    w += (row0 + own) * kStride + 1 + 4 * quarter;
+    w += Tiled ? row0 * kStride : (row0 + own) * kStride + 1 + 4 * quarter;
+    const TileBytes part_of(warp, lane); // Tiled
 
-    // Each group's largest block exponent of the thread's rows, the four threads of a row sharing it.
+    // Each group's largest block exponent of the thread's rows, the four threads of a row sharing
+    // it; tiled, of four rows at once.
+    if constexpr (Tiled) {
+        constexpr int kSets = kWarps * 32 / (Rows / 4);
+        const int four      = tid % (Rows / 4);
+        for (int g = tid / (Rows / 4); g < kGroups; g += kSets) {
+            unsigned m = 0u;
 #    pragma unroll
-    for (int r = 0; r < kRowSets; ++r) {
+            for (int b = 0; b < kGroup / 32; ++b) {
+                const auto* scales = w + std::int64_t(kGroup / 32 * g + b) * TileBytes::kBlockBytes;
+                m = __vmaxu4(m, reinterpret_cast<const unsigned*>(scales)[four]);
+            }
+            *reinterpret_cast<unsigned*>(&ref_of(4 * four, g)) = m;
+        }
+    }
+#    pragma unroll
+    for (int r = 0; r < kRowSets && !Tiled; ++r) {
         for (int g = 0; g < kGroups; ++g) {
             int m = 0;
             for (int b = quarter; b < kGroup / 32; b += 4) {
@@ -140,15 +188,20 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
             }
             m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 1));
             m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 2));
-            if (quarter == 0) { refs[64 * r + own][g] = static_cast<unsigned char>(m); }
+            if (quarter == 0) { ref_of(64 * r + own, g) = static_cast<unsigned char>(m); }
         }
     }
 
     struct Codes {
         unsigned low[kRowSets][2], high[kRowSets][2], scale[kRowSets][2];
+        TileBytes::Codes tile;
     };
     const auto fetch = [&](Codes& c, int step) {
         if (step >= kSteps) { return; }
+        if constexpr (Tiled) {
+            c.tile = part_of.fetch(w, step);
+            return;
+        }
 #    pragma unroll
         for (int r = 0; r < kRowSets; ++r) {
 #    pragma unroll
@@ -163,9 +216,21 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     };
     const auto unpack = [&](const Codes& c, int step) {
         if (step >= kSteps) { return; }
+        if constexpr (Tiled) {
+            const unsigned below =
+                *reinterpret_cast<const unsigned*>(&ref_of(part_of.row, step / kGroupSteps)) -
+                c.tile.scales;
+            unsigned v[4];
+#    pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[i] = i8_rows(c.tile.column[i] >> part_of.shift, below);
+            }
+            part_of.put(ws[step & 1], v);
+            return;
+        }
 #    pragma unroll
         for (int r = 0; r < kRowSets; ++r) {
-            const int ref = refs[64 * r + own][step / kGroupSteps];
+            const int ref = ref_of(64 * r + own, step / kGroupSteps);
 #    pragma unroll
             for (int b = 0; b < 2; ++b) {
                 const auto* at       = w + 64 * r * kStride + (step * 2 + b) * kBlock;
@@ -256,7 +321,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
             float rf[4], xf[8];
 #    pragma unroll
             for (int i = 0; i < 4; ++i) {
-                rf[i] = i8_factor(refs[32 * wm + 16 * (i / 2) + 8 * (i % 2) + gid][group]);
+                rf[i] = i8_factor(ref_of(32 * wm + 16 * (i / 2) + 8 * (i % 2) + gid, group));
             }
 #    pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -378,12 +443,9 @@ void i8_experts(const Layer& l, const void* const* table, int count, const int* 
     auto* scales            = reinterpret_cast<float*>(codes + std::size_t(n) * latent);
     auto* middle_scales     = scales + n;
     static constexpr auto up   = i8_grouped_kernel<latent, width, true, 128>;
-    static constexpr auto down = i8_grouped_kernel<width, latent, false, 64>;
-    constexpr int up_bytes = i8_stage_bytes<128>(), down_bytes = i8_stage_bytes<64>();
+    constexpr int up_bytes = i8_stage_bytes<128>();
     static const bool attributes = [] {
         CUDA_CHECK(cudaFuncSetAttribute(up, cudaFuncAttributeMaxDynamicSharedMemorySize, up_bytes));
-        CUDA_CHECK(
-            cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, down_bytes));
         return true;
     }();
     (void)attributes;
@@ -391,10 +453,27 @@ void i8_experts(const Layer& l, const void* const* table, int count, const int* 
     up<<<dim3(width / 128, slots), kWarps * 32, up_bytes, stream>>>(
         l.w1, table, count, bounds, sorted, active, active_count, codes, scales, middle,
         middle_scales, nullptr, routes);
-    down<<<dim3(latent / 64, slots), kWarps * 32, down_bytes, stream>>>(
-        l.w2, table, count, bounds, sorted, active, active_count,
-        reinterpret_cast<const signed char*>(middle), middle_scales, nullptr, nullptr, products,
-        routes);
+    const auto products_of = [&]<bool Tiled>() {
+        static constexpr auto down = i8_grouped_kernel<width, latent, false, 64, Tiled>;
+        static const bool stages   = [] {
+            CUDA_CHECK(cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            i8_stage_bytes<64>()));
+            return true;
+        }();
+        (void)stages;
+        down<<<dim3(latent / 64, slots), kWarps * 32, i8_stage_bytes<64>(), stream>>>(
+            l.w2, table, count, bounds, sorted, active, active_count,
+            reinterpret_cast<const signed char*>(middle), middle_scales, nullptr, nullptr, products,
+            routes);
+    };
+    if constexpr (G::down_tiles) {
+        if (l.tiled) {
+            products_of.template operator()<true>();
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    products_of.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }
 

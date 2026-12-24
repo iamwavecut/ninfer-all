@@ -18,7 +18,7 @@ namespace ninfer::artifact {
 // an FP8 row scale goes along whole, so the piece is a gather of byte runs. Column bounds fall on
 // whole stored runs: one column of a contiguous matrix or an FP8 row, a ggml block, 128 columns of
 // a row-split matrix (its rows are padded to 128), 64 columns of NVFP4. NVFP4 row bounds fall on
-// its 128-row scale tiles and on its divisors' rows.
+// its 128-row scale tiles and on its divisors' rows, those of column tiles on whole 64-row tiles.
 struct ObjectSelection {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> rows;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> columns;

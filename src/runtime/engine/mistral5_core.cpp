@@ -318,11 +318,6 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            double(stored.files_bytes) / 1048576,
                            pinned_block_end_note(stored).c_str());
     }
-    if (options.fast_prefill && model->tiled) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5: --fast-prefill does not apply to the routed experts, whose "
-                           "w2 is in column tiles");
-    }
     if (memory.vision_window_bytes) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5: image encoder blocks in pinned memory (%.0f MiB), "

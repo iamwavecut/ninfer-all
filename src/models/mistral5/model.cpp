@@ -3,7 +3,6 @@
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
-#include "ops/common/device_tier.h"
 
 #include <algorithm>
 #include <array>
@@ -26,26 +25,18 @@ bool is_mistral5(const artifact::Reader& reader) {
 namespace {
 
 // Whether a layer's stored experts have w2 in column tiles, which only w2 and only the kernels of
-// one geometry and device tier read.
+// one geometry read.
 template <class G>
 bool stored_tiles(const artifact::Reader& reader, const std::string& layer,
-                  artifact::ObjectHandle w1, artifact::ObjectHandle w2,
-                  const DeviceContext& device) {
+                  artifact::ObjectHandle w1, artifact::ObjectHandle w2) {
     if (reader.geometry(w1).layout != QuantLayout::GgufBlocks) {
         throw artifact::ArtifactError(layer + "experts/w1 needs rows of MXFP4 blocks");
     }
     if (reader.geometry(w2).layout == QuantLayout::GgufBlocks) { return false; }
-    const std::string stored = layer + "experts/w2 is stored in column tiles (column_tiles_m64_v1)";
     if (!G::down_tiles) {
-        throw artifact::ArtifactError(stored + ", which " + G::name + " has no kernels for");
-    }
-    for (std::size_t r = 0; r < device.size(); ++r) {
-        if (ops::device_tier(device.rank(r).device) != ops::DeviceTier::Ampere) {
-            throw artifact::ArtifactError(
-                stored + ", which only RTX 30, RTX 40 and A100 class devices read so far: rewrite "
-                         "the artifact with python3.11 -m tools.artifact.pack repack SOURCE "
-                         "OUTPUT --expert-layout rows");
-        }
+        throw artifact::ArtifactError(layer + "experts/w2 is stored in column tiles "
+                                              "(column_tiles_m64_v1), which " +
+                                      G::name + " has no kernels for");
     }
     return true;
 }
@@ -321,7 +312,7 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                 banks.push_back({std::move(w1), std::move(w2)});
             }
         }
-        l.tiled = stored_tiles<G>(reader, p, stored_as[0], stored_as[1], device);
+        l.tiled = stored_tiles<G>(reader, p, stored_as[0], stored_as[1]);
         if (l.bank > 0 && l.tiled != out.tiled) {
             throw artifact::ArtifactError(p + "experts/w2 needs the layout of the other layers'");
         }

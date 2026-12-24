@@ -785,22 +785,21 @@ void int8_products(const Layer& layer, const void* const* table, Array<unsigned 
 }
 
 // The down weights in column tiles give the rows' products bit for bit, on the GPU and the CPU, and
-// with --fast-prefill too, whose routed products read rows. Once as the bank stands, where about
-// half of the up products are zero, and once with seven rows in eight of w1 and the first token
-// zero, so that a lane's columns lie far apart and some pairs have none.
+// so do --fast-prefill's. Once as the bank stands, where about half of the up products are zero,
+// and once with seven rows in eight of w1 and the first token zero, so that a lane's columns lie
+// far apart and some pairs have none; there one block in eight of w2 also lies up to fourteen
+// binades below the others, where the lossy products round.
 template <class G>
-void column_tiles(Layer layer, const Array<unsigned char>& up, Array<unsigned char>& down,
+void column_tiles(Layer layer, const Array<unsigned char>& up, const Array<unsigned char>& stored,
                   Array<int>& ids, const Array<B>& input, Array<float>& weights,
                   void* workspace, int n, int used, bool tabled, int routes) {
     constexpr int latent = G::latent, width = G::width;
     constexpr std::size_t bytes = std::size_t(latent) * width / 32 * 17;
     constexpr int row_bytes     = latent / 32 * 17;
     const int pairs             = n * routes;
-    Array<unsigned char> tiles(down.host.size()), sparse(up.host.size());
-    for (int e = 0; e < used; ++e) {
-        tile_columns(down.host.data() + e * bytes, tiles.host.data() + e * bytes, latent, width);
-    }
-    tiles.upload();
+    Array<unsigned char> down(stored.host.size()), tiles(stored.host.size()),
+        sparse(up.host.size());
+    down.host        = stored.host;
     Array<B> x(n * latent);
     x.host      = input.host;
     sparse.host = up.host;
@@ -815,6 +814,17 @@ void column_tiles(Layer layer, const Array<unsigned char>& up, Array<unsigned ch
             }
             std::fill_n(x.host.begin(), latent, B{});
         }
+        for (std::size_t i = 0; zeros && i < std::size_t(used) * bytes; i += 17) {
+            if (pick() % 8 == 0) {
+                down.host[i] = static_cast<unsigned char>(down.host[i] - pick() % 15);
+            }
+        }
+        for (int e = 0; e < used; ++e) {
+            tile_columns(down.host.data() + e * bytes, tiles.host.data() + e * bytes, latent,
+                         width);
+        }
+        down.upload();
+        tiles.upload();
         sparse.upload();
         x.upload();
         Array<B> middle(pairs * width), rows(pairs * latent), sums(n * latent);
@@ -833,8 +843,8 @@ void column_tiles(Layer layer, const Array<unsigned char>& up, Array<unsigned ch
                       out.p(), sums.p(), workspace, n, routes, nullptr, fast);
             out.load();
         };
-        run(down, false, false, rows);
-        for (const bool fast : {false, true}) {
+        for (const bool fast : {true, false}) { // the default rows last, for the CPU's below
+            run(down, false, fast, rows);
             Array<B> out(pairs * latent);
             run(tiles, true, fast, out);
             const auto size = rows.host.size() * sizeof(B);
@@ -941,9 +951,7 @@ void products(int n, int used, bool tabled = false, int routes = selected, int s
     };
     if (n * routes < k::grouped_pairs) { cpu_rows<G>(up, down, ids, x, y, routes); }
     if constexpr (G::down_tiles) {
-        if (ops::current_device_tier() == ops::DeviceTier::Ampere) {
-            column_tiles<G>(layer, up, down, ids, x, w, workspace.p, n, used, tabled, routes);
-        }
+        column_tiles<G>(layer, up, down, ids, x, w, workspace.p, n, used, tabled, routes);
     }
     // Many pairs: a few rows of each, the down products from the stored up products.
     const int stride = n == 1 ? 1 : 61;
