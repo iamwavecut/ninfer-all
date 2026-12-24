@@ -97,14 +97,19 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   tok/s on an RTX 5090 and from 99.8-99.9 to 100.1 on an RTX A5000, both orders, with the same
   tokens.
 - **Verification experts.** The routed experts of a call of two to eight tokens run in [even
-  shares](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) of their rows. Greedy decode with DSpark, 14 prompts of up to 400 tokens on an
-  RTX 3090 (`mxfp8` KV, December 8, 2026), went from 116.3 to 125.1 tok/s. Without drafts the same builds decoded at
-  108.6 and 108.5 tok/s. On the RTX 5090 the same comparison gave 264.4 and 264.7 tok/s with
-  DSpark and 241.1 and 241.2 without drafts. The reasoning and answer bytes matched on every prompt
-  in each comparison. Their `NVFP4` down products, and those of one token, read their rows through
-  a [shared-memory ring](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
-  2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4
-  tok/s without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.
+  shares](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) of their rows, or one token a pass where the card's
+  [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) chooses that. Greedy decode with
+  DSpark, 14 prompts of up to 400 tokens on an RTX 3090 (`mxfp8` KV, December 8, 2026), went from
+  116.3 tok/s with a block per expert to 125.1 with the shares; without drafts the same builds
+  decoded at 108.6 and 108.5 tok/s. The reasoning and answer bytes matched on every prompt. On an
+  RTX 5090 the alternative is one token a pass. With the shares in its place for the `NVFP4` banks
+  (UD-IQ4_XS, 575 W, 384 greedy tokens an answer, December 24, 2026), four prompts decoded at 241.6–315.1 instead of 238.4–309.9 tok/s
+  with the automatic drafts and from 4.1% slower to 2.3% faster with seven drafts (means of two
+  runs); four requests at once without drafts were 0.7–0.8% slower (one run). The answers were the
+  same. The `NVFP4` down products, those of one token too, read their rows through a
+  [shared-memory ring](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
+  2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4 tok/s
+  without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place

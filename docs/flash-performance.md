@@ -285,7 +285,7 @@ build) answered the Python and blue-sky prompts twice and a 31,865-token prompt 
 | 29 | 92.3, 85.2, 76.5, 92.6, 86.7 | 13 of 271 |
 
 Every answer was equal. Here 22 threads decoded 3-8% faster than 15, where the first host gained
-nothing past 16. The default is now one thread per physical core, one usable CPU in eight staying
+nothing past 16. The default is one thread per physical core, one usable CPU in eight staying
 free; `--expert-cpu-threads` tunes a host.
 
 ### The expert tier's paced rounds on one RTX 4090

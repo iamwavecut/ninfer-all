@@ -256,9 +256,9 @@ BF16 KV, one RTX 3090; the differences are within its ±0.05% uncertainty
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all), only when disk space is short | 20.27 | Q8_0 blocks, 136 bytes a row: the table shard of Unsloth's Q8_0 and UD-Q6_K to UD-Q8_K_XL and ISTA-DASLab's Q8_0 table byte for byte | — | Q8_0, GSQ-RCO IQ2_S, IQ3_XXS Uncensored and IQ3_S, NVFP4 Abliterated | 5.044284 |
 | [IQ4_NL](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all), only when Q8_0 does not fit either, never with GSQ-RCO | 10.73 | IQ4_NL blocks, 72 bytes a row: the table shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL byte for byte | — | UD-IQ1_S, MACaQ-R 3bit, Swift IQ3_XXS and IQ4_XS, UD-IQ4_XS, UD-Q4_K_M | 5.044783 |
 
-DeepSeek-V4.1-Flash models read the Engram table, the release's IQ4_NL rows with a hot-row profile
-(`--ngram-residency ram-hot`). A model takes only the table it names, and IQ4_NL is the one format
-these are published in, so there is no larger table to prefer.
+DeepSeek-V4.1-Flash models read the Engram table, the release's rows in IQ4_NL with a hot-row profile
+(`--ngram-residency ram-hot`). A model takes only the table it names, so there is no larger one to
+choose.
 
 | Table | Size, GiB | Rows | Hot-row profile | Named by |
 |---|---:|---|:-:|---|
