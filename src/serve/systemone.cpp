@@ -1114,8 +1114,10 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
     user.content.insert(user.content.end(), request.media.begin(), request.media.end());
     user.content.push_back(ContentPart{.kind                 = ContentKind::Text,
                                        .text                 = std::move(shared),
-                                       .cache_boundary_after = CacheBoundary{}});
-    user.content.push_back(ContentPart{.kind = ContentKind::Text, .text = std::move(text)});
+                                       .cache_boundary_after = CacheBoundary{},
+                                       .continues_previous   = true});
+    user.content.push_back(ContentPart{
+        .kind = ContentKind::Text, .text = std::move(text), .continues_previous = true});
     out.messages.push_back(std::move(user));
     out.enable_thinking            = false;
     out.max_tokens                 = 1;

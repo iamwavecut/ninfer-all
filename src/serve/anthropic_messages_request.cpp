@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -457,7 +456,7 @@ void validate_assistant_tool_ids(const ParsedMessage& message) {
     }
 }
 
-void normalize_tool_history(std::vector<ParsedMessage>& messages) {
+void validate_tool_history(const std::vector<ParsedMessage>& messages) {
     std::vector<std::size_t> result_counts(messages.size(), 0);
     std::vector<bool> paired_result_turn(messages.size(), false);
     for (std::size_t index = 0; index < messages.size(); ++index) {
@@ -469,7 +468,7 @@ void normalize_tool_history(std::vector<ParsedMessage>& messages) {
     }
 
     for (std::size_t index = 0; index < messages.size(); ++index) {
-        ParsedMessage& assistant = messages[index];
+        const ParsedMessage& assistant = messages[index];
         if (assistant.role != ChatRole::Assistant || assistant.turn.tool_calls.empty()) {
             continue;
         }
@@ -479,16 +478,10 @@ void normalize_tool_history(std::vector<ParsedMessage>& messages) {
                                  "' must immediately follow its assistant message");
         }
 
-        ParsedMessage& user            = messages[index + 1U];
+        const ParsedMessage& user      = messages[index + 1U];
         const std::size_t result_count = result_counts[index + 1U];
-        std::unordered_map<std::string, std::size_t> result_by_id;
-        result_by_id.reserve(result_count);
-        for (std::size_t result_index = 0; result_index < result_count; ++result_index) {
-            const ParsedToolResult& result =
-                std::get<ParsedToolResult>(user.user_blocks[result_index]);
-            result_by_id.emplace(result.tool_use_id, result_index);
-        }
-
+        std::unordered_set<std::string> result_ids;
+        result_ids.reserve(result_count);
         std::unordered_set<std::string> call_ids;
         call_ids.reserve(assistant.turn.tool_calls.size());
         for (const ToolCall& call : assistant.turn.tool_calls) { call_ids.insert(call.id); }
@@ -499,24 +492,15 @@ void normalize_tool_history(std::vector<ParsedMessage>& messages) {
                 invalid_tool_history("unknown tool_result id '" + result.tool_use_id +
                                      "' after visible assistant tool_use");
             }
+            result_ids.insert(result.tool_use_id);
         }
         for (const ToolCall& call : assistant.turn.tool_calls) {
-            if (!result_by_id.contains(call.id)) {
+            if (!result_ids.contains(call.id)) {
                 invalid_tool_history("missing tool_result for visible tool_use id '" + call.id +
                                      "'");
             }
         }
 
-        std::vector<ParsedUserBlock> ordered;
-        ordered.reserve(user.user_blocks.size());
-        for (const ToolCall& call : assistant.turn.tool_calls) {
-            ordered.push_back(std::move(user.user_blocks[result_by_id.at(call.id)]));
-        }
-        for (std::size_t block_index = result_count; block_index < user.user_blocks.size();
-             ++block_index) {
-            ordered.push_back(std::move(user.user_blocks[block_index]));
-        }
-        user.user_blocks               = std::move(ordered);
         paired_result_turn[index + 1U] = true;
     }
 
@@ -597,7 +581,7 @@ void parse_messages(const Json& body, GenerationRequest& request) {
 
     // A System message may sit anywhere in the history and renders as its own turn at that
     // position, so an appended one leaves the rendered prefix intact for reuse. The one position it
-    // cannot take is between a tool_use and its tool_result; normalize_tool_history() rejects that.
+    // cannot take is between a tool_use and its tool_result; validate_tool_history() rejects that.
     std::vector<ParsedMessage> parsed;
     parsed.reserve(messages.size());
     for (std::size_t index = 0; index < messages.size(); ++index) {
@@ -632,8 +616,9 @@ void parse_messages(const Json& body, GenerationRequest& request) {
     }
 
     parsed = normalize_same_role_messages(std::move(parsed));
-    normalize_tool_history(parsed);
+    validate_tool_history(parsed);
     lower_messages(std::move(parsed), request);
+    order_tool_results(request.messages);
 
     if (!request.messages.empty() && request.messages.back().role == ChatRole::Assistant) {
         const ChatTurn& final = request.messages.back();

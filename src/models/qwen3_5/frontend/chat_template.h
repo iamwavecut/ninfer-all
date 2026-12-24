@@ -84,6 +84,8 @@ struct ChatPart {
     ChatPartKind kind = ChatPartKind::Text;
     std::string text;
     MediaData media;
+    // MessagePart::continues_previous.
+    bool continues_previous = false;
 
     static ChatPart text_part(std::string value) {
         ChatPart part;

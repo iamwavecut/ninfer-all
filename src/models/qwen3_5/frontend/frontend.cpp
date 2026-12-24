@@ -477,6 +477,7 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
             switch (part.kind) {
             case MessagePartKind::Text:
                 target.parts.push_back(fi::ChatPart::text_part(std::move(part.text)));
+                target.parts.back().continues_previous = part.continues_previous;
                 break;
             case MessagePartKind::Media: {
                 if (part.media.bytes.empty()) {

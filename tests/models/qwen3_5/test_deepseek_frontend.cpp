@@ -10,8 +10,8 @@
 // Chat template: tools/convert/templates/deepseek_v41/chat_template.jinja renders every
 // conversation of tests/fixtures/deepseek_v41/chat_cases.json as the release's
 // encoding/encoding.py encodes it (the fixture's `expected`, written by that script), thinking or
-// not, at each reasoning effort, with and without preserved reasoning, with images between text
-// blocks; a thinking prompt opens
+// not, at each reasoning effort, with and without preserved reasoning, with several text blocks in
+// messages of every role and with images between text blocks; a thinking prompt opens
 // reasoning, and a forced call opens its DSML invoke after a closed reasoning block. A developer
 // message renders as the system message in its place, also by the text without a branch for other
 // roles that artifacts store.
@@ -401,6 +401,51 @@ void test_developer_messages() {
     expect(rendered >= 40, "the fixture's conversations hold system messages");
 }
 
+// The blank line stands between the parts of a message, not before a part that continues the one
+// before it, and moves no cache boundary: each stays at the end of the text it was set after.
+void test_text_parts() {
+    const auto compiled = compiled_template();
+    std::vector<fi::ChatMessage> messages(2);
+    messages[0].role  = ninfer::ChatRole::System;
+    messages[0].parts = {fi::ChatPart::text_part("Be brief."),
+                         fi::ChatPart::text_part("Use English.")};
+    messages[1].role  = ninfer::ChatRole::User;
+    messages[1].parts = {fi::ChatPart::text_part("One"), fi::ChatPart::text_part(" and two"),
+                         fi::ChatPart::text_part("Three")};
+    messages[1].parts[1].continues_previous = true;
+
+    const auto instruction = [](std::uint32_t bytes) {
+        return ninfer::PromptCacheMarker{
+            .location = ninfer::PromptCacheMarkerLocation::LeadingInstructionBoundary,
+            .leading_instruction_bytes = bytes};
+    };
+    const auto user_part = [](std::uint32_t count) {
+        return ninfer::PromptCacheMarker{
+            .after_message_count      = 2,
+            .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count = count};
+    };
+    fi::ChatRenderOptions options;
+    options.enable_thinking = false;
+    options.cache_markers   = {instruction(9), instruction(12), instruction(21),
+                               user_part(1),   user_part(2),    user_part(3)};
+    constexpr std::string_view kMarked[] = {"brief.", "Use", "English.", "One", " two", "Three"};
+    const auto check = [&](fi::ToolCallSyntax syntax, std::string_view expected) {
+        options.tool_call_syntax    = syntax;
+        const fi::RenderedChat chat = compiled.render(messages, options);
+        expect(chat.text == std::string(kBos) + std::string(expected) + "<｜Assistant｜></think>",
+               "text parts render " + chat.text);
+        for (std::size_t i = 0; i < std::size(kMarked); ++i) {
+            const auto end = chat.cache_boundaries.at(i);
+            expect(end && std::string_view(chat.text).substr(0, *end).ends_with(kMarked[i]),
+                   "the cache boundary after \"" + std::string(kMarked[i]) + "\"");
+        }
+    };
+    check(fi::ToolCallSyntax::DeepSeek,
+          "<｜System｜>Be brief.\n\nUse English.<｜User｜>One and two\n\nThree");
+    check(fi::ToolCallSyntax::Qwen, "<｜System｜>Be brief.Use English.<｜User｜>One and twoThree");
+}
+
 void test_efforts_and_forced_call() {
     const auto compiled = compiled_template();
     std::vector<fi::ChatMessage> messages(1);
@@ -415,10 +460,11 @@ void test_efforts_and_forced_call() {
         return at == std::string::npos ? std::string()
                                        : text.substr(at + 18, text.find(' ', at + 18) - at - 18);
     };
-    // The protocol's efforts become the template's nearest, ties rounding up.
+    // The protocol's efforts take the budgets that the release's chat template gives them.
     expect(budget(ninfer::ReasoningEffort::Minimal) == "50", "minimal effort renders low");
     expect(budget(ninfer::ReasoningEffort::Medium) == "75", "medium effort renders high");
-    expect(budget(ninfer::ReasoningEffort::XHigh) == "100", "xhigh effort renders max");
+    expect(budget(ninfer::ReasoningEffort::XHigh) == "75", "xhigh effort renders high");
+    expect(budget(ninfer::ReasoningEffort::Max) == "100", "max effort renders max");
     expect(budget(ninfer::ReasoningEffort::None).empty(), "effort none disables thinking");
     options.reasoning_effort = std::nullopt;
 
@@ -654,6 +700,21 @@ void test_prompt_and_output() {
             expect(turn.reasoning == "Let me think.\nDone." && turn.content == "Hello!",
                    "reasoning then content: [" + turn.reasoning + "] [" + turn.content + "]");
         }
+    }
+    {
+        // A request's text parts reach the template, a part that continues the previous one too.
+        ninfer::PromptInput input = user_prompt("One");
+        input.messages[0].parts.push_back({.text = " and two", .continues_previous = true});
+        input.messages[0].parts.push_back({.text = "Three"});
+        const auto prompt                           = frontend.prepare(std::move(input));
+        const std::vector<ninfer::TokenId> expected = joined({{kBosId, kSystemId},
+                                                              bytes(effort),
+                                                              {kUserId},
+                                                              bytes("One and two\n\nThree"),
+                                                              {kAssistantId, kThinkOpenId}});
+        const auto ids                              = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) == expected,
+               "the tokens of a message of several text parts");
     }
     {
         // A thinking budget: once the reasoning reaches it, the control span (guidance and the
@@ -1069,6 +1130,7 @@ int main() {
         test_run_reuse();
         test_chat_template();
         test_developer_messages();
+        test_text_parts();
         test_image_processing();
         test_image_prompt();
         test_efforts_and_forced_call();

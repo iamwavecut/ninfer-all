@@ -1067,6 +1067,57 @@ int test_messages_and_media() {
     return failures;
 }
 
+// The results after an assistant message take the order of its calls; results that do not each name
+// a different call of that message keep the order they arrived in.
+int test_tool_result_order() {
+    const Json user = {{"role", "user"}, {"content", "go"}};
+    const auto call = [](const char* ids) {
+        Json calls = Json::array();
+        for (const char id : std::string_view(ids)) {
+            calls.push_back(Json{{"id", std::string(1, id)},
+                                 {"type", "function"},
+                                 {"function", Json{{"name", "probe"}, {"arguments", "{}"}}}});
+        }
+        return Json{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", std::move(calls)}};
+    };
+    const auto result = [](const char* id) {
+        return Json{{"role", "tool"}, {"tool_call_id", id}, {"content", id}};
+    };
+    // The results' texts in prompt order, `.` for every other message.
+    const auto order = [](Json messages) {
+        Json body        = base_request();
+        body["messages"] = std::move(messages);
+        std::string out;
+        for (const ChatTurn& turn : parse(std::move(body)).generation.messages) {
+            out += turn.role == ninfer::ChatRole::Tool ? turn.content.at(0).text : ".";
+        }
+        return out;
+    };
+    int failures = 0;
+    failures +=
+        check(order(Json::array({user, call("abc"), result("c"), result("a"), result("b")})) ==
+                  "..abc",
+              "parallel tool results did not take the order of their calls");
+    failures += check(order(Json::array({user, call("abc"), result("c"), result("a")})) == "..ac",
+                      "part of the tool results did not take the order of the calls");
+    failures += check(order(Json::array({user, call("ab"), result("b"), result("a"), user,
+                                         call("ba"), result("a"), result("b"), user})) ==
+                          "..ab..ba.",
+                      "tool results did not follow the calls of their own assistant message");
+    failures +=
+        check(order(Json::array({user, call("ab"), result("b"), result("x"), result("a")})) ==
+                      "..bxa" &&
+                  order(Json::array({user, call("ab"), result("b"), result("a"), result("b")})) ==
+                      "..bab" &&
+                  order(Json::array({user, call("aab"), result("b"), result("a"), result("a")})) ==
+                      "..baa",
+              "tool results without a call of their own were reordered");
+    failures += check(order(Json::array({user, call("ab"), result("b"), user, result("a")})) ==
+                          "..b.a",
+                      "a tool result was moved across another message");
+    return failures;
+}
+
 int test_reasoning_and_extensions() {
     int failures = 0;
     Json body    = base_request();
@@ -1916,6 +1967,7 @@ int main() {
     failures += test_tools();
     failures += test_tool_name_diagnostics();
     failures += test_messages_and_media();
+    failures += test_tool_result_order();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
     failures += test_bad_words();

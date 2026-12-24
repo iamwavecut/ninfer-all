@@ -77,11 +77,12 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
   A value with `string="true"` is the text as written, any other its JSON. A forced `tool_choice`
   ends the generation prompt with the opening of that call, so the model continues with its
   parameters.
-- **Reasoning.** The chat template renders the conversation as the release's `encoding.py` encodes
-  it. Thinking is on by default: the generation prompt opens the reasoning and the model closes it
-  with `</think>`, and the reasoning arrives as `reasoning_content`. `reasoning_effort` `low`,
-  `high` (the default) or `max` writes the release's effort line (50, 75 or 100) into the system
-  block; `enable_thinking: false` or `reasoning_effort: "none"` closes the reasoning at once.
+- **Reasoning.** The conversation renders as the release's `encoding.py` encodes it, with a blank
+  line between the text parts of a message. Thinking is on by default: the generation prompt opens
+  the reasoning and the model closes it with `</think>`, and the reasoning arrives as
+  `reasoning_content`. `reasoning_effort` writes the release's effort line into the system block: 50
+  for `minimal` and `low`, 75 for `medium`, `high` (the default) and `xhigh`, 100 for `max`;
+  `enable_thinking: false` or `reasoning_effort: "none"` closes the reasoning at once.
   A reached thinking budget, or the [reasoning-loop guard](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)
   under `conclude`, closes the reasoning with Qwen's early-close guidance and the `</think>` token,
   and the model answers from what it has thought.

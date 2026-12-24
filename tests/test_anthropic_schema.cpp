@@ -420,7 +420,8 @@ int test_tool_history() {
     const ninfer::PromptInput normalized_prompt = prompt(normalized);
     failures += check(normalized_prompt.messages[2].parts.size() == 2 &&
                           normalized_prompt.messages[2].parts[0].text == "[tool_error]\n" &&
-                          normalized_prompt.messages[2].parts[1].text == "result B",
+                          normalized_prompt.messages[2].parts[1].text == "result B" &&
+                          normalized_prompt.messages[2].parts[1].continues_previous,
                       "tool result error state did not follow its ID during normalization");
 
     body["messages"][1]["content"] =
@@ -428,6 +429,12 @@ int test_tool_history() {
     failures += check(api_code([&] { (void)parse(body); }) == "invalid_tool_history" &&
                           api_param([&] { (void)parse(body); }) == "messages",
                       "unknown tool_result ID was accepted");
+
+    body["messages"][1]["content"] =
+        Json::array({tool_result("toolu_a", "A"), tool_result("toolu_b", "B"),
+                     tool_result("toolu_unknown", "beside the calls' own")});
+    failures += check(api_code([&] { (void)parse(body); }) == "invalid_tool_history",
+                      "unknown tool_result ID beside complete results was accepted");
 
     body["messages"][1]["content"] =
         Json::array({tool_result("toolu_a", "first"), tool_result("toolu_a", "duplicate")});

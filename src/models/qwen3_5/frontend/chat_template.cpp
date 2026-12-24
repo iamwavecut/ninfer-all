@@ -92,6 +92,18 @@ struct ContentSource {
     std::uint32_t reasoning_tag = 0;
 };
 
+// Where the first `bytes` bytes of the parts' own text end in the message's joined text, which may
+// hold separators between the parts; `ends` holds the end of each part there.
+std::size_t joined_offset(const std::vector<ChatPart>& parts, const std::vector<std::size_t>& ends,
+                          std::size_t bytes) {
+    std::size_t text = 0;
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        text += parts[i].text.size();
+        if (bytes <= text) return ends[i] - (text - bytes);
+    }
+    return std::string::npos;
+}
+
 // Thinking efforts in ascending order; bit i of an accepted-effort mask stands for entry i.
 constexpr std::array<std::string_view, 6> kThinkingEfforts = {"minimal", "low",   "medium",
                                                              "high",    "xhigh", "max"};
@@ -99,13 +111,17 @@ constexpr std::array<std::string_view, 6> kThinkingEfforts = {"minimal", "low", 
 // Templates accept different effort sets (the official Qwen3.8 template only low, medium and
 // xhigh), while clients send the standard values. A rejected effort becomes the nearest accepted
 // one, and a tie rounds up so the request thinks at least as much as it asked: high and max
-// become xhigh there. A template that accepts none keeps the request's value and its error.
-std::string_view accepted_effort(std::string_view requested, std::uint8_t accepted) {
+// become xhigh there. DeepSeek's release gives xhigh the budget of high, not of max. A template
+// that accepts none keeps the request's value and its error.
+std::string_view accepted_effort(std::string_view requested, std::uint8_t accepted,
+                                 ToolCallSyntax syntax) {
     const auto found = std::find(kThinkingEfforts.begin(), kThinkingEfforts.end(), requested);
     if (found == kThinkingEfforts.end() || accepted == 0) return requested;
     const auto index = static_cast<std::size_t>(found - kThinkingEfforts.begin());
     const auto has   = [&](std::size_t i) { return ((accepted >> i) & 1U) != 0; };
     if (has(index)) return requested;
+    if (syntax == ToolCallSyntax::DeepSeek && requested == "xhigh")
+        return accepted_effort("high", accepted, syntax);
     for (std::size_t distance = 1; distance < kThinkingEfforts.size(); ++distance) {
         if (index + distance < kThinkingEfforts.size() && has(index + distance))
             return kThinkingEfforts[index + distance];
@@ -288,7 +304,8 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
             }
         } else {
             const std::string requested = effort.get<std::string>();
-            context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);
+            context["reasoning_effort"] =
+                accepted_effort(requested, accepted_efforts, options.tool_call_syntax);
         }
     } else if (disable_effort == CompiledChatTemplate::DisableEffort::NoThink &&
                context.contains("enable_thinking") && context["enable_thinking"] == false) {
@@ -492,6 +509,10 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
             }
         }
     }
+    // DeepSeek-V4.1's encoder puts a blank line between the parts of a message, the other formats
+    // nothing. The parts of a message with media reach the template apart, which joins them.
+    const std::string_view part_separator =
+        options.tool_call_syntax == ToolCallSyntax::DeepSeek ? "\n\n" : "";
     std::vector<ContentSource> sources(messages.size());
     // The template messages that the first n input messages became.
     std::vector<std::size_t> context_ends(messages.size() + 1);
@@ -511,6 +532,8 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         if (!message.has_media()) {
             std::string content;
             for (const auto& part : message.parts) {
+                if (!origin.part_ends.empty() && !part.continues_previous)
+                    content += part_separator;
                 content += part.text;
                 origin.part_ends.push_back(content.size());
             }
@@ -866,7 +889,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         case PromptCacheMarkerLocation::LeadingInstructionBoundary:
             if (instruction(messages.front().role))
                 result.cache_boundaries[i] =
-                    source_boundary(output, sources.front().tag, marker.leading_instruction_bytes);
+                    source_boundary(output, sources.front().tag,
+                                    joined_offset(messages.front().parts, sources.front().part_ends,
+                                                  marker.leading_instruction_bytes));
             break;
         case PromptCacheMarkerLocation::ToolBoundary:
             if (marker.after_tool_count && marker.after_tool_count <= tool_tags.size()) {

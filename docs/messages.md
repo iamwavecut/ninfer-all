@@ -20,7 +20,8 @@ curl http://127.0.0.1:8080/v1/messages \
 
 The endpoint accepts top-level System text, ordered User/Assistant/System history, text and image
 blocks (base64 sources, or `url` sources with [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)), Thinking history, tool-use history, tool results, user-defined tools, aggregate responses,
-and Anthropic SSE. Consecutive User or Assistant messages are joined without adding separators.
+and Anthropic SSE. Consecutive User or Assistant messages are joined without adding separators,
+except on DeepSeek-V4.1, whose format puts a blank line between the text blocks of a message.
 System messages in `messages` may appear anywhere, including first, between two User messages,
 directly after an Assistant message, or last; each renders as its own System turn at that position
 after the top-level `system` text, so appending one keeps the earlier rendered prompt reusable. The

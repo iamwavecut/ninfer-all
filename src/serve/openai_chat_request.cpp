@@ -565,6 +565,7 @@ void parse_messages(const Json& body, bool assistant_prefill, GenerationRequest&
     for (std::size_t index = 0; index < messages.size(); ++index) {
         output.messages.push_back(parse_message(messages.at(index), index));
     }
+    order_tool_results(output.messages);
     // A trailing assistant message is an assistant prefill, as on /v1/messages: the client sends
     // back a partial assistant turn and the Engine continues it in place.
     if (assistant_prefill && output.messages.back().role == ChatRole::Assistant) {

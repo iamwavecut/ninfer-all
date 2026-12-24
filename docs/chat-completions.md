@@ -23,7 +23,8 @@ The endpoint supports:
 
 - `system`, `developer`, `user`, `assistant`, and `tool` history, plus legacy `function` history;
 - string content and ordered text/refusal parts; adjacent parts are preserved without inserted
-  separators, and empty wire content remains an empty turn;
+  separators, except on DeepSeek-V4.1, whose format puts a blank line between the parts of a
+  message, and empty wire content remains an empty turn;
 - User `image_url` parts, tool-result `image_url` parts used by compatible clients, and the User
   `video_url` extension using data URIs, or HTTP(S) URLs on a server started with
   [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls); image `detail` `auto`, `high` or `low` (see
@@ -182,9 +183,12 @@ the reasoning there, as the close marker would, and is read as a call: Gemma 4 c
 Each of these models opens a call with one token. DeepSeek-V4.1 opens a calls block with several
 tokens of text, so a block inside its reasoning stays reasoning.
 
-Messages enter the selected template in their input order, except that a Gemma 4 assistant message
-with both text and tool calls enters it as two messages of one turn, so that its text renders before
-the calls ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
+Messages enter the selected template in their input order, except for the results of parallel tool
+calls. The templates print no call id, so the tool messages that directly follow an assistant
+message take the order of its `tool_calls`; if one of them names no call of that message, or two
+name the same one, they stay in input order. A Gemma 4 assistant message with both text and tool
+calls enters the template as two messages of one turn, so that its text renders before the calls
+([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
 their original positions. A template without the `developer` role, one that raises on it or leaves
 the message out (DeepSeek-V4.1's, Inkling 2's, Mistral 5's), gets the message as a system message in
 the same place. With `--assistant-prefill` a final assistant
@@ -372,6 +376,8 @@ anything but `low`, `medium` and `xhigh`. NInfer renders each value once when th
 and a request for a value the template rejects renders with the nearest accepted value, a tie
 rounding up: on Qwen3.8, `high` and `max` render as `xhigh` and `minimal` as `low`, so clients such
 as Claude Code that send `high` work against it, while a template that accepts `high` receives it.
+DeepSeek-V4.1 accepts `low`, `high` and `max` and renders `xhigh` as `high`, as its release's chat
+template does.
 This applies to every endpoint, `chat_template_kwargs.reasoning_effort`,
 `--default-reasoning-effort` and the CLI's `--reasoning-effort`. `off` is accepted as an alias for
 `none` (disabling thinking), and both map to whichever disable keyword the template accepts (`none`,
