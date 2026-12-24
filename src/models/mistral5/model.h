@@ -95,13 +95,11 @@ struct Model {
 };
 
 bool is_mistral5(const artifact::Reader& reader);
-std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
-                            ExpertResidency placement,
-                            const artifact::MaterializeOptions& materialize, bool mtp,
-                            bool draft_head, bool vision, bool stream_vision, bool host_embedding,
-                            DeviceContext& device,
-                            const StartupObserver* observer,
-                            std::span<const double> expert_split = {},
-                            const ExpertRouteCounts& expert_counts = {});
+std::unique_ptr<Model>
+load(const artifact::Reader& reader, const std::filesystem::path& path, ExpertResidency placement,
+     const artifact::MaterializeOptions& materialize, const ExpertPinning& pinning, bool mtp,
+     bool draft_head, bool vision, bool stream_vision, bool host_embedding, DeviceContext& device,
+     const StartupObserver* observer, std::span<const double> expert_split = {},
+     const ExpertRouteCounts& expert_counts = {});
 
 } // namespace ninfer::models::mistral5
