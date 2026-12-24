@@ -3,6 +3,8 @@
 NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 125B total / 13B active parameters, 42
 layers) as an explicit model family (`src/models/hy4_flash`, `src/runtime/engine/hy4_flash_core`)
 converted directly from community GGUF releases with their ggml block formats kept as stored.
+Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with other weights and
+uses the same family ([Hy4.1-flash](#hy41-flash)).
 
 Hy4-Flash uses the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families). Before
 its first prefill step a request can reuse a longer prefix that another request just stored.
@@ -75,6 +77,22 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
   --components engram --device cpu --out models/hy4-flash-engram-q4_0.ninfer
 ```
 
+### Hy4.1-flash
+
+[Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) has Hy4-Flash's text config, tokenizer, chat
+template and sampling defaults. Pass its checkpoint folder as `--model` and one of its GGUFs with the
+same recipe. The Engram table belongs to the weights, so take the one of the same GGUF. The recipe
+accepts the tensors of these files:
+
+| GGUF | Weights | Engram table |
+|---|---|---|
+| [Xylolabs](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) `IQ2_M`, `IQ3_XXS`, `IQ4_XS`, `Q3_K_M`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0` | 56.3 to 165.9 GB | `IQ4_NL`, 35.6 GB |
+| [AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) `IQ2_CH`, `IQ2_AH`, `Q3_K`, `Q4_K_M` | 62.7 to 105.0 GB | FP8, 63.4 GB |
+| AngelSlim `SPARK-4Bit` (NVFP4 experts) | 162.5 GB with the table | `Q8_0` |
+
+This was checked on the files' tensor directories. No Hy4.1-flash artifact has been run yet, so the
+measurements below are Hy4-Flash's.
+
 ## Serving and Placements
 
 To change the number of routed experts per token, see
@@ -135,6 +153,7 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is supported; no standalone draft model or
-  vision tower is part of the release.
+  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. The
+  releases' DFly2 drafters (`dfly_layers`), the multi-token-prediction block of some GGUFs and the
+  vision encoder are not read, so images are refused.
 - No pipeline stages (`--devices` without `--tensor-parallel`).
