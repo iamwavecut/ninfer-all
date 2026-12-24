@@ -7,6 +7,7 @@
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/scalar.h"
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5::execution {
@@ -171,6 +172,11 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
         {
             nvtx::ScopedRange draft_range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp,
                                           static_cast<std::uint64_t>(draft_window) * batch_size);
+            // The frame holds the steps of the widest proposal.
+            const auto steps  = std::max(static_cast<std::int32_t>(draft_window) - 1, 1);
+            ar_positions      = ar_positions.slice(1, 0, steps);
+            ar_rope_positions = ar_rope_positions.slice(1, 0, steps);
+            ar_valid_columns  = ar_valid_columns.slice(1, 0, steps);
             ops::mtp_prepare_next_round(verify_ids, anchors, accepted, frontiers, budgets,
                                         licensed_counts, rope_deltas, alignment_ids, next_extents,
                                         ar_positions, ar_rope_positions, ar_valid_columns,

@@ -892,6 +892,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (speculative_backend == SpeculativeBackend::Mtp && mtp_policy == MtpDraftPolicy::Adaptive) {
         mtp_controller.emplace();
         mtp_controller->reset(draft_window);
+        if (draft_window > 2) { mtp_controller->avoid(2, 2); } // mtp_neural_windows
     }
     if (is_masked_draft_backend(speculative_backend) && mtp_policy == MtpDraftPolicy::Adaptive) {
         const auto windows = masked_neural_windows(draft_window, true);

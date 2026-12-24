@@ -1482,7 +1482,7 @@ struct Qwen4ExpCore::Impl {
           peer_prefill_span_chunks(options.peer_prefill_span_chunks) {
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
-            mtp_controller->reset(drafts, 1);
+            mtp_controller->reset(drafts);
         }
         for (std::size_t b = 1; b <= slots.size(); ++b) {
             for (const auto& [width, seconds] : i.executor->batch_widths(b)) {

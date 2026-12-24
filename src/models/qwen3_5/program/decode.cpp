@@ -232,6 +232,7 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
             mtp_controller.has_value() || masked_controller.has_value() ? draft_window : 0U, 0),
     };
     request.mtp_signal.reset();
+    request.copy_yield.reset();
     request.serial = ++request_serials;
     if (masked_controller) { request.masked_signal = masked_controller->pooled(); }
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
@@ -643,8 +644,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
     nvtx::ScopedRange round_range(nvtx::Name::DecodeOrdinaryRound, nvtx::Category::Decode,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
-    // Under MTP, rounds of more rows than a speculative round holds run here and keep the MTP KV
-    // aligned.
+    // Under MTP, rounds of more rows than a speculative round holds, and those of a row count whose
+    // ordinary rounds the batch gate runs, keep the MTP KV aligned.
     const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
     if ((speculative_backend != SpeculativeBackend::None && !mtp) || !io.ordinary ||
         (mtp && (decoder->mtp_cache() == nullptr || !io.ordinary->mtp_hidden.data))) {
@@ -689,7 +690,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
         ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
-        if (use_cuda_graph && !mtp && lanes.size() <= kMaximumGraphRows) {
+        if (use_cuda_graph && lanes.size() <= kMaximumGraphRows) {
             DecodeGraphProfile& profile =
                 select_graph_profile(ordinary_graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
@@ -863,28 +864,45 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         signals[row]     = &request.mtp_signal;
         room[row]        = std::min(budgets[row].generated_tokens_remaining,
                                     capacity - sequence.execution_frontier);
-        available[row]   = std::min(sequence.mtp_draft_count, room[row] > 0 ? room[row] - 1U : 0U);
+        available[row]   = std::min(draft_window, room[row] > 0 ? room[row] - 1U : 0U);
         cohort_key ^= static_cast<std::uint64_t>(lane) << 32U | lane_epochs[lane];
         cohort_key *= 1099511628211ULL;
     }
     // A copy proposal for any row makes this a copy round, verified at the ngram window; rows
     // without one verify their neural drafts inside it. Otherwise a fixed policy verifies the
-    // whole draft window, and adaptive MTP the width its controller selects, never below the
-    // narrowest width it captured.
+    // whole draft window, and adaptive MTP the width its controller selects. Several requests under
+    // adaptive MTP run a copy round only where the copies repay every row's columns, and else verify
+    // the copies cut to a narrower width. The round proposes as many drafts for the next one, a copy
+    // round the whole draft window: a row verifies fewer than the width once after the width grew.
     const std::vector<NgramProposer::Match> matches = propose_ngram(lanes, budgets);
-    const bool copy_round =
+    const bool copies =
         std::any_of(matches.begin(), matches.end(),
                     [](const NgramProposer::Match& match) { return !match.tokens.empty(); });
+    bool copy_round             = copies;
     std::uint32_t verify_window = copy_round ? ngram_draft_window : draft_window;
-    if (mtp_controller && !copy_round) {
+    if (mtp_controller && copies && lanes.size() > 1 && ngram_draft_window > draft_window) {
+        std::array<runtime::MtpAdaptiveBatchController::Copy, kMaximumConcurrency> found{};
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            found[row] = {.tokens   = static_cast<std::uint32_t>(matches[row].tokens.size()),
+                          .survival = requests[lanes[row]].copy_yield.lookup_survival()};
+        }
+        verify_window = mtp_controller->select_with_copies(
+            std::span<const MtpAdaptiveSignal* const>(signals.data(), lanes.size()),
+            std::span<const std::uint32_t>(available.data(), lanes.size()),
+            std::span<const runtime::MtpAdaptiveBatchController::Copy>(found.data(), lanes.size()),
+            ngram_draft_window);
+        copy_round = verify_window == ngram_draft_window;
+    }
+    if (mtp_controller && !copies) {
         verify_window =
             std::clamp(mtp_controller->select(
                            std::span<const MtpAdaptiveSignal* const>(signals.data(), lanes.size()),
                            std::span<const std::uint32_t>(available.data(), lanes.size()),
                            std::span<const std::uint32_t>(room.data(), lanes.size()), cohort_key),
-                       mtp_minimum_adaptive_window(draft_window), draft_window);
+                       1U, draft_window);
     }
-    const std::uint32_t width = verify_window + 1;
+    const std::uint32_t width     = verify_window + 1;
+    const std::uint32_t proposals = copy_round ? draft_window : verify_window;
 
     const auto started = Clock::now();
     try {
@@ -893,7 +911,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
-            mtp_causal_attention_envelopes(maximum_frontier, verify_window, draft_window, capacity);
+            mtp_causal_attention_envelopes(maximum_frontier, verify_window, proposals, capacity);
         if (use_cuda_graph) {
             DecodeGraphFamily& family = copy_round ? ngram_graphs : mtp_graphs;
             DecodeGraphProfile& profile =
@@ -901,7 +919,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                      maximum_frontier, "MTP batch", verify_window);
             executable = &install_graph_profile(family, profile, "MTP batch");
             envelopes  = mtp_causal_attention_envelopes(profile.max_execution_frontier,
-                                                        verify_window, draft_window, capacity);
+                                                        verify_window, proposals, capacity);
         }
 
         bool logprobs = false;
@@ -956,7 +974,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 }
             }
             ensure_sequence_kv_mapped(sequence, frontier + extent + 1,
-                                      std::min(capacity, frontier + extent + draft_window));
+                                      std::min(capacity, frontier + extent + proposals));
         }
         if (structured_round) { structured_round->publish(); }
 
@@ -977,7 +995,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
 
         mark_workspace_usage(workspace_plan.mtp_round);
         execution::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                    verify_window, draft_window, envelopes, executable);
+                                    verify_window, proposals, envelopes, executable);
         if (logprobs) { fetch_logprobs(static_cast<std::int32_t>(lanes.size() * width)); }
         submit_range.reset();
         timing.begin_wait();
@@ -1000,7 +1018,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             const std::int32_t next_i     = mtp_host_egress->next_extents[row];
             if (count_i <= 0 || count_i > static_cast<std::int32_t>(width) || accepted_i < 0 ||
                 accepted_i + 1 != count_i || next_i < 0 ||
-                next_i > static_cast<std::int32_t>(draft_window) ||
+                next_i > static_cast<std::int32_t>(proposals) ||
                 static_cast<std::uint32_t>(count_i) > budgets[row].generated_tokens_remaining ||
                 static_cast<std::uint64_t>(base_E) + static_cast<std::uint32_t>(count_i) >
                     capacity) {
@@ -1037,6 +1055,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             if (!matches[row].tokens.empty()) {
                 record_ngram_round(request, matches[row], pcur,
                                    static_cast<std::uint32_t>(accepted_i));
+                request.copy_yield.observe_lookup(pcur, static_cast<std::uint32_t>(accepted_i));
             } else if (mtp_controller) {
                 request.mtp_signal.observe(pcur, static_cast<std::uint32_t>(accepted_i));
             }
@@ -1051,7 +1070,10 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;
         }
-        if (mtp_controller && !copy_round) {
+        if (mtp_controller && copy_round) {
+            mtp_controller->observe_copies(static_cast<std::uint32_t>(lanes.size()), verify_window,
+                                           seconds);
+        } else if (mtp_controller) {
             mtp_controller->observe_execution(static_cast<std::uint32_t>(lanes.size()),
                                               verify_window, seconds);
         }
@@ -1395,7 +1417,8 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
         runtime::BatchedGeneratedRound round =
             batch_gate.speculates(lanes.size()) ? decode_mtp_batch(lanes, budgets, failed_timing)
                                                 : decode_ordinary_batch(lanes, budgets, failed_timing);
-        std::uint32_t tokens = 0;
+        // An ordinary round names no counts: it commits one token a row.
+        auto tokens = static_cast<std::uint32_t>(round.row_counts.empty() ? lanes.size() : 0U);
         for (const std::int32_t count : round.row_counts) {
             tokens += static_cast<std::uint32_t>(std::max(count, 0));
         }

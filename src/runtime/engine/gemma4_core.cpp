@@ -798,7 +798,7 @@ struct Gemma4Core::Impl {
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
-            mtp_controller->reset(drafts, 1);
+            mtp_controller->reset(drafts);
         }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights and the vision tower are loaded

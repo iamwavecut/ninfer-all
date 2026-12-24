@@ -881,9 +881,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // the device cache of host or disk experts, which takes what automatic KV leaves
     // (expert_admission.h). Any other automatic pool stops at --max-context per request. A draft
     // step gathers its token's row over the bus on its round's critical path (MTP with 3 drafts
-    // decoded 0.15% to 0.39% slower), so drafting keeps the table on the device unless more than
-    // kMaximumSpeculativeRows requests may run: rounds past that run without drafts, and their KV
-    // takes the table's memory.
+    // decoded 0.15% to 0.39% slower), so one drafting request keeps the table on the device;
+    // several leave its memory to their KV.
     if (options.embedding_residency == EmbeddingResidency::Auto) {
         const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
         const bool kv_fills_memory =
@@ -894,7 +893,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
               options.expert_cache_bytes.value_or(1) != 0));
         const bool drafts = (options.speculative.backend != SpeculativeBackend::None ||
                              options.speculative.lookup_ngram != 0) &&
-                            options.max_concurrency <= kMaximumSpeculativeRows;
+                            options.max_concurrency == 1;
         options.embedding_residency =
             kv_fills_memory && !drafts &&
                     models::qwen3_5::host_embedding_suits(reader, models::load_options(options))
@@ -1280,6 +1279,27 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         }
     }
     auto resolution = resolve_capacity();
+    if (options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None &&
+        options.max_concurrency > 1 && options.kv_capacity.mode == KvCapacityMode::Automatic &&
+        !options.kv_host_tier.enabled()) {
+        // The pool without drafts, whose weights would leave it a little more still.
+        const std::uint64_t undrafted =
+            resolve_kv_capacity(
+                options.kv_capacity,
+                models::qwen3_5::make_sequence_planner(instance->parameters, device, options,
+                                                       graft_main_pages, /*without_drafts=*/true)
+                    .capacity_curve(),
+                free_by_rank.front(), std::span<const std::size_t>(free_by_rank).subspan(1))
+                .resolved_tokens;
+        if (!drafts_leave_kv(resolution.resolved_tokens, undrafted,
+                             std::uint64_t(options.max_concurrency) * options.max_context)) {
+            throw KvCapacityShortage("they leave a KV pool of " +
+                                     std::to_string(resolution.resolved_tokens) + " tokens for " +
+                                     std::to_string(options.max_concurrency) +
+                                     " requests, against " +
+                                     std::to_string(undrafted) + " without them");
+        }
+    }
     if (kv_host_pages != 0) {
         // The pages beyond what the device holds: fewer when the pool's maximum capped the plan.
         const std::uint64_t resolved = resolution.main_page_groups;

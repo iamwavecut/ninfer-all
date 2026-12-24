@@ -55,8 +55,8 @@ void mtp_prepare_next_round(const Tensor& verify_ids, const Tensor& next_anchors
     constexpr const char* op = "mtp_prepare_next_round";
     const std::int32_t T     = verify_ids.ne[0];
     const std::int32_t batch = verify_ids.ne[1];
-    // The verified width and the next proposal are independent: an adaptive MTP round verifies
-    // fewer drafts than it proposes, and an ngram copy round verifies more.
+    // The verified width and the next proposal are independent: an ngram copy round verifies more
+    // drafts than it proposes.
     if (T < 2 || T > 64 || (T > 32 && batch != 1)) {
         throw std::invalid_argument("mtp_prepare_next_round: T must be 2..32, or 33..64 at B=1");
     }

@@ -46,34 +46,38 @@ constexpr KvCacheStorage kStorages[] = {
     KvCacheStorage::SealedK2V2,
 };
 
+// Rounds of one request and of several: a single request alone takes the prompt route.
+constexpr std::uint32_t kBatchSizes[] = {1, 2, 8};
+
 CausalAttentionRoute route_at(AttentionHeadGeometry geometry, std::uint32_t capacity,
                               std::uint32_t draft_window, std::uint32_t frontier,
-                              KvCacheStorage storage) {
+                              KvCacheStorage storage, std::uint32_t batch_size) {
     const std::uint64_t target =
         std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(frontier) + draft_window + 1);
     return causal_attention_resolve_route(
-        geometry.query_heads, static_cast<std::int32_t>(draft_window) + 1, 1, storage,
+        geometry.query_heads, static_cast<std::int32_t>(draft_window) + 1,
+        static_cast<std::int32_t>(batch_size), storage,
         CausalAttentionExecutionEnvelope{1U, static_cast<std::uint32_t>(target)});
 }
 
 // The small-T launches of the verify call at a frontier: its chunk count past eight columns.
 int launches_at(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t draft_window,
-                std::uint32_t frontier, KvCacheStorage storage) {
+                std::uint32_t frontier, KvCacheStorage storage, std::uint32_t batch_size) {
     const std::uint64_t target =
         std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(frontier) + draft_window + 1);
     return ninfer::ops::causal_softmax_attention_small_t_launches(
         geometry, storage, CausalAttentionExecutionEnvelope{1U, static_cast<std::uint32_t>(target)},
-        1, static_cast<std::int32_t>(draft_window) + 1);
+        static_cast<std::int32_t>(batch_size), static_cast<std::int32_t>(draft_window) + 1);
 }
 
 int failures = 0;
 
 // The profiles planned for `--kv-dtype planned`, against the calls over a cache of `storage`.
 void check(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t draft_window,
-           KvCacheStorage planned, KvCacheStorage storage) {
+           KvCacheStorage planned, KvCacheStorage storage, std::uint32_t batch_size) {
     const int kv        = static_cast<int>(storage);
     const auto profiles = ninfer::models::qwen3_5::detail::mtp_graph_profiles(
-        capacity, draft_window, geometry, planned);
+        capacity, draft_window, draft_window, geometry, planned, batch_size);
     if (profiles.empty()) {
         std::cerr << "capacity=" << capacity << " k=" << draft_window << ": no profiles\n";
         ++failures;
@@ -100,9 +104,9 @@ void check(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t
     //    whole frontier range of that profile.
     for (const auto& profile : profiles) {
         const CausalAttentionRoute lo =
-            route_at(geometry, capacity, draft_window, profile.min, storage);
+            route_at(geometry, capacity, draft_window, profile.min, storage, batch_size);
         const CausalAttentionRoute hi =
-            route_at(geometry, capacity, draft_window, profile.max, storage);
+            route_at(geometry, capacity, draft_window, profile.max, storage, batch_size);
         if (lo != hi) {
             std::cerr << "heads=" << geometry.query_heads << " capacity=" << capacity
                       << " k=" << draft_window << " kv=" << kv << ": profile [" << profile.min
@@ -118,7 +122,7 @@ void check(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t
     std::map<std::uint32_t, CausalAttentionRoute> route_of_class;
     for (const auto& profile : profiles) {
         const CausalAttentionRoute route =
-            route_at(geometry, capacity, draft_window, profile.max, storage);
+            route_at(geometry, capacity, draft_window, profile.max, storage, batch_size);
         const auto [it, inserted]        = route_of_class.emplace(profile.topology_class, route);
         if (!inserted && it->second != route) {
             std::cerr << "heads=" << geometry.query_heads << " capacity=" << capacity
@@ -135,7 +139,8 @@ void check(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t
     //    the window (INT8 at 9 or 10 columns over more than 4096 keys).
     std::map<std::uint32_t, int> launches_of_class;
     for (const auto& profile : profiles) {
-        const int launches = launches_at(geometry, capacity, draft_window, profile.max, storage);
+        const int launches =
+            launches_at(geometry, capacity, draft_window, profile.max, storage, batch_size);
         const auto [it, inserted] = launches_of_class.emplace(profile.topology_class, launches);
         if (!inserted && it->second != launches) {
             std::cerr << "heads=" << geometry.query_heads << " capacity=" << capacity
@@ -156,7 +161,7 @@ void check(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t
             const std::uint64_t target = std::min<std::uint64_t>(
                 capacity, static_cast<std::uint64_t>(profile.max) + draft_window + step + 2);
             steps.push_back(causal_attention_resolve_route(
-                geometry.query_heads, 1, 1, storage,
+                geometry.query_heads, 1, static_cast<std::int32_t>(batch_size), storage,
                 CausalAttentionExecutionEnvelope{1U, static_cast<std::uint32_t>(target)}));
         }
         const auto [it, inserted] = steps_of_class.emplace(profile.topology_class, steps);
@@ -172,13 +177,14 @@ void check(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t
 
 // One-token decode shares one executable per class in the same way, so its classes must follow
 // the route of each profile's window as well (a BF16 cache takes the prompt kernel up to 128 keys).
-void check_ordinary(AttentionHeadGeometry geometry, std::uint32_t capacity, KvCacheStorage storage) {
-    const auto profiles =
-        ninfer::models::qwen3_5::detail::ordinary_graph_profiles(capacity, geometry, storage);
+void check_ordinary(AttentionHeadGeometry geometry, std::uint32_t capacity, KvCacheStorage storage,
+                    std::uint32_t batch_size) {
+    const auto profiles = ninfer::models::qwen3_5::detail::ordinary_graph_profiles(
+        capacity, geometry, storage, batch_size);
     std::map<std::uint32_t, CausalAttentionRoute> route_of_class;
     for (const auto& profile : profiles) {
         const CausalAttentionRoute route = causal_attention_resolve_route(
-            geometry.query_heads, 1, 1, storage,
+            geometry.query_heads, 1, static_cast<std::int32_t>(batch_size), storage,
             CausalAttentionExecutionEnvelope{profile.min + 1U, profile.max + 1U});
         const auto [it, inserted] = route_of_class.emplace(profile.topology_class, route);
         if (!inserted && it->second != route) {
@@ -204,18 +210,22 @@ int main() {
         for (std::uint32_t draft_window = 1; draft_window <= kSweptDraftWindows; ++draft_window) {
             for (const KvCacheStorage storage : kStorages) {
                 for (const AttentionHeadGeometry geometry : kGeometries) {
-                    check(geometry, capacity, draft_window, storage, storage);
-                    // The MTP block's own cache beside a sealed one.
-                    if (ninfer::kv_storage_sealed(storage)) {
-                        check(geometry, capacity, draft_window, storage,
-                              ninfer::unsealed_kv_storage(storage));
+                    for (const std::uint32_t batch_size : kBatchSizes) {
+                        check(geometry, capacity, draft_window, storage, storage, batch_size);
+                        // The MTP block's own cache beside a sealed one.
+                        if (ninfer::kv_storage_sealed(storage)) {
+                            check(geometry, capacity, draft_window, storage,
+                                  ninfer::unsealed_kv_storage(storage), batch_size);
+                        }
                     }
                 }
             }
         }
         for (const KvCacheStorage storage : kStorages) {
             for (const AttentionHeadGeometry geometry : kGeometries) {
-                check_ordinary(geometry, capacity, storage);
+                for (const std::uint32_t batch_size : kBatchSizes) {
+                    check_ordinary(geometry, capacity, storage, batch_size);
+                }
             }
         }
     }
