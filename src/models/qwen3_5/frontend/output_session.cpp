@@ -1006,6 +1006,8 @@ public:
     bool collect_open_reasoning = false;
     std::string open_reasoning;
     FinishReason preview_finish_reason = FinishReason::None;
+    // Whether the stop token that ended the turn is one of the model's own, not a caller's.
+    bool model_ended_turn = false;
 
     // Holds the record of a token the decoder just fed when its bytes went to the content channel:
     // they raised content_fed, or they wait outside the reasoning block for the rest of a code
@@ -1543,6 +1545,8 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
                         impl_->preview_output, count);
             uncount_confirming_token();
             release_logprobs(impl_->preview_state, impl_->preview_logprobs);
+            const std::vector<int>& own = impl_->tokenizer->default_stop_token_ids();
+            impl_->model_ended_turn     = std::find(own.begin(), own.end(), token) != own.end();
             return complete(count, FinishReason::StopToken);
         }
         count_fed_token(impl_->preview_state);
@@ -2235,7 +2239,7 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.diagnostics = flint.diagnostics;
         } else if (impl_->mistral5_tools) {
             auto mistral5        = impl_->mistral5_tools->finish(
-                impl_->preview_finish_reason == FinishReason::StopToken);
+                impl_->preview_finish_reason == FinishReason::StopToken && impl_->model_ended_turn);
             terminal.content     = std::move(mistral5.content);
             terminal.tool_calls  = std::move(mistral5.tool_calls);
             terminal.diagnostics = mistral5.diagnostics;

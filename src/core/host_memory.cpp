@@ -21,7 +21,9 @@
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/ioctl.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <array>
@@ -309,6 +311,15 @@ std::uint64_t zfs_cache_reclaimable_bytes(std::string_view arcstats) {
     return size > floor ? size - floor : 0;
 }
 
+bool on_procfs([[maybe_unused]] const char* path) noexcept {
+#if defined(__linux__)
+    struct statfs file{};
+    return ::statfs(path, &file) == 0 && file.f_type == PROC_SUPER_MAGIC;
+#else
+    return false;
+#endif
+}
+
 std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
     try {
 #if defined(_WIN32)
@@ -318,7 +329,9 @@ std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
         return static_cast<std::uint64_t>(status.ullAvailPhys);
 #elif defined(__linux__)
         std::optional<std::uint64_t> system = meminfo_bytes("MemAvailable:");
-        if (system) { *system += zfs_cache_reclaimable_bytes(file_text("/proc/spl/kstat/zfs/arcstats")); }
+        if (system && on_procfs("/proc/meminfo")) {
+            *system += zfs_cache_reclaimable_bytes(file_text("/proc/spl/kstat/zfs/arcstats"));
+        }
         const std::optional<std::uint64_t> cgroup =
             cgroup_remaining_bytes("/sys/fs/cgroup", proc_self_cgroup());
         if (system && cgroup) { return std::min(*system, *cgroup); }

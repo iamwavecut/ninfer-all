@@ -161,6 +161,12 @@ int check_zfs_cache() {
     failures += check(zfs_cache_reclaimable_bytes("size 4 1024\nc_min 4 4096\n") == 0,
                       "a ZFS cache below its floor gave memory");
     failures += check(zfs_cache_reclaimable_bytes("") == 0, "a host without ZFS gave memory");
+#if defined(__linux__)
+    // The cache counts only beside the kernel's own /proc/meminfo, not a container manager's.
+    failures += check(ninfer::on_procfs("/proc/self/status"), "a procfs file was not recognised");
+    failures += check(!ninfer::on_procfs("/") && !ninfer::on_procfs("/proc/self/no-such-file"),
+                      "another file passed for a procfs file");
+#endif
     return failures;
 }
 

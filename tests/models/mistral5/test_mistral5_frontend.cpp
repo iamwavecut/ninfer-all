@@ -667,17 +667,19 @@ struct Turn {
 // Generates `tokens` and </s>, one token a round.
 Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
               const ninfer::models::qwen3_5::PreparedPrompt& prompt,
-              std::vector<ninfer::TokenId> tokens) {
-    auto session =
-        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+              std::vector<ninfer::TokenId> tokens, const ninfer::StopPolicy& stop = {}) {
+    auto session = frontend.make_output_session(prompt, stop,
+                                                ninfer::OutputOptions{.tool_name_max_length = 64});
     tokens.push_back(kEos);
     Turn turn;
     for (const ninfer::TokenId token : tokens) {
-        (void)session.preview_model(std::span(&token, 1), 4096, ninfer::FinishReason::OutputLimit);
+        const auto decision =
+            session.preview_model(std::span(&token, 1), 4096, ninfer::FinishReason::OutputLimit);
         for (const ninfer::OutputDelta& delta : session.commit_preview()) {
             (delta.channel == ninfer::OutputChannel::Reasoning ? turn.reasoning : turn.content) +=
                 delta.text;
         }
+        if (decision.finish_reason != ninfer::FinishReason::None) { break; }
     }
     turn.calls = session.take_tool_calls();
     return turn;
@@ -751,6 +753,14 @@ void test_output_session() {
                    turn.calls[0].name == "get_weather" &&
                    arguments_are(turn.calls[0], {{"city", {"Oslo"}}}),
                "a call without its last bracket: content '" + turn.content + "'");
+        // A caller's stop token can fall between two members, so its call stays text.
+        const auto cut = joined({open, bytes(",")});
+        ninfer::StopPolicy stop;
+        stop.token_ids     = {cut.back()};
+        const Turn stopped = generate(frontend, prompt, cut, stop);
+        expect(stopped.calls.empty() &&
+                   stopped.content == R"([TOOL_CALLS]get_weather[ARGS]{"city": ["Oslo"])",
+               "a call cut at a caller's stop token: content '" + stopped.content + "'");
     }
     {
         // Without tools, [TOOL_CALLS] neither ends reasoning nor reaches the output.
