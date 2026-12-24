@@ -5,7 +5,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG CUDA_REQUIREMENT="cuda>=13.0"
 COPY packages/ /tmp/ninfer-packages/
 RUN apt-get update \
-    && sort -u /tmp/ninfer-packages/*.txt | xargs apt-get install -y --no-install-recommends ca-certificates curl aria2 \
+    && sort -u /tmp/ninfer-packages/*.txt | xargs apt-get install -y --no-install-recommends ca-certificates curl aria2 tini \
     && rm -rf /var/lib/apt/lists/* /tmp/ninfer-packages
 COPY backends/ /opt/ninfer/multi/backends/
 COPY help/ /opt/ninfer/multi/help/

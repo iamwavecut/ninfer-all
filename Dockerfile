@@ -83,7 +83,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 # every build of the binaries, so an update pulls little more than the binaries.
 COPY --from=dist /packages/ /tmp/ninfer-packages/
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl \
+    && apt-get install --yes --no-install-recommends ca-certificates curl tini \
     && curl -fsSLo /tmp/cuda-keyring.deb \
        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu$(echo "$UBUNTU_VERSION" | tr -d .)/x86_64/cuda-keyring_1.1-1_all.deb" \
     && dpkg -i /tmp/cuda-keyring.deb \

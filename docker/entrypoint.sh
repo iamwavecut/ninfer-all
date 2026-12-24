@@ -18,6 +18,9 @@
 #
 # NINFER_IMAGE_ARCH=sm60|sm61|sm70|sm75|sm80|sm86|sm89|sm120a|multi skips detection.
 set -euo pipefail
+# The kernel drops a signal that PID 1 has no handler for, so `docker stop` could not end a download
+# or a calibration before its timeout. tini takes PID 1 and hands signals on.
+if (( $$ == 1 )) && command -v tini > /dev/null; then exec tini -- "$0" "$@"; fi
 home=/opt/ninfer
 : "${NINFER_HOST:=0.0.0.0}" "${NINFER_PORT:=8080}"
 
