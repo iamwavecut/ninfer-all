@@ -87,14 +87,13 @@ public:
             job->seconds_ =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
             job->done_.store(true, std::memory_order_release);
+            job->done_.notify_all();
         }).detach();
         return job;
     }
 
     [[nodiscard]] bool ready() const noexcept { return done_.load(std::memory_order_acquire); }
-    void wait() const noexcept {
-        while (!ready()) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
-    }
+    void wait() const noexcept { done_.wait(false, std::memory_order_acquire); }
     // Valid once ready: `columns()` masks of `words` words each.
     [[nodiscard]] const std::uint32_t* masks() const noexcept { return words_.data(); }
     [[nodiscard]] std::size_t columns() const noexcept { return columns_; }
