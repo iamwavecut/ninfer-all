@@ -1905,8 +1905,10 @@ struct DeepSeekV41Core::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
                 if (restore_stored(s, tokens, media, r.lora_key)) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
