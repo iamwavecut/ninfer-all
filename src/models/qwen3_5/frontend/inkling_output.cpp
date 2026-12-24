@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -18,15 +19,6 @@ namespace {
 std::int32_t single_token(const Tokenizer& tokenizer, std::string_view text) {
     const std::vector<int> ids = tokenizer.encode(text);
     return ids.size() == 1 ? ids.front() : -1;
-}
-
-// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
 }
 
 using Json = nlohmann::ordered_json;
@@ -206,15 +198,10 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_call_) {
-            const std::size_t open = pending_.find(kInklingCallOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kInklingCallOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            constexpr std::array opens{kInklingCallOpen};
+            if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + kInklingCallOpen.size());
             in_call_                 = true;
             diagnostics_.marker_seen = true;
             region_.clear();
@@ -234,8 +221,9 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
         // The model closed this call itself, so a JSON that lacks only the closers after its last
         // whole value is read with them supplied. A call cut off before its close stays strict
         // (finish()): its arguments may be incomplete.
-        if (parse_closed_inkling_call(region_, forced_ ? contract_->forced_tool_name : "", call,
-                                      repaired)) {
+        const bool read = parse_closed_inkling_call(
+            region_, forced_ ? contract_->forced_tool_name : "", call, repaired);
+        if (read) {
             calls_.push_back(std::move(call));
             ++diagnostics_.structured_call_count;
             if (repaired) {
@@ -243,36 +231,37 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
                 diagnostics_.recovered       = true;
                 ++diagnostics_.recovered_call_count;
             }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            // Only what the model produced: a forced call's opener came from the prompt.
-            if (!forced_) { published.append(kInklingCallOpen); }
-            published.append(region_);
-            published.append(kInklingEnd);
         }
+        text_.close_call(read, region_, kInklingEnd, pending_, {published, calls_, diagnostics_});
         region_.clear();
         forced_ = false;
     }
 }
 
-InklingToolCallDecoder::Terminal InklingToolCallDecoder::finish() {
+void InklingToolCallDecoder::begin_message() {
+    std::string content;
+    text_.begin_message({content, calls_, diagnostics_});
+}
+
+InklingToolCallDecoder::Terminal InklingToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_call_) {
         region_.append(pending_);
         GeneratedToolCall call;
-        if (parse_inkling_call(region_, forced_ ? contract_->forced_tool_name : "", call)) {
+        const bool read =
+            parse_inkling_call(region_, forced_ ? contract_->forced_tool_name : "", call);
+        if (read) {
             calls_.push_back(std::move(call));
             ++diagnostics_.structured_call_count;
-            // A forced turn that ends after its JSON is a complete call missing only its closing
-            // marker; anything less complete does not parse and stays text.
-            if (forced_) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (!forced_) { out.content.append(kInklingCallOpen); }
-            out.content.append(region_);
+        }
+        // A forced turn that ends after its JSON is a complete call missing only its closing
+        // marker; anything less complete does not parse and stays text.
+        if (text_.finish_call(read, region_, ended_by_model, {out.content, calls_, diagnostics_}) &&
+            forced_) {
+            diagnostics_.forced_call_closed = true;
         }
     } else {
-        out.content = pending_;
+        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
     }
     pending_.clear();
     region_.clear();

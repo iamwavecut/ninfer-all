@@ -2,6 +2,7 @@
 
 #include "ninfer/request.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -83,18 +84,127 @@ struct ToolCallOutputContract {
 class MarkdownCodeTracker {
 public:
     void feed(std::string_view text);
-    // Whether the next byte lies inside a code fence or behind an unpaired backtick.
+    // Whether the next byte lies inside a code fence or in inline code. A line that closes the
+    // fence so far has closed it.
     [[nodiscard]] bool in_code() const noexcept;
     // Whether it lies inside a code fence, or on the line that opens one.
     [[nodiscard]] bool in_fence() const noexcept;
 
 private:
-    void end_line();
+    // The unfinished line behind its indentation, as far as a fence needs it.
+    struct Line {
+        char lead          = '\0'; // its first character, '\0' while it is blank
+        std::uint32_t run  = 0;    // how many of that character it begins with
+        bool in_run        = false;
+        bool bare          = true;  // nothing but white space behind that run
+        std::uint32_t tail = 0;     // of that character, the run that a later part of it ends with
+        bool closed        = false; // a later part holds three of them
+    };
 
-    std::string line_;               // the current, unfinished line
+    void end_line();
+    void end_ticks() noexcept;
+    // Whether the line opens a fence, or closes the open one.
+    [[nodiscard]] bool opens_fence() const noexcept;
+    [[nodiscard]] bool closes_fence() const noexcept;
+
+    Line line_;
     char fence_              = '\0'; // the open fence's character, '\0' when none is open
     std::uint32_t fence_len_ = 0;    // the open fence's opening run length
-    std::uint32_t ticks_     = 0;    // backticks of the current paragraph's finished lines
+    // Inline code of the current paragraph: the length of the backtick run that opened it, which
+    // only a run as long closes, 0 outside it; and the run that the text ends with.
+    std::uint32_t span_  = 0;
+    std::uint32_t ticks_ = 0;
+    bool apostrophe_     = false; // the last byte is one
+};
+
+// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
+[[nodiscard]] std::size_t partial_suffix(std::string_view text, std::string_view marker) noexcept;
+
+// The answer's text around a family's calls, and which of the calls that text only shows. A call
+// whose opener lies in Markdown code (MarkdownCodeTracker::in_code) is held until what follows
+// settles it: a call when the model ended its message there, having left the code open, and text
+// when anything but further calls follows or the output was cut. A further call that lies outside
+// the code even then, behind a blank line that ends inline code, is a call in either case.
+class CallText {
+public:
+    // What the decoder has read so far.
+    struct Output {
+        std::string& content; // the text to publish next
+        std::vector<GeneratedToolCall>& calls;
+        ToolCallParseDiagnostics& diagnostics;
+    };
+
+    // Moves the text of `pending` before the next opener, one of `tags`, to the content, drops the
+    // opener and returns it. Without one it returns nothing and leaves in `pending` only what more
+    // text has to settle.
+    // `behind_call`: set, with that text left in `pending`, where the text comes right behind a
+    // call that it settled.
+    [[nodiscard]] std::string_view take_opener(std::string& pending,
+                                               std::span<const std::string_view> tags, Output out,
+                                               bool* behind_call = nullptr);
+
+    // Whether the opener taken last lies in Markdown code.
+    [[nodiscard]] bool in_code() const noexcept { return in_code_; }
+
+    // Whether calls wait for the text behind them.
+    [[nodiscard]] bool holds_calls() const noexcept { return !held_.empty(); }
+
+    // Whether that opener lies in Markdown code and `body`, the text behind it, holds another
+    // outside that code: an example that leaves a value open would take the call after it for the
+    // rest of the value.
+    [[nodiscard]] bool holds_opener(std::string_view body) const;
+
+    // The call behind that opener, or behind the one that the prompt holds, has closed: `body` is
+    // what the model wrote of it up to its closing tag `close`, `read` whether it was read into the
+    // calls. One that was not is text; in Markdown code only its opener is, and the rest goes back
+    // to `pending`.
+    void close_call(bool read, std::string_view body, std::string_view close, std::string& pending,
+                    Output out);
+    // Prose only names the opener taken last: it is text, and `body`, what was read behind it, goes
+    // back to `pending`.
+    void quote_opener(std::string_view body, std::string& pending, Output out);
+    // The turn ended inside that call. Returns whether it is one of the turn's calls; its text
+    // joins the content otherwise.
+    [[nodiscard]] bool finish_call(bool read, std::string_view body, bool ended_by_model,
+                                   Output out);
+    // The turn ended outside a call.
+    void finish_text(std::string_view pending, bool ended_by_model, Output out);
+    // A message ended or another began: Markdown code ends with its message.
+    void begin_message(Output out);
+
+private:
+    // The first call behind the held ones that lies outside the code: where it begins in the held
+    // text and among the calls, and the diagnostics before it.
+    struct Outside {
+        std::size_t text = 0;
+        std::size_t call = 0;
+        ToolCallParseDiagnostics before;
+    };
+
+    void publish(std::string_view text, Output out);
+    void hold(std::string_view text);
+    // Makes the held calls that lie in the code text.
+    void release(Output out);
+    // Forgets the held text: its calls are settled.
+    void settle();
+    // Whether the calls read in Markdown code name functions. The text after a tag that the answer
+    // only names can read as a call.
+    [[nodiscard]] bool names_functions(Output out) const;
+
+    MarkdownCodeTracker code_;  // of the content
+    MarkdownCodeTracker shown_; // of the content with the held text behind it
+    std::string_view opener_;   // the last one taken; empty for a call that the prompt opened
+    std::array<std::string_view, 2> tags_{}; // the family's openers
+    // Where the last opener in `body` begins, or npos.
+    [[nodiscard]] std::size_t last_opener(std::string_view body) const noexcept;
+    bool in_code_ = false;
+    std::string held_; // calls in Markdown code as the model wrote them, and white space after them
+    std::optional<Outside> outside_;
+    std::string space_; // the white space after that call and those that follow it
+    // The calls and diagnostics before the held ones.
+    std::size_t first_ = 0;
+    ToolCallParseDiagnostics before_;
+    std::size_t unread_ = 0; // openers in Markdown code since the last call that was read
 };
 
 struct ParsedToolCallOutput {

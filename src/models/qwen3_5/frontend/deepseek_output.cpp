@@ -34,15 +34,6 @@ bool take_until(std::string_view text, std::size_t& at, std::string_view close,
     return true;
 }
 
-// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
-}
-
 const std::string kSeparatedOpen =
     std::string(kDeepSeekCallsSeparator) + std::string(kDeepSeekCallsOpen);
 
@@ -213,21 +204,12 @@ std::string DeepSeekToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_block_) {
-            const std::size_t open = pending_.find(kDeepSeekCallsOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = std::max(partial_suffix(pending_, kSeparatedOpen),
-                                                  partial_suffix(pending_, kDeepSeekCallsOpen));
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            // The separator before the opener belongs to the block.
+            const std::array<std::string_view, 2> opens{kSeparatedOpen, kDeepSeekCallsOpen};
+            if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
                 return published;
             }
-            // The separator before the opener belongs to the block.
-            const bool separated =
-                std::string_view(pending_).substr(0, open).ends_with(kDeepSeekCallsSeparator);
-            published.append(pending_, 0, separated ? open - kDeepSeekCallsSeparator.size() : open);
-            pending_.erase(0, open + kDeepSeekCallsOpen.size());
             in_block_                = true;
-            separated_               = separated;
             diagnostics_.marker_seen = true;
             region_.clear();
             seeded_bytes_ = 0;
@@ -250,24 +232,12 @@ std::string DeepSeekToolCallDecoder::feed(std::string_view text) {
         }
         in_block_    = false;
         holds_close_ = false;
-        if (state != CallBlockState::Read) {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            restore(published);
-            published.append(kDeepSeekCallsClose);
-        }
+        text_.close_call(state == CallBlockState::Read && (quotes_ || !text_.holds_opener(region_)),
+                         std::string_view(region_).substr(seeded_bytes_), kDeepSeekCallsClose,
+                         pending_, {published, calls_, diagnostics_});
         region_.clear();
         seeded_bytes_ = 0;
-        separated_    = false;
     }
-}
-
-void DeepSeekToolCallDecoder::restore(std::string& content) const {
-    // Only what the model produced: a forced block's head came from the prompt.
-    if (seeded_bytes_ == 0) {
-        if (separated_) { content.append(kDeepSeekCallsSeparator); }
-        content.append(kDeepSeekCallsOpen);
-    }
-    content.append(region_, seeded_bytes_, std::string::npos);
 }
 
 DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish(bool ended_by_model) {
@@ -288,25 +258,24 @@ DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish(bool ended_by_
             out.content  = feed(text);
             if (in_block_) { region_.append(std::exchange(pending_, {})); }
         }
-        read = read || !in_block_ || (ended_by_model && read_region(false));
-        if (!in_block_) {
-            out.content.append(pending_);
-        } else if (read) {
-            // A turn that ends after its last invoke is a complete block missing only its closing
-            // marker. Supplying that marker invents no argument byte; anything less complete does
-            // not parse and stays text.
-            if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            restore(out.content);
+        read = read || !in_block_ ||
+               (ended_by_model && !text_.holds_opener(region_) && read_region(false));
+        // A turn that ends after its last invoke is a complete block missing only its closing
+        // marker. Supplying that marker invents no argument byte; anything less complete does
+        // not parse and stays text.
+        if (in_block_ &&
+            text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
+                              {out.content, calls_, diagnostics_}) &&
+            seeded_bytes_ != 0) {
+            diagnostics_.forced_call_closed = true;
         }
-    } else {
-        out.content = pending_;
+    }
+    if (!in_block_) {
+        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
     }
     pending_.clear();
     region_.clear();
     seeded_bytes_   = 0;
-    separated_      = false;
     in_block_       = false;
     holds_close_    = false;
     quotes_         = true;

@@ -16,6 +16,7 @@
 // special tokens; the headers and the ATEM markup are text. Values are untyped: strings as they
 // are, other values as JSON, read by the parameter's declared types.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -29,7 +30,6 @@ namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
 enum class CallBlockState : std::uint8_t;
-struct ToolCallOutputContract;
 
 inline constexpr std::string_view kMuseStart          = "<|start|>";
 inline constexpr std::string_view kMuseMessage        = "<|message|>";
@@ -137,6 +137,9 @@ public:
     explicit MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
+
+    // A message ended or another began.
+    void begin_message();
     // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
     // the caller's stop tokens or strings, which may have cut a value.
     [[nodiscard]] Terminal finish(bool ended_by_model);
@@ -149,9 +152,9 @@ private:
     [[nodiscard]] CallBlockState read_block(std::string_view body, bool quotes);
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
-    std::string_view opener_; // the block's opening tag as the model wrote it
     // Bytes of region_ that came from the prompt's forced opener rather than from the model.
     std::size_t seeded_bytes_ = 0;
     bool in_call_             = false;

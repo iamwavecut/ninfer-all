@@ -394,10 +394,14 @@ struct Turn {
 // Generates `tokens` and <|eot|>, one round or one token per round.
 Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
               const ninfer::models::qwen3_5::PreparedPrompt& prompt,
-              std::vector<ninfer::TokenId> tokens, bool streamed) {
-    auto session =
-        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
-    tokens.push_back(kEotId);
+              std::vector<ninfer::TokenId> tokens, bool streamed, bool cut = false,
+              const std::vector<std::string>& stops = {}) {
+    ninfer::StopPolicy policy;
+    for (const std::string& text : stops) { policy.strings.push_back({.text = text}); }
+    auto session = frontend.make_output_session(prompt, policy,
+                                                ninfer::OutputOptions{.tool_name_max_length = 64});
+    // `cut`: the output limit ends the output, not the model.
+    if (!cut) { tokens.push_back(kEotId); }
     Turn turn;
     const auto commit = [&] {
         for (const ninfer::OutputDelta& delta : session.commit_preview()) {
@@ -405,10 +409,10 @@ Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
                 delta.text;
         }
     };
-    const auto budget = static_cast<std::uint32_t>(tokens.size() + 8);
+    auto budget = static_cast<std::uint32_t>(tokens.size() + (cut ? 0 : 8));
     if (streamed) {
         for (const ninfer::TokenId token : tokens) {
-            (void)session.preview_model(std::span(&token, 1), budget,
+            (void)session.preview_model(std::span(&token, 1), budget--,
                                         ninfer::FinishReason::OutputLimit);
             commit();
         }
@@ -603,6 +607,47 @@ void test_prompt_and_output() {
                 joined({to("user"), {kMessageId}, bytes("One."), {kEomId}, bytes(" too late")}),
                 streamed);
             expect(turn.content == "One. too late", "text after a message: " + turn.content);
+            // Markdown code ends with its message: a fence left open there quotes no later call.
+            turn = generate(frontend, tools,
+                            joined({to("user"),
+                                    {kMessageId},
+                                    bytes("Run:\n```\nls"),
+                                    {kEomId},
+                                    next_header(),
+                                    to("ping"),
+                                    {kMessageId},
+                                    bytes(atem_call("ping", "")),
+                                    {kEomId}}),
+                            streamed);
+            expect(turn.content == "Run:\n```\nls" && turn.calls.size() == 1,
+                   "a call message after an open fence: [" + turn.content + "]");
+            const std::string example = "Run:\n```\n" + atem_call("ping", "") + "\n```\nDone.";
+            turn = generate(frontend, tools, joined({to("user"), {kMessageId}, bytes(example)}),
+                            streamed);
+            expect(turn.content == example && turn.calls.empty(),
+                   "a call that the answer only shows: [" + turn.content + "]");
+            // The message ended behind the call: the output limit after it takes nothing away.
+            const std::vector<ninfer::TokenId> behind_fence = joined(
+                {to("user"), {kMessageId}, bytes("```\nls\n" + atem_call("ping", "")), {kEomId}});
+            for (const auto& rest :
+                 {std::vector<ninfer::TokenId>{}, next_header(),
+                  joined({next_header(), to("self"), {kMessageId}, bytes("x")})}) {
+                turn = generate(frontend, tools, joined({behind_fence, rest}), streamed, true);
+                expect(turn.content == "```\nls\n" && turn.calls.size() == 1,
+                       "a call that ended its message before a cut: [" + turn.content + "]");
+            }
+            // A stop string inside a call right behind a closing fence is an argument's text.
+            turn = generate(
+                frontend, tools,
+                joined({to("user"),
+                        {kMessageId},
+                        bytes("```\nls\n```" + atem_call("get_weather",
+                                                         "<atem:parameter name=\"city\">a STOP b"
+                                                         "</atem:parameter>\n"))}),
+                streamed, false, {"STOP"});
+            expect(turn.content == "```\nls\n```" && turn.calls.size() == 1 &&
+                       turn.calls[0].arguments_json == R"({"city":"a STOP b"})",
+                   "a stop string in a call behind a fence: [" + turn.content + "]");
             // Text that could begin a header until the turn ends.
             turn =
                 generate(frontend, tools,

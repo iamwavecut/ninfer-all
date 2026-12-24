@@ -35,14 +35,7 @@ bool take_tagged(std::string_view text, std::size_t& at, std::string_view open,
     return true;
 }
 
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
-}
-
+constexpr std::array kBlockOpens{kHy4CallsOpen};
 constexpr std::array kValueOpens{kHy4ValueOpen};
 constexpr std::array kBeforeValues{kHy4KeyClose};
 constexpr std::array kValueCloses{kHy4ValueClose};
@@ -241,15 +234,10 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_block_) {
-            const std::size_t open = pending_.find(kHy4CallsOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kHy4CallsOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            if (text_.take_opener(pending_, kBlockOpens, {published, calls_, diagnostics_})
+                    .empty()) {
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + kHy4CallsOpen.size());
             in_block_                = true;
             diagnostics_.marker_seen = true;
             region_.clear();
@@ -272,12 +260,9 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
         }
         in_block_    = false;
         holds_close_ = false;
-        if (state != CallBlockState::Read) {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { published.append(kHy4CallsOpen); }
-            published.append(region_, seeded_bytes_, std::string::npos);
-            published.append(kHy4CallsClose);
-        }
+        text_.close_call(state == CallBlockState::Read && (quotes_ || !text_.holds_opener(region_)),
+                         std::string_view(region_).substr(seeded_bytes_), kHy4CallsClose, pending_,
+                         {published, calls_, diagnostics_});
         region_.clear();
         seeded_bytes_ = 0;
     }
@@ -305,18 +290,17 @@ Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish(bool ended_by_model) {
             out.content  = feed(text);
             if (in_block_) { region_.append(std::exchange(pending_, {})); }
         }
-        read = read || !in_block_ || (ended_by_model && read_unclosed(false));
-        if (!in_block_) {
-            out.content.append(pending_);
-        } else if (read) {
-            if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { out.content.append(kHy4CallsOpen); }
-            out.content.append(region_, seeded_bytes_, std::string::npos);
+        read = read || !in_block_ ||
+               (ended_by_model && !text_.holds_opener(region_) && read_unclosed(false));
+        if (in_block_ &&
+            text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
+                              {out.content, calls_, diagnostics_}) &&
+            seeded_bytes_ != 0) {
+            diagnostics_.forced_call_closed = true;
         }
-    } else {
-        out.content = pending_;
+    }
+    if (!in_block_) {
+        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
     }
     pending_.clear();
     region_.clear();

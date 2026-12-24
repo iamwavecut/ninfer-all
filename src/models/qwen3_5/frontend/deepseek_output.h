@@ -14,6 +14,7 @@
 // reasoning is the prompt's: the generation prompt opens <think> and the model closes it with
 // </think>, as Qwen's does.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -27,7 +28,6 @@ namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
 enum class CallBlockState : std::uint8_t;
-struct ToolCallOutputContract;
 
 // The reasoning close, a single token of DeepSeek's vocabulary; -1 where the vocabulary lacks it.
 // The model writes its content right after it, so the token alone closes the reasoning.
@@ -71,17 +71,14 @@ public:
     [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
-    // Appends the open block as the model wrote it, for a block that does not parse.
-    void restore(std::string& content) const;
-
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
     // Bytes at the head of region_ that came from the prompt rather than from the model; non-zero
     // only while the block being read is the forced call's.
     std::size_t seeded_bytes_ = 0;
     bool in_block_            = false;
-    bool separated_           = false; // the open block's opener followed the separator
     // Whether region_ holds a closing marker that a value still open may quote, and whether the
     // calls are read again after that proved wrong: the first marker then ends its block.
     bool holds_close_ = false;

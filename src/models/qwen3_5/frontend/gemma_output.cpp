@@ -5,9 +5,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <optional>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::frontend {
 namespace {
@@ -145,7 +147,9 @@ struct Reader {
         while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())) != 0) {
             raw.remove_suffix(1);
         }
-        if (raw.empty()) { return std::nullopt; }
+        if (raw.empty() || raw.find(kGemmaCallClose) != std::string_view::npos) {
+            return std::nullopt;
+        }
         at = end;
         return std::string(raw);
     }
@@ -184,6 +188,8 @@ struct Reader {
         while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())) != 0) {
             raw.remove_suffix(1);
         }
+        // Only a quoted string holds a closing marker.
+        if (raw.find(kGemmaCallClose) != std::string_view::npos) { return std::nullopt; }
         at = end;
         if (raw == "true") { return Json(true); }
         if (raw == "false") { return Json(false); }
@@ -218,13 +224,14 @@ struct Reader {
     }
 };
 
-// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
+// Whether a call's text ends inside a string, whose quote token has no partner yet.
+bool in_string(std::string_view region) {
+    bool open = false;
+    for (std::size_t at = region.find(kGemmaQuote); at != std::string_view::npos;
+         at             = region.find(kGemmaQuote, at + kGemmaQuote.size())) {
+        open = !open;
     }
-    return 0;
+    return open;
 }
 
 Json literal(std::string_view text) { return Json{{"type", "const_string"}, {"value", text}}; }
@@ -300,15 +307,10 @@ std::string GemmaToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_call_) {
-            const std::size_t open = pending_.find(kGemmaCallOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kGemmaCallOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            constexpr std::array opens{kGemmaCallOpen};
+            if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + kGemmaCallOpen.size());
             in_call_                 = true;
             diagnostics_.marker_seen = true;
             region_.clear();
@@ -323,49 +325,79 @@ std::string GemmaToolCallDecoder::feed(std::string_view text) {
         }
         region_.append(pending_, 0, close);
         pending_.erase(0, close + kGemmaCallClose.size());
-        in_call_ = false;
         GeneratedToolCall call;
-        if (parse_gemma_call(region_, call)) {
+        const bool read = parse_gemma_call(region_, call);
+        if (!read && quotes_ && in_string(region_)) {
+            region_.append(kGemmaCallClose);
+            holds_close_ = true;
+            continue;
+        }
+        if (!read && holds_close_) {
+            region_.append(kGemmaCallClose);
+            read_without_quotes();
+            continue;
+        }
+        in_call_     = false;
+        holds_close_ = false;
+        if (read) {
             calls_.push_back(std::move(call));
             ++diagnostics_.structured_call_count;
-        } else if (seeded_bytes_ != 0 ||
-                   region_.find_first_not_of(" \t\r\n") != std::string::npos) {
-            // A marker pair with nothing in it is dropped: it names no call and holds no text.
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            // Only what the model produced: a forced call's head came from the prompt.
-            if (seeded_bytes_ == 0) { published.append(kGemmaCallOpen); }
-            published.append(region_, seeded_bytes_, std::string::npos);
-            published.append(kGemmaCallClose);
+        }
+        // A marker pair with nothing in it is dropped: it names no call and holds no text.
+        if (seeded_bytes_ != 0 || text_.in_code() ||
+            region_.find_first_not_of(" \t\r\n") != std::string::npos) {
+            text_.close_call(read, std::string_view(region_).substr(seeded_bytes_), kGemmaCallClose,
+                             pending_, {published, calls_, diagnostics_});
         }
         region_.clear();
         seeded_bytes_ = 0;
     }
 }
 
-GemmaToolCallDecoder::Terminal GemmaToolCallDecoder::finish() {
+void GemmaToolCallDecoder::read_without_quotes() {
+    pending_.insert(0, region_, seeded_bytes_);
+    region_.resize(seeded_bytes_);
+    holds_close_ = false;
+    quotes_      = false;
+}
+
+GemmaToolCallDecoder::Terminal GemmaToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_call_) {
-        region_.append(pending_);
+        region_.append(std::exchange(pending_, {}));
         GeneratedToolCall call;
-        if (parse_gemma_call(region_, call)) {
+        bool read = parse_gemma_call(region_, call);
+        if (!read && holds_close_ && ended_by_model) {
+            read_without_quotes();
+            out.content = feed({});
+            if (in_call_) {
+                region_.append(std::exchange(pending_, {}));
+                read = parse_gemma_call(region_, call);
+            }
+        }
+        if (in_call_ && read) {
             calls_.push_back(std::move(call));
             ++diagnostics_.structured_call_count;
-            // A forced turn that ends after the arguments closed is a complete call missing only
-            // its closing marker. Supplying that marker invents no argument byte; anything less
-            // complete does not parse and stays text.
-            if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { out.content.append(kGemmaCallOpen); }
-            out.content.append(region_, seeded_bytes_, std::string::npos);
         }
-    } else {
-        out.content = pending_;
+        // A forced turn that ends after the arguments closed is a complete call missing only its
+        // closing marker. Supplying that marker invents no argument byte; anything less complete
+        // does not parse and stays text.
+        if (in_call_ &&
+            text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
+                              {out.content, calls_, diagnostics_}) &&
+            seeded_bytes_ != 0) {
+            diagnostics_.forced_call_closed = true;
+        }
+    }
+    if (!in_call_) {
+        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
     }
     pending_.clear();
     region_.clear();
     seeded_bytes_   = 0;
     in_call_        = false;
+    holds_close_    = false;
+    quotes_         = true;
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;

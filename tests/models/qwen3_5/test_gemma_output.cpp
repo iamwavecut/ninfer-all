@@ -54,7 +54,7 @@ GemmaToolCallDecoder::Terminal run(const std::vector<std::string>& pieces, std::
                                    std::string_view forced_tool_name = {}) {
     GemmaToolCallDecoder decoder(forced_tool_name);
     for (const auto& piece : pieces) { streamed += decoder.feed(piece); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(true);
     streamed += terminal.content;
     return terminal;
 }
@@ -627,6 +627,25 @@ int main() {
         expect(call.name == "get_weather", "call name");
         const auto args = nlohmann::json::parse(call.arguments_json);
         expect(args == nlohmann::json({{"city", "Paris"}, {"days", 3}}), "call arguments");
+    }
+    {
+        // A string quotes a closing marker and a whole call; a string that never closes leaves the
+        // calls after its own to be read when the model ended the turn.
+        const std::string quoted = "see <|tool_call>call:x{}<tool_call|> and <tool_call|>";
+        const std::string call = "<|tool_call>call:write{path:" + q + quoted + q + "}<tool_call|>";
+        std::string streamed;
+        auto terminal = run_bytewise(call + "b", streamed);
+        expect(streamed == "b" && terminal.tool_calls.size() == 1 &&
+                   nlohmann::json::parse(terminal.tool_calls[0].arguments_json) ==
+                       nlohmann::json({{"path", quoted}}),
+               "a string that quotes a call: [" + streamed + "]");
+        const std::string broken = "<|tool_call>call:write{path:" + q + "a}<tool_call|>";
+        const std::string next   = "<|tool_call>call:ping{}<tool_call|>";
+        streamed.clear();
+        terminal = run_bytewise(broken + " b " + next + " c", streamed);
+        expect(streamed == broken + " b  c" && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "ping",
+               "a call after one whose string stays open: [" + streamed + "]");
     }
     {
         // Nested object and array values, a boolean, a string holding braces and commas.

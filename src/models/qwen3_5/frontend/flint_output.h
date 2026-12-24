@@ -5,6 +5,7 @@
 // GLM-4.7 tool calls `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...
 // </tool_call>`, whose values are text: a string as it is, anything else as its JSON.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -18,7 +19,6 @@ namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
 enum class CallBlockState : std::uint8_t;
-struct ToolCallOutputContract;
 
 // The reasoning markers and the call opener, single tokens of Flint's vocabulary; -1 where the
 // vocabulary lacks one.
@@ -71,6 +71,7 @@ private:
     [[nodiscard]] CallBlockState read_region(bool quotes);
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
     // Bytes at the head of region_ that came from the prompt rather than from the model; non-zero
