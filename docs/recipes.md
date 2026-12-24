@@ -510,8 +510,24 @@ hf download WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-all \
 ninfer-serve --config configs/deepseek-v4.1-flash-coder-host.ini
 ```
 
-DeepSeek-V4.1-Flash-1214, Atomic Chat's GSQ-RCO IQ2_XXS build of the 1214 release, reads a table
-of its own; its routed experts take 123.0 GiB:
+DeepSeek-V4.1-Flash-1214 reads a table of its own. ISTA-DASLab's GSQ-RCO IQ1_M build of it takes
+107.0 GiB for the routed experts:
+
+```bash
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-NInfer-all \
+  DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-ninferall-v4.ninfer --local-dir models
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all \
+  DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
+ninfer-serve --config configs/deepseek-v4.1-flash-1214-iq1_m-host.ini
+# Less RAM:
+ninfer-serve --config configs/deepseek-v4.1-flash-1214-iq1_m-disk.ini
+```
+
+The host file serves two requests at once and does not draft. For one request at a time add
+`--max-concurrency 1`: the engine then drafts with DSpark, which decoded 5 to 84% faster in the
+[measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m).
+
+Atomic Chat's GSQ-RCO IQ2_XXS build takes 123.0 GiB for them:
 
 ```bash
 hf download WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all \
@@ -524,7 +540,7 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-disk.ini
 ```
 
 The [Uncensored build](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#uncensored), OpenUncensored's edit of the release over the
-same GGUF, reads the same table:
+IQ2_XXS GGUF, reads the same table:
 
 ```bash
 hf download WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all \

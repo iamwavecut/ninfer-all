@@ -165,6 +165,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
+| [1214 GSQ-RCO IQ1_M](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-NInfer-all) | 117.48 | GGUF blocks, IQ1_S to IQ2_S experts | ✓ | DSpark | ISTA-DASLab's GGUF of the 1214 release byte for byte, beamster's STQ encoding of its drafter; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [1214 Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) |
 | [1214 GSQ-RCO IQ2_XXS](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all) | 137.34 | GGUF blocks, IQ1_M to IQ2_XS experts | ✓ | DSpark | Atomic Chat's GGUF of the 1214 release byte for byte; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [1214 Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) |
 | [1214 Uncensored GSQ-RCO IQ2_XXS](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all) | 137.93 | GGUF blocks, IQ1_M to IQ2_XS experts; Q8_0 edited matrices | ✓ | DSpark | the 1214 GSQ-RCO IQ2_XXS build with [OpenUncensored's edit](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#uncensored) of 62 matrices; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [1214 Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) |
 | [GSQ-RCO IQ1_M](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all) | 117.18 | GGUF blocks, IQ1_S to IQ2_S experts | ✓ | DSpark | ISTA-DASLab's GGUF byte for byte; experts in host memory or on disk; vision tower (images); DSpark drafter (`--spec dspark`) or context lookup; requires the [Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all) |
@@ -174,8 +175,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [Loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all) | 0.13 each | FP32, as published | — | — | Two overlays, checkpoints `r5a-000300` and `r5a-000250`: `--loop-adapter` attaches either to the IQ1_M or Coder IQ2_XXS artifact above |
-| [1214 loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all) | 0.13 each | FP32 | — | — | Two overlays, 0xMagnus's and Jason Titus's adapters for the 1214 release: `--loop-adapter` attaches either to the 1214 GSQ-RCO IQ2_XXS artifact above; needs release `2026-12-22.4` or newer |
+| [Loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-all) | 0.13 each | FP32, as published | — | — | Two overlays, checkpoints `r5a-000300` and `r5a-000250`: `--loop-adapter` attaches either to the 1017 GSQ-RCO IQ1_M or Coder IQ2_XXS artifact above |
+| [1214 loop adapters](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all) | 0.13 each | FP32 | — | — | Two overlays, 0xMagnus's and Jason Titus's adapters for the 1214 release: `--loop-adapter` attaches either to the 1214 GSQ-RCO IQ2_XXS artifact above, and 0xMagnus's was tried on the 1214 GSQ-RCO IQ1_M; needs release `2026-12-22.4` or newer |
 
 Every adapter loops over blocks 24-35. The two checkpoints run two passes, `r5a-000250` with LoopCD
 0.3. Of the 1214 adapters, 0xMagnus's runs three passes with its
@@ -264,7 +265,7 @@ larger table to prefer.
 | Table | Size, GiB | Rows | Hot-row profile | Named by |
 |---|---:|---|:-:|---|
 | [Engram](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all) | 103.32 | IQ4_NL blocks: the release's rows | ✓ | GSQ-RCO IQ1_M, Coder IQ2_XXS |
-| [1214 Engram](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) | 103.32 | IQ4_NL blocks: the 1214 release's rows | ✓ | 1214 GSQ-RCO IQ2_XXS, 1214 Uncensored GSQ-RCO IQ2_XXS |
+| [1214 Engram](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) | 103.32 | IQ4_NL blocks: the 1214 release's rows | ✓ | 1214 GSQ-RCO IQ1_M, 1214 GSQ-RCO IQ2_XXS, 1214 Uncensored GSQ-RCO IQ2_XXS |
 
 See [Bonsai conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#ternary-bonsai-2-and-25-27b) and
 [GSQ-RCO conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf) to build your own artifacts.
