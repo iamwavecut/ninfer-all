@@ -10,6 +10,7 @@
 #include "core/device_wait.h"
 #include "core/elastic_buffer.h"
 #include "core/gdn_replay_records.h"
+#include "core/host_copy.h"
 #include "core/host_worker_pool.h"
 #include "core/image_blocks.h"
 #include "core/layout.h"
@@ -11119,10 +11120,8 @@ struct Executor::Impl {
         if (mtp) {
             RankBinding bind(device, model.head_rank());
             const cudaStream_t stream = ranks[model.head_rank()].stream;
-            CUDA_CHECK(cudaMemcpyAsync(at.mtp[0].p, sequence.mtp.tail.p, at.mtp[0].bytes,
-                                       cudaMemcpyDefault, stream));
-            CUDA_CHECK(cudaMemcpyAsync(at.mtp[1].p, sequence.mtp_pending.p, at.mtp[1].bytes,
-                                       cudaMemcpyDefault, stream));
+            copy_kept(at.mtp[0].p, sequence.mtp.tail.p, at.mtp[0].bytes, stream);
+            copy_kept(at.mtp[1].p, sequence.mtp_pending.p, at.mtp[1].bytes, stream);
         }
         synchronize_ranks();
         at.position          = position + prompt;
@@ -11146,8 +11145,7 @@ struct Executor::Impl {
         auto& kept         = branch_capture->layers.at(slot).buffers;
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (!which[k] || regions[k].first == nullptr || kept[k].bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(kept[k].p, regions[k].first, kept[k].bytes,
-                                       cudaMemcpyDefault, rank.stream));
+            copy_kept(kept[k].p, regions[k].first, kept[k].bytes, rank.stream);
         }
     }
 
@@ -11158,8 +11156,7 @@ struct Executor::Impl {
         const auto& kept   = branch_origin->layers.at(slot).buffers;
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (!which[k] || regions[k].first == nullptr || kept[k].bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(regions[k].first, kept[k].p, kept[k].bytes,
-                                       cudaMemcpyDefault, rank.stream));
+            copy_kept(regions[k].first, kept[k].p, kept[k].bytes, rank.stream);
         }
     }
 
@@ -13998,43 +13995,56 @@ struct Executor::Impl {
     }
 
     // Copies between a sequence image's regions and host pages (to the host when `save`), from
-    // page `first_page` on, on the regions' streams, and waits for the copies. The image runs
-    // through the pages in order, each holding `page_bytes` of it.
+    // page `first_page` on, on the regions' streams, and waits for the copies, also where the
+    // driver refuses one (HostCopyRefused). The image runs through the pages in order, each
+    // holding `page_bytes` of it.
     std::uint64_t copy_image(const std::vector<ImageRegion>& regions, std::span<std::byte* const> pages,
                     std::size_t page_bytes, bool save, std::size_t first_page = 0) {
         const std::uint64_t total = region_bytes(regions);
         if (page_bytes == 0 || pages.size() < (total + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("qwen4_exp image: the pages do not hold the image");
         }
+        const auto settle = [&] {
+            for (auto& rank : ranks) {
+                RankBinding bind(device, rank.rank);
+                CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            }
+        };
         const std::uint64_t begin = std::uint64_t(first_page) * page_bytes;
         std::uint64_t at = 0, skipped = 0;
-        for (const ImageRegion& region : regions) {
+        const auto copy_region = [&](const ImageRegion& region) {
             if (!region.device) {
                 at += region.bytes;
                 skipped += region.bytes;
-                continue;
+                return;
             }
             const auto held = static_cast<std::size_t>(
                 std::min<std::uint64_t>(region.bytes, begin > at ? begin - at : 0));
             at += held;
-            if (held == region.bytes) { continue; }
+            if (held == region.bytes) { return; }
             RankBinding bind(device, region.rank);
-            auto* device_bytes = static_cast<std::byte*>(region.device) + held;
+            const cudaStream_t stream = ranks[region.rank].stream;
+            auto* state               = static_cast<std::byte*>(region.device) + held;
             for (std::size_t left = region.bytes - held; left > 0;) {
                 const std::size_t in_page = std::min<std::size_t>(left, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                CUDA_CHECK(cudaMemcpyAsync(save ? static_cast<void*>(host) : device_bytes,
-                                           save ? static_cast<void*>(device_bytes) : host, in_page,
-                                           cudaMemcpyDefault, ranks[region.rank].stream));
-                device_bytes += in_page;
+                // The state itself may lie in host memory (--kv-resident).
+                queue_host_copy(stream, [&] {
+                    return cudaMemcpyAsync(save ? host : state, save ? state : host, in_page,
+                                           cudaMemcpyDefault, stream);
+                });
+                state += in_page;
                 left -= in_page;
                 at += in_page;
             }
+        };
+        try {
+            for (const ImageRegion& region : regions) { copy_region(region); }
+        } catch (const HostCopyRefused&) {
+            settle();
+            throw;
         }
-        for (auto& rank : ranks) {
-            RankBinding bind(device, rank.rank);
-            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
-        }
+        settle();
         return total - skipped;
     }
 
@@ -14088,14 +14098,21 @@ struct Executor::Impl {
         return copied;
     }
 
+    // A copy between a sequence's state and a snapshot's buffer, which may lie in pinned host
+    // memory (ExecutorOptions::host_snapshots): throws HostCopyRefused where the driver has no
+    // memory for it.
+    static void copy_kept(void* to, const void* from, std::size_t bytes, cudaStream_t stream) {
+        queue_host_copy(
+            stream, [&] { return cudaMemcpyAsync(to, from, bytes, cudaMemcpyDefault, stream); });
+    }
+
     // A layer's recurrent state into a snapshot's layer, on `stream`.
     static void keep_layer(const LayerState& state, SequenceSnapshot::Layer& kept,
                            cudaStream_t stream) {
         const auto regions = recurrent_regions(state);
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (regions[k].first == nullptr || kept.buffers[k].bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(kept.buffers[k].p, regions[k].first, kept.buffers[k].bytes,
-                                       cudaMemcpyDefault, stream));
+            copy_kept(kept.buffers[k].p, regions[k].first, kept.buffers[k].bytes, stream);
         }
     }
 
@@ -14109,8 +14126,7 @@ struct Executor::Impl {
             {{sequence.mtp.tail.p, &snapshot.mtp[0]}, {sequence.mtp_pending.p, &snapshot.mtp[1]}}};
         for (const auto& [live, kept] : pairs) {
             if (live == nullptr || kept->bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(save ? kept->p : live, save ? live : kept->p, kept->bytes,
-                                       cudaMemcpyDefault, stream));
+            copy_kept(save ? kept->p : live, save ? live : kept->p, kept->bytes, stream);
         }
     }
 
@@ -14130,40 +14146,46 @@ struct Executor::Impl {
                  lane.v_layer_bytes},
             }};
             for (const auto& [live, bytes] : planes) {
-                CUDA_CHECK(cudaMemcpyAsync(save ? kept : live, save ? live : kept, bytes,
-                                           cudaMemcpyDefault, stream));
+                copy_kept(save ? kept : live, save ? live : kept, bytes, stream);
                 kept += bytes;
             }
         }
     }
 
     // Copies the recurrent state between a sequence and a snapshot on the layers' streams, and
-    // waits for the copies: the paged KV and the indexer's pooled keys stay where they are, since
-    // a sequence only writes positions at or past its own. The MTP block's tail and kept stack
-    // go with them.
+    // waits for the copies, also where the driver refuses one (HostCopyRefused): the paged KV and
+    // the indexer's pooled keys stay where they are, since a sequence only writes positions at or
+    // past its own. The MTP block's tail and kept stack go with them.
     void copy_state(SequenceState& sequence, SequenceSnapshot& snapshot, bool save) {
         const auto copy = [&](void* live, SnapshotBuffer& kept, cudaStream_t stream) {
             if (live == nullptr || kept.bytes == 0) { return; }
-            CUDA_CHECK(cudaMemcpyAsync(save ? kept.p : live, save ? live : kept.p, kept.bytes,
-                                       cudaMemcpyDefault, stream));
+            copy_kept(save ? kept.p : live, save ? live : kept.p, kept.bytes, stream);
         };
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < layers.size(); ++i) {
-            each_part(sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& state) {
-                RankBinding bind(device, r);
-                const auto regions = recurrent_regions(state);
-                for (std::size_t k = 0; k < regions.size(); ++k) {
-                    copy(regions[k].first, snapshot.layers[kept].buffers[k], ranks[r].stream);
-                }
-                ++kept;
-            });
+        const auto settle = [&] {
+            for (auto& rank : ranks) {
+                RankBinding bind(device, rank.rank);
+                CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            }
+        };
+        try {
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                each_part(sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& state) {
+                    RankBinding bind(device, r);
+                    const auto regions = recurrent_regions(state);
+                    for (std::size_t k = 0; k < regions.size(); ++k) {
+                        copy(regions[k].first, snapshot.layers[kept].buffers[k], ranks[r].stream);
+                    }
+                    ++kept;
+                });
+            }
+            copy_mtp(sequence, snapshot, save);
+            copy_ring(sequence, snapshot, save);
+        } catch (const HostCopyRefused&) {
+            settle();
+            throw;
         }
-        copy_mtp(sequence, snapshot, save);
-        copy_ring(sequence, snapshot, save);
-        for (auto& rank : ranks) {
-            RankBinding bind(device, rank.rank);
-            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
-        }
+        settle();
     }
 };
 

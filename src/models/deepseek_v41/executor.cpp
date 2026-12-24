@@ -14,6 +14,7 @@
 #include "core/vmm.h"
 #include "core/weight_view.h"
 #include "core/cpu_spin_pool.h"
+#include "core/host_copy.h"
 #include "models/deepseek_v41/cpu_experts.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/deepseek_v41/vision.h"
@@ -5720,10 +5721,8 @@ struct Executor::Impl {
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
                 if (at / page_bytes < first_page) {
                     // held already
-                } else if (save) {
-                    CUDA_CHECK(cudaMemcpyAsync(host, device_bytes, in_page, cudaMemcpyDeviceToHost, stream));
                 } else {
-                    CUDA_CHECK(cudaMemcpyAsync(device_bytes, host, in_page, cudaMemcpyHostToDevice, stream));
+                    copy_image_run(device_bytes, host, in_page, save, stream);
                 }
                 device_bytes += in_page;
                 bytes -= in_page;

@@ -23,6 +23,7 @@
 // media units, then the image's bytes. In the prefix cache file, a record whose leading pages an
 // earlier record of the file holds names that record instead of repeating them.
 
+#include "core/host_copy.h"
 #include "core/host_memory.h"
 #include "core/host_pages.h"
 #include "core/snapshot_file.h"
@@ -30,6 +31,7 @@
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/observability/execution.h"
+#include "ninfer/request.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -227,6 +229,8 @@ struct ContextImageStoreOptions {
     // The stable bytes at the start of an image at a position (see above), in which images of one
     // state share pages; without a function, each image has pages of its own.
     std::function<std::uint64_t(std::uint32_t)> stable_bytes;
+    // Told of a copy the driver refused (HostCopyRefused), with the budget the store keeps.
+    std::function<void(std::uint64_t host_budget)> copy_refused;
 };
 
 // One record: this header, the profile, the family's fields, the tokens, the media units, the
@@ -262,13 +266,22 @@ static_assert(sizeof(ContextImageFileHeader) == 16);
 [[nodiscard]] inline ContextImageStoreOptions
 context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host_budget,
                             std::uint64_t host_reserve, const std::string& profile,
-                            const DeviceContext& device,
+                            const DeviceContext& device, const DiagnosticObserver& diagnostics,
                             std::function<std::uint64_t(std::uint32_t)> stable_bytes) {
     ContextImageStoreOptions out;
     out.host_budget  = host_budget;
     out.host_reserve = host_reserve;
     out.stable_bytes = std::move(stable_bytes);
     out.pinnable     = [held = &device] { return pinnable_host_memory_bytes(*held); };
+    out.copy_refused = [diagnostics](std::uint64_t budget) {
+        publish_diagnostic(
+            diagnostics, DiagnosticLevel::Warning,
+            "context cache: the driver had no memory for the copy of a prefix, which "
+            "the cache drops; the cache unpins what it does not use and keeps at "
+            "most %.0f MiB of host memory. A smaller --host-cache-mib or "
+            "--expert-cache-mib leaves room",
+            double(budget) / 1048576);
+    };
     if (!cache.disk_kv_path.empty()) {
         out.disk_dir     = cache.disk_kv_path / profile;
         out.disk_budget  = cache.disk_kv_capacity_bytes != 0 ? cache.disk_kv_capacity_bytes
@@ -377,6 +390,7 @@ public:
         profile_      = std::move(profile);
         image_bytes_  = std::move(image_bytes);
         sync_         = std::move(sync);
+        copy_refused_ = options.copy_refused;
         stable_bytes_ = options.stable_bytes;
         if (host_budget_ == 0 || options.disk_dir.empty()) { return; }
         disk_dir_     = options.disk_dir;
@@ -402,6 +416,9 @@ public:
 
     [[nodiscard]] std::uint64_t host_budget() const noexcept { return host_budget_; }
     [[nodiscard]] std::uint64_t host_used() const noexcept { return host_used_; }
+
+    // The copies of images the driver refused so far.
+    [[nodiscard]] std::uint64_t copies_refused() const noexcept { return copies_refused_; }
     // The pinned pages: those the images hold and the free ones.
     [[nodiscard]] std::uint64_t host_pinned() const noexcept {
         return std::uint64_t(free_pages_.size()) * kPageBytes + host_used_;
@@ -492,12 +509,16 @@ public:
     }
 
     // The image that serves the most, by `length(image)`, of those a prompt may resume from: in
-    // host pages, or on disk when the disk tier restores. {index, 0} when none serves.
+    // host pages, or on disk when the disk tier restores and the budget has room for it. {index, 0}
+    // when none serves.
     template <class Length>
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> best(Length&& length) const {
         std::pair<std::size_t, std::uint32_t> out{0, 0};
         for (std::size_t i = 0; i < images_.size(); ++i) {
-            if (images_[i].pages.empty() && !disk_restore_) { continue; }
+            if (images_[i].pages.empty() &&
+                (!disk_restore_ || page_rounded(images_[i].bytes) > host_budget_)) {
+                continue;
+            }
             const std::uint32_t served = length(images_[i]);
             if (served > out.second) { out = {i, served}; }
         }
@@ -525,7 +546,8 @@ public:
     // Keeps an image of the state at `position` of the sequence of `lineage`, unless the store
     // holds that prefix already or cannot make room. `save(pages, page_bytes, first)` copies the
     // image into its pages from page `first` on (those before it hold their bytes already) and
-    // returns its header. Returns the bytes copied, or nothing.
+    // returns its header. Returns the bytes copied, or nothing, also when the driver refuses the
+    // copy (HostCopyRefused).
     template <class Save>
     std::optional<std::uint64_t> put(std::vector<TokenId> tokens,
                                      std::vector<ContextMediaMark> media, PrefixReusePath path,
@@ -560,7 +582,14 @@ public:
         image.pages  = take_pages(bytes, std::move(held));
         if (image.pages.empty()) { return std::nullopt; }
         const auto pages = addresses(image);
-        image.header     = save(std::span<std::byte* const>(pages), kPageBytes, first);
+        try {
+            image.header = save(std::span<std::byte* const>(pages), kPageBytes, first);
+        } catch (const HostCopyRefused&) {
+            if (sync_) { sync_(); }
+            give_back(image);
+            give_back_pinned();
+            return std::nullopt;
+        }
         if (stable > first) { follow(lineage, image, stable); }
         image.anchor = std::make_shared<Anchor>(position);
         for (const auto& vote : lineage.votes) {
@@ -579,7 +608,9 @@ public:
     // Copies the image of `tokens` and `media` back through `load(header, pages, page_bytes)`,
     // reading it from its file first when it is only on disk; the sequence of `lineage`, which it
     // is loaded into, holds its stable pages then. Returns its bytes, or nothing when the store no
-    // longer holds it.
+    // longer holds it. When the driver refuses the copy (HostCopyRefused), the image leaves the
+    // host pages (for its file, with a disk tier), the sequence holds nothing of use and the
+    // request error says to try again.
     template <class Load>
     std::optional<std::uint64_t> load(std::span<const TokenId> tokens,
                                       std::span<const ContextMediaMark> media, Lineage& lineage,
@@ -597,8 +628,20 @@ public:
         Image& image     = images_[*at];
         const auto pages = addresses(image);
         lineage = {};
-        load(static_cast<const Header&>(image.header), std::span<std::byte* const>(pages),
-             kPageBytes);
+        try {
+            load(static_cast<const Header&>(image.header), std::span<std::byte* const>(pages),
+                 kPageBytes);
+        } catch (const HostCopyRefused& refused) {
+            if (sync_) { sync_(); }
+            write_file(image);
+            give_back(image);
+            drop_dead();
+            give_back_pinned();
+            throw RequestError(RequestErrorKind::Unavailable,
+                               std::string("the prompt's stored prefix could not return to the "
+                                           "GPU, send the request again: ") +
+                                   refused.what());
+        }
         ++demand_;
         follow(lineage, image, stable_pages(image.header.position));
         if (!image.anchor) { image.anchor = std::make_shared<Anchor>(image.header.position); }
@@ -1025,6 +1068,16 @@ private:
         behind_->changed.notify_all();
     }
 
+    // After a copy the driver refused: Windows and WSL2 charge pinned memory to the card, so the
+    // free pages go back as after a refused pin, and the store pins no more.
+    void give_back_pinned() {
+        ++copies_refused_;
+        drain_behind();
+        give_back_free_chunks();
+        stop_pinning();
+        if (copy_refused_) { copy_refused_(host_budget_); }
+    }
+
     void stop_pinning() {
         host_budget_     = std::min(host_budget_, host_pinned());
         host_reserve_    = std::min(host_reserve_, host_budget_);
@@ -1425,6 +1478,8 @@ private:
     std::filesystem::path disk_dir_;
     std::function<std::uint64_t(std::uint32_t)> image_bytes_, stable_bytes_;
     std::function<void()> sync_;
+    std::function<void(std::uint64_t)> copy_refused_;
+    std::uint64_t copies_refused_ = 0;
     std::function<std::optional<std::uint64_t>()> pinnable_;
     std::unique_ptr<Behind> behind_; // joined in the destructor, before any page goes
     std::vector<std::unique_ptr<HostPages>> chunks_;

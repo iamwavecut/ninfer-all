@@ -327,6 +327,7 @@ void ProgramImpl::spill_owner_to_disk(const SequenceState& sequence,
         }
     } catch (...) {
         // The owner's memory is released after this returns; nothing may still read it.
+        synchronize(transfer_streams);
         disk_kv->wait_idle();
     }
 }

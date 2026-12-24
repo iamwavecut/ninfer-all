@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_wait.h"
+#include "core/host_copy.h"
 #include "core/host_kv_arena.h"
 #include "ninfer/request.h"
 
@@ -933,19 +934,20 @@ void DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t plane_begi
                 for (std::size_t row = 0; row < rows; ++row) {
                     std::byte* h       = host_ptr + row * row_pitch;
                     unsigned char* d   = device_ptr + row * device_pitch;
-                    CUDA_CHECK(cudaMemcpyAsync(to_host ? static_cast<void*>(h) : d,
+                    queue_host_copy(stream, [&] {
+                        return cudaMemcpyAsync(to_host ? static_cast<void*>(h) : d,
                                                to_host ? static_cast<const void*>(d) : h, width,
-                                               kind, stream));
+                                               kind, stream);
+                    });
                 }
                 return;
             }
-            if (to_host) {
-                CUDA_CHECK(cudaMemcpy2DAsync(host_ptr, row_pitch, device_ptr, device_pitch, width,
-                                             rows, cudaMemcpyDeviceToHost, stream));
-            } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(device_ptr, device_pitch, host_ptr, row_pitch, width,
-                                             rows, cudaMemcpyHostToDevice, stream));
-            }
+            queue_host_copy(stream, [&] {
+                return to_host ? cudaMemcpy2DAsync(host_ptr, row_pitch, device_ptr, device_pitch,
+                                                   width, rows, cudaMemcpyDeviceToHost, stream)
+                               : cudaMemcpy2DAsync(device_ptr, device_pitch, host_ptr, row_pitch,
+                                                   width, rows, cudaMemcpyHostToDevice, stream);
+            });
         };
         if (this->geometry().device_plane_order == PagedKVPlaneOrder::PageMajor) {
             copy(host_plane_base, device_base + local * plane.nb[3], plane.nb[3],

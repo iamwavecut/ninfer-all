@@ -1505,6 +1505,11 @@ private:
     std::array<HybridLaneState, kMaximumConcurrency> hybrid_lanes_;
     runtime::prefix_cache::CacheCostModel hybrid_cost_;
     double hybrid_coalesce_wait_seconds_ = 0.0;
+    // The driver had no memory for a restore from the Host tier (HostCopyRefused): until then,
+    // requests resume only from what the Device holds, and nothing is prefetched.
+    std::chrono::steady_clock::time_point hybrid_restores_resume_{};
+    void pause_hybrid_restores() noexcept;
+    [[nodiscard]] bool hybrid_restores_paused() const noexcept;
     std::filesystem::path hybrid_file_;
     std::string hybrid_fingerprint_;
     std::optional<HybridCachePersistence> hybrid_shutdown_save_;

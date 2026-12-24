@@ -215,6 +215,7 @@ struct RuntimeStats {
     std::uint64_t hybrid_endpoints_created       = 0;
     std::uint64_t hybrid_host_image_writes       = 0;
     std::uint64_t hybrid_host_block_writes       = 0;
+    std::uint64_t hybrid_host_copies_refused     = 0;
     std::uint64_t hybrid_host_image_restores     = 0;
     std::uint64_t hybrid_host_block_restores     = 0;
     std::uint64_t hybrid_host_write_bytes        = 0;

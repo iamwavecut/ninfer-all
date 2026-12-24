@@ -5,6 +5,7 @@
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/host_copy.h"
 #include "core/image_blocks.h"
 #include "core/paged_kv_page.h"
 #include "core/pdl_scope.h"
@@ -2688,12 +2689,8 @@ struct Executor::Impl {
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
                 if (at / page_bytes < first_page) {
                     // held already
-                } else if (save) {
-                    CUDA_CHECK(cudaMemcpyAsync(host, device_bytes, in_page,
-                                               cudaMemcpyDeviceToHost, stream));
                 } else {
-                    CUDA_CHECK(cudaMemcpyAsync(device_bytes, host, in_page,
-                                               cudaMemcpyHostToDevice, stream));
+                    copy_image_run(device_bytes, host, in_page, save, stream);
                 }
                 device_bytes += in_page;
                 bytes -= in_page;
@@ -2975,8 +2972,16 @@ void Executor::copy_team_image(std::uint32_t sequence, std::uint32_t position,
                                       checkpoint, first_page, at);
         }
     };
-    for (std::uint32_t block = 0; block < impl_->image_blocks(position); ++block) { part(block); }
-    part(std::nullopt);
+    try {
+        for (std::uint32_t block = 0; block < impl_->image_blocks(position); ++block) {
+            part(block);
+        }
+        part(std::nullopt);
+    } catch (const HostCopyRefused&) {
+        // The store gives the pages back once rank 0's stream is empty: it waits for the others.
+        team_->serial_join();
+        throw;
+    }
     team_->serial_join();
 }
 
