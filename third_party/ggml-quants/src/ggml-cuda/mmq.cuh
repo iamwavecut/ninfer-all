@@ -502,6 +502,21 @@ static constexpr __device__ int ggml_cuda_mmq_grid_bytes(const ggml_type type, c
 
 // ------------------------------------------------------------
 
+// NInfer: whether Q6_K's tiles of J columns store each scale once, load two weight fragments at a time and, up to 64
+// columns, stage their activations (ggml_cuda_mmq_async_y_only). The values are the same; Blackwell's tiles of up to 64
+// columns keep the older form, against which an RTX 5090 lost up to 4 %.
+static constexpr __host__ __device__ bool ggml_cuda_mmq_q6_K_lean(const int J, const int arch) {
+    return J > 64 || arch < GGML_CUDA_CC_BLACKWELL;
+}
+
+static constexpr __device__ bool ggml_cuda_mmq_q6_K_lean(const int J) {
+#if defined(__CUDA_ARCH__)
+    return ggml_cuda_mmq_q6_K_lean(J, __CUDA_ARCH__);
+#else
+    return ggml_cuda_mmq_q6_K_lean(J, 0);
+#endif
+}
+
 #include "mmq-load-tiles.cuh"
 #include "mmq-vec-dot.cuh"
 
@@ -1107,11 +1122,12 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_async_tiles_supported(
     return ggml_cuda_mmq_async_row_bytes(type) != 0 && J % 16 == 0 && J <= 128 && !fallback;
 }
 
-// NInfer: tile_y-only cp.async double-buffering for Q6_K (whose 210B blocks don't fit 8B/16B x_raw staging
-// within 99 KiB SMEM at J=128). Adds only tile_y_next (+18.4 KiB at J=128 -> 74.5 KiB <= 99 KiB).
+// NInfer: Q6_K's blocks of 210 bytes start on 2 bytes, so cp.async cannot stage its weights; the loop stages the
+// activation tiles alone. At J = 128 that gained 1 to 3 % in products of more than 128 columns on an RTX 3060, 3090
+// and 4090 and lost as much at 65 to 128, and up to 3 % at 65 to 256 on an RTX 5090.
 static constexpr __host__ __device__ bool ggml_cuda_mmq_async_y_only(
-        const ggml_type type, const int J, const bool fallback) {
-    return type == GGML_TYPE_Q6_K && J % 16 == 0 && J <= 128 && !fallback;
+        const ggml_type type, const int J, const bool fallback, const int arch) {
+    return type == GGML_TYPE_Q6_K && J % 16 == 0 && J <= 64 && !fallback && ggml_cuda_mmq_q6_K_lean(J, arch);
 }
 
 static __host__ bool ggml_cuda_mmq_async_tiles_available(const int cc) {
@@ -1262,7 +1278,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             cp_async_wait_all();
             __syncthreads();
         }
-    } else if constexpr (ggml_cuda_mmq_async_y_only(type, J, fallback)) { // NInfer
+    } else if constexpr (ggml_cuda_mmq_async_y_only(type, J, fallback, __CUDA_ARCH__)) { // NInfer
         int * tile_y_next = tile_x + ggml_cuda_mmq_get_tile_x_ints<type, J, fallback, prec_src1>() + ggml_cuda_mmq_grid_bytes(type, J, experts)/int(sizeof(int));
 
         if (kb0_start < kb0_stop) {
@@ -1846,8 +1862,8 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_y_padded = GGML_PAD(nbs_y, config.nthreads*sizeof(int));
     const size_t nbs_async = async_tiles && ggml_cuda_mmq_async_tiles_supported(config.type, config.J, config.fallback) ?
         nbs_y_padded + size_t(config.I)*ggml_cuda_mmq_async_row_bytes(config.type) :
-        (!async_tiles && ggml_cuda_mmq_async_tiles_available(cc) && ggml_cuda_mmq_async_y_only(config.type, config.J, config.fallback) ?
-            nbs_y_padded : 0);
+        (!async_tiles && ggml_cuda_mmq_async_tiles_available(cc) &&
+         ggml_cuda_mmq_async_y_only(config.type, config.J, config.fallback, ggml_cuda_highest_compiled_arch(cc)) ? nbs_y_padded : 0);
     return nbs_ids + GGML_PAD(nbs_x, 8) + nbs_y_padded + grid + nbs_async;
 }
 

@@ -1187,13 +1187,17 @@ template <ggml_type type, int J, bool fallback, bool shared = false> static __de
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
             const int k0 = k00 + k01;
 
-            // Single ldmatrix.x4 (tile<16,8>) loads both m16n8k16 A halves bit-identically (halves LDSM count).
-            tile<16, 8, int> A_wide;
-            load_ldmatrix(A_wide, x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
-            A[n][k01/4 + 0].x[0] = A_wide.x[0];
-            A[n][k01/4 + 0].x[1] = A_wide.x[1];
-            A[n][k01/4 + 1].x[0] = A_wide.x[2];
-            A[n][k01/4 + 1].x[1] = A_wide.x[3];
+            if constexpr (ggml_cuda_mmq_q6_K_lean(J)) { // NInfer: one ldmatrix.x4 loads both fragments.
+                tile<16, 8, int> A_wide;
+                load_ldmatrix(A_wide, x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+                A[n][k01/4 + 0].x[0] = A_wide.x[0];
+                A[n][k01/4 + 0].x[1] = A_wide.x[1];
+                A[n][k01/4 + 1].x[0] = A_wide.x[2];
+                A[n][k01/4 + 1].x[1] = A_wide.x[3];
+            } else {
+                load_ldmatrix(A[n][k01/4 + 0], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + 0),         sram_stride);
+                load_ldmatrix(A[n][k01/4 + 1], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + tile_A::J), sram_stride);
+            }
         }
 
 #pragma unroll
@@ -1226,46 +1230,23 @@ template <ggml_type type, int J, bool fallback, bool shared = false> static __de
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
         if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
         std::conditional_t<shared, int, float> tmp[ntx][tile_C::ne] = {{0}};
-
-        constexpr bool vec_y_df = (!shared && MMQ_TILE_Y_K % 4 == 0 && MMQ_TILE_NE_K == 4 * QI8_1);
-        float4 dB4[vec_y_df ? tile_C::ne/2 : 1];
-        float  dB_half[shared ? tile_C::ne/2 : 1];
-
-        if constexpr (shared) {
-#pragma unroll
-            for (int l = 0; l < tile_C::ne/2; ++l) {
-                const int j = j0 + tile_C::get_j(l);
-                dB_half[l] = y_df[j*MMQ_TILE_Y_K];
-            }
-        } else if constexpr (vec_y_df) {
-#pragma unroll
-            for (int l = 0; l < tile_C::ne/2; ++l) {
-                const int j = j0 + tile_C::get_j(l);
-                // Single 16B LDS.128 per l (0 bank conflicts) instead of 4x LDS.32 inside k01.
-                dB4[l] = *(const float4 *) (y_df + j*MMQ_TILE_Y_K);
-            }
-        }
+        float dB_half[tile_C::ne/2];
 
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
             tile_B B[2];
-            float dB[shared ? 1 : tile_C::ne/2];
+            float dB[tile_C::ne/2];
 
             // Here load_generic is faster than load_ldmatrix.
             load_generic(B[0], y_qs + j0*MMQ_TILE_Y_K + 0         + k01, MMQ_TILE_Y_K);
             load_generic(B[1], y_qs + j0*MMQ_TILE_Y_K + tile_B::J + k01, MMQ_TILE_Y_K);
 
-            if constexpr (!shared) {
 #pragma unroll
-                for (int l = 0; l < tile_C::ne/2; ++l) {
-                    if constexpr (vec_y_df) {
-                        const int ki = k01 / QI8_1;
-                        dB[l] = (ki == 0) ? dB4[l].x : (ki == 1) ? dB4[l].y : (ki == 2) ? dB4[l].z : dB4[l].w;
-                    } else {
-                        const int j = j0 + tile_C::get_j(l);
-                        dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
-                    }
-                }
+            for (int l = 0; l < tile_C::ne/2; ++l) {
+                const int j = j0 + tile_C::get_j(l);
+
+                dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                if (k01 == 0) { dB_half[l] = dB[l]; }
             }
 
 #pragma unroll
