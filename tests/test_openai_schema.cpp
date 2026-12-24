@@ -1737,6 +1737,15 @@ int test_common_objects() {
                                                                     ["input_modalities"] ==
                               vision_input,
                       "a --vision server did not advertise image and video input");
+    ModelDescription unloaded;
+    unloaded.id            = "asleep";
+    unloaded.max_model_len = 65536;
+    unloaded.status        = "unloaded";
+    unloaded.loaded_facts  = false;
+    const Json listed      = Json::parse(make_model_object(unloaded, 7));
+    failures += check(listed["max_model_len"] == 65536 && listed["context_length"] == 65536 &&
+                          listed["status"]["value"] == "unloaded" && !listed.contains("meta"),
+                      "a model that is not loaded lost its context limit");
     const Json error = Json::parse(make_error_body(
         ApiError{.status = 400, .message = "bad", .param = "messages", .code = "invalid"}));
     failures += check(error["error"]["param"] == "messages" && error["error"]["code"] == "invalid",

@@ -301,6 +301,11 @@ Json model_json(const ModelDescription& model, std::int64_t created) {
                     {"created", created},
                     {"owned_by", "ninfer"},
                     {"status", model_status_json(model)}};
+        if (model.max_model_len != 0) {
+            for (const char* key : {"max_model_len", "context_window", "context_length"}) {
+                out[key] = model.max_model_len;
+            }
+        }
         if (!model.path.empty()) { out["path"] = model.path; }
         if (!model.aliases.empty()) { out["aliases"] = model.aliases; }
         return out;

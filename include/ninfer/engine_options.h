@@ -536,6 +536,8 @@ struct ModelSuspendOptions {
     // Default for a suspend that does not say: a generation request arriving while suspended
     // resumes the model and then runs, instead of failing as Unavailable.
     bool auto_resume = true;
+    // A family without suspend loads with `enabled` off, where it is refused otherwise.
+    bool where_supported = false;
 };
 
 // Host and disk experts: how a decode or verification call gets the routed experts the device
