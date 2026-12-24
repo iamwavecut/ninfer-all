@@ -241,13 +241,16 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   `ram-hot` keeps the rows a profile ranks first in a RAM budget
   ([the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)). A model started without its table is
   refused; `--no-ngram-table` overrides that, an experimental mode with no practical use.
-- **Two GPUs.** Q2_0 fits two 24 GB cards; IQ3_S needs two of 32 GB. On two RTX 3090s the file's drafts
-  decode 1.21 to 1.46 times as fast as `--spec none`, with the same answers
+- **Two GPUs.** Q2_0 fits two 24 GB cards; IQ3_S needs two of 32 GB. On two RTX 3090s (350 W, PCIe 4.0
+  x8, December 24, 2026, without the n-gram table) the file takes 20.7 and 19.7 GiB of the cards and
+  decodes six prompts of 77 to 26,483 tokens at 161 to 237 tok/s, against 130 to 140 with
+  `--spec none`, with the same answers
   ([DFlash2](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#dflash2-speculative-decoding)).
   `--no-tensor-parallel --spec mtp --draft-tokens 3 --draft-min-p 0.5` makes each GPU a pipeline stage
-  instead, which on those cards reads long prompts faster and decodes slower: a pass crosses between
-  them once, not twice in every layer
+  instead: a pass crosses between them once, not twice in every layer
   ([dividing the layers](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)).
+  There the first token after 26,483 tokens came in 5.9 s against 7.5 s, and the same prompts decoded at
+  178 to 222 tok/s, on average as fast.
 - **Drafting.** With host experts on one GPU the engine drafts by itself, up to four tokens a round with
   the DFlash2 drafter of the published artifacts. `--spec dflash2 --draft-tokens 4 --draft-min-p 0.7`
   asks for the same with every expert on one GPU.
@@ -391,6 +394,10 @@ ninfer-serve --config configs/gemma4-26b-a4b.ini
 # streamed from RAM, no drafts.
 ninfer-serve --config configs/gemma4-26b-a4b-16gb.ini
 ```
+
+On an RTX 3090 (350 W) the first file takes 19.9 GiB of the card. One request decoded 410 tok/s on code,
+301 on prose, 289 after 4,048 tokens and 201 after 26,381; four at once decoded 422 tok/s together (256
+greedy tokens each, one run, December 24, 2026).
 
 On an RTX 5060 Ti (16 GB, 180 W) the second file takes 15.1 GiB of the card. It decoded 157 tok/s
 after prompts of about 40 tokens, 148 after 4,097 (first token after 0.71 s) and 120 after 30,027 (256
