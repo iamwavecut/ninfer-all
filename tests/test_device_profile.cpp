@@ -494,6 +494,35 @@ void test_wide_tables() {
     ninfer::ops::install_device_route_profile(nullptr);
 }
 
+// A workspace plan asks whether some width of a span takes a schedule; the bands before it, the
+// compiled ones of an empty name among them, do not end the search.
+void test_spans() {
+    using ninfer::ops::device_route_takes;
+    ninfer::ops::DeviceRouteProfile profile = sample_profile();
+    profile.routes["span"] = {{256, ""}, {1024, "bf16"}, {2048, ""}, {4096, "bf16"}};
+    ninfer::ops::install_device_route_profile(
+        std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
+    expect(device_route_takes("span", "bf16", 129, 2048) &&
+               device_route_takes("span", "bf16", 1024, 1024) &&
+               device_route_takes("span", "bf16", 1, 257) &&
+               device_route_takes("span", "bf16", 1025, 2049),
+           "a span finds the schedule of a band behind an empty one");
+    expect(!device_route_takes("span", "bf16", 1, 256) &&
+               !device_route_takes("span", "bf16", 1025, 2048) &&
+               !device_route_takes("span", "bf16", 4097, 8192) &&
+               !device_route_takes("span", "bf16", 2049, 2048),
+           "a span without a width of the schedule finds none");
+    expect(!device_route_takes("span", "packed", 1, 4096) &&
+               !device_route_takes("missing", "bf16", 1, 4096),
+           "a span knows neither another schedule nor another key");
+    {
+        const ninfer::ops::DeviceRouteForce force("missing", "bf16");
+        expect(device_route_takes("missing", "bf16", 1, 1), "a forced route answers for a span");
+    }
+    ninfer::ops::install_device_route_profile(nullptr);
+    expect(!device_route_takes("span", "bf16", 1, 4096), "no profile, no schedule");
+}
+
 } // namespace
 
 int main() {
@@ -508,6 +537,7 @@ int main() {
     test_schema_versions_on_disk();
     test_bands_and_force();
     test_wide_tables();
+    test_spans();
     if (failures != 0) {
         std::cerr << failures << " device profile check(s) failed\n";
         return 1;

@@ -47,4 +47,14 @@ inline constexpr CublasPrefillFamily kCublasAttnInput{"w4_cublas/q4_q5_attn_inpu
                                                       std::int32_t min_tokens,
                                                       std::int32_t max_tokens);
 
+// The exact products of NVFP4 matrices (nvfp4_cublas_exact) have no compiled gate: a device profile
+// names their widths, past this many tokens, for the shapes it measured and for no other
+// (`nvfp4_cublas/<rows>x<k>`, ops/linear/nvfp4/nvfp4_general_routes.h).
+inline constexpr std::int32_t kNvfp4CublasFloorTokens = 128;
+
+// Whether some call of min_tokens..max_tokens columns of a [rows, cols] matrix takes that route on
+// the current device; false before Ampere and where cuBLAS cannot start.
+[[nodiscard]] bool nvfp4_cublas_exact_takes(std::int32_t rows, std::int32_t cols,
+                                            std::int32_t min_tokens, std::int32_t max_tokens);
+
 } // namespace ninfer::ops::detail

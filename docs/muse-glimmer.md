@@ -40,8 +40,8 @@ ninfer-serve "$model" --port 8080
 
 On a 24 GB RTX 4090 the weights take 17.8 GiB of the device with the vision tower and the
 drafter (1.7 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
-memory). With one sequence, an F16 cache of 65,536 tokens leaves 3.05 GiB free, one of 131,072
-tokens (`configs/muse-glimmer.ini`) 1.98 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.70 GiB
+memory). With one sequence, an F16 cache of 65,536 tokens leaves 2.96 GiB free, one of 131,072
+tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.61 GiB
 (`--memory-plan`). On an RTX 5090, one sequence of 8,192 tokens with prompt chunks of 2,048 takes
 508 MiB of workspace without drafts.
 
@@ -827,29 +827,31 @@ ninfer "$MODEL" --messages "$P2" --max-context 12288 --temperature 0 --max-new 3
 
 One greedy `ninfer` request a row with a document of the given length and 128 new tokens
 (`--max-context 65536 --temperature 0`, F16 KV, no drafts), every card at its default power limit,
-builds of 2026-12-19, the Quadro's of 2026-12-22:
+builds of 2026-12-19, the Quadro's of 2026-12-22 and the rows of 4,080 and 63,807 tokens of
+2026-12-24:
 
 | Card | Matrices | Input tokens | First token | Prompt tok/s | Decode tok/s |
 |---|---|---:|---:|---:|---:|
-| RTX 5090, 600 W | W4A4 MLPs (default) | 4,097 | 0.42 s | 9,800 | 117.1 |
-| | | 64,000 | 8.0 s | 7,970 | 109.0 |
-| | `--nvfp4-w4a16` | 4,097 | 1.1 s | 3,590 | 116.4 |
+| RTX 5090, 600 W | W4A4 MLPs (default) | 4,080 | 0.43 s | 9,540 | 116.9 |
+| | | 63,807 | 8.2 s | 7,760 | 108.5 |
+| | `--nvfp4-w4a16` | 4,080 | 1.1 s | 3,770 | 116.5 |
+| | | 63,807 | 17.7 s | 3,600 | 108.0 |
 | | `--nvfp4-w4a8-int` | 4,097 | 1.0 s | 3,910 | 111.4 |
 | | | 64,000 | 17.7 s | 3,620 | 103.9 |
-| RTX 4090, 450 W | W4A16 (default) | 4,097 | 1.7 s | 2,370 | 68.2 |
-| | | 64,000 | 28.9 s | 2,210 | 65.0 |
-| | `--fast-prefill` | 4,097 | 1.3 s | 3,050 | 68.1 |
-| | | 64,000 | 22.7 s | 2,820 | 65.0 |
-| RTX 3090, 350 W | W4A16 (default) | 4,097 | 2.9 s | 1,400 | 54.6 |
-| | | 64,000 | 49.6 s | 1,290 | 49.2 |
-| | `--nvfp4-w4a8-int` | 4,097 | 3.1 s | 1,340 | 59.9 |
-| | | 64,000 | 52.7 s | 1,210 | 53.6 |
+| RTX 4090, 450 W | W4A16 (default) | 4,080 | 1.6 s | 2,500 | 68.3 |
+| | | 63,807 | 26.6 s | 2,400 | 65.1 |
+| | `--fast-prefill` | 4,080 | 1.4 s | 3,000 | 68.3 |
+| | | 63,807 | 23.0 s | 2,780 | 65.0 |
+| RTX 3090, 350 W | W4A16 (default) | 4,080 | 3.3 s | 1,220 | 56.8 |
+| | | 63,807 | 55.9 s | 1,140 | 51.5 |
+| | `--nvfp4-w4a8-int` | 4,080 | 3.0 s | 1,350 | 60.2 |
+| | | 63,807 | 52.2 s | 1,220 | 54.4 |
 | Tesla V100-SXM2 32 GB, 300 W | W4A16 (default) | 4,097 | 3.8 s | 1,080 | 20.7 |
 | | | 64,000 | 62.9 s | 1,020 | 20.3 |
 | Quadro RTX 6000, 260 W | W4A16 (default) | 4,097 | 4.6 s | 888 | 32.6 |
 | | | 64,000 | 85.7 s | 747 | 29.5 |
 
-On the RTX 3090 `--nvfp4-w4a8-int` adds 9 to 10% to the decode rate and 4 to 6% to the time to
+On the RTX 3090 `--nvfp4-w4a8-int` adds 6% to the decode rate and takes 7 to 10% off the time to
 the first token, for +0.027% perplexity ([above](#numerical-checks)); on the RTX 5090 it is slower
 than the default in both. For the Tesla P40, see the [document](#document-summaries) and
 [server](#parallel-requests) tables.
@@ -862,7 +864,8 @@ is the same, and on an RTX 5090 and an RTX 3090 every rate stays within 0.6% of 
 
 The W4A16 products take their kernel from the number of tokens, and the matrix's K (4,096, 6,656 or
 19,968) is known to the kernel. Every schedule of a width keeps that width's order of FP32 sums, so
-the choice between them never changes the output.
+the choice between them never changes the output. Prompts through cuBLAS are the exception
+([below](#nvfp4-prompts-through-cublas)).
 
 | Tokens | Kernel |
 |---|---|
@@ -875,7 +878,48 @@ the choice between them never changes the output.
 Ampere and Ada cards widen each pair of weights with its scale in BF16, where the product is exact.
 The card's [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)
 chooses among the schedules of 17–64 tokens (`nvfp4_general_mid`) and of prompts
-(`nvfp4_general_prefill`).
+(`nvfp4_general_prefill`), and sends a prompt's products to cuBLAS (`nvfp4_cublas`).
+
+#### NVFP4 prompts through cuBLAS
+
+Where the card's device profile measured it faster, a prompt pass of more than 128 rows widens the
+rows of a block's W4A16 matrix to BF16, up to 128 MiB of them at a time, and multiplies them with
+cuBLAS. BF16 holds every E2M1 code times its E4M3 scale exactly, and the sums are FP32, so the
+products lose nothing. cuBLAS adds in an order of its own: the last bits of a sum can differ from
+the kernels' above, and with them a greedy text. Over 95,557 tokens of WikiText in windows of 4,096
+the perplexity went from 5.87644 to 5.87674 on an RTX 4090 and from 5.87663 to 5.87641 on an
+RTX 3090.
+
+Tokens a pass must have before a matrix takes the route, by the built-in profiles:
+
+| Matrix (rows x K) | RTX 4090 | RTX 3090 | RTX A5000 |
+|---|---:|---:|---:|
+| gate and up, 39,936 x 6,656 | 1,025 | 513 | 257 |
+| down, 6,656 x 19,968 | 513 | 513 | 257 |
+| attention input, 8,704 x 6,656 | 2,049 | 1,025 | 513 |
+| attention output, 6,656 x 4,096 | 1,025 | 2,049 | 257 |
+
+`ninfer-calibrate` measures the route on any card from Ampere on. The workspace grows by up to
+128 MiB, and a start that lacks the memory for them keeps NInfer's kernels. Startup runs one
+product, because cuBLAS sets up a data type at its first one, for about 0.1 s. A rank's share under
+`--tensor-parallel` has other shapes and keeps NInfer's kernels, unless a split gives it exactly one
+of those above: two RTX 3090 read 4,081 and 15,991 tokens at 1,800–1,950 tok/s either way.
+
+An RTX 5090 runs its MLPs W4A4, so its profile takes the route for the gate, up and down matrices
+under `--nvfp4-w4a16` alone, from 1,025 tokens on. Its attention output (W4A16 by default) read
+prompts 1% faster this way, too little for the start's 0.1 s, and keeps the kernels.
+
+Prompt tok/s without drafts, F16 KV, stock power limits, Linux, CUDA 13.4, both runs of each:
+
+| Prompt | RTX 4090, 450 W | RTX 3090, 350 W | RTX A5000, 230 W | RTX 5090, 600 W, `--nvfp4-w4a16` |
+|---|---:|---:|---:|---:|
+| 4,080 tokens, NInfer's kernels | 2,410 / 2,390 | 1,120 / 1,110 | 989 / 940 | 3,500 / 3,500 |
+| 4,080 tokens, cuBLAS | 2,460 / 2,450 | 1,180 / 1,170 | 1,300 / 1,300 | 3,760 / 3,760 |
+| 15,995 tokens, NInfer's kernels | 2,370 / 2,370 | 1,100 / 1,090 | 939 / 927 | 3,500 / 3,500 |
+| 15,995 tokens, cuBLAS | 2,520 / 2,520 | 1,220 / 1,220 | 1,350 / 1,360 | 3,850 / 3,850 |
+
+The replies to the shorter prompt were the same text; to the longer one they differed on the
+RTX 4090 and the RTX A5000. The device had 0.13 GiB less free after startup.
 
 #### Batched NVFP4 projections
 
@@ -901,13 +945,12 @@ between 32 and 33 active slots.
 
 `--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8
 tensor cores, as `--nvfp4-w4a8-int` runs every pass, and leaves decode, verification and the head
-on their routes: an RTX 4090 reached the first token of the 64,000-token document in 22.7 s
-instead of 28.9 s (table above), with 44 MiB more workspace. A pass of 64 rows or fewer, such as
+on their routes: an RTX 4090 reached the first token of the 63,807-token document in 23.0 s
+instead of 26.6 s (table above). A pass of 64 rows or fewer, such as
 the span that closes the reasoning or a short turn, keeps the default routes, which are faster
 there. Over 63,260 tokens of WikiText the
-mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes: on an RTX 3090
-the int8 prompt passes took 52.7 s against the default's 49.6 s, and
-Blackwell's W4A4 MLPs are faster than both ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
+mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes. Blackwell's W4A4
+MLPs are faster than these products, and an RTX 3090 runs them under `--nvfp4-w4a8-int` ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 ### GSQ-RCO IQ3_XXS
 

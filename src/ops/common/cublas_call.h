@@ -38,6 +38,9 @@ public:
     CublasCall(const CublasCall&)            = delete;
     CublasCall& operator=(const CublasCall&) = delete;
 
+    // Whether cuBLAS runs on the current device, which this call starts if need be.
+    [[nodiscard]] static bool starts() { return bool(CublasCall(nullptr, std::nothrow)); }
+
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] cublasHandle_t handle() const noexcept { return handle_; }
 

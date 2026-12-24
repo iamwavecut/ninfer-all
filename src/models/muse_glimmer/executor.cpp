@@ -28,6 +28,8 @@
 #include "ops/kv_cache/row128_rotate.h"
 #include "ops/linear/gguf/ggml_fattn.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
+#include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 
 #include <cuda_fp16.h>
 
@@ -83,6 +85,13 @@ bool takes_nvfp4_int8(const ops::SingleProjectionWeight& w) {
 // --nvfp4-w4a8-int: such a projection runs on the int8 tensor cores at every width.
 void route_nvfp4_int8(ops::SingleProjectionWeight& w) {
     if (takes_nvfp4_int8(w)) { w.policy = ops::LinearPolicy::AllowNvfp4Int8; }
+}
+
+// Whether some call of first..last rows multiplies projection w by BF16 rows through cuBLAS, as the
+// card's profile chooses among the A16 routes.
+bool takes_exact_cublas(const ops::SingleProjectionWeight& w, int first, int last) {
+    return w.policy == ops::LinearPolicy::A16Only && ops::detail::nvfp4_cublas_supported(w.weight) &&
+           ops::detail::nvfp4_cublas_exact_takes(w.weight.n, w.weight.k, first, last);
 }
 
 // --int4-w4a8: a packed INT4 projection in the tensor cores' order takes INT8 activations at every
@@ -314,6 +323,9 @@ struct Executor::Impl {
     DeviceBuffer logits_bf16;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
+    // Whether the workspace holds BF16 rows for cuBLAS (nvfp4_cublas_exact), the one part of it that
+    // prompt passes can do without.
+    bool cublas_slabs = true;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::array<bool, 2> paired_rows{}; // 8 and 16 rows
@@ -748,6 +760,10 @@ struct Executor::Impl {
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+            if (cublas_slabs && workspace_bytes + launch_reserve() > free_bytes) {
+                cublas_slabs    = false;
+                workspace_bytes = std::max(plan_workspace(), vision_peak());
+            }
             if (workspace_bytes + launch_reserve() > free_bytes) {
                 throw InsufficientMemory(
                     "Muse Glimmer: the workspace of " + std::to_string(workspace_bytes >> 20) +
@@ -1079,13 +1095,15 @@ struct Executor::Impl {
         return std::max<std::size_t>(options.prefill_chunk, std::size_t(decode_rows()));
     }
 
-    [[nodiscard]] static std::size_t linear_bytes(const ops::SingleProjectionWeight& w,
-                                                  int columns) {
+    [[nodiscard]] std::size_t linear_bytes(const ops::SingleProjectionWeight& w,
+                                           int columns) const {
+        // Without its BF16 rows an A16 product of these shapes takes no workspace.
+        if (takes_exact_cublas(w, 1, columns) && !exact_rows(w, 1, columns)) { return 0; }
         return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
                                                     w.policy, 1, std::max(columns, 1));
     }
 
-    [[nodiscard]] static std::size_t linear_bytes(const JointProjection& w, int columns) {
+    [[nodiscard]] std::size_t linear_bytes(const JointProjection& w, int columns) const {
         if (w.parts.size() == 1) { return linear_bytes(w.parts.front(), columns); }
         std::vector<ops::detail::GgufShape> shapes;
         for (const auto& part : w.parts) {
@@ -1106,7 +1124,7 @@ struct Executor::Impl {
                                                     prompt_policy(w), 1, std::max(columns, 1));
     }
 
-    [[nodiscard]] static std::size_t prompt_linear_bytes(const JointProjection& w, int columns) {
+    [[nodiscard]] std::size_t prompt_linear_bytes(const JointProjection& w, int columns) const {
         return w.parts.size() == 1 ? prompt_linear_bytes(w.parts.front(), columns)
                                    : linear_bytes(w, columns);
     }
@@ -1162,6 +1180,10 @@ struct Executor::Impl {
         for (const LayerPlan& p : layers) {
             linear = std::max(
                 {linear, linear_bytes(p.gate_up, int(mlp_rows)), linear_bytes(p.down, int(t))});
+            if (exact_middle(p.gate_up, 1, int(t))) { // its slab of rows
+                linear = std::max(linear, ops::detail::nvfp4_cublas_exact_bytes(
+                                              width, p.gate_up.parts.front().weight.k));
+            }
             if (kv_heads > 0) {
                 linear = std::max({linear, linear_bytes(p.qkvg, int(t)),
                                    linear_bytes(p.output, int(t))});
@@ -1356,6 +1378,25 @@ struct Executor::Impl {
         return first == nullptr ? nullptr : first + row;
     }
 
+    // Whether some prompt pass of first..last rows multiplies block projection w by BF16 rows through
+    // cuBLAS. fast_prefill takes such passes to the int8 tensor cores.
+    [[nodiscard]] bool exact_rows(const ops::SingleProjectionWeight& w, int first, int last) const {
+        return cublas_slabs && !(options.fast_prefill && takes_nvfp4_int8(w)) &&
+               takes_exact_cublas(w, first, last);
+    }
+
+    // The same for the gate and up matrix, which mlp_middle takes by slabs of rows.
+    [[nodiscard]] bool exact_middle(const JointProjection& w, int first, int last) const {
+        return w.parts.size() == 1 && width % 128 == 0 && exact_rows(w.parts.front(), first, last);
+    }
+
+    // The gate rows a pass of t rows takes at a time there, with as many up rows: whole 128-row
+    // tiles in the plane of kMlpRows tokens.
+    [[nodiscard]] int exact_slab(int t) const {
+        const auto rows = std::int64_t(std::min(t, kMlpRows)) * width / t / 128 * 128;
+        return std::clamp(int(rows), 128, width);
+    }
+
     // The MLP's middle rows of rows mlp_x, BF16 [T][width] for the down product: its [gate; up]
     // product in planes of kMlpRows tokens, whose room it gives back, and SwiGLU.
     [[nodiscard]] const __nv_bfloat16* mlp_middle(const LayerPlan& p, const __nv_bfloat16* mlp_x,
@@ -1366,10 +1407,27 @@ struct Executor::Impl {
         const int rows = std::min(t, kMlpRows);
         auto* gate_up  = static_cast<float*>(
             workspace->alloc_bytes(std::size_t(rows) * 2 * width * 4).data);
+        const Tensor in(const_cast<__nv_bfloat16*>(mlp_x), DType::BF16, {hidden, t});
+        const int slab = exact_slab(t);
+        if (!gemv_order && exact_middle(p.gate_up, t, t) &&
+            ops::detail::nvfp4_cublas_exact_fits(*workspace, slab, hidden)) {
+            // Every token against a slab of gate rows and the same up rows: a plane of tokens would
+            // widen the whole matrix again.
+            const Weight& w = p.gate_up.parts.front().weight;
+            for (int row = 0; row < width; row += slab) {
+                const int n = std::min(slab, width - row);
+                ops::detail::nvfp4_cublas_exact(in, w, row, n, gate_up, DType::FP32, 2 * n,
+                                                *workspace, stream);
+                ops::detail::nvfp4_cublas_exact(in, w, width + row, n, gate_up + n, DType::FP32,
+                                                2 * n, *workspace, stream);
+                kernels::swiglu(gate_up, t, n, mid + row, width, stream);
+            }
+            return mid;
+        }
         for (int at = 0; at < t; at += kMlpRows) {
             const int n = std::min(kMlpRows, t - at);
             project(mlp_x + std::int64_t(at) * hidden, p.gate_up, gate_up, n, gemv_order);
-            kernels::swiglu(gate_up, n, width, mid + std::int64_t(at) * width, stream);
+            kernels::swiglu(gate_up, n, width, mid + std::int64_t(at) * width, width, stream);
         }
         return mid;
     }
@@ -2456,6 +2514,31 @@ struct Executor::Impl {
         pages->trim(sequence, std::max(tokens, positions.at(sequence)));
     }
 
+    // A few rows of a matrix whose prompt passes go through cuBLAS (nvfp4_cublas_exact): the
+    // library sets up the products of a data type at the first one, for about 0.1 s.
+    void warm_cublas() {
+        constexpr std::int32_t t = ops::detail::kNvfp4CublasFloorTokens + 1;
+        const auto widest        = std::int32_t(options.prefill_chunk);
+        const auto whole         = [](const JointProjection& w) {
+            return w.parts.size() == 1 ? &w.parts.front() : nullptr;
+        };
+        for (const LayerPlan& p : layers) {
+            for (const ops::SingleProjectionWeight* w :
+                 {whole(p.qkvg), whole(p.gate_up), &p.output, &p.down}) {
+                if (w == nullptr || !exact_rows(*w, t, widest)) { continue; }
+                auto scope       = workspace->scope();
+                const auto k     = w->weight.k;
+                const auto bytes = std::size_t(k) * t * sizeof(__nv_bfloat16);
+                const Tensor x(workspace->alloc_bytes(bytes).data, DType::BF16, {k, t});
+                void* rows = workspace->alloc_bytes(std::size_t(128) * t * 4).data;
+                CUDA_CHECK(cudaMemsetAsync(x.data, 0, bytes, stream));
+                ops::detail::nvfp4_cublas_exact(x, w->weight, 0, 128, rows, DType::FP32, 128,
+                                                *workspace, stream);
+                return;
+            }
+        }
+    }
+
     void warm_up() {
         // The prompt route once (kernels load at first launch), under fast_prefill also a pass wide
         // enough for its int8 route, then each decode batch's graph and each verification width's.
@@ -2465,6 +2548,7 @@ struct Executor::Impl {
         const std::vector<std::int32_t> prompt(std::min<std::uint32_t>(options.prefill_chunk, 16),
                                                2);
         forward(0, prompt, 1);
+        warm_cublas();
         if (options.fast_prefill) {
             positions[0] = 0;
             const std::vector<std::int32_t> wide(

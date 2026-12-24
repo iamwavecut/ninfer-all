@@ -83,6 +83,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
             if (ops::detail::nvfp4_general_measures_prefill(shape)) {
                 add(std::string(shape.prefill), {"packed"});
             }
+            if (!shape.cublas.empty()) { add(std::string(shape.cublas), {"bf16"}); }
         }
         // Hyper-connection reads of up to eight tokens on an sm_90+ card, per matrix format and
         // hidden width: the three narrow launches against the thread-block cluster pair.

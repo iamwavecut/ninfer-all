@@ -1,7 +1,10 @@
 #include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
 
 #include "ninfer/ops/linear_policy.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
+#include "ops/linear/nvfp4/nvfp4_general_routes.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -64,6 +67,18 @@ std::int32_t cublas_prefill_first_width(const CublasPrefillFamily& family, std::
         if (taken != 0) { return taken; }
     }
     return 0;
+}
+
+bool nvfp4_cublas_exact_takes(std::int32_t rows, std::int32_t cols, std::int32_t min_tokens,
+                              std::int32_t max_tokens) {
+    const Nvfp4GeneralShape& shape = nvfp4_general_shape(rows, cols, true);
+    if (shape.cublas.empty() || shape.rows != rows || shape.k != cols ||
+        current_device_pre_turing() || turing_shapes_here()) {
+        return false;
+    }
+    return device_route_takes(shape.cublas, "bf16",
+                              std::max(min_tokens, kNvfp4CublasFloorTokens + 1), max_tokens) &&
+           CublasCall::starts();
 }
 
 } // namespace ninfer::ops::detail
