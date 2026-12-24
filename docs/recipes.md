@@ -138,8 +138,8 @@ The official `groupwise-int` artifact and the GSQ-RCO IQ3_S release.
 # The official artifact on a 24 GB card: DFlash2 with five drafts over 192,512 tokens of rk4v4.
 ninfer-serve --config configs/qwen3.8-27b-dflash2.ini
 
-# GSQ-RCO IQ3_S: MTP over 176,128 tokens of rk8v4.
-ninfer-serve --config configs/qwen3.8-27b-iq3s-mtp.ini
+# GSQ-RCO IQ3_S on a 24 GB card: the native 262,144 tokens in rk8v4, DFlash2 with five drafts.
+ninfer-serve --config configs/qwen3.8-27b-iq3s.ini
 ```
 
 - **The official artifact with `rk8v4`.** The same speculation fits 131,072 tokens on an RTX 4090.
@@ -147,8 +147,10 @@ ninfer-serve --config configs/qwen3.8-27b-iq3s-mtp.ini
 - **More context with a drafter.** `--full-draft-head --ngram-draft-tokens 0` drafts through the full
   output head without copy drafting and gives back about 0.8 GiB with DFlash2: 167,936 tokens of
   `rk8v4` on an RTX 4090 ([largest context](https://iamwavecut.github.io/ninfer-all/docs/performance.html#largest-context)).
-- **IQ3_S.** It holds 413,696 tokens of `rk8v4` with MTP 3 on an RTX 4090, drafts with
-  `--spec dflash2 --draft-tokens 5` as well, and `--vision` adds images.
+- **IQ3_S.** Its file leaves the drafter to the engine: DFlash2 with five drafts on Ampere and newer
+  cards, MTP on older ones. On an RTX A5000 it took 20.3 GiB and answered a prompt of 255,067 tokens.
+  With `--spec mtp --draft-tokens 3` it holds 413,696 tokens of `rk8v4` on an RTX 4090, and
+  `--vision` adds images.
   With [INT8 KV and one request](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings), DFlash2 led at 512 tokens
   with five drafts on the RTX 4090 and seven on the RTX 5090. At 32,768 tokens the highest
   medians came from MTP 3 on the RTX 4090 and DFlash2 5 on the RTX 5090.
@@ -164,12 +166,15 @@ identity, so the Qwen3.8-27B recipes above serve them too. CRACK is smaller (16.
 # (--vision --vision-residency overlay --vision-max-merged 12288).
 ninfer-serve --config configs/qwen3.8-27b-abliterated.ini
 
-# HauhauCS Aggressive: DFlash2 with seven drafts over 32,768 tokens.
+# HauhauCS Aggressive: DFlash2 with seven drafts over 131,072 tokens of rk4v4.
 ninfer-serve --config configs/qwen3.8-27b-hauhaucs.ini
 
-# MXFP8-CRACK: MTP over 32,768 tokens.
+# MXFP8-CRACK: MTP over 196,608 tokens of rk8v4.
 ninfer-serve --config configs/qwen3.8-27b-crack.ini
 ```
+
+On an RTX A5000 (24 GB, December 24, 2026) the HauhauCS file took 21.3 GiB and answered a prompt of
+125,067 tokens; CRACK with a larger window, 221,184 tokens, took 23.1 GiB and answered one of 215,067.
 
 ## Looped Qwen3.8-27B
 
@@ -177,7 +182,8 @@ The [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html
 Bonsai 2.5 PTQ1_0 serving four requests.
 
 ```bash
-# Three passes with LoopCD and DFlash2's seven drafts: 167.2 tok/s on an RTX 4090.
+# Three passes with LoopCD and DFlash2's seven drafts over 65,536 tokens of rk8v4: 22 GiB of a 24 GB
+# card, 167.2 tok/s on an RTX 4090.
 ninfer-serve --config configs/looped-qwen3.8-27b-dflash2.ini
 
 # Looped Bonsai 2.5 PTQ1_0 with MTP: four requests over 32,768 tokens each on a 24 GB card,
