@@ -22,10 +22,10 @@ class DigitTokens {
 public:
     DigitTokens() = default;
 
-    // `bytes(id)` gives a token's text, `encode(text)` a text's tokens, and `vocabulary` is one past
-    // the last token. The tokens of "1000" show the grouping; one of another kind leaves no digit
-    // tokens. Of several tokens with one text (Gemma's byte tokens come before its digits) the
-    // tokenizer writes the one `encode` gives.
+    // `bytes(id)` gives a token's text, empty for an id the vocabulary skips, `encode(text)` a
+    // text's tokens, and `vocabulary` is one past the last token. The tokens of "1000" show the
+    // grouping; one of another kind leaves no digit tokens. Of several tokens with one text
+    // (Gemma's byte tokens come before its digits) the tokenizer writes the one `encode` gives.
     template<class Bytes, class Encode>
     DigitTokens(TokenId vocabulary, Bytes&& bytes, Encode&& encode) {
         const std::vector<TokenId> thousand = encode(std::string_view("1000"));
