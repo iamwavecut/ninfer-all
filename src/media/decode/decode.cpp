@@ -400,7 +400,9 @@ public:
         (void)receive();
     }
 
-    Image rgb(const AVFrame* frame, int orientation, bool composite_alpha = false) {
+    // The frame as upright RGB, a transparent one over white: the color that a file stores under
+    // its clear pixels is none of the picture. png_decode.cpp does the same.
+    Image rgb(const AVFrame* frame, int orientation) {
         const int width  = frame->width;
         const int height = frame->height;
         if (width <= 0 || height <= 0) {
@@ -414,8 +416,8 @@ public:
         out.height = height;
         const AVPixFmtDescriptor* descriptor =
             av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
-        const bool alpha = composite_alpha && descriptor != nullptr &&
-                           (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
+        const bool alpha =
+            descriptor != nullptr && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         const AVPixelFormat destination_format = alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
         AvImageBuffer converted(width, height, destination_format);
         sws_ = sws_getCachedContext(sws_, width, height, static_cast<AVPixelFormat>(frame->format),
@@ -876,7 +878,7 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
     out.frames.reserve(plan.indices.size());
     const VideoScan scan = scan_video(bytes, policy, plan,
                                       [&](Decoder& decoder, const AVFrame* frame, int orientation) {
-                                          Image image = decoder.rgb(frame, orientation, true);
+                                          Image image = decoder.rgb(frame, orientation);
                                           if (transform) { transform(image); }
                                           out.frames.push_back(std::move(image));
                                       });
