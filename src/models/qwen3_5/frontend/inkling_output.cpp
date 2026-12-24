@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 
 #include <nlohmann/json.hpp>
 
@@ -114,8 +115,9 @@ bool read_call(const nlohmann::ordered_json& call, std::string_view forced,
     }
     if (!forced.empty() && name->get_ref<const std::string&>() != forced) { return false; }
     out = GeneratedToolCall{.name           = name->get<std::string>(),
-                            .arguments_json = arguments == call.end() ? std::string("{}")
-                                                                      : arguments->dump()};
+                            .arguments_json = arguments == call.end()
+                                                  ? std::string("{}")
+                                                  : text::dump_exact_json(*arguments)};
     return true;
 }
 
@@ -167,7 +169,7 @@ bool InklingMarkers::content(std::int32_t token) const noexcept {
 }
 
 bool parse_inkling_call(std::string_view region, std::string_view forced, GeneratedToolCall& out) {
-    return read_call(nlohmann::ordered_json::parse(region, nullptr, false), forced, out);
+    return read_call(text::parse_exact_json(region), forced, out);
 }
 
 bool parse_closed_inkling_call(std::string_view region, std::string_view forced,
@@ -175,10 +177,7 @@ bool parse_closed_inkling_call(std::string_view region, std::string_view forced,
     repaired = false;
     if (parse_inkling_call(region, forced, out)) { return true; }
     const std::optional<std::string> closed = close_trailing_containers(region);
-    if (!closed ||
-        !read_call(nlohmann::ordered_json::parse(*closed, nullptr, false), forced, out)) {
-        return false;
-    }
+    if (!closed || !read_call(text::parse_exact_json(*closed), forced, out)) { return false; }
     repaired = true;
     return true;
 }
