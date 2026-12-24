@@ -939,6 +939,8 @@ int test_messages_and_media() {
     };
     failures +=
         check(content_rejected("assistant", "image_url"), "assistant media history rejected");
+    failures +=
+        check(content_rejected("assistant", "video_url"), "assistant video history rejected");
     failures += check(content_rejected("system", "image_url"),
                       "system media rejected at protocol boundary");
 
@@ -967,8 +969,11 @@ int test_messages_and_media() {
 
     body["messages"].back()["content"] = Json::array(
         {Json{{"type", "video_url"}, {"video_url", "https://example.test/capture.mp4"}}});
-    failures += check(api_error([&] { (void)parse(body); }).code == "modality_not_supported",
-                      "tool result video remains outside the Chat compatibility extension");
+    const GenerationRequest tool_video = parse(body).generation;
+    failures += check(tool_video.messages.back().role == ninfer::ChatRole::Tool &&
+                          tool_video.messages.back().content.size() == 1 &&
+                          tool_video.messages.back().content[0].kind == ContentKind::Video,
+                      "a tool result's video is a media part of its turn");
 
     body = base_request();
     body["messages"][0]["content"] =

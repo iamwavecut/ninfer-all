@@ -557,6 +557,13 @@ ChatTurn parse_function_call_output_item(
                 part.source   = parse_image_source(value, part);
                 apply_shared_breakpoint(part, value, breakpoint_count);
                 turn.content.push_back(std::move(part));
+            } else if (type == "input_video") {
+                ContentPart part;
+                part.kind     = ContentKind::Video;
+                part.type_raw = type;
+                part.source   = parse_video_source(value);
+                apply_shared_breakpoint(part, value, breakpoint_count);
+                turn.content.push_back(std::move(part));
             } else if (type == "input_file") {
                 bad_request("tool result input_file requires a Files API", "input",
                             "file_inputs_not_supported");

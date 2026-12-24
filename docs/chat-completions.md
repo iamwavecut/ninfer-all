@@ -25,8 +25,8 @@ The endpoint supports:
 - string content and ordered text/refusal parts; adjacent parts are preserved without inserted
   separators, except on DeepSeek-V4.1, whose format puts a blank line between the parts of a
   message, and empty wire content remains an empty turn;
-- User `image_url` parts, tool-result `image_url` parts used by compatible clients, and the User
-  `video_url` extension using data URIs, or HTTP(S) URLs on a server started with
+- `image_url` parts and the `video_url` extension in User messages and in tool results, using data
+  URIs, or HTTP(S) URLs on a server started with
   [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls); image `detail` `auto`, `high` or `low` (see
   [image detail](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#image-detail));
 - nonnegative `max_completion_tokens` and the legacy `max_tokens` spelling; zero performs prompt
