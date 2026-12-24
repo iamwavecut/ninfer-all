@@ -60,7 +60,8 @@ public:
     explicit Mistral5ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    // `ended_by_model`: the turn ended with the model's stop token, not at a limit or a stop string.
+    // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
+    // the caller's stop tokens or strings.
     [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
