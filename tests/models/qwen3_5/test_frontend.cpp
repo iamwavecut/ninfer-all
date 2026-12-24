@@ -1129,6 +1129,53 @@ int test_developer_role_without_template_support() {
     return failures;
 }
 
+// A template may leave a developer message out without raising, everywhere or only after the first
+// message; the instruction then renders as the system message in its place. What the template does
+// with the text of a role it prints is its own matter.
+int test_developer_role_left_out() {
+    const auto compiled = [](std::string_view printed) {
+        return fi::CompiledChatTemplate::resolve(
+            "{% for m in messages %}{% if " + std::string(printed) +
+            " %}<|im_start|>{{ m.role }}\n{{ m.content|replace('<x>', '') }}<|im_end|>\n"
+            "{% endif %}{% endfor %}");
+    };
+    constexpr std::string_view kKnown = "m.role in ('system', 'user', 'assistant')";
+    const auto nowhere                = compiled(kKnown);
+    const auto in_front =
+        compiled(std::string(kKnown) + " or (m.role == 'developer' and loop.first)");
+    const auto everywhere = compiled("true");
+    const auto text       = [](const fi::CompiledChatTemplate& chat,
+                         std::initializer_list<std::pair<ninfer::ChatRole, const char*>> turns) {
+        std::vector<fi::ChatMessage> messages;
+        for (const auto& [role, content] : turns) messages.push_back(chat_message(role, content));
+        return chat.render(messages, {.add_generation_prompt = false}).text;
+    };
+    using enum ninfer::ChatRole;
+    int failures = 0;
+    for (const auto* chat : {&nowhere, &in_front}) {
+        failures += check(
+            text(*chat, {{System, "s"}, {Developer, "d"}, {User, "q"}}) ==
+                    text(*chat, {{System, "s"}, {System, "d"}, {User, "q"}}) &&
+                text(*chat, {{User, "q"}, {Assistant, "a"}, {Developer, "d"}, {User, "r"}}) ==
+                    text(*chat, {{User, "q"}, {Assistant, "a"}, {System, "d"}, {User, "r"}}) &&
+                text(*chat, {{Developer, "d"}, {User, "q"}, {Developer, "e"}}) ==
+                    text(*chat, {{System, "d"}, {User, "q"}, {System, "e"}}),
+            "a developer message that the template leaves out did not render as a system one");
+    }
+    failures += check(text(nowhere, {{Developer, "d"}, {User, "q"}}) ==
+                              text(nowhere, {{System, "d"}, {User, "q"}}) &&
+                          text(in_front, {{Developer, "d"}, {User, "q"}})
+                              .starts_with("<|im_start|>developer\nd"),
+                      "a leading developer message changed its role where the template prints it");
+    failures += check(text(in_front, {{Developer, "d"}, {User, "q"}, {Developer, " "}}) ==
+                          text(in_front, {{Developer, "d"}, {User, "q"}}),
+                      "an empty developer message that the template leaves out counted as lost");
+    failures += check(text(everywhere, {{User, "q"}, {Developer, "<x>"}})
+                          .ends_with("<|im_start|>developer\n<|im_end|>\n"),
+                      "a developer message whose text the template removes changed its role");
+    return failures;
+}
+
 int test_repeated_special_tokens_scan_linearly() {
     constexpr std::string_view token = "<|image_pad|>";
     std::string text;
@@ -6089,6 +6136,7 @@ int main() {
     failures += test_shared_vocabulary();
     failures += test_rendered_special_tokens();
     failures += test_developer_role_without_template_support();
+    failures += test_developer_role_left_out();
     failures += test_repeated_special_tokens_scan_linearly();
     failures += test_bounded_tokenizer_prefix();
     failures += test_context_capacity_guard();

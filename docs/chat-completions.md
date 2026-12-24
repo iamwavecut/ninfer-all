@@ -185,7 +185,9 @@ tokens of text, so a block inside its reasoning stays reasoning.
 Messages enter the selected template in their input order, except that a Gemma 4 assistant message
 with both text and tool calls enters it as two messages of one turn, so that its text renders before
 the calls ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
-their original positions. With `--assistant-prefill` a final assistant
+their original positions. A template without the `developer` role, one that raises on it or leaves
+the message out (DeepSeek-V4.1's, Inkling 2's, Mistral 5's), gets the message as a system message in
+the same place. With `--assistant-prefill` a final assistant
 message is an assistant prefill, as on `/v1/messages`: generation continues that turn in place
 instead of opening a new assistant turn after it. The prefill must be text only, and a prefill whose
 thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or

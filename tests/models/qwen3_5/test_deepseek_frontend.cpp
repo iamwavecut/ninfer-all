@@ -12,7 +12,9 @@
 // encoding/encoding.py encodes it (the fixture's `expected`, written by that script), thinking or
 // not, at each reasoning effort, with and without preserved reasoning, with images between text
 // blocks; a thinking prompt opens
-// reasoning, and a forced call opens its DSML invoke after a closed reasoning block.
+// reasoning, and a forced call opens its DSML invoke after a closed reasoning block. A developer
+// message renders as the system message in its place, also by the text without a branch for other
+// roles that artifacts store.
 //
 // Prompt and output: a Frontend over a byte vocabulary with DeepSeek's marker tokens tokenizes the
 // prompt with those tokens, routes the text before the model's </think> token to reasoning and
@@ -314,24 +316,29 @@ std::vector<fi::ChatMessage> messages_of(const OrderedJson& item) {
     return messages;
 }
 
-fi::CompiledChatTemplate compiled_template() {
+fi::CompiledChatTemplate compiled_template(const std::string& source = chat_template()) {
     return fi::CompiledChatTemplate::resolve(
-        chat_template(), "deepseek_v41",
+        source, "deepseek_v41",
         Json{{"bos_token", std::string(kBos)}, {"eos_token", std::string(kEos)}});
+}
+
+fi::ChatRenderOptions options_of(const OrderedJson& item) {
+    fi::ChatRenderOptions options;
+    options.tool_call_syntax  = fi::ToolCallSyntax::DeepSeek; // the frontend's choice
+    options.enable_thinking   = item.at("thinking").get<bool>();
+    options.reasoning_effort  = effort(item);
+    options.preserve_thinking = item.value("preserve_thinking", false);
+    for (const OrderedJson& tool : item.value("tools", OrderedJson::array())) {
+        options.tool_jsons.push_back(tool.dump());
+    }
+    return options;
 }
 
 void test_chat_template() {
     const auto compiled     = compiled_template();
     const OrderedJson cases = OrderedJson::parse(read_fixture("chat_cases.json"));
     for (const OrderedJson& item : cases) {
-        fi::ChatRenderOptions options;
-        options.tool_call_syntax  = fi::ToolCallSyntax::DeepSeek; // the frontend's choice
-        options.enable_thinking   = item.at("thinking").get<bool>();
-        options.reasoning_effort  = effort(item);
-        options.preserve_thinking = item.value("preserve_thinking", false);
-        for (const OrderedJson& tool : item.value("tools", OrderedJson::array())) {
-            options.tool_jsons.push_back(tool.dump());
-        }
+        const fi::ChatRenderOptions options = options_of(item);
         const std::string label =
             item.at("name").get<std::string>() +
             (*options.enable_thinking ? " thinking" : " chat") +
@@ -348,6 +355,50 @@ void test_chat_template() {
             expect(rendered.starts_in_reasoning == opens, label + ": starts_in_reasoning");
         } catch (const std::exception& error) { expect(false, label + ": " + error.what()); }
     }
+}
+
+// Every system message of the fixture's conversations, alone and with the others, sent as a
+// developer message: in front, after another instruction, after an answer, and last.
+void test_developer_messages() {
+    constexpr std::string_view kUnknownRole =
+        "    {%- else -%}\n        {{- raise_exception('Unknown role: ' ~ message.role) -}}\n";
+    const std::string current = chat_template();
+    std::string stored        = current;
+    const std::size_t branch  = stored.find(kUnknownRole);
+    expect(branch != std::string::npos, "the template refuses an unknown role");
+    if (branch != std::string::npos) { stored.erase(branch, kUnknownRole.size()); }
+    const OrderedJson cases = OrderedJson::parse(read_fixture("chat_cases.json"));
+    std::size_t rendered    = 0;
+    for (const std::string& source : {current, stored}) {
+        const auto compiled = compiled_template(source);
+        for (const OrderedJson& item : cases) {
+            const std::vector<fi::ChatMessage> messages = messages_of(item);
+            std::vector<std::size_t> systems;
+            for (std::size_t i = 0; i < messages.size(); ++i) {
+                if (messages[i].role == ninfer::ChatRole::System) { systems.push_back(i); }
+            }
+            const fi::ChatRenderOptions options = options_of(item);
+            for (std::size_t mask = 1; mask < std::size_t{1} << systems.size(); ++mask) {
+                std::vector<fi::ChatMessage> sent = messages;
+                for (std::size_t k = 0; k < systems.size(); ++k) {
+                    if ((mask >> k & 1U) != 0) { sent[systems[k]].role = ninfer::ChatRole::Developer; }
+                }
+                const std::string label = item.at("name").get<std::string>() + " developer " +
+                                          std::to_string(mask) + (source == stored ? " stored" : "");
+                try {
+                    const fi::RenderedChat prompt = compiled.render(sent, options);
+                    const std::string expected    = item.at("expected");
+                    expect(prompt.text == expected,
+                           label + " renders\n" + prompt.text + "\ninstead of\n" + expected);
+                    expect(prompt.message_boundaries ==
+                               compiled.render(messages, options).message_boundaries,
+                           label + ": message boundaries");
+                    ++rendered;
+                } catch (const std::exception& error) { expect(false, label + ": " + error.what()); }
+            }
+        }
+    }
+    expect(rendered >= 40, "the fixture's conversations hold system messages");
 }
 
 void test_efforts_and_forced_call() {
@@ -1017,6 +1068,7 @@ int main() {
         test_pretokenizer();
         test_run_reuse();
         test_chat_template();
+        test_developer_messages();
         test_image_processing();
         test_image_prompt();
         test_efforts_and_forced_call();

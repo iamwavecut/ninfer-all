@@ -119,27 +119,37 @@ struct ProbedEfforts {
     CompiledChatTemplate::DisableEffort disable = CompiledChatTemplate::DisableEffort::None;
 };
 
+// The text of a small conversation with a generation prompt, rendered at resolve to learn how the
+// template behaves; nothing where the template raises.
+std::optional<std::string> probe_render(const text::JinjaTemplate& compiled,
+                                        const Json& special_tokens, Json messages,
+                                        Json context = Json::object()) {
+    std::vector<std::string> control_variables;
+    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
+    context["continue_final_message"] = false;
+    context["messages"]               = std::move(messages);
+    context["add_generation_prompt"]  = true;
+    context.update(special_tokens);
+    try {
+        return compiled.render(context, {.control_variables = control_variables}).text;
+    } catch (const std::exception&) { return std::nullopt; }
+}
+
+Json probe_message(std::string_view role, std::string_view content = "probe") {
+    return Json{{"role", role}, {"content", content}};
+}
+
 // Renders a one-message chat once per effort to learn which thinking efforts and which disable
 // keyword ("none", "off", or omitted) the template accepts without raising. A template that cannot
 // render the probe without an effort says nothing about its efforts, so every effort stays accepted.
 ProbedEfforts probe_accepted_efforts(const text::JinjaTemplate& compiled,
                                      const Json& special_tokens) {
-    std::vector<std::string> control_variables;
-    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
-    const text::TemplateRenderOptions execution{.control_variables = control_variables};
-    const Json messages = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
-    const auto renders  = [&](bool enable_thinking, std::optional<std::string_view> effort) {
-        Json context               = Json::object();
-        context["enable_thinking"] = enable_thinking;
+    const auto renders = [&](bool enable_thinking, std::optional<std::string_view> effort) {
+        Json context{{"enable_thinking", enable_thinking}};
         if (effort) context["reasoning_effort"] = *effort;
-        context["continue_final_message"] = false;
-        context["messages"]               = messages;
-        context["add_generation_prompt"]  = true;
-        context.update(special_tokens);
-        try {
-            (void)compiled.render(context, execution);
-            return true;
-        } catch (const std::exception&) { return false; }
+        return probe_render(compiled, special_tokens, Json::array({probe_message("user")}),
+                            std::move(context))
+            .has_value();
     };
     constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
     ProbedEfforts out{.accepted = kAll, .disable = CompiledChatTemplate::DisableEffort::None};
@@ -164,20 +174,36 @@ ProbedEfforts probe_accepted_efforts(const text::JinjaTemplate& compiled,
 // reasoning block there as `<think></think>`, Qwen3.5's as `<think>\n\n</think>\n\n`.
 ReasoningLayout probe_reasoning_layout(const text::JinjaTemplate& compiled,
                                        const Json& special_tokens) {
-    std::vector<std::string> control_variables;
-    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
-    const text::TemplateRenderOptions execution{.control_variables = control_variables};
-    Json context                      = Json::object();
-    context["enable_thinking"]        = false;
-    context["continue_final_message"] = false;
-    context["messages"] = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
-    context["add_generation_prompt"] = true;
-    context.update(special_tokens);
-    try {
-        return compiled.render(context, execution).text.ends_with("<think></think>")
-                   ? ReasoningLayout::Compact
-                   : ReasoningLayout::Spaced;
-    } catch (const std::exception&) { return ReasoningLayout::Spaced; }
+    const auto prompt = probe_render(compiled, special_tokens, Json::array({probe_message("user")}),
+                                     Json{{"enable_thinking", false}});
+    return prompt && prompt->ends_with("<think></think>") ? ReasoningLayout::Compact
+                                                          : ReasoningLayout::Spaced;
+}
+
+// Renders an instruction in front of a conversation and after an answer, as a developer and as a
+// system message, to find where the template prints which.
+CompiledChatTemplate::DeveloperRole probe_developer_role(const text::JinjaTemplate& compiled,
+                                                         const Json& special_tokens) {
+    using DeveloperRole = CompiledChatTemplate::DeveloperRole;
+    constexpr std::string_view kInstruction = "instruction-probe";
+    const auto prints = [&](std::string_view role, bool first) {
+        Json messages = Json::array({probe_message(role, kInstruction), probe_message("user")});
+        if (!first) {
+            messages.insert(messages.begin(), {probe_message("user"), probe_message("assistant")});
+        }
+        const auto prompt = probe_render(compiled, special_tokens, std::move(messages));
+        return prompt && prompt->find(kInstruction) != std::string::npos;
+    };
+    bool own = false, system = false;
+    for (const bool first : {true, false}) {
+        if (prints("developer", first)) {
+            own = true;
+        } else if (prints("system", first)) {
+            system = true;
+        }
+    }
+    if (!system) return DeveloperRole::Own;
+    return own ? DeveloperRole::OwnThenSystem : DeveloperRole::System;
 }
 
 void merge_option(Json& context, std::string_view key, const Json& value) {
@@ -296,6 +322,20 @@ bool same_prefix(const text::TemplateOutput& lhs, const text::TemplateOutput& rh
     }
 }
 
+bool has_text(const ChatMessage& message) {
+    return std::any_of(message.parts.begin(), message.parts.end(), [](const ChatPart& part) {
+        return part.text.find_first_not_of(" \t\r\n\f\v") != std::string::npos;
+    });
+}
+
+// Whether the output holds bytes of the input string that carries `tag`, or the place where
+// trimming collapsed them.
+bool prints_source(const text::TemplateOutput& output, std::uint32_t tag) {
+    const auto tagged = [&](const auto& mark) { return mark.tag == tag; };
+    return std::any_of(output.regions.begin(), output.regions.end(), tagged) ||
+           std::any_of(output.boundary_mappings.begin(), output.boundary_mappings.end(), tagged);
+}
+
 bool real_user(const ChatMessage& message) {
     if (message.role != ChatRole::User) return false;
     if (message.has_media()) return true;
@@ -343,23 +383,27 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
     result.accepted_efforts_   = probed.accepted;
     result.disable_effort_     = probed.disable;
     result.reasoning_layout_   = probe_reasoning_layout(result.compiled_, result.special_tokens_);
+    result.developer_role_     = probe_developer_role(result.compiled_, result.special_tokens_);
     return result;
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
                                           ChatRenderOptions options,
                                           const PreparationControl& control) const {
+    // A developer message is a system-level instruction, so a template without the role (the
+    // upstream Qwen templates raise on it, DeepSeek-V4.1's leaves the message out) gets it as a
+    // system message; a template that refuses the system role as well still fails.
+    const bool developer =
+        std::any_of(messages.begin(), messages.end(), [](const ChatMessage& message) {
+            return message.role == ChatRole::Developer;
+        });
+    if (developer && developer_role_ == DeveloperRole::System) {
+        return render_as(messages, options, control, true);
+    }
     try {
         return render_as(messages, options, control, false);
     } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
-        // The upstream Qwen templates raise on the developer role. A developer message is a
-        // system-level instruction, so a template that refuses it gets it as one; a template
-        // that refuses the system role as well still fails.
-        if (std::none_of(messages.begin(), messages.end(), [](const ChatMessage& message) {
-                return message.role == ChatRole::Developer;
-            })) {
-            throw;
-        }
+        if (!developer) throw;
         return render_as(messages, options, control, true);
     }
 }
@@ -416,12 +460,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
             message.role != ChatRole::Assistant || message.tool_calls.empty()) {
             return false;
         }
-        const bool shown =
-            message.has_media() ||
-            std::any_of(message.parts.begin(), message.parts.end(), [](const ChatPart& part) {
-                return part.text.find_first_not_of(" \t\r\n\f\v") != std::string::npos;
-            });
-        if (!shown) return false;
+        if (!message.has_media() && !has_text(message)) return false;
         return message.reasoning_content.empty() || !context.value("preserve_thinking", false) ||
                std::none_of(messages.begin() + static_cast<std::ptrdiff_t>(index) + 1,
                             messages.end(),
@@ -606,6 +645,14 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         ~StopProbes() { stop.store(true, std::memory_order_relaxed); }
     } stop_on_exit{stop_probes};
     auto output = compiled_.render(context, execution);
+    if (developer_role_ == DeveloperRole::OwnThenSystem && !developer_as_system) {
+        for (std::size_t i = 0; i < messages.size(); ++i) {
+            if (messages[i].role == ChatRole::Developer && has_text(messages[i]) &&
+                !prints_source(output, sources[i].tag)) {
+                throw std::invalid_argument("chat template leaves out a developer message");
+            }
+        }
+    }
     auto layout = inspect_prompt_layout(output, media, reasoning_layout_);
     if (continuation) {
         const auto content = unique_output_region(output, sources.back().tag);
