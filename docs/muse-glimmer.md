@@ -117,6 +117,12 @@ reasoning. A [thinking budget](https://iamwavecut.github.io/ninfer-all/docs/opti
 masks `=self` in the next recipient. The sampler takes the release's temperature 1, top-p 0.95
 and top-k 64.
 
+The effort and the tools stand in the system message, ahead of the conversation. A request with
+another effort, with thinking off or with `tool_choice` `none` is a different prompt from there on
+and reuses nothing stored after that line, so a one-token request that warms the
+[context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) needs the settings of
+the chat it prepares. `ninfer-serve` logs both (`thinking`, `tools`) when a request starts.
+
 Tool calls follow the release's ATEM markup. The tools are declared in the system prompt; each call
 is a message of its own, addressed to the tool:
 
