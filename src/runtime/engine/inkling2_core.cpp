@@ -1302,13 +1302,15 @@ struct Inkling2Core::Impl {
             ++(slot.request->decoding ? decoding : prefilling);
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
+        const std::uint32_t kv_pages  = device_kv_pages(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
-        stats.device_kv_occupied_tokens = kv_tokens;
+        stats.device_kv_occupied_tokens     = kv_tokens;
+        stats.device_main_kv_occupied_pages = kv_pages;
     }
 
     // Drops every stored image of a prefix of the request's prompt.
