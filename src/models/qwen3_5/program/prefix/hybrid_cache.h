@@ -54,7 +54,7 @@ struct HybridCacheCounters {
     std::uint64_t endpoints_created   = 0;
     std::uint64_t host_image_writes   = 0;
     std::uint64_t host_block_writes   = 0;
-    std::uint64_t host_writes_refused = 0; // copies to the Host tier the driver had no memory for
+    std::uint64_t host_copies_refused = 0; // to or from the Host tier, for want of memory
     std::uint64_t host_image_restores = 0;
     std::uint64_t host_block_restores = 0; // prefetched blocks included
     std::uint64_t prefetched_blocks   = 0;
@@ -188,6 +188,8 @@ public:
     // Enqueues the batch in the order a forward pass reads it: a prelude (the snapshot tail, every
     // backend page, and the image's continuation hidden and DFlash state), then each model layer's
     // KV planes or recurrent state, recording an event after the prelude and after every layer.
+    // Throws HostCopyRefused (core/host_copy.h) where the driver has no memory for a copy; the
+    // caller then calls abort_restore().
     void submit_restore();
 
     [[nodiscard]] bool restore_open() const noexcept { return restore_.open; }
@@ -207,6 +209,9 @@ public:
     void order_after_restore(std::uint64_t ticket, cudaStream_t consumer) const;
     // Waits for any submitted copies of the staged batch and returns every destination.
     void abort_restore() noexcept;
+
+    void count_refused_restore() noexcept { ++counters_.host_copies_refused; }
+
     // Hands a submitted batch of blocks to the cache without a consumer: a prefetch for a request
     // still waiting (spec §6.6). Its nodes stay Filling and pinned until poll() sees it land.
     void detach_prefetch();

@@ -412,7 +412,7 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
     } catch (const HostCopyRefused&) {
         // The snapshot stays on the Device alone.
         abandon();
-        ++counters_.host_writes_refused;
+        ++counters_.host_copies_refused;
         return false;
     } catch (...) {
         abandon();
@@ -465,7 +465,7 @@ void HybridPrefixCache::start_block_host_writes(std::span<const NodeRef> nodes, 
         CUDA_CHECK(cudaEventRecord(write.done, transfer));
     } catch (const HostCopyRefused&) {
         abandon();
-        ++counters_.host_writes_refused;
+        ++counters_.host_copies_refused;
         return;
     } catch (...) {
         abandon();

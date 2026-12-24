@@ -4,6 +4,7 @@
 // hybrid_cache.{h,cpp}.
 
 #include "core/device_wait.h"
+#include "core/host_copy.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/context_work.h"
@@ -44,6 +45,10 @@ constexpr std::uint32_t kBlock = pc::kBlockTokens;
 // Blocks one prefetch batch copies (§6.6): about 20 ms of PCIe for 27B INT8, the longest a quote
 // may wait for blocks it is about to resume over.
 constexpr std::uint32_t kPrefetchBatchBlocks = 256;
+
+// How long requests resume without the Host tier's copies after the driver refused one: what
+// filled the memory rarely goes sooner, and each refusal waits for the restore stream.
+constexpr std::chrono::seconds kRefusedRestorePause{30};
 
 std::uint64_t all_vision_key(std::span<const VisionTokenRange> ranges,
                              std::uint64_t seed) noexcept {
@@ -325,6 +330,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
                                         : media_exclusions(vision_ranges(prompt));
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
             return candidate.filling_blocks != 0 ||
+                   (candidate.restore_bytes != 0 && hybrid_restores_paused()) ||
                    pc::inside_exclusion(candidate.frontier, exclusions) ||
                    !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
         });
@@ -400,6 +406,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
         return 0U;
     }
     if (has_context_transaction() || hybrid_->restore_open()) { return std::nullopt; }
+    if (hybrid_restores_paused()) { return 0U; }
     hybrid_->poll();
     if (hybrid_->prefetch_landing()) { return std::nullopt; }
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
@@ -464,6 +471,11 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
             hybrid_->submit_restore();
             hybrid_->detach_prefetch();
         }
+    } catch (const HostCopyRefused&) {
+        hybrid_->abort_restore();
+        index.release_path(path);
+        pause_hybrid_restores();
+        return 0U;
     } catch (...) {
         hybrid_->abort_restore();
         index.release_path(path);
@@ -472,6 +484,15 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
     index.release_path(path);
     if (started != 0) { advance_resource_revision(); }
     return started;
+}
+
+void ProgramImpl::pause_hybrid_restores() noexcept {
+    hybrid_restores_resume_ = Clock::now() + kRefusedRestorePause;
+    hybrid_->count_refused_restore();
+}
+
+bool ProgramImpl::hybrid_restores_paused() const noexcept {
+    return Clock::now() < hybrid_restores_resume_;
 }
 
 std::uint32_t ProgramImpl::hybrid_prefetch_room() const noexcept {
@@ -614,6 +635,9 @@ ProgramImpl::hybrid_reserve_materialization(HybridAdmissionQuote&& quote,
     bool staged       = false;
     try {
         staged = hybrid_stage(transaction, prompt);
+    } catch (const HostCopyRefused&) {
+        // The Engine plans the request again, from what the Device holds.
+        pause_hybrid_restores();
     } catch (...) {
         hybrid_abort_materialization(transaction);
         throw;
@@ -1852,7 +1876,7 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.endpoints_created               = counters.endpoints_created;
     out.host_image_writes               = counters.host_image_writes;
     out.host_block_writes               = counters.host_block_writes;
-    out.host_writes_refused             = counters.host_writes_refused;
+    out.host_copies_refused             = counters.host_copies_refused;
     out.host_image_restores             = counters.host_image_restores;
     out.host_block_restores             = counters.host_block_restores;
     out.host_tail_restores              = counters.host_tail_restores;

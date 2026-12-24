@@ -214,8 +214,8 @@ already held on the Device, whose pages were released. `taps_created` and `taps_
 planned prefill snapshots published and dropped, and `endpoints_created` end-of-answer snapshots.
 `host_image_writes`, `host_block_writes`, `host_image_restores`, `host_block_restores`,
 `host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores, and
-`host_writes_refused` the snapshots and batches of blocks that stayed out of the Host tier because
-the driver had no memory for their copy (Windows and WSL2 with a full GPU).
+`host_copies_refused` the writes and restores left undone because the driver had no memory for the
+copy (Windows and WSL2 with a full GPU).
 `evicted_blocks` counts Device block evictions, `host_snapshot_evictions` snapshots evicted from the
 Host tier, `host_dead_reclaims` Host slabs reclaimed from KV that no snapshot can reach, and
 `unbacked_node_losses` Device evictions of blocks with no Host copy, which remove them and the

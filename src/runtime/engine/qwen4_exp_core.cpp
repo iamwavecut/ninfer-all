@@ -1734,11 +1734,12 @@ struct Qwen4ExpCore::Impl {
                            [](const Slot& slot) { return slot.request != nullptr; });
     }
 
-    // A failed model file read: every request holding a lane fails with it, their sequences drop
-    // what the interrupted round left and keep nothing for the context cache, and the Engine
-    // serves the queue on. The next round reads what it needs again.
-    void recover_from_read_failure(std::exception_ptr error) {
-        std::string what = "a model file read failed";
+    // A round that could not finish though the device is sound: a model file read failed, or the
+    // driver refused a copy of a sequence's kept state. Every request holding a lane fails with it,
+    // their sequences drop what the interrupted round left and keep nothing for the context cache,
+    // and the Engine serves the queue on. The next round reads what it needs again.
+    void recover_from_failed_round(std::exception_ptr error) {
+        std::string what = "a round failed";
         try {
             std::rethrow_exception(error);
         } catch (const std::exception& failure) { what = failure.what(); }
@@ -1852,7 +1853,13 @@ struct Qwen4ExpCore::Impl {
                 // A model file read failed (expert or n-gram table bytes): the round cannot finish,
                 // but the readers kept nothing the failed read would have supplied.
                 try {
-                    recover_from_read_failure(std::current_exception());
+                    recover_from_failed_round(std::current_exception());
+                } catch (...) { fail_engine(std::current_exception()); }
+            } catch (const HostCopyRefused&) {
+                // A snapshot in pinned host memory (Executor::keep_snapshots_in_host) could not be
+                // written or read: the sequences' state is no prefix of anything.
+                try {
+                    recover_from_failed_round(std::current_exception());
                 } catch (...) { fail_engine(std::current_exception()); }
             } catch (...) {
                 // Not a request's own error: the device may be in an unknown state, so the Engine
@@ -2479,12 +2486,20 @@ struct Qwen4ExpCore::Impl {
                     slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
                     store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
                 }
-                executor.restore(s, slot.snapshot);
-                if (store.enabled()) { store.trim(lineages[s], executor.position(s)); }
-                slot.fed     = slot.anchor;
-                slot.media   = slot.anchor_media;
-                reused       = anchored;
-                r.reuse_path = slot.anchor_path;
+                bool restored = true;
+                try {
+                    executor.restore(s, slot.snapshot);
+                } catch (const HostCopyRefused&) {
+                    restored = false;
+                    forget(slot);
+                } // the prompt computes from its start
+                if (restored) {
+                    if (store.enabled()) { store.trim(lineages[s], executor.position(s)); }
+                    slot.fed     = slot.anchor;
+                    slot.media   = slot.anchor_media;
+                    reused       = anchored;
+                    r.reuse_path = slot.anchor_path;
+                }
             } else if (live > 0) {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
@@ -3254,10 +3269,16 @@ struct Qwen4ExpCore::Impl {
                                 ? r.prefilled < prompt_n && prompt_n - r.prefilled <= stable_chunk
                                 : r.prefilled == r.anchor_at;
         if (reuse_prefixes && r.reusable && anchor) {
-            executor.snapshot(r.slot, slot.snapshot);
-            slot.anchor_path = stable_chunk ? PrefixReusePath::PrivateLongAnchor : anchor_path(r);
-            slot.anchor       = slot.fed;
-            slot.anchor_media = slot.media;
+            // The prefix the snapshot held is overwritten.
+            slot.anchor.clear();
+            slot.anchor_media.clear();
+            try {
+                executor.snapshot(r.slot, slot.snapshot);
+                slot.anchor_path =
+                    stable_chunk ? PrefixReusePath::PrivateLongAnchor : anchor_path(r);
+                slot.anchor       = slot.fed;
+                slot.anchor_media = slot.media;
+            } catch (const HostCopyRefused&) {} // the next turn finds no anchor
         }
         if (r.observation.prompt_progress) {
             r.chunks_under_way.push_back({executor.mark_prompt(), r.prefilled});

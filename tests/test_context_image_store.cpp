@@ -336,25 +336,23 @@ void check_refused_queue() {
     };
     check(refused() == cudaErrorMemoryAllocation, "an exabyte is refused for want of memory");
     int calls = 0;
-    check(ninfer::queue_host_copy(stream, [&] { return ++calls == 1 ? refused() : cudaSuccess; }) ==
-                  cudaSuccess &&
-              calls == 2 && cudaPeekAtLastError() == cudaSuccess,
-          "a refused copy is queued again");
+    ninfer::queue_host_copy(stream, [&] { return ++calls == 1 ? refused() : cudaSuccess; });
+    check(calls == 2 && cudaPeekAtLastError() == cudaSuccess, "a refused copy is queued again");
     calls       = 0;
     bool thrown = false;
     try {
-        ninfer::queue_optional_host_copy(stream, [&] {
+        ninfer::queue_host_copy(stream, [&] {
             ++calls;
             return refused();
         });
-    } catch (const HostCopyRefused&) { thrown = true; }
+    } catch (const std::bad_alloc&) { thrown = true; } // what recovers from those recovers from it
     check(thrown && calls == 2 && cudaPeekAtLastError() == cudaSuccess,
           "a copy refused twice is reported, and the thread's last error is clear");
     (void)cudaStreamDestroy(stream);
 }
 
-// A refused copy costs the store that image alone: its pages are unpinned, the budget keeps what
-// stays pinned, and later images are stored and read as before.
+// A refused copy costs the store that image alone where it had room for it: its pages are
+// unpinned, the budget keeps what stays pinned, and later images are stored and read as before.
 void check_refused_copies(const std::filesystem::path& root) {
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
     const auto refuse_save = [](std::span<std::byte* const> pages, std::size_t page_bytes,
@@ -422,6 +420,10 @@ void check_refused_copies(const std::filesystem::path& root) {
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
         check(refused_load(store, a) && store.index(a, {}) && loads(store, a, 100, 1),
               "with a disk tier the image of a refused load reads back from its file");
+        const auto best = [&] { return store.best([](const auto&) { return 1U; }).second; };
+        check(best() == 1 && refused_load(store, a) && store.index(a, {}) &&
+                  store.host_budget() == 0 && best() == 0 && store.copies_refused() == 2,
+              "an image on disk that the smaller budget has no room for serves no prompt");
     }
 }
 

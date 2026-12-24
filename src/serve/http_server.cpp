@@ -1081,12 +1081,18 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
                     .dump(),
                 "application/json");
         }
-    } catch (const ninfer::RequestError& busy) {
-        fail(409, "slot_busy", busy.what());
+    } catch (const ninfer::RequestError& error) {
+        if (error.kind() == ninfer::RequestErrorKind::Overloaded) {
+            fail(409, "slot_busy", error.what());
+        } else {
+            fail(503, "service_unavailable", error.what());
+        }
     } catch (const ninfer::SlotSessionMismatch& mismatch) {
         fail(409, "slot_session_mismatch", mismatch.what());
     } catch (const std::invalid_argument& rejected) {
         fail(400, "slot_" + action + "_failed", rejected.what());
+    } catch (const std::bad_alloc& short_of_memory) {
+        fail(503, "service_unavailable", short_of_memory.what());
     }
 }
 

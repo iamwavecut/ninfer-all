@@ -127,11 +127,13 @@ The other families pin at startup in parts of 1 GiB. A pin the host refuses give
 the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
 warns how much of it could not be pinned. The driver can also refuse a copy between the GPU and
 pinned memory when the memory of both is short. A copy of a stored prefix then runs again once the
-GPU has finished the work queued before it. Refused again, the store drops that prefix, gives back
-up to 1 GiB of the pages no image holds, keeps the budget at what stays pinned and logs a warning.
-The prompt computes from its start; a request already waiting with a shorter prefix ends with status
-503 and can be sent again. The Qwen3.5 family keeps such a prefix on the GPU alone
-(`host_writes_refused` in the [request log](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html)).
+GPU has finished the work queued before it. Refused again, the store takes the prefix out of pinned
+memory (a disk tier keeps its file), gives back at least 1 GiB of the pages no image holds, keeps
+the budget at what stays pinned until the next start and logs a warning. The prompt computes from
+its start. A request that was admitted earlier and picks the prefix up just before its first step
+ends with status 503 and can be sent again. The Qwen3.5 family leaves a prefix it could not store on
+the GPU alone, and after a refused restore its requests use only what the GPU holds for 30 seconds
+(`host_copies_refused` in the [request log](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html)).
 Windows also charges pinned memory to the commit limit
 (the RAM plus the pagefile), so a small or system-managed pagefile can refuse a pin while RAM is
 free; the error then names the commit limit, and a larger fixed pagefile raises it. Every Windows

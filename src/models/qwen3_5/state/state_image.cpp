@@ -713,10 +713,10 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
     for_each_host_component(
         source, [&](std::size_t rank, void* device, std::size_t offset, std::size_t bytes) {
             const HoldingDeviceBinding bind(rank_devices_[rank]);
-            CUDA_CHECK(queue_host_copy(streams[rank], [&] {
+            queue_host_copy(streams[rank], [&] {
                 return cudaMemcpyAsync(destination.data + offset, device, bytes,
                                        cudaMemcpyDeviceToHost, streams[rank]);
-            }));
+            });
         });
 }
 
@@ -728,10 +728,10 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
     for_each_host_component(
         destination, [&](std::size_t rank, void* device, std::size_t offset, std::size_t bytes) {
             const HoldingDeviceBinding bind(rank_devices_[rank]);
-            CUDA_CHECK(queue_host_copy(streams[rank], [&] {
+            queue_host_copy(streams[rank], [&] {
                 return cudaMemcpyAsync(device, source.data + offset, bytes, cudaMemcpyHostToDevice,
                                        streams[rank]);
-            }));
+            });
         });
 }
 
@@ -775,7 +775,7 @@ void StateImageDevicePool::copy_to_host_segments(std::int32_t source,
             split_segments(
                 offset, bytes, segment_bytes,
                 [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t count) {
-                    queue_optional_host_copy(streams[rank], [&] {
+                    queue_host_copy(streams[rank], [&] {
                         return cudaMemcpyAsync(segments[segment] + within,
                                                static_cast<const std::byte*>(device) + done, count,
                                                cudaMemcpyDeviceToHost, streams[rank]);
@@ -798,11 +798,11 @@ void StateImageDevicePool::copy_to_host_range(std::int32_t source, std::size_t b
             const std::size_t last  = std::min(offset + count, begin + bytes);
             if (first >= last) { return; }
             const HoldingDeviceBinding bind(rank_devices_[rank]);
-            CUDA_CHECK(queue_host_copy(streams[rank], [&] {
+            queue_host_copy(streams[rank], [&] {
                 return cudaMemcpyAsync(destination + (first - begin),
                                        static_cast<const std::byte*>(device) + (first - offset),
                                        last - first, cudaMemcpyDeviceToHost, streams[rank]);
-            }));
+            });
         });
 }
 
@@ -832,11 +832,11 @@ void StateImageDevicePool::copy_from_host_segments(std::span<const std::byte* co
             split_segments(
                 offset, bytes, segment_bytes,
                 [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t count) {
-                    CUDA_CHECK(queue_host_copy(streams[rank], [&] {
+                    queue_host_copy(streams[rank], [&] {
                         return cudaMemcpyAsync(static_cast<std::byte*>(device) + done,
                                                segments[segment] + within, count,
                                                cudaMemcpyHostToDevice, streams[rank]);
-                    }));
+                    });
                 });
         });
 }

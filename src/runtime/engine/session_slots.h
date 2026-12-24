@@ -245,6 +245,7 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
     if constexpr (requires { impl.state_identity(slot, nullptr); }) {
         identity = impl.state_identity(slot, nullptr);
     }
+    const std::uint64_t refused = impl.store.copies_refused();
     (void)impl.store.put(
         held.fed, media, PrefixReusePath::PrivateEndpoint, executor.position(slot),
         impl.lineages[slot],
@@ -252,6 +253,10 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
             return executor.save_image(slot, nullptr, pages, page_bytes, first);
         },
         ImageAdmission::Required, identity);
+    if (impl.store.copies_refused() != refused && !impl.store.index(held.fed, media, identity)) {
+        throw RequestError(RequestErrorKind::Unavailable,
+                           "the driver had no memory for the copy of the session, save it again");
+    }
     SessionSlotRecord out;
     const auto& anchor = held.anchor;
     if (!anchor.empty() && anchor.size() < held.fed.size() &&

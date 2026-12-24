@@ -361,8 +361,10 @@ that saved them.
 
 Errors: `409 slot_busy` while the slot or any context-cache transaction is in use (retry),
 `409 slot_session_mismatch` for a failed `if_digest`, `400 invalid_slot`, `invalid_action`,
-`invalid_filename`, and `400 slot_save_failed`/`slot_restore_failed` for a missing, corrupt or
-incompatible file or a slot with nothing to save. A failed restore leaves the slot empty.
+`invalid_filename`, `400 slot_save_failed`/`slot_restore_failed` for a missing, corrupt or
+incompatible file or a slot with nothing to save, and `503 service_unavailable` while the server
+stops or the model is suspended, or when the driver has no memory for the session's copy (retry).
+A failed restore leaves the slot empty.
 
 With `--auto-save-evicted`, a session last saved to or restored from a file is written back to that
 file, on a background thread, before an involuntary eviction destroys it, whether a request or

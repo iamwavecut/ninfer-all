@@ -416,6 +416,9 @@ public:
 
     [[nodiscard]] std::uint64_t host_budget() const noexcept { return host_budget_; }
     [[nodiscard]] std::uint64_t host_used() const noexcept { return host_used_; }
+
+    // The copies of images the driver refused so far.
+    [[nodiscard]] std::uint64_t copies_refused() const noexcept { return copies_refused_; }
     // The pinned pages: those the images hold and the free ones.
     [[nodiscard]] std::uint64_t host_pinned() const noexcept {
         return std::uint64_t(free_pages_.size()) * kPageBytes + host_used_;
@@ -506,12 +509,16 @@ public:
     }
 
     // The image that serves the most, by `length(image)`, of those a prompt may resume from: in
-    // host pages, or on disk when the disk tier restores. {index, 0} when none serves.
+    // host pages, or on disk when the disk tier restores and the budget has room for it. {index, 0}
+    // when none serves.
     template <class Length>
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> best(Length&& length) const {
         std::pair<std::size_t, std::uint32_t> out{0, 0};
         for (std::size_t i = 0; i < images_.size(); ++i) {
-            if (images_[i].pages.empty() && !disk_restore_) { continue; }
+            if (images_[i].pages.empty() &&
+                (!disk_restore_ || page_rounded(images_[i].bytes) > host_budget_)) {
+                continue;
+            }
             const std::uint32_t served = length(images_[i]);
             if (served > out.second) { out = {i, served}; }
         }
@@ -1064,6 +1071,7 @@ private:
     // After a copy the driver refused: Windows and WSL2 charge pinned memory to the card, so the
     // free pages go back as after a refused pin, and the store pins no more.
     void give_back_pinned() {
+        ++copies_refused_;
         drain_behind();
         give_back_free_chunks();
         stop_pinning();
@@ -1471,6 +1479,7 @@ private:
     std::function<std::uint64_t(std::uint32_t)> image_bytes_, stable_bytes_;
     std::function<void()> sync_;
     std::function<void(std::uint64_t)> copy_refused_;
+    std::uint64_t copies_refused_ = 0;
     std::function<std::optional<std::uint64_t>()> pinnable_;
     std::unique_ptr<Behind> behind_; // joined in the destructor, before any page goes
     std::vector<std::unique_ptr<HostPages>> chunks_;
