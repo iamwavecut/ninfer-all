@@ -2566,7 +2566,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
         impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
-        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start);
+        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start,
+        structured.kind != StructuredOutputKind::None);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

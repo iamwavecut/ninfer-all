@@ -616,10 +616,108 @@ void test_response_format_beside_tools() {
     }
 }
 
+struct Turn {
+    std::string reasoning, content;
+    std::vector<ninfer::GeneratedToolCall> calls;
+};
+
+// Generates `text`, whose markers are their tokens, and EOS: one round, or one token per round.
+Turn generate(const ninfer::models::qwen3_5::Frontend& frontend, const std::string& tool,
+              std::string_view text, bool streamed) {
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    if (!tool.empty()) { input.options.tool_jsons = {tool}; }
+    const auto prompt = frontend.prepare(std::move(input));
+    auto session =
+        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+    std::vector<ninfer::TokenId> tokens;
+    while (!text.empty()) {
+        std::size_t size = 1;
+        int id           = static_cast<unsigned char>(text.front());
+        for (std::size_t marker = 0; marker < kMarkers.size(); ++marker) {
+            if (text.starts_with(kMarkers[marker])) {
+                size = kMarkers[marker].size();
+                id   = 256 + static_cast<int>(marker);
+            }
+        }
+        tokens.push_back(id);
+        text.remove_prefix(size);
+    }
+    tokens.push_back(kEosId);
+    Turn turn;
+    const std::size_t round = streamed ? 1 : tokens.size();
+    for (std::size_t at = 0; at < tokens.size(); at += round) {
+        (void)session.preview_model(std::span(tokens).subspan(at, round), 4096,
+                                    ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            (delta.channel == ninfer::OutputChannel::Reasoning ? turn.reasoning : turn.content) +=
+                delta.text;
+        }
+    }
+    turn.calls = session.take_tool_calls();
+    return turn;
+}
+
+// The channel's markers are text where the answer shows them, and open and close a thought
+// elsewhere.
+void test_shown_channel_markers() {
+    const auto frontend = gemma_frontend();
+    const std::string tool =
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})";
+    const std::string quote  = "<|\"|>";
+    const std::string source = "<|channel>thought\n{{ t }}<channel|>";
+
+    struct Case {
+        std::string text, reasoning, content, value;
+    };
+
+    const std::vector<Case> cases{
+        {"Use `<|channel>` and `<channel|>`.", "", "Use `<|channel>` and `<channel|>`.", ""},
+        {"See:\n```\n<|channel>thought\na<channel|>\n```\nDone.", "",
+         "See:\n```\n<|channel>thought\na<channel|>\n```\nDone.", ""},
+        {"The <|channel> marker opens it, <channel|> closes it.", "",
+         "The <|channel> marker opens it, <channel|> closes it.", ""},
+        {"<|tool_call>call:write{text:" + quote + source + quote + "}<tool_call|>", "", "", source},
+        // The model's own channels, an empty one and a stray close.
+        {"<|channel>thought\nPlan<channel|>OK", "Plan", "OK", ""},
+        {"Hm.<|channel>thought\nPlan<channel|>OK", "Plan", "Hm.OK", ""},
+        {"<|tool_call>call:write{text:" + quote + "a <tool_call|>'<channel|>' c" + quote +
+             "}<tool_call|><|channel>thought\nPlan<channel|>OK",
+         "Plan", "OK", "a <tool_call|>'<channel|>' c"},
+        // Named in a sentence, at the end of a line and of the turn.
+        {"Say \"<|channel>\" then \"<channel|>\".", "", "Say \"<|channel>\" then \"<channel|>\".",
+         ""},
+        {"It opens with <|channel>\n\nThen the plan.", "",
+         "It opens with <|channel>\n\nThen the plan.", ""},
+        {"The opener is <|channel>thought", "", "The opener is <|channel>thought", ""},
+        {"<|channel>thought\n<channel|>OK", "", "OK", ""},
+        {"<|channel><channel|>OK", "", "OK", ""},
+        {"<channel|>OK", "", "OK", ""},
+        {"<|channel><|tool_call>call:write{text:" + quote + "a" + quote + "}<tool_call|>", "", "",
+         "a"},
+    };
+    for (const Case& test : cases) {
+        for (const bool streamed : {false, true}) {
+            const Turn turn = generate(frontend, tool, test.text, streamed);
+            const bool same = test.value.empty()
+                                  ? turn.calls.empty()
+                                  : turn.calls.size() == 1 &&
+                                        nlohmann::json::parse(turn.calls[0].arguments_json) ==
+                                            nlohmann::json({{"text", test.value}});
+            expect(turn.reasoning == test.reasoning && turn.content == test.content && same,
+                   "markers in [" + test.text + "]: reasoning [" + turn.reasoning + "], content [" +
+                       turn.content + "], calls " + std::to_string(turn.calls.size()));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     const std::string q = "<|\"|>";
+    test_shown_channel_markers();
     {
         ninfer::GeneratedToolCall call;
         expect(parse_gemma_call("call:get_weather{city:" + q + "Paris" + q + ",days:3}", call),

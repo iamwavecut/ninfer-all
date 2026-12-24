@@ -737,6 +737,46 @@ void test_output_session() {
                    std::to_string(turn.calls.size()));
     }
     {
+        // A thought between two calls, and one behind a marker of calls that the text names.
+        const auto call =
+            joined({{kCallOpen}, bytes("get_weather"), {kArgs}, bytes(R"({"city": "a"})")});
+        const auto more = joined({{kThinkOpen}, bytes("More"), {kThinkClose}});
+        Turn turn       = generate(frontend, prompt, joined({bytes("Sure."), call, more, call}));
+        expect(turn.reasoning == "More" && turn.content == "Sure." && turn.calls.size() == 2,
+               "a thought between calls: '" + turn.reasoning + "', '" + turn.content + "'");
+        turn =
+            generate(frontend, prompt,
+                     joined({bytes("The "), {kCallOpen}, bytes(" marker\n"), more, bytes("OK")}));
+        expect(turn.reasoning == "More" && turn.calls.empty() &&
+                   turn.content == "The [TOOL_CALLS] marker\nOK",
+               "a thought behind a named marker: '" + turn.reasoning + "', '" + turn.content + "'");
+    }
+    {
+        // The markers of the reasoning in a call's argument and in inline code are text.
+        const Turn turn = generate(frontend, prompt,
+                                   joined({{kThinkOpen},
+                                           bytes("Plan"),
+                                           {kThinkClose},
+                                           bytes("Use `"),
+                                           {kThinkOpen},
+                                           bytes("` and `"),
+                                           {kThinkClose},
+                                           bytes("`."),
+                                           {kCallOpen},
+                                           bytes("get_weather"),
+                                           {kArgs},
+                                           bytes(R"({"city": "a)"),
+                                           {kThinkOpen},
+                                           bytes("b"),
+                                           {kThinkClose},
+                                           bytes(R"(c"})")}));
+        expect(turn.reasoning == "Plan" && turn.content == "Use `[THINK]` and `[/THINK]`." &&
+                   turn.calls.size() == 1 &&
+                   arguments_are(turn.calls[0], {{"city", "a[THINK]b[/THINK]c"}}),
+               "shown reasoning markers: reasoning '" + turn.reasoning + "', content '" +
+                   turn.content + "', calls " + std::to_string(turn.calls.size()));
+    }
+    {
         // v11's call id between the name and the arguments.
         const Turn turn = generate(frontend, prompt,
                                    joined({{kCallOpen},
