@@ -198,7 +198,7 @@ python -m tools.convert --model models/gemma4/hf --recipe gemma4_gguf --componen
   --out models/gemma-4-26B-A4B-it-qat-q4_0-mtp.ninfer --device cpu
 ```
 
-An artifact with the assistant runs without it too unless `--spec mtp` asks for it.
+`--spec none` leaves the assistant out. Without `--spec` the engine drafts with it [where it pays](#speculative-decoding-with-the-assistant).
 
 The vision tower joins as the `vision` component from the release's llama.cpp `mmproj` GGUF
 (projector `gemma4v`): its BF16 matrices and FP32 norms as stored, the patch projection and the
@@ -230,13 +230,13 @@ ninfer-serve models/gemma-4-26B-A4B-it-qat-q4_0.ninfer --model-id gemma4 \
 # One prompt from the CLI.
 ninfer models/gemma-4-26B-A4B-it-qat-q4_0.ninfer --prompt "Explain RoPE in two sentences."
 
-# With the assistant drafting two tokens a round.
+# With the assistant drafting up to six tokens a round.
 ninfer-serve models/gemma-4-26B-A4B-it-qat-q4_0-mtp.ninfer --model-id gemma4 \
-  --max-context 40960 --max-concurrency 4 --spec mtp --draft-tokens 2
+  --max-context 40960 --max-concurrency 4 --spec mtp --draft-tokens 6 --draft-min-p 0.9
 
 # Images and video as well.
 ninfer-serve models/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer --model-id gemma4 \
-  --max-context 40960 --max-concurrency 4 --spec mtp --draft-tokens 2 --vision
+  --max-context 40960 --max-concurrency 4 --spec mtp --draft-tokens 6 --draft-min-p 0.9 --vision
 ```
 
 Past the native 262,144 positions `--rope-yarn` (or a fixed `--rope-yarn-factor F`, `1..4`) rotates
@@ -817,8 +817,8 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
 On an RTX 4090 (450 W, PCIe 4.0 x16, CUDA 12.8) with the QAT artifact, host experts, four sequences
 of 131,072 positions and three drafts a round, 2026-10-20: commit `5ed86dff9`, which reserves every
 sequence's KV (7,410 MiB), cached 3,251 of the 3,840 experts; with the growing KV the cache holds
-all 3,840 and 5.4 GiB of the device stays free at startup (a 59-thread CPU pool, before the pool
-took half the CPUs). Short answers decoded at 295-413 tok/s before and 288-410 after, and after a
+all 3,840 and 5.4 GiB of the device stays free at startup (a 59-thread CPU pool). Short answers
+decoded at 295-413 tok/s before and 288-410 after, and after a
 107,074-token prompt at 181 and 180 tok/s, since both caches serve nearly every route. The answers
 equal those of an explicit 4,096 MiB cache, whose KV stays whole, token for token with equal log
 probabilities. Against `5ed86dff9` they part after 45 to 102 tokens or not at all: the GPU's vector
@@ -831,8 +831,9 @@ ran at 0.994-1.004 times `c04ea310`'s speed over 45 measurements (two short prom
 107,074-token document per format), with the same answers and log probabilities. Cards whose cache
 holds fewer experts were not measured.
 
-With host or disk experts and an artifact that carries the assistant, the assistant drafts three
-tokens a round unless `--spec` says otherwise ([speculative decoding](#speculative-decoding-with-the-assistant)).
+With host or disk experts and an artifact that carries the assistant, the assistant drafts up to six
+tokens a round, ending at the first at or below probability 0.9, unless `--spec` says otherwise
+([speculative decoding](#speculative-decoding-with-the-assistant)).
 The loader keeps the stored GGUF blocks; nothing is repacked. Startup diagnostics report the cache,
 the layer banks, metadata and pinned buffers; runtime expert counters start at zero after warm-up.
 Disk residency uses two bounded pinned transfer halves and no application RAM cache. Flash-Next's

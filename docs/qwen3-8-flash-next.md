@@ -313,11 +313,13 @@ To change the number of routed experts per token, see
 ./build/apps/ninfer-serve models/flash-next-q2_0.ninfer --ngram-table models/flash-next-ngram-table.ninfer \
   --max-context 32768
 
-# Two 24 GB GPUs (two 32 GB for IQ3_S): every expert in device memory, one pipeline stage per GPU (Linux).
+# Two 24 GB GPUs (two 32 GB for IQ3_S): every expert in device memory, one pipeline stage per GPU. With
+# the MTP block in the artifact, --spec mtp --draft-tokens 3 --draft-min-p 0.5 drafts.
 ./build/apps/ninfer-serve models/flash-next-q2_0.ninfer --ngram-table models/flash-next-ngram-table.ninfer \
   --devices 0,1 --max-context 32768
 
-# The same GPUs dividing every layer instead: GDN key heads, attention KV heads, routed experts (Linux).
+# The same GPUs dividing every layer instead: GDN key heads, attention KV heads, routed experts. With
+# the DFlash2 drafter in the artifact, --spec dflash2 --draft-tokens 4 --draft-min-p 0.7 drafts.
 ./build/apps/ninfer-serve models/flash-next-q2_0.ninfer --ngram-table models/flash-next-ngram-table.ninfer \
   --devices 0,1 --tensor-parallel --max-context 32768
 

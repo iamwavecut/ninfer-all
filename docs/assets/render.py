@@ -159,7 +159,7 @@ MOE = {
     'flash-next-q2_0': Experts(
         Example(48, 'qwen3.8-flash-next-device.ini'), Example(8),
         Example(8, 'qwen3.8-flash-next-disk.ini')),
-    'gemma4-26b-a4b': Experts(Example(16), '12 GB GPU', '12 GB GPU'),
+    'gemma4-26b-a4b': Experts(Example(16, 'gemma4-26b-a4b-16gb.ini'), '12 GB GPU', '12 GB GPU'),
     'flint': Experts(Example(32, 'flint-device.ini'), Example(16), 'Supported'),
     'edge0-120b-q3k': Experts(Example(48), 'Supported', 'Supported'),
     'deepseek-v41-flash-1214-gsq-rco-iq2_xxs': Experts(

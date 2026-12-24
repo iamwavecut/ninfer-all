@@ -24,7 +24,7 @@
 Everything the product guide describes runs through the public Engine: the text path with its PLE
 n-gram table (stored in the model or in a table artifact of its own), GGUF block banks imported
 without requantization, expert residency on the device, in pinned host memory or in the artifact's
-files, up to eight concurrent requests, the context cache with host and disk images, structured
+files, up to 64 concurrent requests, the context cache with host and disk images, structured
 output, token log probabilities, Vision, and MTP from Unsloth's shared GGUF block.
 
 Dense Qwen4 ([section 1.7b](#17b-dense-qwen4s-mlp-qwen4forcausallm-text-model_type-qwen4_text))

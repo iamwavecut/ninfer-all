@@ -119,13 +119,9 @@ output capacity for the inserted suffix and the answer:
 GPU residency is frozen when the Engine starts
 (`ninfer-serve MODEL --memory-plan` [prints it](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan) without reading the weights):
 
-- no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head, except
-  where the Engine chooses a drafter (Qwen3.8-Flash-Next and Gemma 4 with host experts,
-  Qwen4-35B-A3B also with device experts, Mistral 5 Nano with device experts, with host experts
-  from Volta on and with disk experts on such cards of at least 30 GiB, Qwen3.8-27B,
-  Qwen3.6-35B-A3B and DeepSeek-V4.1 serving one request on one Volta or newer card, [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting)
-  serving up to two requests with 7 drafts on one Volta or newer GPU at concurrency 1,
-  4 otherwise). See `--spec` below.
+- no `--spec` omits a drafter's weights and state and the optimized proposal head, except where the
+  Engine chooses a drafter by the model, the experts' place and the number of requests: the default of
+  [`--spec`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--spec) lists every rule;
 - `--spec mtp`, `--spec dflash` (35B-A3B), and `--spec dflash2` (Qwen3.8-27B, Qwen3.6-35B-A3B,
   Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer) load only the selected speculative backend;
 - `--spec dspine --draft-model PATH` loads that drafter artifact on the device of the model's head

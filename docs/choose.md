@@ -7,7 +7,7 @@ The [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) dis
 
 | Your goal | Try this first | Check before launch |
 |---|---|---|
-| Run on an 8–12 GB card | [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#inkling-2-mini) or [a small-card recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#cards-of-8-to-12-gb) | Leave space for the desktop and KV cache. |
+| Run on an 8–12 GB card | [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#inkling-2-mini) or [a small-card recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#cards-of-8-to-12-gb); on 12 GB also [Muse Glimmer IQ2_XS](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#muse-glimmer-15) | Leave space for the desktop and KV cache. |
 | Use Qwen4 on a small GPU | [Qwen4-35B-A3B IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#qwen4-35b-a3b) with host or disk experts | The 8 GB case is an estimate. Pinning the experts needs about 11.3 GiB of RAM. |
 | Generate code on an RTX 4090 or 5090 | [Qwen4 or Qwen3.8](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) | Compare the three-task median at your prompt length. For Qwen4, [use BF16 for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality). |
 | Run a dense model | [Ternary Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#ternary-bonsai-25-27b) | Compare [prompt speed and capacity](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#ternary-bonsai-25-27b) for PQ2_0 and PTQ1_0. |

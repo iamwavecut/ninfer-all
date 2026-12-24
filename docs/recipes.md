@@ -104,6 +104,9 @@ PQ2_0 with MTP, and the largest context a 24 GB card holds with PTQ1_0.
 # PQ2_0 with three MTP drafts and a 262,144-token rk8v4 window.
 ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 
+# PTQ1_0 the same way; `run.sh bonsai2.5-27b-ptq1_0` starts this.
+ninfer-serve models/Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer --config configs/bonsai2.5-27b-mtp.ini
+
 # Long context on 24 GB. PTQ1_0 uses rk4v4 and YaRN for 1,019,904 tokens.
 ninfer-serve --config configs/bonsai2.5-27b-max-context.ini
 ```
@@ -135,8 +138,8 @@ The official `groupwise-int` artifact and the GSQ-RCO IQ3_S release.
 # The official artifact on a 24 GB card: DFlash2 with five drafts over 192,512 tokens of rk4v4.
 ninfer-serve --config configs/qwen3.8-27b-dflash2.ini
 
-# GSQ-RCO IQ3_S: MTP over 176,128 tokens of rk8v4.
-ninfer-serve --config configs/qwen3.8-27b-iq3s-mtp.ini
+# GSQ-RCO IQ3_S on a 24 GB card: the native 262,144 tokens in rk8v4, DFlash2 with five drafts.
+ninfer-serve --config configs/qwen3.8-27b-iq3s.ini
 ```
 
 - **The official artifact with `rk8v4`.** The same speculation fits 131,072 tokens on an RTX 4090.
@@ -144,28 +147,34 @@ ninfer-serve --config configs/qwen3.8-27b-iq3s-mtp.ini
 - **More context with a drafter.** `--full-draft-head --ngram-draft-tokens 0` drafts through the full
   output head without copy drafting and gives back about 0.8 GiB with DFlash2: 167,936 tokens of
   `rk8v4` on an RTX 4090 ([largest context](https://iamwavecut.github.io/ninfer-all/docs/performance.html#largest-context)).
-- **IQ3_S.** It holds 413,696 tokens of `rk8v4` with MTP 3 on an RTX 4090, drafts with
-  `--spec dflash2 --draft-tokens 5` as well, and `--vision` adds images.
+- **IQ3_S.** Its file leaves the drafter to the engine: DFlash2 with five drafts on Ampere and newer
+  cards, MTP on older ones. On an RTX A5000 it took 20.3 GiB and answered a prompt of 255,067 tokens.
+  With `--spec mtp --draft-tokens 3` it holds 413,696 tokens of `rk8v4` on an RTX 4090, and
+  `--vision` adds images.
   With [INT8 KV and one request](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings), DFlash2 led at 512 tokens
   with five drafts on the RTX 4090 and seven on the RTX 5090. At 32,768 tokens the highest
   medians came from MTP 3 on the RTX 4090 and DFlash2 5 on the RTX 5090.
 
 ## Qwen3.8-27B fine-tunes
 
-Huihui abliterated, HauhauCS Aggressive and MXFP8-CRACK. All three have the official Qwen3.8-27B identity and size, so the Qwen3.8-27B recipes above serve
-them too; CRACK has no DFlash2 adapter. Their cards' configurations:
+Huihui abliterated, HauhauCS Aggressive and MXFP8-CRACK. All three have the official Qwen3.8-27B
+identity, so the Qwen3.8-27B recipes above serve them too. CRACK is smaller (16.96 GiB instead of
+19.03) and has no DFlash2 adapter. Their cards' configurations:
 
 ```bash
 # Huihui abliterated on one RTX 3090: 198,400 tokens of rk8v4 with MTP and Vision
 # (--vision --vision-residency overlay --vision-max-merged 12288).
 ninfer-serve --config configs/qwen3.8-27b-abliterated.ini
 
-# HauhauCS Aggressive: DFlash2 with seven drafts over 32,768 tokens.
+# HauhauCS Aggressive: DFlash2 with seven drafts over 131,072 tokens of rk4v4.
 ninfer-serve --config configs/qwen3.8-27b-hauhaucs.ini
 
-# MXFP8-CRACK: MTP over 32,768 tokens.
+# MXFP8-CRACK: MTP over 196,608 tokens of rk8v4.
 ninfer-serve --config configs/qwen3.8-27b-crack.ini
 ```
+
+On an RTX A5000 (24 GB, December 24, 2026) the HauhauCS file took 21.3 GiB and answered a prompt of
+125,067 tokens; CRACK with a larger window, 221,184 tokens, took 23.1 GiB and answered one of 215,067.
 
 ## Looped Qwen3.8-27B
 
@@ -173,7 +182,8 @@ The [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html
 Bonsai 2.5 PTQ1_0 serving four requests.
 
 ```bash
-# Three passes with LoopCD and DFlash2's seven drafts: 167.2 tok/s on an RTX 4090.
+# Three passes with LoopCD and DFlash2's seven drafts over 65,536 tokens of rk8v4: 22 GiB of a 24 GB
+# card, 167.2 tok/s on an RTX 4090.
 ninfer-serve --config configs/looped-qwen3.8-27b-dflash2.ini
 
 # Looped Bonsai 2.5 PTQ1_0 with MTP: four requests over 32,768 tokens each on a 24 GB card,
@@ -193,13 +203,14 @@ Every expert on the GPUs, in pinned host memory, or on disk.
 ```bash
 hf download WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all \
   Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all \
-  Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Edge0-ngram-table-FP8-NInfer-all \
+  Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
 
-# Every expert on one RTX PRO 6000 (96 GB), 32,768 tokens; the table's rows read from its file.
-ninfer-serve --config configs/qwen3.8-flash-next-device.ini
+# Every expert on one GPU of 48 GB or more, 32,768 tokens; the table's rows read from its file.
+ninfer-serve --config configs/qwen3.8-flash-next-device.ini \
+  --ngram-table models/Edge0-ngram-table-FP8-ninfer-v3.ninfer
 
-# Every expert on two GPUs, one pipeline stage each (Linux): 24 GB cards for Q2_0, 32 GB for IQ3_S.
+# Every expert on two 24 GB GPUs that divide each layer, up to four DFlash2 drafts a round.
 ninfer-serve --config configs/qwen3.8-flash-next-two-gpus.ini
 
 # One 24 GB GPU: the experts in pinned host memory, the most used of them cached on the GPU.
@@ -220,17 +231,29 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 - **Memory.** Host experts pin 34 GB of RAM for Q2_0, 50 GB for IQ3_S and 25 GB for the Coder
   build. Disk experts need under 1 GB of RAM; the page cache does the rest. The GPU expert cache
   takes what is free after startup, or `--expert-cache-mib`.
-- **The n-gram table.** These files name the releases' IQ4_NL table. Edge0's larger FP8 table is
-  recommended and the IQ4_NL one only when disk space is short
-  ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)): download it as
-  [below](#edge0-145b-and-edge0-120b) and add
-  `--ngram-table models/Edge0-ngram-table-FP8-ninfer-v3.ninfer` to the command. The rows are read
-  from the file, 16 per token, unless `--ngram-residency ram` loads all 28.8 GB (51.8 GB of FP8) or
+- **The n-gram table.** These commands read Edge0's FP8 table (48.38 GiB), the recommended one
+  ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)). Only when disk space
+  is short, download the releases'
+  [IQ4_NL table](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all)
+  (26.92 GiB) and pass it with `--ngram-table`. The models name that one, so the engine reports the
+  difference when it loads FP8. The rows are read
+  from the file, 16 per token, unless `--ngram-residency ram` loads all 51.8 GB (28.8 GB of IQ4_NL) or
   `ram-hot` keeps the rows a profile ranks first in a RAM budget
   ([the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)). A model started without its table is
   refused; `--no-ngram-table` overrides that, an experimental mode with no practical use.
-- **Drafting.** `--spec mtp --draft-tokens 3` drafts with the MTP block the published artifacts
-  carry.
+- **Two GPUs.** Q2_0 fits two 24 GB cards; IQ3_S needs two of 32 GB. On two RTX 3090s (350 W, PCIe 4.0
+  x8, December 24, 2026, without the n-gram table) the file takes 20.7 and 19.7 GiB of the cards and
+  decodes six prompts of 77 to 26,483 tokens at 161 to 237 tok/s, against 130 to 140 with
+  `--spec none`, with the same answers
+  ([DFlash2](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#dflash2-speculative-decoding)).
+  `--no-tensor-parallel --spec mtp --draft-tokens 3 --draft-min-p 0.5` makes each GPU a pipeline stage
+  instead: a pass crosses between them once, not twice in every layer
+  ([dividing the layers](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)).
+  There the first token after 26,483 tokens came in 5.9 s against 7.5 s, and the same prompts decoded at
+  178 to 222 tok/s, on average as fast.
+- **Drafting.** With host experts on one GPU the engine drafts by itself, up to four tokens a round with
+  the DFlash2 drafter of the published artifacts. `--spec dflash2 --draft-tokens 4 --draft-min-p 0.7`
+  asks for the same with every expert on one GPU.
 - **Images and video.** `--vision` adds the Vision tower (0.9 GB on the GPU).
 
 ## Qwen4-35B-A3B
@@ -283,7 +306,7 @@ For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
 
 - **Other releases.** To use `ninfer-serve` directly, pass the model path before
   `--config configs/qwen4-35b-a3b.ini`. The path overrides the file’s UD-IQ4_XS model.
-  The same configuration works for UD-IQ1_S, QUASAR IQ2_S, GSQ-RCO IQ2_S, IQ3_S,
+  The same configuration works for UD-IQ1_S, MACaQ-R 3bit, QUASAR IQ2_S, GSQ-RCO IQ2_S, IQ3_S,
   IQ3_XXS Uncensored, Q3_K and Q4_K_S, and for NVFP4 and NVFP4 Abliterated on a 32 GB RTX 50 series card.
   Use `configs/qwen4-35b-a3b-host.ini` for UD-Q4_K_M, Uncensored DealignAI Q4_K_M or Q8_0.
 - **Memory.** Host experts pin 34 GB of RAM for Q8_0. The GPU expert cache takes what is free after
@@ -356,30 +379,30 @@ ninfer-serve --config configs/edge0-145b-nvfp4-disk.ini
 
 ## Gemma 4 26B-A4B
 
-Converted from Google's QAT GGUF release.
+Google's QAT Q4_0 release with its assistant (multi-token prediction) and its vision tower as one
+artifact of 14.75 GiB ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html); [how to convert it yourself](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#converting)).
 
 ```bash
-# The release's GGUF and its Hugging Face text files; one conversion writes the artifact.
-mkdir -p models/gemma4/hf
-for f in config.json tokenizer.json tokenizer_config.json chat_template.jinja generation_config.json \
-         processor_config.json; do
-  curl -fsSL -o models/gemma4/hf/$f https://huggingface.co/google/gemma-4-26B-A4B-it/resolve/main/$f
-done
-hf download google/gemma-4-26B-A4B-it-qat-q4_0-gguf gemma-4-26B_q4_0-it.gguf gemma-4-26B-it-mmproj.gguf \
-  --local-dir models/gemma4
-# With the release's QAT assistant (multi-token prediction) as the artifact's `mtp` component and
-# its vision tower (the mmproj) as the `vision` component.
-hf download unsloth/gemma-4-26B-A4B-it-qat-GGUF mtp-gemma-4-26B-A4B-it.gguf --local-dir models/gemma4
-python -m tools.convert --model models/gemma4/hf --recipe gemma4_gguf --components text,mtp,vision \
-  --source gguf=models/gemma4/gemma-4-26B_q4_0-it.gguf \
-  --source mtp=models/gemma4/mtp-gemma-4-26B-A4B-it.gguf \
-  --source vision=models/gemma4/gemma-4-26B-it-mmproj.gguf --name Gemma-4-26B-A4B-it-QAT-Q4_0-MTP \
-  --out models/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer --device cpu
+hf download WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer \
+  --local-dir models
 
-# Four concurrent requests over 40K-token contexts, two drafts a round, images and video; thinking
-# stays off unless a request asks.
+# 24 GB: four concurrent requests over 40K-token contexts, up to six drafts a round while one of them
+# decodes, images and video; thinking stays off unless a request asks.
 ninfer-serve --config configs/gemma4-26b-a4b.ini
+
+# 16 GB: one request over a 32K-token context of INT8 KV, images and video with the vision tower
+# streamed from RAM, no drafts.
+ninfer-serve --config configs/gemma4-26b-a4b-16gb.ini
 ```
+
+On an RTX 3090 (350 W) the first file takes 19.9 GiB of the card. One request decoded 410 tok/s on code,
+301 on prose, 289 after 4,048 tokens and 201 after 26,381; four at once decoded 422 tok/s together (256
+greedy tokens each, one run, December 24, 2026).
+
+On an RTX 5060 Ti (16 GB, 180 W) the second file takes 15.1 GiB of the card. It decoded 157 tok/s
+after prompts of about 40 tokens, 148 after 4,097 (first token after 0.71 s) and 120 after 30,027 (256
+greedy tokens each, one run, December 24, 2026) and answered a question about an image. A 12 GB card
+[keeps the experts in RAM or on disk](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency).
 
 ## Gemma 4 31B
 
@@ -406,6 +429,9 @@ hf download WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all NemoChonk-Na
 ninfer-serve --config configs/nemochonk-nano-host.ini
 ```
 
+The file serves a 65,536-token context and pins 44.6 GiB of RAM for the experts. On a Volta or newer
+card the server drafts with the MTP block by itself while it serves one or two requests
+([drafting](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation)).
 With less RAM, append `--expert-residency disk`. See [image input, MTP and memory use](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html).
 For [OpenUncensored's edit](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all), download `NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-ninferall-v4.ninfer` from it and use `configs/nemochonk-nano-uncensored-host.ini`.
 
@@ -460,7 +486,7 @@ Unsloth's UD-Q4_K_XL GGUF as one artifact ([Flint](https://iamwavecut.github.io/
 ```bash
 hf download WaveCut/Flint-UD-Q4_K_XL-NInfer-all flint-UD-Q4_K_XL-ninfer-v3.ninfer --local-dir models
 
-# Every expert on a 32 GB GPU: about 25.5 GiB for one 32K-token sequence.
+# Every expert on a 32 GB GPU: about 25.5 GiB for one 65,536-token sequence with FP8 KV.
 ninfer-serve --config configs/flint-device.ini
 
 # A 16 or 24 GB GPU: the experts in pinned host memory (21.5 GiB), the most used cached on the GPU,
@@ -612,8 +638,9 @@ build (the image has one); `sm_86` and `sm_89` builds refuse the file. On an RTX
 
 The windows the [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) page measured, checked again in
 November 2026: the server started with `--max-concurrency 1` and answered a request. These three
-cards carry built-in device profiles; another card of this size calibrates once at its first start,
-in one to three minutes.
+cards and most others of this size start with a built-in device profile (the
+[GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks them); another card calibrates once at its first
+start, in about two to six minutes.
 
 ```bash
 # 8 GB (RTX 3060 Ti): Ternary Bonsai 2 with 24,576 tokens of rk4v4 and no drafter. MTP does not fit.
@@ -634,8 +661,10 @@ ninfer-serve --config configs/qwen3.8-27b-iq3s-12gb.ini
   `qwen3.8-flash-next-disk.ini` (32,768 tokens of context, no other change). It keeps 2.83 GiB of dense weights on
   the GPU and fills the rest of the card with an expert cache.
 - **Qwen4-35B-A3B** can [move experts to RAM or disk](#qwen4-35b-a3b).
+- **Muse Glimmer 1.5 30B** runs on 12 GB with `configs/muse-glimmer-iq2_xs.ini` (65,536 tokens) or
+  `configs/muse-glimmer-iq2_s.ini` (32,768), drafts included ([Muse Glimmer](#muse-glimmer-15)).
 - **Gemma 4 26B-A4B** runs on 12 GB with [experts in RAM or on disk](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency).
-  The 16 GB recipe keeps all experts on the GPU.
+  The [16 GB recipe](#gemma-4-26b-a4b) keeps all experts on the GPU.
 - **Output heads.** `--lm-head-q4` and `--embedding-q4` do not apply to Ternary Bonsai 2, whose
   head is not stored as row-split Q8_G32.
 

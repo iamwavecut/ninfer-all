@@ -60,8 +60,8 @@ converts with it and runs it as the Flash-Next adapter's updates run
 [WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-all](https://huggingface.co/WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-all)
 holds `ckpt_best` as an overlay, `Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer` (51,261,440 bytes,
 0.05 GiB): the entry's and the mixers' 46 tensors, FP32 as published, `passes: 3`, LoopCD off.
-`--loop-adapter` attaches it to the published UD-IQ1_S, UD-IQ4_XS, UD-Q4_K_M and Q8_0 artifacts
-([Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts)); each keeps its MTP block, proposal head
+`--loop-adapter` attaches it to any [published Qwen4-35B-A3B
+artifact](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts), which keeps its MTP block, proposal head
 and Vision tower. The measurements [below](#a3b-measurements) ran UD-IQ4_XS. A Flash-Next artifact
 refuses the overlay by its hyper-connection stack (4 × 2560 values, the adapter's 4 × 2048).
 
