@@ -140,6 +140,11 @@ value text, while `<` or the end of the output, after optional whitespace, makes
 value. A value therefore cannot contain a closing parameter tag followed by markup, nor an unmatched
 nested parameter opener; either makes the call malformed.
 
+The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escape either. A value of
+theirs may quote whole calls; a closing tag inside a value ends it only when the next argument or the
+end of the call follows. A call whose value quotes an opening tag alone is read when the turn ends,
+and content after it arrives then. A repeated argument keeps its last value.
+
 A marker inside Markdown code is a quoted example and stays text: inside a fenced block (a run of
 three or more backticks or tildes, closed by a run of the same character at least as long on a line
 of its own) or inside inline code (an odd number of backticks earlier in the same paragraph; a

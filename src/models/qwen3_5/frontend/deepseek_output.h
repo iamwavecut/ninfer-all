@@ -26,6 +26,7 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
+enum class CallBlockState : std::uint8_t;
 struct ToolCallOutputContract;
 
 // The reasoning close, a single token of DeepSeek's vocabulary; -1 where the vocabulary lacks it.
@@ -79,16 +80,21 @@ private:
     std::size_t seeded_bytes_ = 0;
     bool in_block_            = false;
     bool separated_           = false; // the open block's opener followed the separator
+    // Whether region_ holds a closing marker that a value still open may quote, and whether the
+    // calls are read again after that proved wrong: the first marker then ends its block.
+    bool holds_close_ = false;
+    bool quotes_      = true;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };
 
 // The invokes of a calls block (the text between its markers) as structured calls, appended to
-// `out`; false, leaving `out` as it was, when any of them is unreadable.
-[[nodiscard]] bool parse_deepseek_calls(std::string_view region,
-                                        const ToolCallOutputContract& contract,
-                                        std::vector<GeneratedToolCall>& out,
-                                        ToolCallParseDiagnostics& diagnostics);
+// `out`; `out` stays as it was when any of them is unreadable. `quotes` is
+// find_argument_value_end's.
+[[nodiscard]] CallBlockState parse_deepseek_calls(std::string_view region,
+                                                  const ToolCallOutputContract& contract,
+                                                  bool quotes, std::vector<GeneratedToolCall>& out,
+                                                  ToolCallParseDiagnostics& diagnostics);
 
 // The DSML forms of tool_call_text_format and structured_tool_call_format (tool_call_parser.h),
 // XGrammar structural tags. The first is free text whose calls blocks follow the markup above,

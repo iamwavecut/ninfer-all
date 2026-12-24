@@ -40,7 +40,9 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   (`ninfer-perplexity`), and the model's GLM-4.7 tool calls
   (`<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`) returned as
   OpenAI tool calls, each value read by its declared parameter type. A forced `tool_choice` ends
-  the generation prompt with `<tool_call>NAME`, so the model continues with the arguments.
+  the generation prompt with `<tool_call>NAME`, and `<arg_key>` where the function requires a
+  parameter, so the model continues with the arguments; a reply that makes another function of the
+  name returns as text.
 - **Dependent launches.** On sm_90 and newer cards the decode graph launches each kernel as a
   programmatic dependent of the one before it
   ([programmatic dependent launch](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html#programmatic-dependent-launch)).

@@ -137,6 +137,9 @@ is a message of its own, addressed to the tool:
 ```
 
 NInfer reads each parameter's text by the type the tool declares for it, as it reads Qwen's calls.
+Three slips of the model are read as the calls they stand for: an ended message to a declared tool
+without a body, where the tool requires no parameter (a call with `{}`), tags without the colon of
+their names (`</atemparameter>`), and a next message's header without its `<|start|>`.
 Each result is a `<|start|>tool NAME<|message|><tool_output name="NAME">`
 message. With `--structured-output`, strict tools, a forced function and a response format beside
 tools constrain the calls with a grammar: a strict call's parameters follow the tool's schema as

@@ -123,6 +123,9 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
   (or `enable_thinking: false` / `reasoning_effort=off`) disabling reasoning through the official
   chat template.
 - **Tool calls:** `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
+  A forced `tool_choice` ends the generation prompt with the function's name, and
+  `<arg_key:opensource>` where the function requires a parameter; a reply that makes another
+  function of the name returns as text.
 - **Structured output:** a response format constrains the text after `</think:opensource>`; beside
   tools the response may be a block of the calls above instead. Strict tools are refused with HTTP
   400.

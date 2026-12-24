@@ -1,3 +1,7 @@
+#include "models/qwen3_5/frontend/deepseek_output.h"
+#include "models/qwen3_5/frontend/flint_output.h"
+#include "models/qwen3_5/frontend/hy4_output.h"
+#include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "text/structured_output.h"
 
@@ -1935,8 +1939,145 @@ int test_strict_tool_arguments() {
     return failures;
 }
 
+// A syntax that writes argument values raw between tags: a call to `write` inside its block.
+struct TaggedSyntax {
+    std::string name, block_open, call_open, name_end, key_open, key_end, value_close, call_close,
+        block_close;
+
+    [[nodiscard]] std::string
+    call(std::initializer_list<std::pair<std::string_view, std::string_view>> arguments) const {
+        std::string out = block_open + call_open + "write" + name_end;
+        for (const auto& [key, value] : arguments) {
+            out += key_open + std::string(key) + key_end + std::string(value) + value_close;
+        }
+        return out + call_close + block_close;
+    }
+};
+
+template <typename Decoder>
+int check_quoted_values(const TaggedSyntax& syntax) {
+    const auto contract = output_contract_for(
+        "write", Json{{"path", {{"type", "string"}}}, {"text", {{"type", "string"}}}});
+    const auto arguments = [](std::string_view path, std::string_view text) {
+        return Json{{"path", path}, {"text", text}}.dump();
+    };
+
+    struct Case {
+        std::string what, output;
+        std::vector<std::string> calls; // their arguments
+        std::string content;
+    };
+
+    const std::string quoted = "Before. " + syntax.call({{"path", "x"}, {"text", "y"}}) + " After.";
+    const std::string opener = "the tag " + syntax.key_open + "k" + syntax.key_end + " opens";
+    const std::string closer = "a " + syntax.value_close + " b";
+    const std::string block  = "a " + syntax.block_close + " b";
+    const std::string cut    = syntax.block_open + syntax.call_open + "write" + syntax.name_end +
+                               syntax.key_open + "path" + syntax.key_end + "a";
+    const std::string plain  = syntax.call({{"path", "p"}, {"text", "t"}});
+    const std::vector<Case> cases = {
+        {"a quoted call",
+         syntax.call({{"path", quoted}, {"text", quoted}}),
+         {arguments(quoted, quoted)},
+         ""},
+        {"a quoted closing tag",
+         syntax.call({{"path", closer}, {"text", closer}}),
+         {arguments(closer, closer)},
+         ""},
+        {"a quoted end of a block",
+         syntax.call({{"path", block}, {"text", block}}),
+         {arguments(block, block)},
+         ""},
+        {"a quoted opening tag",
+         syntax.call({{"path", "p"}, {"text", opener}}) + "text",
+         {arguments("p", opener)},
+         "text"},
+        {"a quoted opening tag before a call",
+         syntax.call({{"path", "p"}, {"text", opener}}) + plain,
+         {arguments("p", opener), arguments("p", "t")},
+         ""},
+        {"text after a call",
+         plain + "text" + plain,
+         {arguments("p", "t"), arguments("p", "t")},
+         "text"},
+        {"a value without an end before a call",
+         cut + syntax.call_close + syntax.block_close + plain,
+         {arguments("p", "t")},
+         cut + syntax.call_close + syntax.block_close},
+        {"a value without an end", cut, {}, cut},
+        {"a repeated argument",
+         syntax.call({{"path", "a"}, {"text", "t"}, {"path", "p"}}),
+         {arguments("p", "t")},
+         ""},
+    };
+    int failures = 0;
+    for (const Case& test : cases) {
+        for (const std::size_t step : {std::size_t{1}, test.output.size()}) {
+            Decoder decoder(contract);
+            std::string content;
+            for (std::size_t at = 0; at < test.output.size(); at += step) {
+                content += decoder.feed(std::string_view(test.output).substr(at, step));
+            }
+            const auto terminal = decoder.finish();
+            content += terminal.content;
+            bool same       = terminal.tool_calls.size() == test.calls.size() &&
+                              content == test.content &&
+                              terminal.diagnostics.structured_call_count == test.calls.size();
+            std::string got = content;
+            for (std::size_t i = 0; i < terminal.tool_calls.size(); ++i) {
+                got += " | " + terminal.tool_calls[i].arguments_json;
+                same = same &&
+                       Json::parse(terminal.tool_calls[i].arguments_json).dump() == test.calls[i] &&
+                       terminal.tool_calls[i].arguments_json.size() == test.calls[i].size();
+            }
+            failures += check(same, syntax.name + ", " + test.what + ": " + got);
+        }
+    }
+    return failures;
+}
+
+int test_quoted_values_of_tagged_syntaxes() {
+    return check_quoted_values<fi::FlintToolCallDecoder>(
+               {.name        = "Flint",
+                .call_open   = std::string(fi::kFlintCallOpen),
+                .key_open    = std::string(fi::kFlintKeyOpen),
+                .key_end     = std::string(fi::kFlintKeyClose) + std::string(fi::kFlintValueOpen),
+                .value_close = std::string(fi::kFlintValueClose),
+                .block_close = std::string(fi::kFlintCallClose)}) +
+           check_quoted_values<fi::Hy4ToolCallDecoder>(
+               {.name        = "Hy4",
+                .block_open  = std::string(fi::kHy4CallsOpen),
+                .call_open   = std::string(fi::kHy4CallOpen),
+                .key_open    = std::string(fi::kHy4KeyOpen),
+                .key_end     = std::string(fi::kHy4KeyClose) + std::string(fi::kHy4ValueOpen),
+                .value_close = std::string(fi::kHy4ValueClose),
+                .call_close  = std::string(fi::kHy4CallClose),
+                .block_close = std::string(fi::kHy4CallsClose)}) +
+           check_quoted_values<fi::DeepSeekToolCallDecoder>(
+               {.name        = "DeepSeek",
+                .block_open  = std::string(fi::kDeepSeekCallsOpen) + "\n",
+                .call_open   = std::string(fi::kDeepSeekInvokeOpen),
+                .name_end    = "\">\n",
+                .key_open    = std::string(fi::kDeepSeekParameterOpen),
+                .key_end     = "\" string=\"true\">",
+                .value_close = std::string(fi::kDeepSeekParameterClose),
+                .call_close  = "\n" + std::string(fi::kDeepSeekInvokeClose) + "\n",
+                .block_close = std::string(fi::kDeepSeekCallsClose)}) +
+           check_quoted_values<fi::MuseToolCallDecoder>(
+               {.name        = "Muse",
+                .block_open  = std::string(fi::kMuseCallsOpen) + "\n",
+                .call_open   = std::string(fi::kMuseInvokeOpen),
+                .name_end    = "\">\n",
+                .key_open    = std::string(fi::kMuseParameterOpen),
+                .key_end     = "\">",
+                .value_close = std::string(fi::kMuseParameterClose),
+                .call_close  = "\n" + std::string(fi::kMuseInvokeClose) + "\n",
+                .block_close = std::string(fi::kMuseCallsClose)});
+}
+
 int main() {
     int failures = 0;
+    failures += test_quoted_values_of_tagged_syntaxes();
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_constrained_tool_envelope();
     failures += test_strict_tool_arguments();

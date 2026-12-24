@@ -15,6 +15,7 @@
 #include "text/unicode.h"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <limits>
 #include <optional>
@@ -228,6 +229,10 @@ struct DecoderState {
     fi::MuseBlock muse_block = fi::MuseBlock::None;
     std::string muse_header;
     bool muse_content_seen = false;
+    // Muse, with tools: the recipient of the call message being read until its body has text, and
+    // text the output shows in place of a token's own.
+    std::string muse_recipient;
+    std::string muse_shown;
     std::array<std::string, 2> stop_pending;
     bool in_reasoning              = false;
     // A grammar constrains the output: the first close marker ends the reasoning.
@@ -706,24 +711,44 @@ std::string_view inkling_bytes(const fi::InklingMarkers& markers, DecoderState& 
     return decoder.inkling_block == fi::InklingBlock::Header ? std::string_view{} : bytes;
 }
 
+// The call an ending Muse message without a body stands for (muse_empty_call), as the call decoder
+// reads it; empty when the message is anything else.
+std::string_view muse_message_end(DecoderState& decoder, const fi::ToolCallOutputContract* tools) {
+    if (decoder.muse_block != fi::MuseBlock::Call || decoder.muse_recipient.empty() ||
+        tools == nullptr) {
+        return {};
+    }
+    decoder.muse_shown = fi::muse_empty_call(decoder.muse_recipient, *tools);
+    decoder.muse_recipient.clear();
+    return decoder.muse_shown;
+}
+
 // What a Muse Glimmer token puts into the channels, by the message it opens, continues or ends:
 // <|start|> and the header after it (`assistant to=RECIPIENT`) nothing; <|message|> nothing, its
 // recipient deciding the body: `self` opens reasoning, `user`, `commentary` or none content (a
 // paragraph break from an earlier content message), any other a call whose ATEM body goes to the
-// content for the call decoder; <|eom|> and <|eot|> the close of a reasoning message and nothing
-// otherwise. A message that opens while reasoning is still open closes the reasoning first.
-// `raw` is the token's text whether or not it is special, `bytes` what the output shows of it.
+// content for the call decoder; <|eom|> and <|eot|> the close of a reasoning message, the call an
+// empty message to a function stands for, and nothing otherwise. A message that opens while
+// reasoning is still open closes the reasoning first. After a message's end the model may write
+// the next one's header without <|start|>: text that can no longer be a header is content. `raw`
+// is the token's text whether or not it is special, `bytes` what the output shows of it, and
+// `tools` the declared functions, or null.
 std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decoder, TokenId token,
-                            std::string_view raw, std::string_view bytes) {
+                            std::string_view raw, std::string_view bytes,
+                            const fi::ToolCallOutputContract* tools) {
     static constexpr std::string_view kContentBreak = "\n\n";
     if (token == markers.start) {
         decoder.muse_block = fi::MuseBlock::Header;
         decoder.muse_header.clear();
         return decoder.in_reasoning ? kReasoningClose : std::string_view{};
     }
-    if (token == markers.message && decoder.muse_block == fi::MuseBlock::Header) {
-        decoder.muse_block = fi::muse_block_for(fi::muse_recipient(decoder.muse_header));
+    if (token == markers.message && (decoder.muse_block == fi::MuseBlock::Header ||
+                                     decoder.muse_block == fi::MuseBlock::None)) {
+        const std::string recipient(fi::muse_recipient(decoder.muse_header));
+        decoder.muse_block = fi::muse_block_for(recipient);
         decoder.muse_header.clear();
+        decoder.muse_recipient =
+            decoder.muse_block == fi::MuseBlock::Call ? recipient : std::string();
         if (decoder.muse_block == fi::MuseBlock::Reasoning) {
             decoder.in_reasoning = true;
             return {};
@@ -736,12 +761,32 @@ std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decode
         return {};
     }
     if (token == markers.eom || token == markers.eot) {
-        decoder.muse_block = fi::MuseBlock::None;
-        return decoder.in_reasoning ? kReasoningClose : std::string_view{};
+        const std::string_view call = muse_message_end(decoder, tools);
+        decoder.muse_block          = fi::MuseBlock::None;
+        decoder.muse_header.clear();
+        return decoder.in_reasoning ? kReasoningClose : call;
     }
     if (decoder.muse_block == fi::MuseBlock::Header) {
         decoder.muse_header.append(raw);
         return {};
+    }
+    if (decoder.muse_block == fi::MuseBlock::None && !decoder.in_reasoning) {
+        decoder.muse_header.append(bytes);
+        if (fi::muse_header_begins(decoder.muse_header)) { return {}; }
+        decoder.muse_block        = fi::MuseBlock::Content;
+        decoder.muse_shown        = std::move(decoder.muse_header);
+        decoder.muse_content_seen = true;
+        decoder.muse_header.clear();
+        return decoder.muse_shown;
+    }
+    if (decoder.muse_block == fi::MuseBlock::Call && tools != nullptr &&
+        !decoder.muse_recipient.empty()) {
+        // White space alone keeps the body empty.
+        if (std::all_of(bytes.begin(), bytes.end(),
+                        [](unsigned char c) { return std::isspace(c) != 0; })) {
+            return {};
+        }
+        decoder.muse_recipient.clear();
     }
     return bytes;
 }
@@ -909,6 +954,11 @@ public:
     // ATEM body goes into the content for muse_tools (present when the request declared tools).
     std::shared_ptr<const fi::MuseMarkers> muse;
     std::optional<fi::MuseToolCallDecoder> muse_tools;
+
+    // The functions a Muse call may name; null without tools.
+    [[nodiscard]] const fi::ToolCallOutputContract* muse_contract() const noexcept {
+        return muse_tools ? tool_call_output_contract.get() : nullptr;
+    }
 
     // Whether the model opens its reasoning itself (Gemma's thought channel, Flint's <think>,
     // Inkling's thinking blocks, Muse's `to=self` messages), so the decoder's channel, not the
@@ -1418,6 +1468,15 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
                 --impl_->preview_state.reasoning_tokens;
             }
         };
+        if (stop_token && impl_->muse && (token == impl_->muse->eom || token == impl_->muse->eot)) {
+            // The stop token's own bytes stay out of the output, the call it completes does not.
+            const std::string_view call =
+                muse_message_end(impl_->preview_state, impl_->muse_contract());
+            if (!call.empty()) {
+                feed_token_bytes(impl_->preview_state, call, impl_->policy, impl_->tool_guard,
+                                 impl_->preview_output, count, nullptr);
+            }
+        }
         DecoderState before_state;
         PublishedOutput before_output;
         if (stop_token && !impl_->policy.publish_stop_token) {
@@ -1508,7 +1567,8 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             }
         } else if (impl_->muse) {
             const bool reasoning = impl_->preview_state.in_reasoning;
-            bytes = muse_bytes(*impl_->muse, impl_->preview_state, token, decoded.bytes, bytes);
+            bytes = muse_bytes(*impl_->muse, impl_->preview_state, token, decoded.bytes, bytes,
+                               impl_->muse_contract());
             if (thinking.loop != ReasoningLoopAction::Off && !thinking.loop_detected &&
                 reasoning && impl_->thinking_body(token)) {
                 append_words(bytes, thinking.loop_partial, thinking.loop_round);
@@ -1995,7 +2055,8 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
             const std::string_view shown =
                 !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
             const std::string_view presentation_bytes =
-                muse_bytes(*impl_->muse, impl_->preview_state, token, decoded.bytes, shown);
+                muse_bytes(*impl_->muse, impl_->preview_state, token, decoded.bytes, shown,
+                           impl_->muse_contract());
             feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                              impl_->tool_guard, impl_->preview_output,
                              static_cast<std::uint32_t>(index + 1), nullptr);

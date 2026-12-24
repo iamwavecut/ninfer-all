@@ -321,6 +321,9 @@ Contract::Tool compile_tool_contract(const Json& definition) {
                                    : std::string(R"({"type":"object","properties":{}})");
     }
     if (schema == function->end() || !schema->is_object()) { return contract; }
+    const auto required = schema->find("required");
+    contract.requires_arguments =
+        required != schema->end() && required->is_array() && !required->empty();
     const auto properties = schema->find("properties");
     if (properties == schema->end() || !properties->is_object()) { return contract; }
 
@@ -338,7 +341,7 @@ Contract::Tool compile_tool_contract(const Json& definition) {
 
 bool same_contract(const Contract::Tool& lhs, const Contract::Tool& rhs) {
     if (lhs.parameters.size() != rhs.parameters.size() || lhs.strict != rhs.strict ||
-        lhs.schema_json != rhs.schema_json) {
+        lhs.requires_arguments != rhs.requires_arguments || lhs.schema_json != rhs.schema_json) {
         return false;
     }
     for (std::size_t i = 0; i < lhs.parameters.size(); ++i) {
@@ -938,7 +941,15 @@ GeneratedToolCall normalize_untyped_tool_call(
     RawToolCall raw{.name = name};
     raw.parameters.reserve(arguments.size());
     for (const auto& [key, value] : arguments) {
-        raw.parameters.push_back(RawParameter{.name = key, .value = value});
+        // A repeated argument keeps its last value, as Qwen's do.
+        const auto existing = std::find_if(raw.parameters.begin(), raw.parameters.end(),
+                                           [&](const RawParameter& p) { return p.name == key; });
+        if (existing != raw.parameters.end()) {
+            existing->value = value;
+            ++diagnostics.duplicate_parameters_repaired;
+        } else {
+            raw.parameters.push_back(RawParameter{.name = key, .value = value});
+        }
     }
     return normalize_raw_tool_call(raw, contract, diagnostics);
 }
@@ -1161,6 +1172,51 @@ std::string strict_tool_parameters_schema(const ToolCallOutputContract::Tool& to
     return parameters.dump();
 }
 
+std::optional<std::pair<std::size_t, std::size_t>>
+find_argument_value_end(std::string_view text, std::size_t at, const ArgumentValueTags& tags,
+                        bool quotes) {
+    // The tag of `any` that `text` has at `pos`; empty for none.
+    const auto tag_at = [&](std::size_t pos, std::span<const std::string_view> any) {
+        for (const std::string_view tag : any) {
+            if (starts_with_at(text, pos, tag)) { return tag; }
+        }
+        return std::string_view{};
+    };
+    const auto find_any = [&](std::size_t pos, std::span<const std::string_view> any) {
+        std::size_t first = std::string_view::npos;
+        for (const std::string_view tag : any) { first = std::min(first, text.find(tag, pos)); }
+        return first;
+    };
+    const auto ends_value = [&](std::size_t pos) {
+        skip_format_whitespace(text, pos);
+        if (!tag_at(pos, tags.next).empty()) { return true; }
+        if (tags.call_close.empty()) { return pos == text.size(); }
+        const std::string_view call_close = tag_at(pos, tags.call_close);
+        if (call_close.empty()) { return false; }
+        pos += call_close.size();
+        skip_format_whitespace(text, pos);
+        return pos == text.size() || !tag_at(pos, tags.call_open).empty();
+    };
+    std::size_t depth = 1;
+    std::size_t open  = quotes ? find_any(at, tags.open) : std::string_view::npos;
+    std::optional<std::pair<std::size_t, std::size_t>> first;
+    for (std::size_t close = find_any(at, tags.close); close != std::string_view::npos;) {
+        while (open < close) {
+            ++depth;
+            open = find_any(open + 1, tags.open);
+        }
+        const std::size_t size = tag_at(close, tags.close).size();
+        if (!first) { first = {close, size}; }
+        if (depth != 1) {
+            --depth;
+        } else if (ends_value(close + size)) {
+            return std::pair{close, size};
+        }
+        close = find_any(close + size, tags.close);
+    }
+    return quotes ? std::nullopt : first;
+}
+
 const ToolCallOutputContract::Tool& forced_tool(const ToolCallOutputContract& contract) {
     const auto forced =
         std::find_if(contract.tools.begin(), contract.tools.end(),
@@ -1169,6 +1225,12 @@ const ToolCallOutputContract::Tool& forced_tool(const ToolCallOutputContract& co
         throw std::invalid_argument("the forced tool is not declared");
     }
     return *forced;
+}
+
+bool forced_call_opens_argument(const ToolCallOutputContract& contract) noexcept {
+    return std::any_of(contract.tools.begin(), contract.tools.end(), [&](const auto& tool) {
+        return tool.name == contract.forced_tool_name && tool.requires_arguments;
+    });
 }
 
 std::string structured_tool_call_format(const ToolCallOutputContract& contract) {

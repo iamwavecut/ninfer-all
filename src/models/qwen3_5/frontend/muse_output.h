@@ -28,6 +28,7 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
+enum class CallBlockState : std::uint8_t;
 struct ToolCallOutputContract;
 
 inline constexpr std::string_view kMuseStart          = "<|start|>";
@@ -70,6 +71,16 @@ enum class MuseBlock : std::uint8_t { None, Header, Reasoning, Content, Call };
 // The block a header's recipient opens.
 [[nodiscard]] MuseBlock muse_block_for(std::string_view recipient) noexcept;
 
+// Whether `text`, written after a message's end without the `<|start|>` that opens the next one,
+// may still become its header: `assistant` and ` to=RECIPIENT`, either or both, or their beginning.
+[[nodiscard]] bool muse_header_begins(std::string_view text) noexcept;
+
+// The ATEM markup of the call that an empty message to `recipient` stands for, how the model often
+// calls a function without arguments; empty when no such function is declared or it requires a
+// parameter.
+[[nodiscard]] std::string muse_empty_call(std::string_view recipient,
+                                          const ToolCallOutputContract& contract);
+
 // `value` with the template's attribute escapes (&amp; &quot; &#39; &lt; &gt;) undone.
 [[nodiscard]] std::string muse_unescape_attribute(std::string_view value);
 
@@ -77,12 +88,14 @@ enum class MuseBlock : std::uint8_t { None, Header, Reasoning, Content, Call };
 [[nodiscard]] std::string muse_escape_attribute(std::string_view value);
 
 // The calls of one `<atem:function_calls>` block's body (what lies between its tags): each invoke's
-// name and parameters, the values read by the declared parameters' types. False when the body is
-// anything else; `forced` names the function the prompt opened, which the first invoke has to name.
-[[nodiscard]] bool parse_muse_calls(std::string_view body, std::string_view forced,
-                                    const ToolCallOutputContract& contract,
-                                    std::vector<GeneratedToolCall>& out,
-                                    ToolCallParseDiagnostics& diagnostics);
+// name and parameters, the values read by the declared parameters' types. Malformed when the body
+// is anything else; `forced` names the function the prompt opened, which the first invoke has to
+// name, and `quotes` is find_argument_value_end's. A tag may lack the colon of its name
+// (`</atemparameter>`), a slip of the model.
+[[nodiscard]] CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
+                                              const ToolCallOutputContract& contract, bool quotes,
+                                              std::vector<GeneratedToolCall>& out,
+                                              ToolCallParseDiagnostics& diagnostics);
 
 // Grammars of Muse Glimmer's calls, XGrammar structural-tag formats over the turn's text, its
 // message markers included. Every `<atem:function_calls>` block holds invokes of declared tools,
@@ -127,12 +140,20 @@ public:
     [[nodiscard]] static std::string forced_invoke_head(std::string_view name);
 
 private:
+    // Reads `body` as a block's calls into calls_.
+    [[nodiscard]] CallBlockState read_block(std::string_view body, bool quotes);
+
     std::shared_ptr<const ToolCallOutputContract> contract_;
     std::string pending_;
     std::string region_;
+    std::string_view opener_; // the block's opening tag as the model wrote it
     // Bytes of region_ that came from the prompt's forced opener rather than from the model.
     std::size_t seeded_bytes_ = 0;
     bool in_call_             = false;
+    // Whether region_ holds a closing marker that a value still open may quote, and whether the
+    // calls are read again after that proved wrong: the first marker then ends its block.
+    bool holds_close_ = false;
+    bool quotes_      = true;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };

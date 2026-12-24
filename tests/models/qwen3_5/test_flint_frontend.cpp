@@ -248,6 +248,12 @@ void test_chat_template() {
     const fi::RenderedChat forced = compiled.render(messages, options);
     expect(forced.text == expected + "<think></think><tool_call>get_weather",
            "forced call opener: " + forced.text);
+    // A function that requires a parameter: its first argument opens too, which ends the name.
+    options.tool_jsons = {
+        R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})"};
+    const std::string required = compiled.render(messages, options).text;
+    expect(required.ends_with("<think></think><tool_call>get_weather<arg_key>"),
+           "forced call opener with a required parameter: " + required);
 }
 
 std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_view forced = {}) {
@@ -338,6 +344,28 @@ void test_tool_calls() {
         terminal = run("<arg_key>city", streamed, "get_weather");
         expect(terminal.tool_calls.empty() && streamed == "<arg_key>city",
                "a failed forced call returns only the model's bytes: " + streamed);
+        // The model must not continue the forced name into another function's.
+        streamed.clear();
+        terminal = run("_now<arg_key>city</arg_key><arg_value>Lima</arg_value></tool_call>",
+                       streamed, "get_weather");
+        expect(terminal.tool_calls.empty() &&
+                   streamed == "_now<arg_key>city</arg_key><arg_value>Lima</arg_value></tool_call>",
+               "a continued name is no forced call: " + streamed);
+    }
+    {
+        // The prompt of a function that requires a parameter ends in `<arg_key>`.
+        const std::vector<std::string> tools = {
+            R"({"type":"function","function":{"name":"find","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}})"};
+        fi::FlintToolCallDecoder decoder(fi::build_tool_call_output_contract(tools, true, "find"));
+        const std::string text     = "text</arg_key><arg_value>a</arg_value></tool_call>"
+                                     "<tool_call>other</tool_call>";
+        const std::string streamed = decoder.feed(text);
+        const auto terminal        = decoder.finish();
+        expect(streamed.empty() && terminal.content.empty() && terminal.tool_calls.size() == 2 &&
+                   terminal.tool_calls[0].name == "find" &&
+                   Json::parse(terminal.tool_calls[0].arguments_json) == Json({{"text", "a"}}) &&
+                   terminal.tool_calls[1].name == "other",
+               "a forced call from its first argument's key: " + streamed + terminal.content);
     }
 }
 
