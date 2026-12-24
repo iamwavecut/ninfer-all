@@ -364,6 +364,16 @@ reads first. Two tensor-parallel ranks on one RTX 5090 showed the race as wrong 
 rows of an FP8 share; `ninfer_tma_shared_card_test` runs two ranks' FP8 and NVFP4 shares on two
 streams of one card and compares each output with the same call run alone.
 
+#### cuBLAS
+
+Take cuBLAS through `ops/common/cublas_call.h`. A process keeps one handle a device, and a handle
+runs its products on the stream it was last given, while two models on one GPU, or two ranks of one
+card, launch from threads of their own. A `CublasCall` sets the stream, the pointer mode and the
+math mode and keeps the handle locked until it goes out of scope: open one around the products it
+serves, and no second one for the same device inside it. An object that creates a handle for itself
+(Mistral 5's executor, the vision towers of DeepSeek-V4.1 and Inkling 2) needs no lock.
+`tests/ops/test_cublas_call.cpp` checks both properties with two threads.
+
 ## 5. State, workspace, naming, and dependencies
 
 ### 5.1 State and execution views

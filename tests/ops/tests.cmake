@@ -53,6 +53,10 @@ endforeach()
 target_include_directories(ninfer_moe_experts_gguf_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
 
+ninfer_add_op_test(ninfer_cublas_call_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cublas_call.cpp"
+  LIBRARIES ninfer_ops ${NINFER_CUBLAS_TARGET})
+
 ninfer_add_op_test(ninfer_q8_1_value_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
   LIBRARIES ninfer_ops)

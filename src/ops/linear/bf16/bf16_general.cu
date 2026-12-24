@@ -3,6 +3,7 @@
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_vector.h"
 #include "ops/common/bf16_lt.h"
+#include "ops/common/cublas_call.h"
 
 #include <cublas_v2.h>
 
@@ -10,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 
@@ -22,42 +23,10 @@ namespace {
 // of this file.
 constexpr std::int32_t kCublasMinTokens = 64;
 
-cublasHandle_t blas_handle() {
-    static std::array<cublasHandle_t, 16> handles{};
-    static std::array<std::once_flag, 16> once;
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= int(handles.size())) {
-        throw std::invalid_argument("bf16 linear: device ordinal out of range");
-    }
-    std::call_once(once[device], [&] {
-        // The first product may come inside a stream capture: a DSpine drafter's bridge at eight
-        // rows of eight or more columns. The handle allocates its workspace as it is created,
-        // which the capture's global mode forbids, so this thread relaxes the mode for the call;
-        // captured products then use that workspace and allocate nothing.
-        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-        const cublasStatus_t created = cublasCreate(&handles[device]);
-        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-        if (created != CUBLAS_STATUS_SUCCESS) {
-            // Degrade instead of dying: the SIMT tile path below covers the same shapes, just
-            // slower. The null handle is sticky (call_once will not retry), which is right:
-            // the headroom that failed the workspace will not reappear mid-run.
-            handles[device] = nullptr;
-            std::fprintf(stderr,
-                         "ninfer: bf16 linear: cublasCreate failed (device %d, %d: %s); wide "
-                         "prefill GEMMs fall back to the SIMT tile path - a smaller "
-                         "CUBLAS_WORKSPACE_CONFIG or more free VRAM would restore cuBLAS\n",
-                         device, int(created), cublasGetStatusString(created));
-        }
-    });
-    return handles[device];
-}
-
 // out[T, N] = x[T, K] * weight[N, K]^T: column-major, the weight is a K x N matrix read
 // transposed, x a K x T one and out an N x T one, BF16 or FP32.
-// True when the product ran through cuBLASLt or cuBLAS; false when blas_handle could not
-// create one (VRAM headroom exhausted at first use), leaving the caller the SIMT tile path.
+// True when the product ran through cuBLASLt or cuBLAS; false when cuBLAS could not start (VRAM
+// headroom exhausted at first use), leaving the caller the SIMT tile path.
 bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     if (bf16_lt::try_projection(x.data, weight.qdata, out.data, x.ne[1], weight.n,
                                     weight.k, weight.n,
@@ -65,14 +34,11 @@ bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
                                     stream)) {
         return true;
     }
-    const cublasHandle_t blas = blas_handle();
-    if (blas == nullptr) { return false; }
-    if (cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("bf16 linear: cublasSetStream failed");
-    }
+    const CublasCall blas(stream, std::nothrow);
+    if (!blas) { return false; }
     const float alpha = 1.0f, beta = 0.0f;
     const cublasStatus_t status = cublasGemmEx(
-        blas, CUBLAS_OP_T, CUBLAS_OP_N, weight.n, x.ne[1], weight.k, &alpha, weight.qdata,
+        blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, weight.n, x.ne[1], weight.k, &alpha, weight.qdata,
         CUDA_R_16BF, weight.k, x.data, CUDA_R_16BF, weight.k, &beta, out.data,
         out.dtype == DType::FP32 ? CUDA_R_32F : CUDA_R_16BF, weight.n, CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT);

@@ -22,6 +22,7 @@
 // for its width (read_key); its products keep FP32 operands and sum in another order.
 #include "ninfer/ops/hyper_connection.h"
 #include "ops/common/bf16_lt.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/direct_weight.cuh"
 #include "ops/hyper_connection/coded_read.h"
@@ -34,7 +35,6 @@
 #include "ops/common/math.h"
 
 #include <cooperative_groups.h>
-#include <cublas_v2.h>
 #include <cuda_bf16.h>
 
 #include <algorithm>
@@ -1243,19 +1243,6 @@ void check_blas(cublasStatus_t status, const char* what) {
     }
 }
 
-// One handle per device, created on first use and kept: the stream is set per call.
-cublasHandle_t blas_handle() {
-    static constexpr int kMaxDevices = 16;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("hyper_connection: device index out of range");
-    }
-    if (handles[device] == nullptr) { check_blas(cublasCreate(&handles[device]), "create"); }
-    return handles[device];
-}
-
 // C FP32 (m x n, column-major, ldc = m) = A^T B for A BF16 stored k-contiguous per output row
 // (k x m column-major) and B BF16 k-contiguous per token (k x n column-major). `fp16` is the room
 // of sm70::bf16_product on a device whose products take it, else null.
@@ -1263,11 +1250,10 @@ void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
                const __nv_bfloat16* b, float* c, void* fp16 = nullptr) {
     if (fp16 != nullptr) { return detail::sm70::bf16_product(a, m, k, b, n, c, m, fp16, stream); }
     if (detail::bf16_lt::try_projection(b, a, c, n, m, k, m, CUDA_R_32F, stream)) { return; }
-    const cublasHandle_t handle = blas_handle();
-    check_blas(cublasSetStream(handle, stream), "set stream");
+    const detail::CublasCall blas(stream);
     const float one = 1.0f, zero = 0.0f;
-    check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_16BF, k, b,
-                            CUDA_R_16BF, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
+    check_blas(cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_16BF,
+                            k, b, CUDA_R_16BF, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "GEMM");
 }
