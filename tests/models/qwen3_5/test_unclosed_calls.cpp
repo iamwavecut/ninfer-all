@@ -402,7 +402,6 @@ void test_quoted_tags(const Family& family) {
     }
 }
 
-// A forced call at the output limit lacks no more than its closing tag.
 // A string is what stands between its tags, a file's last line break included. Only Qwen's syntax
 // puts line breaks of its own there.
 void test_string_ends(const Family& family) {
@@ -410,7 +409,7 @@ void test_string_ends(const Family& family) {
         expect_calls(
             family, family.block_open + family.call("keep", {{"text", value}}) + family.block_close,
             Json::array({Json::array({"keep", {{"text", value}}})}), "a string's own line breaks");
-        if (family.name != "Qwen" && family.name != "DeepSeek") {
+        if (family.name != "DeepSeek") {
             // A parameter without a type: text that is no JSON is a string.
             const Json any = value == " null\n" ? Json(nullptr) : Json(value);
             expect_calls(family,
@@ -422,6 +421,7 @@ void test_string_ends(const Family& family) {
     }
 }
 
+// A forced call at the output limit lacks no more than its closing tag.
 void test_forced_calls() {
     const auto read = family_reader<fi::Hy4ToolCallDecoder>("edit");
     const std::string key(fi::kHy4KeyClose), value(fi::kHy4ValueOpen), end(fi::kHy4ValueClose),

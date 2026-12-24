@@ -732,7 +732,7 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
         if (ascii_case_equal(value, "false")) { return {.json_value = "false"}; }
     }
     return {.disposition = ParameterNormalization::SchemaMismatch,
-            .json_value  = encode_json_string(framed)};
+            .json_value  = encode_json_string(syntax_frames ? framed : encoded_value)};
 }
 
 NormalizedParameter normalize_parameter(std::string_view encoded_value,
@@ -743,7 +743,8 @@ NormalizedParameter normalize_parameter(std::string_view encoded_value,
 
     const std::string_view value = trim_format_whitespace(encoded_value);
     if (is_json_value(value)) { return {.json_value = std::string(value)}; }
-    return {.json_value = encode_json_string(syntax_frames ? value : encoded_value)};
+    return {.json_value = encode_json_string(
+                syntax_frames ? remove_parameter_framing_newlines(encoded_value) : encoded_value)};
 }
 
 // The JSON array or object at `at`, behind white space, that one of `brackets` opens.
