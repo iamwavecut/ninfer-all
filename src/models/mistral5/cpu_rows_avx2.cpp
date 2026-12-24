@@ -104,10 +104,10 @@ void cpu_tiles_avx2(const CpuRowsCall& call) {
             const std::uint8_t* tile = call.weights + std::int64_t(first) * blocks * kMxfp4Block;
             for (auto& lane : acc) { std::fill_n(lane, kDownTile, 0.F); }
             for (int b = 0; b < blocks; ++b) {
-                if (b + kReach < blocks) {
+                if (b + kReach < blocks || first + kDownTile < call.end) { // the next tile follows
                     const auto* next = tile + std::int64_t(b + kReach) * kTileBlock;
                     _mm_prefetch(reinterpret_cast<const char*>(next), _MM_HINT_T0);
-                    for (std::uint32_t m = active[b + kReach]; m; m &= m - 1) {
+                    for (std::uint32_t m = active[(b + kReach) % blocks]; m; m &= m - 1) {
                         const auto* codes =
                             next + kDownTile + std::countr_zero(m) * (kDownTile / 2);
                         _mm_prefetch(reinterpret_cast<const char*>(codes), _MM_HINT_T0);
