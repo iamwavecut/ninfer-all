@@ -194,9 +194,10 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
 - `capacity` is fixed once the Engine is ready. `max_admitted_requests` is
   `max_concurrency + max_pending_requests`, the ingress bound described in
   [Execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior); `kv_capacity_tokens` is the resolved page-aligned Main
-  KV pool and `kv_page_tokens` its page size. An Engine without KV pages (Gemma 4, Flint,
-  DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next; `kv_capacity_pages` 0) gives each sequence a cache
-  of `max_context` positions, so its `kv_capacity_tokens` is `max_context` times `max_concurrency`.
+  KV pool and `kv_page_tokens` its page size. An Engine without KV pages (every family but the
+  Qwen3.5-core models; `kv_capacity_pages` 0) gives each sequence a cache of `max_context` positions,
+  so its `kv_capacity_tokens` is `max_context` times `max_concurrency`. With `--kv-page-budget` such
+  a family reports the pool's pages here, but no occupied pages or tokens under `occupancy`.
 - `requests.admitted` counts requests holding ingress capacity, from preparation until the response
   is released; a new generation request is rejected with `server_overloaded` (HTTP 429, or 529 on
   Anthropic endpoints, with [`Retry-After`](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)) when it would exceed
@@ -207,8 +208,8 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
   fits.
 - `occupancy` reports current Main KV pages (and tokens), Device and Host StateImage slots, and Host
   KV bytes in use. Main KV occupancy includes retained reusable prefixes, which the resource planner
-  may evict under pressure, so a full pool does not by itself mean new requests will wait. Gemma 4,
-  Flint, Muse Glimmer, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next keep their device KV without pages
+  may evict under pressure, so a full pool does not by itself mean new requests will wait. The
+  families other than the Qwen3.5-core models keep their device KV without pages
   (`kv_capacity_pages` 0): their `device_main_kv_tokens` is the sum of their sequences' cached
   lengths, a retained conversation's included, and their pages and StateImage slots stay 0.
 - `counters` are monotonic since startup; derive rates by differencing two polls.
@@ -437,7 +438,7 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d` |
 | `ninfer:context_transfer_seconds_total` | counter | time admissions waited for context-cache transfers |
 | `ninfer:context_historical_fork_hits_total` | counter | admissions that forked a historical checkpoint instead of the latest endpoint |
-| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (Gemma 4, Flint, Muse Glimmer, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next) has only `device_kv_tokens` and `host_kv_bytes` |
+| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (every family but the Qwen3.5-core models) has only `device_kv_tokens` and `host_kv_bytes` |
 | `ninfer:gpu_utilization_percent{device}` | gauge | share of NVML's last sample period in which a kernel ran, 0-100 |
 | `ninfer:gpu_memory_utilization_percent{device}` | gauge | share of that period in which device memory was read or written, 0-100 |
 | `ninfer:gpu_memory_used_bytes{device}`, `ninfer:gpu_memory_total_bytes{device}` | gauge | device memory in use by all processes, and the device's total |
