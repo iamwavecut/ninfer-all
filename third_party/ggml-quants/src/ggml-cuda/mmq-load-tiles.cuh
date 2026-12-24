@@ -1272,6 +1272,12 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps*warp_size) {
+#if defined(TURING_MMA_AVAILABLE)
+        // NInfer: a tile of I = 128 rows in 256 threads: the upper four warps would store every scale again.
+        if constexpr (ggml_cuda_mmq_q6_K_lean(J)) {
+            if (i0 + threadIdx.y*warp_size + threadIdx.x >= I) { continue; }
+        }
+#endif
         int i = (i0 + threadIdx.y*warp_size + threadIdx.x) % I;
 
         if (fallback) {

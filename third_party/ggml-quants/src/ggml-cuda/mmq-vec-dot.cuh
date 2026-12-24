@@ -1187,8 +1187,17 @@ template <ggml_type type, int J, bool fallback, bool shared = false> static __de
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
             const int k0 = k00 + k01;
 
-            load_ldmatrix(A[n][k01/4 + 0], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + 0),         sram_stride);
-            load_ldmatrix(A[n][k01/4 + 1], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + tile_A::J), sram_stride);
+            if constexpr (ggml_cuda_mmq_q6_K_lean(J)) { // NInfer: one ldmatrix.x4 loads both fragments.
+                tile<16, 8, int> A_wide;
+                load_ldmatrix(A_wide, x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+                A[n][k01/4 + 0].x[0] = A_wide.x[0];
+                A[n][k01/4 + 0].x[1] = A_wide.x[1];
+                A[n][k01/4 + 1].x[0] = A_wide.x[2];
+                A[n][k01/4 + 1].x[1] = A_wide.x[3];
+            } else {
+                load_ldmatrix(A[n][k01/4 + 0], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + 0),         sram_stride);
+                load_ldmatrix(A[n][k01/4 + 1], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + tile_A::J), sram_stride);
+            }
         }
 
 #pragma unroll
