@@ -59,6 +59,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -165,8 +166,9 @@ struct Fixture {
     std::unique_ptr<ExpertMisses> misses;
 
     Fixture(DeviceContext& device, double cpu_share, std::optional<bool> copy_kernel,
-            bool registered = false, bool read_ahead = false) {
+            bool registered = false, bool read_ahead = false, std::vector<float> middle_signs = {}) {
         MissLayer layer;
+        layer.middle_signs = std::move(middle_signs);
         layer.rank    = 0;
         layer.experts = kExperts;
         layer.top     = kTop;
@@ -297,6 +299,74 @@ void replay_late(Fixture& f, cudaStream_t stream, bool cpu, const std::string& l
 
 // Where a fixture's experts are: in pinned host memory, or in a file (disk), read through host
 // staging or the direct path's host window, with or without a drive mirror.
+// The CPU's products of rotated experts (MissLayer::middle_signs) against FP64: down reads H D middle,
+// where begin() is given the input the gate and up read. Every expert holds the same matrices.
+void rotated_products(DeviceContext& device, cudaStream_t stream) {
+    const std::string label = "rotated experts on the CPU";
+    std::mt19937 random(5);
+    std::vector<float> signs(static_cast<std::size_t>(kWidth));
+    for (float& sign : signs) { sign = (random() & 1U) != 0 ? 1.0F : -1.0F; }
+    Fixture f(device, 0.5, true, false, false, signs);
+    const std::array<int, 3> rows = {kWidth, kWidth, kHidden}, ks = {kHidden, kHidden, kWidth};
+    std::array<std::vector<double>, 3> weights;
+    for (std::size_t p = 0; p < 3; ++p) {
+        auto* block = static_cast<unsigned char*>(f.matrices[p]->data());
+        weights[p].reserve(std::size_t(rows[p]) * ks[p]);
+        for (int b = 0; b < rows[p] * (ks[p] / 32); ++b, block += 34) {
+            const std::uint16_t scale = 0x1400; // 2^-10 in FP16
+            std::memcpy(block, &scale, 2);
+            for (int i = 0; i < 32; ++i) {
+                const int code = int(random() % 201) - 100;
+                block[2 + i]   = static_cast<unsigned char>(code & 255);
+                weights[p].push_back(code / 1024.0);
+            }
+        }
+    }
+    std::vector<double> x;
+    std::vector<std::uint16_t> words;
+    for (int i = 0; i < kHidden; ++i) {
+        const float value = float(int(random() % 255) - 127) / 64.0F; // exact in BF16
+        x.push_back(value);
+        words.push_back(static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value) >> 16));
+    }
+    f.input.copy_from_host(words.data(), words.size() * 2);
+    const auto product = [&](std::size_t p, const std::vector<double>& in) {
+        std::vector<double> out(std::size_t(rows[p]), 0.0);
+        for (std::size_t r = 0; r < out.size(); ++r) {
+            for (std::size_t c = 0; c < in.size(); ++c) { out[r] += weights[p][r * in.size() + c] * in[c]; }
+        }
+        return out;
+    };
+    const auto gate = product(0, x), up = product(1, x);
+    std::vector<double> turned(gate.size(), 0.0);
+    for (std::size_t i = 0; i < turned.size(); ++i) {
+        for (std::size_t j = i / 128 * 128; j < i / 128 * 128 + 128; ++j) {
+            const double middle = gate[j] / (1.0 + std::exp(-gate[j])) * up[j] * signs[j];
+            turned[i] += (std::popcount(i & j & 127U) % 2 != 0 ? -middle : middle) / std::sqrt(128.0);
+        }
+    }
+    const auto expected = product(2, turned);
+    const auto call     = f.begin(stream);
+    {
+        Watchdog guard(label);
+        f.misses->await(0, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    expect(*call.count == kTop / 2, label + ": the CPU computed its share");
+    for (std::int32_t i = 0; i < *call.count; ++i) {
+        double error = 0.0, norm = 0.0;
+        for (std::size_t r = 0; r < expected.size(); ++r) {
+            const double d = call.products[std::size_t(i) * expected.size() + r] - expected[r];
+            error += d * d;
+            norm += expected[r] * expected[r];
+        }
+        // Q8 activations: under 1% of the sum's norm; the product of the unrotated middle: 141%.
+        expect(std::sqrt(error / norm) < 0.03, label + ": relative error " +
+                                                   std::to_string(std::sqrt(error / norm)));
+    }
+    f.misses->raise_failure();
+}
+
 struct DiskMode {
     bool disk   = false;
     bool mirror = false;
@@ -1050,6 +1120,7 @@ int run() {
         Fixture f(device, 0.5, true, true);
         eager_late(f, stream, true, "registered pages, mixed CPU and kernel copies");
     }
+    rotated_products(device, stream);
     // The copies a narrow call takes: the one the environment forces, else the copy kernel and,
     // where copies do not queue behind one another, the copy engine too.
     std::vector<std::optional<bool>> copies;

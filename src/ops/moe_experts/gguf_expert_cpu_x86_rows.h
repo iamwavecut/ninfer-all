@@ -14,9 +14,11 @@
 #include "core/qtype.h"
 #include "ops/moe_experts/gguf_cpu_tables.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "ops/moe_experts/gguf_trellis.h"
 
 #include <immintrin.h>
 
+#include <array>
 #include <cstring>
 #include <type_traits>
 
@@ -653,6 +655,113 @@ inline void q1_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_
     rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
 
+// Agention's trellis types: a 128-value block is four slices of 16 value pairs, so a group is two
+// blocks and a row may end after the first. Eight steps' states come out of 16 stream bytes at once:
+// 8 * bits stream bits are whole bytes, so the steps' offsets repeat every eight.
+template <QType F>
+struct TrellisSlices {
+    static constexpr TrellisShape kShape = trellis_shape(F);
+    static constexpr int kStream         = gguf_block_shape(F).bytes - 2;
+    static constexpr bool kBytes         = F == QType::GGUF_TQ2_T;
+
+    // Step j's state in lane j: the bytes that hold it, then the shift to its first bit.
+    static __m256i states(const std::uint8_t* from) {
+        alignas(32) static constexpr auto bytes = [] {
+            std::array<std::uint8_t, 32> out{};
+            for (int j = 0; j < 8; ++j) {
+                const int first = kBytes ? j : (7 - j) * kShape.bits / 8;
+                for (int b = 0; b < 4; ++b) {
+                    out[std::size_t(4 * j + b)] =
+                        kBytes ? std::uint8_t(b == 0 ? j + 1 : b == 1 ? j : 0x80) : std::uint8_t(first + b);
+                }
+            }
+            return out;
+        }();
+        alignas(32) static constexpr auto shifts = [] {
+            std::array<std::int32_t, 8> out{};
+            for (int j = 0; j < 8; ++j) { out[std::size_t(j)] = kBytes ? 0 : (7 - j) * kShape.bits % 8; }
+            return out;
+        }();
+        const __m256i window =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(from)));
+        return _mm256_and_si256(
+            _mm256_srlv_epi32(_mm256_shuffle_epi8(window, _mm256_load_si256(reinterpret_cast<const __m256i*>(bytes.data()))),
+                              _mm256_load_si256(reinterpret_cast<const __m256i*>(shifts.data()))),
+            _mm256_set1_epi32(0x7FFF));
+    }
+
+    // The codebook's point of each lane's index, zero-extended.
+    static __m256i points(__m256i index) {
+        // Two bytes past the last point, which a gather of 32-bit words reads.
+        static const auto lut = [] {
+            std::array<std::uint16_t, TQ_LUT_POINTS + 1> out{};
+            for (std::size_t i = 0; i < TQ_LUT_POINTS; ++i) { out[i] = tq_lut_i8[i]; }
+            return out;
+        }();
+        return _mm256_and_si256(_mm256_i32gather_epi32(reinterpret_cast<const int*>(lut.data()), index, 2),
+                                _mm256_set1_epi32(0xFFFF));
+    }
+
+    // The four slices' codes of a block.
+    static void decode(const std::uint8_t* block, __m256i* codes) {
+        std::uint8_t stream[1 + kStream + 16];
+        stream[0] = block[2 + kStream - 1];
+        std::memcpy(stream + 1, block + 2, kStream);
+        std::memcpy(stream + 1 + kStream, block + 2, 16);
+        const __m256i hash = _mm256_set1_epi32(static_cast<int>(kTrellisHash));
+        constexpr int chunks = 8 / kShape.pairs; // of eight steps
+        const auto hashed    = [&](int chunk) {
+            const std::uint8_t* from =
+                kBytes ? stream + 8 * chunk : stream + 1 + (chunks - 1 - chunk) * kShape.bits;
+            return _mm256_mullo_epi32(states(from), hash);
+        };
+        for (int slice = 0; slice < 4; ++slice) {
+            if constexpr (kShape.pairs == 2) {
+                const __m256i x = hashed(slice);
+                codes[slice]    = _mm256_or_si256(
+                    points(_mm256_srli_epi32(x, 21)),
+                    _mm256_slli_epi32(points(_mm256_and_si256(_mm256_srli_epi32(x, 10), _mm256_set1_epi32(2047))), 16));
+            } else {
+                const __m256i low  = points(_mm256_srli_epi32(hashed(2 * slice), 21));
+                const __m256i high = points(_mm256_srli_epi32(hashed(2 * slice + 1), 21));
+                codes[slice]       = _mm256_permute4x64_epi64(_mm256_packus_epi32(low, high), 0xD8);
+            }
+        }
+    }
+};
+
+template <QType F>
+void trellis_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
+                  float* y, std::size_t y_stride) {
+    constexpr int bytes = gguf_block_shape(F).bytes;
+    const auto decode   = [](const std::uint8_t* row, int g, int live, Group& group) {
+        const std::uint8_t* block = row + std::size_t(2 * g) * bytes;
+        const __m128 first        = _mm_set1_ps(half_at(block) * TQ_LUT_I8_SCALE);
+        const __m128 second = live > 4 ? _mm_set1_ps(half_at(block + bytes) * TQ_LUT_I8_SCALE) : _mm_setzero_ps();
+        group.factor[0]     = _mm256_set_m128(second, first);
+        TrellisSlices<F>::decode(block, group.sign);
+        if (live > 4) {
+            TrellisSlices<F>::decode(block + bytes, group.sign + 4);
+        } else {
+            for (int i = 4; i < 8; ++i) { group.sign[i] = _mm256_setzero_si256(); }
+        }
+        for (int i = 0; i < 8; ++i) { group.magnitude[i] = _mm256_sign_epi8(group.sign[i], group.sign[i]); }
+    };
+    const auto dot = [&x](int t, int g, int live, const Group& group) {
+        const std::int8_t* a = x.codes(t) + g * 256;
+        __m256i u[8];
+        for (int i = 0; i < 8; ++i) {
+            // A slice past the row's end reads no activation.
+            const __m256i v = i < live ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i))
+                                       : _mm256_setzero_si256();
+            u[i] = dot_u8s8(group.magnitude[i], _mm256_sign_epi8(v, group.sign[i]));
+        }
+        const Dots d = halves8(u);
+        return _mm256_add_epi32(d.first, d.second);
+    };
+    rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
+}
+
 // Q4_K, Q5_K and Q6_K: a group is one 256-value block, decoded as decode_slice does. The K-quants
 // with a minimum store unsigned codes (no signs); Q6_K's are signed, with a factor per half.
 template <QType F>
@@ -885,6 +994,12 @@ inline void rows_x86(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row
     case QType::GGUF_Q2_K: return q2k_rows(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q3_K: return q3k_rows(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_NVFP4: return nvfp4_rows(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQ2_T: return trellis_rows<QType::GGUF_TQ2_T>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQK6: return trellis_rows<QType::GGUF_TQK6>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQK7: return trellis_rows<QType::GGUF_TQK7>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQP5: return trellis_rows<QType::GGUF_TQP5>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQP6: return trellis_rows<QType::GGUF_TQP6>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_TQP7: return trellis_rows<QType::GGUF_TQP7>(w, x, row_begin, row_end, y, y_stride);
     default: return rows_scalar(w, x, row_begin, row_end, y, y_stride);
     }
 }

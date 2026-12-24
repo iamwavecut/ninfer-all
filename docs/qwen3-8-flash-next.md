@@ -64,6 +64,51 @@ with the Q2_0 release's experts in host memory a 3,740-token prompt prefills at 
 of 2.28-2.29k tokens/s with the synchronous loop, and 16-token windows score at 283 instead of
 267 tokens/s, with the same perplexity.
 
+## Gyro GGUFs
+
+Agention's Gyro releases store the routed experts in trellis blocks
+([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)) of matrices rotated on their input side: `W H D`, with `D` a
+diagonal of ±1 and `H` the normalized Walsh-Hadamard transform of each 128 consecutive values. The
+GGUF names the rotated tensors and the signs in `prism.hadamard.*`. `qwen3_8_flash_next_gguf` copies
+the blocks, stores the signs as `moe/input_signs` and `moe/middle_signs` in every layer, and sets
+`expert_rotation` in the text config. The routed experts then read `H D m` for `gate` and `up` and
+`H D middle` for `down`, each rounded to BF16, on the GPU, on the CPU share and in every tensor-parallel
+part; the shared expert, router and MTP block read their inputs as in the other releases. The recipe
+refuses a file whose rotated tensors are not exactly the text layers' expert banks.
+
+The files without the n-gram table (`noPLE`) need `--ngram-table` as the other table-less models do.
+The release's MTP GGUF converts with `--source mtp=`; its copies of the token table and head are
+not stored. Trellis blocks have products in routed experts alone, and only this family reads
+rotated ones: the recipes of the other families and the MTP block refuse them.
+
+Gyro Coder (256 experts, 51,621,689,856 bytes with its n-gram table) on an RTX 4090 (450 W, driver
+620.73, CUDA 13.4), December 23, 2026: one greedy request through `ninfer`, `--max-context 66000`, 256
+tokens after a prompt of Wikipedia text, two runs a cell, the slower shown. The first token is the
+prompt over its rate.
+
+| Experts | Drafts | Prompt | First token | Prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| device | none | 4,063 | 0.70 s | 5,840 tok/s | 126.4 tok/s |
+| device | none | 63,875 | 11.3 s | 5,660 tok/s | 122.9 tok/s |
+| host | MTP 3 | 4,063 | 0.83 s | 4,880 tok/s | 167.5 tok/s |
+| host | MTP 3 | 63,875 | 9.2 s | 6,970 tok/s | 162.0 tok/s |
+
+An RTX 3090 (420 W, driver 610.57, the same build, one run a cell) reads the 4,063 tokens at 3,540
+tok/s and the 63,875 at 3,390 with device experts and decodes at 93.2 and 91.5 tok/s; with host
+experts and MTP 3 the shorter prompt takes 2,470 tok/s and decode reaches 132.8.
+
+With the experts on the 24 GB card no memory is left for the MTP block at this context, so that
+placement decodes without drafts. Mean NLL is the same to the last digit with device, host and disk
+experts: 1.710 over thirteen 2,048-token windows against 1.700 of the CPU build of Agention's
+llama.cpp fork on the same tokens, a single window from 0.014 below to 0.044 above. The fork moves
+as much on its own: with its codebook rounded to the int8 values that these kernels and Agention's
+CUDA kernels multiply by, one window rises by 0.045 and the first five from 1.586 to 1.595 (1.602
+here; [formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html)). Two
+tensor-parallel ranks on one card, with a context of 256 tokens, write the answer of one rank. The
+RTX 3090 writes the RTX 4090's 96-token answer, and its device and host experts agree to the last
+digit; over 2,076 tokens its mean NLL is 1.2902 against the RTX 4090's 1.2889. The other
+architectures compile the same kernels and have not run the model.
+
 ## Convert
 
 For native GGUF text weights plus NVIDIA's original FP8 PLE source, use the

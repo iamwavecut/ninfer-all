@@ -385,7 +385,7 @@ int run() {
     const NgramHashConstants constants = derive_ngram_hash_constants(config.ngram);
     require(constants.rows == 320001536ULL, "n-gram table rows");
     require(!config.fp32_direct && config.norm_unit_offset && !config.hc_prefill_inject &&
-                config.gdn_a_is_log && !config.expert_output_scales,
+                config.gdn_a_is_log && !config.expert_output_scales && !config.expert_rotation,
             "existing artifacts retain their weight conventions");
     Json basalt                 = fixture();
     basalt["fp32_direct"]       = true;
@@ -399,9 +399,20 @@ int run() {
             "Basalt's stored weight conventions parse");
     require(!config.gdn_gate_silu, "Flash-Next gates Gated DeltaNet with a sigmoid");
     for (const char* field : {"fp32_direct", "norm_unit_offset", "hc_prefill_inject",
-                              "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales"}) {
+                              "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales",
+                              "expert_rotation"}) {
         expect_refusal([&](Json& c) { c[field] = 1; }, std::string(field) + " must be boolean");
     }
+
+    Json rotated               = fixture();
+    rotated["expert_rotation"] = true;
+    require(parse_text_config(rotated).expert_rotation, "rotated routed experts parse");
+    expect_refusal(
+        [](Json& c) {
+            c["expert_rotation"]      = true;
+            c["expert_output_scales"] = true;
+        },
+        "rotated experts with multipliers");
 
     // A 3..5 source slice starts at a QSA block and contains no PLE. Local layer numbers
     // describe this stack; they do not imply the full checkpoint's every-fourth phase.
@@ -460,6 +471,12 @@ int run() {
             c["expert_output_scales"] = true;
         },
         "ordinary expert scales on a latent MoE");
+    expect_refusal(
+        [&](Json& c) {
+            c["latent_moe"]      = latent["latent_moe"];
+            c["expert_rotation"] = true;
+        },
+        "rotated experts on a latent MoE");
     require(edge0.latent_moe && edge0.latent_moe->width == 1792 && edge0.latent_moe->groups == 8 &&
                 edge0.latent_moe->expert_scales && !edge0.latent_moe->column_scale,
             "Edge0's latent MoE parses");

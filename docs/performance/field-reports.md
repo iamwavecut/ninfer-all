@@ -29,6 +29,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | host experts, CUDA Graphs and a second card with prefix reuse | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
 | RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
 | RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
+| Tesla V100-SXM2, 16 GB | Windows 11, WDDM | Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS | one 169-token request with and without DFlash2, F16 KV, a 16,384-token window | [Tesla V100: Muse Glimmer](#tesla-v100-muse-glimmer-under-windows) |
 | RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
 | RTX 5090, 32 GB | Linux | Mistral 5 Nano Preview MXFP4 | experts in host memory, four 262,144-token sequences: prompts to 128K with and without MTP 2, concurrent sessions, a coding eval | [RTX 5090: Mistral 5 Nano](#rtx-5090-mistral-5-nano-with-host-experts) |
 | RTX PRO 6000 Blackwell Workstation Edition, 96 GB | Windows 11, WSL2 | Mistral 5 Nano Uncensored MXFP4 | per-slot and paired CUDA graphs, two concurrent requests and a million-token prompt | [Mistral 5 Nano on RTX PRO 6000](#mistral-5-nano-on-rtx-pro-6000) |
@@ -932,6 +933,35 @@ These are single runs on the same host, binary, artifact and requests. The singl
 a fixed 768 MiB expert cache. The two-GPU run used automatic expert caches and workspace reuse.
 The times measure the complete configurations. The Pascal path in this test was local to the
 reporter's build.
+
+## Tesla V100: Muse Glimmer under Windows
+
+Reported by @yugarbar in
+[iamwavecut/ninfer-all#1251](https://github.com/iamwavecut/ninfer-all/issues/1251), 23 December 2026.
+
+- Tesla V100-SXM2 16 GB (300 W, PCIe 3.0 x16), driver 581.57 in WDDM mode, the display on the
+  processor's integrated graphics; Windows 11 Pro (build 26300), Ryzen 7 5700GE, 64 GB of DDR4.
+- Release `2026-12-23.1`, the Windows package for CUDA 12.9, and
+  `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer`.
+
+```powershell
+.\ninfer.exe .\models\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer `
+  --embedding-residency host --kv-dtype fp16 --max-context 16384 `
+  --temperature 0 --reasoning-effort low --max-new 256 `
+  --prompt "Write a thread-safe bounded ring buffer in C++20 and explain its memory ordering."
+```
+
+| | DFlash2 7 (the default) | `--spec none` |
+|---|---:|---:|
+| Decode | 66.2 tok/s | 56.0 tok/s |
+| Prefill, 169 tokens | 288.1 tok/s | 295.8 tok/s |
+| Whole request, 256 tokens | 4.4 s | 5.1 s |
+| Weights on the GPU | 10.8 GiB | 9.24 GiB |
+| Planned device total | 12.2 GiB | 10.3 GiB |
+| Free after startup | 2.23 GiB | 4.17 GiB |
+
+DFlash2 accepted 128 of 287 drafts (44.6%), 2.35 tokens a round. The model loaded in 4.2 s. One run
+of each; a prompt this short does not show the card's prefill rate on longer ones.
 
 ## Inkling 2 on RTX 3090 and RTX 5090
 

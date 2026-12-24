@@ -216,4 +216,18 @@ void launch_q6_a16_rowsplit_gemv_t2(const Tensor& x, const Weight& w, Tensor& ou
     launch<2>(x, w, out, stream);
 }
 
+void launch_q6_a16_rowsplit_columns(const Tensor& x, const Weight& w, Tensor& out,
+                                    cudaStream_t stream) {
+    for (std::int32_t at = 0; at < x.ne[1];) {
+        const std::int32_t left  = x.ne[1] - at;
+        const std::int32_t count = left >= 8 ? 8 : left >= 2 ? 2 : 1;
+        const Tensor columns     = x.slice(1, at, count);
+        Tensor into              = out.slice(1, at, count);
+        count == 8   ? launch<8>(columns, w, into, stream)
+        : count == 2 ? launch<2>(columns, w, into, stream)
+                     : launch<1>(columns, w, into, stream);
+        at += count;
+    }
+}
+
 } // namespace ninfer::ops::detail

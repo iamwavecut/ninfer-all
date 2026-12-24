@@ -512,7 +512,8 @@ SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
                        qtype == QType::GGUF_IQ3_XXS || qtype == QType::GGUF_IQ3_S ||
                        qtype == QType::GGUF_IQ1_S || qtype == QType::GGUF_MXFP4 ||
                        qtype == QType::GGUF_PTQ1_0 || qtype == QType::GGUF_Q1_0 ||
-                       qtype == QType::GGUF_Q4_1 || qtype == QType::GGUF_Q5_1;
+                       qtype == QType::GGUF_Q4_1 || qtype == QType::GGUF_Q5_1 ||
+                       (qtype >= QType::GGUF_TQ2_T && qtype <= QType::GGUF_TQP7);
     if (!known || block.elements == 0 || k % block.elements != 0) {
         throw std::invalid_argument("calibration: unsupported GGUF vector weight format");
     }
@@ -830,9 +831,11 @@ void calibrate_q8_vector_fused(ops::DeviceRouteProfile& profile, Timer& timer,
 }
 
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
-                           const CalibrationOptions& options) {
+                           const CalibrationOptions& options, bool pre_hopper) {
     using ops::gguf::GgmlType;
-    for (const auto& format : {std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
+    for (const auto& format : {std::pair{QType::GGUF_Q4_0, std::string("q4_0")},
+                               std::pair{QType::GGUF_Q5_0, std::string("q5_0")},
+                               std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
                                std::pair{QType::GGUF_Q5_K, std::string("q5_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")},
                                std::pair{QType::GGUF_PTQ1_0, std::string("ptq1_0")}}) {
@@ -840,8 +843,12 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
         if (!key.starts_with(options.only)) { continue; }
         const bool ptq = format.first == QType::GGUF_PTQ1_0;
         const bool q5  = format.first == QType::GGUF_Q5_K;
+        const bool w1  = format.first == QType::GGUF_Q4_0 || format.first == QType::GGUF_Q5_0;
+        if (w1 && !pre_hopper) { continue; }
         if (ptq && (ops::current_device_pre_turing() || ops::turing_shapes_here())) { continue; }
         const auto type = ptq                                ? GgmlType::PTQ1_0
+                          : format.first == QType::GGUF_Q4_0 ? GgmlType::Q4_0
+                          : format.first == QType::GGUF_Q5_0 ? GgmlType::Q5_0
                           : format.first == QType::GGUF_Q4_K ? GgmlType::Q4_K
                           : q5                               ? GgmlType::Q5_K
                                                              : GgmlType::Q6_K;
@@ -909,7 +916,7 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
         auto bands = q5 ? sweep(family, timer, options)
                         : common_bands(widths, sweep(family, timer, options),
                                        sweep(fused_family, timer, options),
-                                       ptq ? "staged" : "cooperative");
+                                       ptq ? "staged" : w1 ? "w1" : "cooperative");
         if (!bands.empty()) {
             profile.routes[family.key] = std::move(bands);
             ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
@@ -1555,6 +1562,12 @@ constexpr MoeColumnsFormat kMoeColumnsFormats[] = {
     {QType::GGUF_IQ4_XS, "iq4_xs", ops::gguf::GgmlType::IQ4_XS},
     {QType::GGUF_MXFP4, "mxfp4", ops::gguf::GgmlType::MXFP4},
     {QType::GGUF_NVFP4, "nvfp4", ops::gguf::GgmlType::NVFP4},
+    {QType::GGUF_TQ2_T, "tq2_t", ops::gguf::GgmlType::TQ2_T},
+    {QType::GGUF_TQK6, "tqk6", ops::gguf::GgmlType::TQK6},
+    {QType::GGUF_TQK7, "tqk7", ops::gguf::GgmlType::TQK7},
+    {QType::GGUF_TQP5, "tqp5", ops::gguf::GgmlType::TQP5},
+    {QType::GGUF_TQP6, "tqp6", ops::gguf::GgmlType::TQP6},
+    {QType::GGUF_TQP7, "tqp7", ops::gguf::GgmlType::TQP7},
 };
 
 // One column a pass against the requested chunk of the MoE vector products, which compute the same
@@ -2903,11 +2916,13 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             calibrate_gguf_projection(profile, timer, options, QType::GGUF_Q8_0, shape.rows,
                                       shape.k);
         }
-        if (properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell) {
+        const bool pre_hopper =
+            properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell;
+        if (pre_hopper) {
             calibrate_q8_vector(profile, timer, options);
             calibrate_q8_vector_fused(profile, timer, options);
         }
-        calibrate_gguf_vector(profile, timer, options);
+        calibrate_gguf_vector(profile, timer, options, pre_hopper);
         calibrate_gguf_moe_vector(profile, timer, options);
         calibrate_gguf_moe_up(profile, timer, options);
         for (const MoeColumnsFormat& format : kMoeColumnsFormats) {

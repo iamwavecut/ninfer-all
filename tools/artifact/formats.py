@@ -149,6 +149,14 @@ GGUF_Q1_0 = GgufFormat("gguf_q1_0", 41, 128, 18)
 # bits,) then value j < 16 in the low nibble of byte j and value j + 16 in its high nibble.
 GGUF_Q4_1 = GgufFormat("gguf_q4_1", 3, 32, 20)
 GGUF_Q5_1 = GgufFormat("gguf_q5_1", 7, 32, 24)
+# Agention's trellis types (https://gitlab.com/agentionai-group/llama.cpp): 128 values of one binary16 d,
+# then a circular bit stream whose steps select points of a fixed codebook.
+GGUF_TQ2_T = GgufFormat("gguf_tq2_t", 144, 128, 34)
+GGUF_TQK6 = GgufFormat("gguf_tqk6", 145, 128, 26)
+GGUF_TQK7 = GgufFormat("gguf_tqk7", 146, 128, 30)
+GGUF_TQP5 = GgufFormat("gguf_tqp5", 147, 128, 42)
+GGUF_TQP6 = GgufFormat("gguf_tqp6", 148, 128, 50)
+GGUF_TQP7 = GgufFormat("gguf_tqp7", 149, 128, 58)
 BF16_C12_G256 = CodedBf16Format("bf16_c12_g256", 256, 400)
 BF16_C12_G320 = CodedBf16Format("bf16_c12_g320", 320, 496)
 
@@ -202,6 +210,12 @@ GGUF_FORMATS = MappingProxyType(
             GGUF_Q1_0,
             GGUF_Q4_1,
             GGUF_Q5_1,
+            GGUF_TQ2_T,
+            GGUF_TQK6,
+            GGUF_TQK7,
+            GGUF_TQP5,
+            GGUF_TQP6,
+            GGUF_TQP7,
         )
     }
 )

@@ -1311,6 +1311,10 @@ public:
             throw std::invalid_argument(
                 "Frontend requires the parsed model tokenizer and public token domain");
         }
+        digits = std::make_shared<const runtime::DigitTokens>(
+            static_cast<TokenId>(tokenizer->vocab_size()),
+            [&](TokenId id) { return tokenizer->decode_token_bytes(id); },
+            [&](std::string_view text) { return tokenizer->encode(text); });
         ngram_sources_enabled = options.ngram_sources_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {
@@ -1540,6 +1544,7 @@ public:
     mutable std::unique_ptr<text::BannedScriptsVocabulary> banned_scripts_vocabulary;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
+    std::shared_ptr<const runtime::DigitTokens> digits;
     // The tokens of recent replies (ContextCacheHints::keep_sampled_tokens).
     std::shared_ptr<fi::SampledRuns> sampled_runs = std::make_shared<fi::SampledRuns>();
     fi::ProcessorOptions processor;
@@ -1840,6 +1845,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
+    result.digits              = impl_->digits;
     result.tool_call_output    = tool_call_output;
     impl_->assign_lora(result, options.lora);
     // A request that does not draft reads one token: it needs no proposal sources or index.
@@ -2132,6 +2138,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
     }
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
+    result.digits              = impl_->digits;
     result.token_ids           = std::move(token_ids);
     impl_->assign_lora(result, lora);
     if (impl_->ngram_sources_enabled && speculative_drafting) {
@@ -2257,6 +2264,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     data.graft_frontier        = source.graft_frontier;
     data.lora_scales           = source.lora_scales;
     data.lora_key              = source.lora_key;
+    data.digits                = source.digits;
     data.loop_cd_off           = source.loop_cd_off;
     // A later rewind at or after this one resumes from the end of this prompt.
     if (!generated.empty() && data.identity.reusable) {
@@ -2281,6 +2289,11 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
 std::vector<TokenId> Frontend::tokenize_text(std::string_view text, bool parse_special) const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return impl_->tokenizer->encode(text, {.parse_added_tokens = parse_special});
+}
+
+const runtime::DigitTokens& Frontend::digit_tokens() const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    return *impl_->digits;
 }
 
 std::string Frontend::token_bytes(TokenId token) const {

@@ -1,5 +1,6 @@
 #include "ops/linear/q8/q8_dispatch.h"
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/q8/q8_shapes.h"
 
 #include <array>
@@ -86,8 +87,9 @@ bool q8_rows_route(const Weight& w, std::int32_t t) {
 }
 
 bool q8_tile_route(const Weight& w, std::int32_t t) {
-    // Measured on the RTX 5090 (docs/qwen4-35b-a3b.md).
-    return t >= kQ8TileColumns && q8_rows_route(w, t) &&
+    // Measured on the RTX 5090 (docs/qwen4-35b-a3b.md). An exact verification keeps the rows
+    // kernel, whose columns have the bits of a one-column call.
+    return t >= kQ8TileColumns && !gguf_columns_alone() && q8_rows_route(w, t) &&
            current_device_tier() == DeviceTier::Blackwell;
 }
 

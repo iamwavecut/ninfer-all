@@ -156,7 +156,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts. Three by default, the width measured on it.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+    const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "DeepSeek-V4.1");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("DeepSeek-V4.1 verifies 1 to 7 drafts a round (--draft-tokens)");
@@ -360,7 +360,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.sequences          = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs        = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens       = drafts;
-    executor.lookup_tokens      = lookup_drafts;
+    executor.lookup_tokens      = lookups.rows;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
@@ -635,11 +635,11 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                            double(memory.vision_encode_bytes) / 1048576.0, vision_budget);
     }
     instance->record_profile = hybrid.record_profile;
-    if (lookup_drafts != 0) {
+    if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: context-lookup speculative decoding, %u-token match, up "
-                           "to %u drafts a round",
-                           speculative.lookup_ngram, lookup_drafts);
+                           "to %u drafts a round for a copy and %u for a table's rows",
+                           speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     if (dspark) {
         const auto& kept = model->dspark_kept();
@@ -664,7 +664,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                            "DeepSeek-V4.1: DSpine drafter %s, up to %u drafts a round%s, ring of "
                            "%u positions; weights %.0f MiB, ring, table and workspace %.0f MiB",
                            drafter.name().c_str(), drafts,
-                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           lookups.copies != 0 ? " where no context lookup matches" : "",
                            models::dspine::ring_capacity(drafter.config(), options.max_context + 1),
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().dspine_bytes) / 1048576.0);
@@ -938,7 +938,8 @@ struct DeepSeekV41Core::Impl {
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     // A context lookup's drafts a round (--lookup-draft-tokens) and the drafter's (--draft-tokens;
     // DSpark's keep to dspark_block too).
-    const std::uint32_t lookup_drafts, drafter_drafts;
+    // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
+    const std::uint32_t lookup_drafts, copy_drafts, drafter_drafts;
     const std::uint32_t dspark_block; // --spec dspark: the drafter's block; 0 is off
     const float dspark_floor;         // the confidence a kept draft reaches
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
@@ -1038,6 +1039,8 @@ struct DeepSeekV41Core::Impl {
           holds_ready(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
+          copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
+                                           SpeculativeOptions::kNarrowLookupDraftTokens)),
           drafter_drafts(i.executor->draft_tokens()), dspark_block(i.executor->dspark_block()),
           dspark_floor(options.speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
@@ -3148,7 +3151,8 @@ struct DeepSeekV41Core::Impl {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
+            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
     }

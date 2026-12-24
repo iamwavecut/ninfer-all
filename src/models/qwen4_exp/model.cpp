@@ -710,6 +710,10 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
     if (c.expert_output_scales) {
         out.expert_scales = b.direct(m + "expert_scales", {c.num_experts, 3}, QType::FP32);
     }
+    if (c.expert_rotation) {
+        out.input_signs  = b.direct(m + "input_signs", {h}, QType::FP32);
+        out.middle_signs = b.direct(m + "middle_signs", {w}, QType::FP32);
+    }
     // A latent MoE's experts read and write its latent width: gate and up [w, width] from the
     // group's encoded input, down [width, w] into the group's sum.
     std::uint64_t k = h;
@@ -817,6 +821,11 @@ void bind_shared_run(Bindings& b, const TextConfig& c, const std::string& p,
     if (c.expert_output_scales && rank != 0) {
         out.expert_scales =
             replica(b, m + "expert_scales", {c.num_experts, 3}, {}, QType::FP32, rank);
+    }
+    if (c.expert_rotation && rank != 0) {
+        out.input_signs  = replica(b, m + "input_signs", {h}, {}, QType::FP32, rank);
+        out.middle_signs =
+            replica(b, m + "middle_signs", {c.moe_intermediate_size}, {}, QType::FP32, rank);
     }
     const Range run{share.shared_begin, share.shared_end};
     out.shared_gate = b.piece(m + "shared/gate", {s, h}, {input}, {}, rank, row_piece(run));
@@ -1071,6 +1080,7 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     // The MTP block keeps the base model's experts.
     experts.latent_moe.reset();
     experts.expert_output_scales = false;
+    experts.expert_rotation      = false;
     // Keep the draft layer resident for streamed FP8 text experts. GGUF draft
     // experts beside GGUF text use their own pool, as before. Native draft experts
     // beside GGUF text (UD-Q8_K_XL) always stay on the device.
@@ -1155,6 +1165,7 @@ std::vector<WeightId> layer_weights(const LayerWeights& layer, bool with_experts
     }
     const MoeWeights& m = layer.moe;
     if (m.expert_scales) { out.push_back(*m.expert_scales); }
+    if (m.input_signs) { out.insert(out.end(), {*m.input_signs, *m.middle_signs}); }
     if (!layer.dense) {
         out.insert(out.end(),
                    {m.router, m.shared_score, m.shared_gate, m.shared_up, m.shared_down});

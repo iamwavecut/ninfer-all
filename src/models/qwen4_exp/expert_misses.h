@@ -76,6 +76,8 @@ struct MissLayer {
     };
     std::array<Projection, 3> projections;   // gate, up, down
     std::vector<float> expert_scales;        // optional FP32 [experts, 3], ordinary MoE products
+    // Rotated experts (ops::GgufMoeWeights::middle_signs), whose begin() is given the rotated input.
+    std::vector<float> middle_signs;
     const void* const* gate_table = nullptr; // the device table the cached stage reads
     // Device memory holding this layer's cached experts (ExpertCache::storage): a gate entry
     // inside any of its blocks is resident.

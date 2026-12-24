@@ -441,6 +441,21 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
         }
     }
     match = NgramProposer::finish_round(std::move(match), maximum, draft_window);
+    // A table's next rows, whose numbers count on, where they are more than the neural drafts: a
+    // copy of the row above has its old numbers. A copy that goes on for as long keeps the round if
+    // it has followed its source through a whole row, the same table then.
+    if (request.digits) {
+        std::vector<TokenId> rows(maximum);
+        std::size_t length = 0;
+        rows.resize(runtime::SeriesDraft::propose(
+            ledger, *request.digits, std::max(runtime::kSeriesLeast, draft_window + 1U), maximum,
+            rows.data(), &length));
+        const bool same_table = match.matched >= std::min(length, kNgramMatchHistoryTokens);
+        if (!rows.empty() && (rows.size() > match.tokens.size() || !same_table)) {
+            match        = {};
+            match.tokens = std::move(rows);
+        }
+    }
     // A cursor is only a candidate. Next round rechecks it against committed ledger
     // tokens, including correction/bonus/control tokens, before skipping lookup.
     request.ngram_copy_source = !match.tokens.empty() && match.archived ? match.source : 0;

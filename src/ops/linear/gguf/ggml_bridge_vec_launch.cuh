@@ -42,7 +42,15 @@ struct VecStore {
     const float* gate;
     std::int64_t gate_column_stride;
     int activation; // GateActivation of the gate product and of a fused [gate; up] product
+    // Multiplies every sum: the products of kMultiplied types and store_plane_kernel read it.
+    float scale = 1.0f;
 };
+
+// Whether the kernels of `type` apply a matrix's or an expert's own multipliers (VecStore::scale,
+// MoeVecArgs::scales, MoeDecodeUpArgs::scales): NVFP4 matrices alone carry them, and the other
+// formats' kernels hold no code for them.
+template <ggml_type type>
+inline constexpr bool kMultiplied = type == GGML_TYPE_NVFP4;
 
 struct VecArgs {
     const std::uint8_t* weight;
@@ -86,6 +94,9 @@ struct MoeVecArgs {
     const float* weights;
     const float* gate;
     int activation; // GateActivation of `gate` and of the fused form
+    // FP32 [experts][3] by expert id when given, kMultiplied types and the fused form only: the gate
+    // and up sums are multiplied by entries 0 and 1.
+    const float* scales;
 };
 
 template <ggml_type type>

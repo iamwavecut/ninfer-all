@@ -432,7 +432,14 @@ extern "C" {
         GGML_TYPE_Q2_0    = 42,
         // NInfer: PrismML's ternary PTQ1_0 (ggml-org/llama.cpp#29672), at its GGUF type id.
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        // NInfer: Agention's trellis types (its llama.cpp fork), at their GGUF type ids.
+        GGML_TYPE_TQ2_T   = 144,
+        GGML_TYPE_TQK6    = 145,
+        GGML_TYPE_TQK7    = 146,
+        GGML_TYPE_TQP5    = 147,
+        GGML_TYPE_TQP6    = 148,
+        GGML_TYPE_TQP7    = 149,
+        GGML_TYPE_COUNT   = 150,
     };
 
     // [TAG_GGML_PREC]

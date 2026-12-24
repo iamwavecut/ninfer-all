@@ -50,7 +50,7 @@ _ARCHITECTURES = _EXP_ARCHITECTURES + _DENSE_ARCHITECTURES
 # The MoE fields a dense config must not carry (null or absent).
 _MOE_FIELDS = ("num_experts", "num_experts_per_tok", "moe_intermediate_size",
                "shared_expert_intermediate_size", "decoder_sparse_step", "mlp_only_layers",
-               "latent_moe", "expert_output_scales")
+               "latent_moe", "expert_output_scales", "expert_rotation")
 _PLE_FIELDS = ("ple_embed_dim", "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
                "make_ngram_vocab_size_divisible_by", "ple_conv_kernel_size")
 
@@ -172,7 +172,8 @@ def text_config(source: dict) -> dict:
         raise ValueError("text.tie_word_embeddings must be boolean")
     result["tie_word_embeddings"] = tied
     flags = (("fp32_direct", False), ("norm_unit_offset", True), ("hc_prefill_inject", False),
-             ("gdn_a_is_log", True)) + ((("expert_output_scales", False),) if not dense else ())
+             ("gdn_a_is_log", True)) + ((("expert_output_scales", False),
+                                         ("expert_rotation", False)) if not dense else ())
     for key, default in flags:
         if key in raw:
             if type(raw[key]) is not bool:
@@ -754,6 +755,16 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
                     raise ValueError(f"{name}: the recipe must supply stored expert scales")
                 model.add(Parameter(name, shape, LogicalSource(shape, name, unavailable), None,
                                     (), "fp32", residency="text"))
+            if config.get("expert_rotation", False):
+                from .model import Parameter
+                from .sources.logical import LogicalSource
+                for role, width in (("input_signs", h),
+                                    ("middle_signs", config["moe_intermediate_size"])):
+                    name = p + "moe/" + role
+                    def unavailable(begin, end, name=name):
+                        raise ValueError(f"{name}: the recipe must supply the rotation's signs")
+                    model.add(Parameter(name, (width,), LogicalSource((width,), name, unavailable),
+                                        None, (), "fp32", residency="text"))
         if i in config["ple_layers"]:
             _ple(builder, p, sp, base, config)
     if "vision" in selected:

@@ -65,7 +65,7 @@ Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::pat
     if (!ops::ngram_row_supported(out.type, out.width)) {
         throw ArtifactError(artifact.string() + ": the Engram table is stored as " + out.format +
                             "; the runtime decodes rows of " + std::to_string(out.width) +
-                            " values in bf16 or GGUF blocks that fill them");
+                            " values in bf16, fp8_e4m3fn_row_fp16 or GGUF blocks that fill them");
     }
     if (!c.at("table_sha256").is_string()) {
         throw ArtifactError(artifact.string() + ": table_sha256 must be a string");

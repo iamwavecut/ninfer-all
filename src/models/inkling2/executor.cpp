@@ -377,6 +377,9 @@ struct Executor::Impl {
     // The position at which each sequence's rings last came whole from a prompt, a checkpoint or
     // an image (rewind()).
     std::vector<std::uint32_t> ring_floor;
+    // One past the furthest position whose rows each sequence's rings took since then, a round's
+    // rejected drafts included (rewind()).
+    std::vector<std::uint32_t> stored;
     ImageFloors image_floors;
     DeviceBuffer d_tokens, d_positions, d_sequences, d_starts;
     DeviceBuffer d_lanes; // a sealed run's: 0, 1, ..., the sequences
@@ -473,6 +476,7 @@ struct Executor::Impl {
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
         ring_floor.assign(options.sequences, 0);
+        stored.assign(options.sequences, 0);
         image_floors.assign(options.sequences);
         const auto& w  = model.weights();
         embedding      = native_weight(model.weight(w.token_embedding).view);
@@ -4122,13 +4126,11 @@ struct Executor::Impl {
                     head_logits(rows + std::int64_t(at) * hidden, n, out);
                 });
             }
-            positions[sequence]  = first + shared;
-            ring_floor[sequence] = first + shared;
+            stand(sequence, first + shared);
             return;
         }
         finish_logits({&c, 1}, int(logit_rows));
-        positions[sequence]  = first + std::uint32_t(t);
-        ring_floor[sequence] = first + std::uint32_t(t);
+        stand(sequence, first + std::uint32_t(t));
     }
 
     // A prompt span of several chunks, visit by visit (prompt_step()): every chunk passes a visit
@@ -4228,8 +4230,7 @@ struct Executor::Impl {
             score.hand(at, row_logits(std::size_t(call.t)));
         }
         give_back(borrowed);
-        positions[sequence]  = start + std::uint32_t(n);
-        ring_floor[sequence] = start + std::uint32_t(n);
+        stand(sequence, start + std::uint32_t(n));
     }
 
     // Executor::score.
@@ -4363,8 +4364,7 @@ struct Executor::Impl {
             }
         }
         for (const CallPiece& pc : pieces) {
-            positions[pc.sequence]  = std::uint32_t(pc.first + pc.t);
-            ring_floor[pc.sequence] = std::uint32_t(pc.first + pc.t);
+            stand(pc.sequence, std::uint32_t(pc.first + pc.t));
         }
     }
 
@@ -4521,6 +4521,7 @@ struct Executor::Impl {
         }
         for (int i = 0; i < b; ++i) {
             const std::uint32_t at = positions[sequences[i]]++;
+            stored[sequences[i]]   = std::max(stored[sequences[i]], at + 1);
             seal_rows(sequences[i], at, at + 1);
         }
     }
@@ -4568,6 +4569,10 @@ struct Executor::Impl {
         const bool one = n == 1;
         run_graph((one || !kvfmt.sealed() ? 16 : 32) + std::uint32_t(rows),
                   [&] { decode_body(rows, false, std::min(rows, kernels::kMaxRowGroup), one); });
+        for (int j = 0; j < n; ++j) {
+            std::uint32_t& end = stored[sequences[j]];
+            end                = std::max(end, positions[sequences[j]] + row_widths[j]);
+        }
         verify_widths = std::move(row_widths);
     }
 
@@ -4657,7 +4662,7 @@ struct Executor::Impl {
                 }
             }
         }
-        positions[0] = 0;
+        stand(0, 0);
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> tokens;
         const auto warm_lanes = paged ? std::min(options.sequences, pool_pages) : options.sequences;
@@ -4666,18 +4671,21 @@ struct Executor::Impl {
             tokens.push_back(2);
             for (int pass = 0; pass < 2; ++pass) {
                 decode(sequences, tokens);
-                for (const std::uint32_t s : sequences) { positions[s] = 0; }
+                for (const std::uint32_t s : sequences) { stand(s, 0); }
             }
         }
-        if (verify_drafts > 0) {
+        // The drafter's full round, and a table's rows, which may take more.
+        for (const std::uint32_t k : {options.draft_tokens, verify_drafts}) {
+            if (k == 0) { continue; }
             const std::uint32_t s = 0;
-            std::vector<std::int32_t> row(verify_drafts + 1, 2);
+            std::vector<std::int32_t> row(k + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
                 const std::uint32_t one = 1;
                 commit({&s, 1}, {&one, 1});
-                positions[0] = 0;
+                stand(0, 0);
             }
+            if (k == verify_drafts) { break; }
         }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         if (delivery) {
@@ -4885,9 +4893,8 @@ struct Executor::Impl {
         }
         back(sequence, image.position);
         copy_image(sequence, image.position, pages, page_bytes, false, false);
-        positions.at(sequence)  = image.position;
+        stand(sequence, image.position);
         image_floors.loaded(sequence);
-        ring_floor.at(sequence) = image.position;
     }
 
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
@@ -4897,35 +4904,40 @@ struct Executor::Impl {
 
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
-        positions[sequence]  = from.position;
+        stand(sequence, from.position);
         image_floors.lower(sequence, from.position);
-        ring_floor[sequence] = from.position;
     }
 
-    // A position's state lies in the rings while the sequence has written fewer positions past it
-    // than the sliding rings hold beyond the window and a round's drafts, and than the histories
-    // hold beyond the convolutions' three earlier inputs and a round's drafts; and, in a sealed
-    // cache, than its edge store holds.
-    [[nodiscard]] std::int64_t rewind_slack() const {
-        const std::int64_t drafts = std::int64_t(verify_drafts);
-        const std::int64_t slack  = std::min<std::int64_t>(std::int64_t(ring) - window - drafts,
-                                                           kR - (kTaps - 1) - drafts);
-        return kvfmt.sealed() ? std::min<std::int64_t>(
-                                    slack, models::SealedSequences::rewind_reach(verify_drafts))
-                              : slack;
+    // The rings hold all that the sequence needs at `position` and nothing past it.
+    void stand(std::uint32_t sequence, std::uint32_t position) {
+        positions.at(sequence)  = position;
+        ring_floor.at(sequence) = position;
+        stored.at(sequence)     = position;
     }
 
+    // A position's state lies in the rings while no row was stored further past it than the
+    // sliding rings hold beyond the window and the histories beyond the convolutions' three
+    // earlier inputs.
+    [[nodiscard]] bool holds(std::uint32_t sequence, std::uint32_t position) const {
+        return position >= ring_floor.at(sequence) && position <= positions.at(sequence) &&
+               stored.at(sequence) - position <= ring_slack();
+    }
+
+    [[nodiscard]] std::uint32_t ring_slack() const {
+        return std::uint32_t(std::min(ring - window, kR - (kTaps - 1)));
+    }
+
+    // A sealed cache's edge store counts a round's drafts apart.
     std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
-        if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
-        return std::uint32_t(std::max<std::int64_t>(0, rewind_slack()));
+        if (!holds(sequence, position)) { return 0; }
+        return kvfmt.sealed()
+                   ? std::min(ring_slack(), models::SealedSequences::rewind_reach(verify_drafts))
+                   : ring_slack();
     }
 
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
-        if (tokens > at || at - tokens < ring_floor[sequence] ||
-            std::int64_t(tokens) > rewind_slack()) {
-            return false;
-        }
+        if (tokens > at || tokens > rewind_reach(sequence, at - tokens)) { return false; }
         positions[sequence] = at - tokens;
         image_floors.lower(sequence, at - tokens);
         return true;
@@ -5038,9 +5050,8 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
 }
 
 void Executor::reset(std::uint32_t sequence, bool keep_pages) {
-    impl_->positions.at(sequence)  = 0;
+    impl_->stand(sequence, 0);
     impl_->image_floors.lower(sequence, 0);
-    impl_->ring_floor.at(sequence) = 0;
     if (!keep_pages || !impl_->paged) { impl_->release(sequence); }
 }
 

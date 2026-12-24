@@ -209,7 +209,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ⬜ | TITAN V CEO Edition | 32 GB | GeForce | | |
 | ⬜ | TITAN V | 12 GB | GeForce | | |
 | ⬜ | Quadro GV100 | 32 GB | Workstation | | |
-| ✅ | Tesla V100-SXM2 | 16 GB | Data center | ✓ | Bonsai 2, IQ3_S, Qwen3.8-27B (Q4 embedding and head), Flash-Next (experts in host memory, on disk), Gemma 4 |
+| ✅ | Tesla V100-SXM2 | 16 GB | Data center | ✓ | Bonsai 2, IQ3_S, Qwen3.8-27B (Q4 embedding and head), Flash-Next (experts in host memory, on disk), Gemma 4. Muse Glimmer IQ3_XXS under Windows in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#tesla-v100-muse-glimmer-under-windows) |
 | ✅ | Tesla V100-SXM2 | 32 GB | Data center | ✓ | [Four models at 300 W](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), DeepSeek-V4.1-Flash (experts in host memory, on disk; 16 GB of the card), Edge0 (three-layer slices), Inkling 2 Mini, Qwen4-35B-A3B ([250 W test](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
 | ⬜ | Tesla V100 PCIe | 32 GB | Data center | ✓ | |
 | ✅ | Tesla V100-FHHL | 16 GB | Data center | ✓ | Bonsai 2.5 |
