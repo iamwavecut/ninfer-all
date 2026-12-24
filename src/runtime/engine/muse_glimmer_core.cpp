@@ -26,9 +26,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 // --fast-prefill's measured cards (docs/muse-glimmer.md#fast-prefill): the int8 tensor cores
-// beat the W4A16 prompt route on Ada (an RTX 4090's 64,000-token prompt: 22.7 s against 28.9 s).
-// They lost to it on an RTX 3090 (52.7 s against 49.6 s), and Blackwell's W4A4 MLPs beat them (an
-// RTX 5090's 4,097-token prompt: 0.42 s against 1.0 s).
+// beat the W4A16 prompt route on Ada (an RTX 4090's 63,807-token prompt: 23.0 s against 26.6 s),
+// and Blackwell's W4A4 MLPs beat them (an RTX 5090's 4,097-token prompt: 0.42 s against 1.0 s).
 bool fast_prefill_int8(int compute_capability) { return compute_capability == 89; }
 
 } // namespace

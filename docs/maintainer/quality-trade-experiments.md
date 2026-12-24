@@ -250,22 +250,22 @@ kernels; the perplexity A/B above covers the composition.
 
 In Muse Glimmer on Ada cards (`sm_89`), a prompt pass multiplies the blocks' NVFP4 matrices (whole
 tiles of 128 rows and 64-value groups) on the int8 tensor cores, the route `--nvfp4-w4a8-int` takes
-for every pass; the head, decode and verification calls keep their routes. On an RTX 3090 the
-default W4A16 route prefilled faster, and Blackwell's default W4A4 MLPs are faster still, so other
-cards keep their routes. The int8 route takes 44 MiB more workspace (861 → 905 MiB on the RTX 4090).
+for every pass; the head, decode and verification calls keep their routes. Blackwell's default W4A4
+MLPs are faster, so its cards keep their routes. The default's products take their rows through cuBLAS
+where the card's profile says so
+([NVFP4 prompts through cuBLAS](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#nvfp4-prompts-through-cublas)).
 
 One greedy `ninfer` request with 128 new tokens, `--max-context 65536 --spec none`, the card's
-default power limit, CUDA 13.4.3 build for `75;80;86;89;120a`, December 19, 2026:
+default power limit, CUDA 13.4.3 build for `75;80;86;89;120a`, December 24, 2026; the RTX 3090 took
+the int8 products with `--nvfp4-w4a8-int`, which runs decode on them too:
 
 | Card | Input tokens | Default | Int8 prompt passes |
 |---|---:|---:|---:|
-| RTX 4090, 450 W | 4,097 | 1.7 s, 2,370 tok/s, decode 68.2 | 1.3 s, 3,060 tok/s, decode 67.2 |
-| | 64,000 | 28.9 s, 2,220 tok/s, decode 65.0 | 22.7 s, 2,820 tok/s, decode 64.1 |
-| RTX 3090, 350 W | 4,097 | 2.9 s, 1,400 tok/s, decode 54.6 | 3.1 s, 1,340 tok/s, decode 55.0 |
-| | 64,000 | 49.6 s, 1,290 tok/s, decode 49.2 | 52.7 s, 1,210 tok/s, decode 49.2 |
+| RTX 4090, 450 W | 4,080 | 1.6 s, 2,500 tok/s, decode 68.3 | 1.4 s, 3,000 tok/s, decode 68.3 |
+| | 63,807 | 26.6 s, 2,400 tok/s, decode 65.1 | 23.0 s, 2,780 tok/s, decode 65.0 |
+| RTX 3090, 350 W | 4,080 | 3.3 s, 1,220 tok/s, decode 56.8 | 3.0 s, 1,350 tok/s, decode 60.2 |
+| | 63,807 | 55.9 s, 1,140 tok/s, decode 51.5 | 52.2 s, 1,220 tok/s, decode 54.4 |
 
-The RTX 3090 ran each three times; the runs agreed within 1%. `--nvfp4-w4a8-int`, which takes
-the int8 route in decode too, prefilled as the int8 column there and decoded at 59.9 and 53.6 tok/s.
 `ninfer-perplexity` over 63,260 tokens of WikiText scored 1.795575 by default and 1.795883 with the
 option on the RTX 4090 (+0.017%), and 1.795628 and 1.795795 on the RTX 3090 (+0.009%).
 

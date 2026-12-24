@@ -827,29 +827,31 @@ ninfer "$MODEL" --messages "$P2" --max-context 12288 --temperature 0 --max-new 3
 
 One greedy `ninfer` request a row with a document of the given length and 128 new tokens
 (`--max-context 65536 --temperature 0`, F16 KV, no drafts), every card at its default power limit,
-builds of 2026-12-19, the Quadro's of 2026-12-22:
+builds of 2026-12-19, the Quadro's of 2026-12-22 and the rows of 4,080 and 63,807 tokens of
+2026-12-24:
 
 | Card | Matrices | Input tokens | First token | Prompt tok/s | Decode tok/s |
 |---|---|---:|---:|---:|---:|
-| RTX 5090, 600 W | W4A4 MLPs (default) | 4,097 | 0.42 s | 9,800 | 117.1 |
-| | | 64,000 | 8.0 s | 7,970 | 109.0 |
-| | `--nvfp4-w4a16` | 4,097 | 1.1 s | 3,590 | 116.4 |
+| RTX 5090, 600 W | W4A4 MLPs (default) | 4,080 | 0.43 s | 9,540 | 116.9 |
+| | | 63,807 | 8.2 s | 7,760 | 108.5 |
+| | `--nvfp4-w4a16` | 4,080 | 1.1 s | 3,770 | 116.5 |
+| | | 63,807 | 17.7 s | 3,600 | 108.0 |
 | | `--nvfp4-w4a8-int` | 4,097 | 1.0 s | 3,910 | 111.4 |
 | | | 64,000 | 17.7 s | 3,620 | 103.9 |
-| RTX 4090, 450 W | W4A16 (default) | 4,097 | 1.7 s | 2,370 | 68.2 |
-| | | 64,000 | 28.9 s | 2,210 | 65.0 |
-| | `--fast-prefill` | 4,097 | 1.3 s | 3,050 | 68.1 |
-| | | 64,000 | 22.7 s | 2,820 | 65.0 |
-| RTX 3090, 350 W | W4A16 (default) | 4,097 | 2.9 s | 1,400 | 54.6 |
-| | | 64,000 | 49.6 s | 1,290 | 49.2 |
-| | `--nvfp4-w4a8-int` | 4,097 | 3.1 s | 1,340 | 59.9 |
-| | | 64,000 | 52.7 s | 1,210 | 53.6 |
+| RTX 4090, 450 W | W4A16 (default) | 4,080 | 1.6 s | 2,500 | 68.3 |
+| | | 63,807 | 26.6 s | 2,400 | 65.1 |
+| | `--fast-prefill` | 4,080 | 1.4 s | 3,000 | 68.3 |
+| | | 63,807 | 23.0 s | 2,780 | 65.0 |
+| RTX 3090, 350 W | W4A16 (default) | 4,080 | 3.3 s | 1,220 | 56.8 |
+| | | 63,807 | 55.9 s | 1,140 | 51.5 |
+| | `--nvfp4-w4a8-int` | 4,080 | 3.0 s | 1,350 | 60.2 |
+| | | 63,807 | 52.2 s | 1,220 | 54.4 |
 | Tesla V100-SXM2 32 GB, 300 W | W4A16 (default) | 4,097 | 3.8 s | 1,080 | 20.7 |
 | | | 64,000 | 62.9 s | 1,020 | 20.3 |
 | Quadro RTX 6000, 260 W | W4A16 (default) | 4,097 | 4.6 s | 888 | 32.6 |
 | | | 64,000 | 85.7 s | 747 | 29.5 |
 
-On the RTX 3090 `--nvfp4-w4a8-int` adds 9 to 10% to the decode rate and 4 to 6% to the time to
+On the RTX 3090 `--nvfp4-w4a8-int` adds 6% to the decode rate and takes 7 to 10% off the time to
 the first token, for +0.027% perplexity ([above](#numerical-checks)); on the RTX 5090 it is slower
 than the default in both. For the Tesla P40, see the [document](#document-summaries) and
 [server](#parallel-requests) tables.
@@ -943,13 +945,12 @@ between 32 and 33 active slots.
 
 `--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8
 tensor cores, as `--nvfp4-w4a8-int` runs every pass, and leaves decode, verification and the head
-on their routes: an RTX 4090 reached the first token of the 64,000-token document in 22.7 s
-instead of 28.9 s (table above), with 44 MiB more workspace. A pass of 64 rows or fewer, such as
+on their routes: an RTX 4090 reached the first token of the 63,807-token document in 23.0 s
+instead of 26.6 s (table above). A pass of 64 rows or fewer, such as
 the span that closes the reasoning or a short turn, keeps the default routes, which are faster
 there. Over 63,260 tokens of WikiText the
-mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes: on an RTX 3090
-the int8 prompt passes took 52.7 s against the default's 49.6 s, and
-Blackwell's W4A4 MLPs are faster than both ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
+mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes. Blackwell's W4A4
+MLPs are faster than these products, and an RTX 3090 runs them under `--nvfp4-w4a8-int` ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 ### GSQ-RCO IQ3_XXS
 
