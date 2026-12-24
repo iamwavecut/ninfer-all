@@ -308,7 +308,8 @@ For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
   `--config configs/qwen4-35b-a3b.ini`. The path overrides the file’s UD-IQ4_XS model.
   The same configuration works for UD-IQ1_S, MACaQ-R 3bit, QUASAR IQ2_S, GSQ-RCO IQ2_S, IQ3_S,
   IQ3_XXS Uncensored, Q3_K and Q4_K_S, and for NVFP4 and NVFP4 Abliterated on a 32 GB RTX 50 series card.
-  Use `configs/qwen4-35b-a3b-host.ini` for UD-Q4_K_M, Uncensored DealignAI Q4_K_M or Q8_0.
+  Use `configs/qwen4-35b-a3b-host.ini` for UD-Q4_K_M, Uncensored DealignAI Q4_K_M or Q8_0. On a
+  32 GB card add `--expert-residency device` for the first two, whose experts all fit there.
 - **Memory.** Host experts pin 34 GB of RAM for Q8_0. The GPU expert cache takes what is free after
   startup, or `--expert-cache-mib`.
 - **The n-gram table.** Use [BF16](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
