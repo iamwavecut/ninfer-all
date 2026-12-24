@@ -258,7 +258,8 @@ void vector_gate_up(const gguf::MoeRouting& routing, int active, int per_token,
                     int chunk, cudaStream_t stream) {
     if (fusable(gate, up)) {
         gguf::moe_vector_swiglu(detail::gguf_type(gate.format), gate_table, up_table, routing,
-                                active, per_token, activation, tokens, middle_p, chunk, stream);
+                                active, per_token, per_token, activation, tokens, middle_p, chunk,
+                                stream);
         return;
     }
     gguf::moe_vector_swiglu_pair(detail::gguf_type(gate.format), detail::gguf_type(up.format),
@@ -489,7 +490,7 @@ void run_shared_vector(const float* shared_weights, const void* activation, std:
     const gguf::MoeTable up_table   = table(banks.shared_up, width, banks.hidden);
     if (fusable(banks.shared_gate, banks.shared_up)) {
         gguf::moe_vector_swiglu(detail::gguf_type(banks.shared_gate.format), gate_table, up_table,
-                                routing, 1, 1, activation, tokens, middle_p, chunk, stream);
+                                routing, 1, 1, 1, activation, tokens, middle_p, chunk, stream);
     } else {
         Tensor gate_plane = workspace.alloc(DType::FP32, {width, tokens});
         auto* gate_p      = static_cast<float*>(gate_plane.data);

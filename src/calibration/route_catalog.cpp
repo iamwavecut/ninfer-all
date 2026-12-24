@@ -27,6 +27,10 @@ constexpr std::array<std::string_view, 29> kMoeColumnsFormats = {
     "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4",
     "tq2_t",  "tqk6",  "tqk7", "tqp5",   "tqp6",   "tqp7"};
 
+// The products over routed experts, each launched, and so measured, by itself (vec::MoeProduct of
+// ggml_bridge_vec.cuh).
+constexpr std::array<std::string_view, 3> kMoeProducts = {"up", "fused", "down"};
+
 std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     std::vector<RouteCatalogEntry> catalog;
     const bool pascal        = tier == ops::DeviceTier::Pascal;
@@ -52,17 +56,22 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_vector/q5_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
-    add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
-    add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
+    for (const std::string_view product : kMoeProducts) {
+        add("gguf_moe_vector/q4_k/" + std::string(product), {"scalar", "cooperative"});
+        add("gguf_moe_vector/q6_k/" + std::string(product), {"scalar", "cooperative"});
+    }
     add("gguf_moe_up/q4_k", {"scalar", "cooperative"});
     add("gguf_moe_up/q6_k", {"scalar", "cooperative"});
     add(ops::gguf::kGroupedQ5Key, {"four", "eight"});
-    // The MoE vector products' columns a pass per block type and row form: one against the
+    // The MoE vector products' columns a pass per block type, row form and product: one against the
     // requested chunk. Q2_K and IQ2_XS rows have no spread form.
     for (const std::string_view format : kMoeColumnsFormats) {
         const std::string base = "gguf_moe_columns/" + std::string(format);
-        if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread", {"one"}); }
-        add(base + "/whole", {"one"});
+        for (const std::string_view product : kMoeProducts) {
+            const std::string name = "/" + std::string(product);
+            if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread" + name, {"one"}); }
+            add(base + "/whole" + name, {"one"});
+        }
     }
     if (!pre_turing && !turing_shapes) {
         // The asynchronous MMQ tile loop per format (ggml_cuda_mmq_async_row_bytes); IQ1_M has

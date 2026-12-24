@@ -268,8 +268,8 @@ void experts(int tokens, std::mt19937& rng) {
     act2.fill(0);
     fixed.fill(0);
     const int max_active = std::min(pairs, kExperts);
-    gguf::moe_vector_swiglu(kType, t_gate, t_up, routing, max_active, kTopK, act.p, tokens,
-                            static_cast<__nv_bfloat16*>(middle.p), chunk, nullptr,
+    gguf::moe_vector_swiglu(kType, t_gate, t_up, routing, max_active, kTopK, kTopK, act.p,
+                            tokens, static_cast<__nv_bfloat16*>(middle.p), chunk, nullptr,
                             gguf::GateActivation::Silu, factors);
     gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(middle.p), kWidth, pairs,
                                      nullptr, act2.p, nullptr);

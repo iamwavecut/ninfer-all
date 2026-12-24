@@ -294,7 +294,7 @@ void moe_vector_product(GgmlType type, const MoeTable& table, const MoeRouting& 
 // of one block type. With `scales` (FP32 [experts][3] by expert id, NVFP4 only) the gate and up sums
 // are first multiplied by entries 0 and 1, as MoeDecodeUpArgs::scales are.
 void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
-                       const MoeRouting& routing, int max_active, int column_group,
+                       const MoeRouting& routing, int max_active, int column_group, int per_token,
                        const void* activation, int columns, __nv_bfloat16* out, int chunk,
                        cudaStream_t stream, GateActivation gate_activation = GateActivation::Silu,
                        const float* scales = nullptr);
