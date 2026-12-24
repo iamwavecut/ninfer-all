@@ -11389,7 +11389,7 @@
         "moe_route/bf16/2048": [[6, "two_columns"], [8, ""]],
         "moe_route/bf16/2560": [[5, ""], [6, "two_columns"], [8, ""]]
      }},
-    {"hardware_class": "nvidia-tesla-p40-sm61", "multiprocessors": 30, "origin": "built in: Tesla P40 at 250 W, 2026-12-08; gguf_grouped_columns, gguf_vector, gguf_moe_vector, gguf_projection and moe_route keys at 250 W and 1303 MHz, 2026-12-18; gguf_vector_fused keys at 250 W, 2026-12-22",
+    {"hardware_class": "nvidia-tesla-p40-sm61", "multiprocessors": 30, "origin": "built in: Tesla P40 at 250 W, 2026-12-08; gguf_grouped_columns, gguf_vector, gguf_moe_vector, gguf_projection and moe_route keys at 250 W and 1303 MHz, 2026-12-18; gguf_vector_fused keys at 250 W, 2026-12-22; gguf_moe_columns, gguf_vector keys at 250 W, 2026-12-24",
      "routes": {
         "gguf_moe_columns/iq1_m/spread": [[8, ""]],
         "gguf_moe_columns/iq1_m/whole": [[8, ""]],
@@ -11448,7 +11448,28 @@
         "moe_route/bf16/2560": [[4, ""], [5, "two_columns"], [8, ""]],
         "gguf_grouped_columns/q5_k": [[2, ""], [4, "four"], [8, "eight"]],
         "gguf_vector/q8_0": [[8, "aligned_w1"]],
-        "gguf_vector_fused/q8_0": [[8, "aligned_w1"]]
+        "gguf_vector_fused/q8_0": [[8, "aligned_w1"]],
+        "gguf_moe_columns/q1_0/spread": [[8, ""]],
+        "gguf_moe_columns/q1_0/whole": [[8, ""]],
+        "gguf_moe_columns/q4_1/spread": [[8, ""]],
+        "gguf_moe_columns/q4_1/whole": [[8, ""]],
+        "gguf_moe_columns/q5_1/spread": [[8, ""]],
+        "gguf_moe_columns/q5_1/whole": [[8, ""]],
+        "gguf_moe_columns/tq2_t/spread": [[8, ""]],
+        "gguf_moe_columns/tq2_t/whole": [[8, ""]],
+        "gguf_moe_columns/tqk6/spread": [[8, ""]],
+        "gguf_moe_columns/tqk6/whole": [[8, ""]],
+        "gguf_moe_columns/tqk7/spread": [[8, ""]],
+        "gguf_moe_columns/tqk7/whole": [[8, ""]],
+        "gguf_moe_columns/tqp5/spread": [[8, ""]],
+        "gguf_moe_columns/tqp5/whole": [[8, ""]],
+        "gguf_moe_columns/tqp6/spread": [[8, ""]],
+        "gguf_moe_columns/tqp6/whole": [[8, ""]],
+        "gguf_moe_columns/tqp7/spread": [[8, ""]],
+        "gguf_moe_columns/tqp7/whole": [[8, ""]],
+        "gguf_vector/q4_0": [[1, "w1"], [8, ""]],
+        "gguf_vector/q5_0": [[1, "w1"], [2, ""], [3, "w1"], [8, ""]],
+        "gguf_vector/q5_k": [[1, "cooperative"], [2, ""], [5, "cooperative"], [6, ""], [8, "cooperative"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5090-d-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 D at 575 W, 2026-12-16",
      "routes": {
