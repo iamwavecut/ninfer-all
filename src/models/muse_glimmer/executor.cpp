@@ -223,15 +223,46 @@ struct Executor::Impl {
     // (docs/muse-glimmer.md#fast-prefill).
     static constexpr int kNarrowPassRows = 64;
     bool prompt_routes = false;
+    // How such a pass's partial sums cross between the ranks; FP32 in every other pass.
+    TensorParallelPartials partials = TensorParallelPartials::Fp32;
     struct PromptRoutes {
         Impl& impl;
         PromptRoutes(Impl& i, int rows) : impl(i) {
             impl.prompt_routes = impl.options.fast_prefill && rows > kNarrowPassRows;
+            if (rows > kNarrowPassRows) { impl.partials = impl.options.tensor_prompt_partials; }
         }
-        ~PromptRoutes() { impl.prompt_routes = false; }
+        ~PromptRoutes() {
+            impl.prompt_routes = false;
+            impl.partials      = TensorParallelPartials::Fp32;
+        }
         PromptRoutes(const PromptRoutes&)            = delete;
         PromptRoutes& operator=(const PromptRoutes&) = delete;
     };
+    // A wide prompt pass over several ranks runs each exchange in runs of rows: a run's partials
+    // cross on the ranks' side streams while their streams compute the next run
+    // (RankTeam::exchange_piece). A run attends over the keys up to its own last row, as a shorter
+    // chunk would; a pass of several sequences or branches, and one over quantized or sealed
+    // keys, attends in one call per piece. A block leaves its MLP's exchange under way; the next
+    // step on each run takes it back and adds it to the residual (settle).
+    static constexpr int kRunRows = 256; // the narrowest run
+    struct RowRun {
+        int row  = 0;
+        int rows = 0;
+    };
+    struct RowRuns {
+        std::vector<RowRun> runs; // empty: whole exchanges
+        std::ptrdiff_t block = -1; // the block whose MLP exchange is under way
+        float* y         = nullptr; // [T][H], what the exchanges store
+        float* h         = nullptr;
+        __nv_bfloat16* x = nullptr;
+        float* final_f32 = nullptr;
+    };
+    RowRuns piped;
+    // The rows of each run of a pass of `t` rows: whole 64-row blocks, but for the last.
+    [[nodiscard]] static int run_rows(int t) {
+        const int count = std::min<int>(int(TensorParallelExchange::kPieces), t / kRunRows);
+        return count < 2 ? t : int(round_up(std::size_t((t + count - 1) / count), 64));
+    }
     int hidden = 0, query_heads = 0, kv_heads = 0, head_dim = 0, vocab = 0, padded_vocab = 0,
         ring = 0, global_slots = 0, window = 0, width = 0, qkvg_rows = 0;
     // A prompt chunk's sliding-window attention needs the window before it and the chunk itself:
@@ -1108,7 +1139,13 @@ struct Executor::Impl {
         // projection. head_logits runs after the last block scope closes.
         const auto product = round_up(t * std::size_t(width) * 2, kAlign);
         const auto gate_up = mlp_rows * 2 * std::size_t(width) * 4;
-        const auto block   = product + std::max(gate_up, t * h * 4);
+        auto block         = product + std::max(gate_up, t * h * 4);
+        // A pass in runs of rows holds the exchanged rows beside one run's middle rows and plane.
+        if (team != nullptr) {
+            const auto run = std::size_t(run_rows(int(t)));
+            block = std::max(block, round_up(t * h * 4, kAlign) +
+                                        round_up(run * std::size_t(width) * 2, kAlign) + gate_up);
+        }
         const auto logits  = root() ? std::size_t(kHeadRows) * padded_vocab * 4 : 0;
         add(std::max(block, logits));
         add(t * std::size_t(prefill_ring) * 2); // sliding-window mask
@@ -1293,16 +1330,16 @@ struct Executor::Impl {
     }
 
     // The attention sublayer's output y (FP32 [T][H]) into the residual: the ablation, the post
-    // norm, and the MLP's normalized input.
+    // norm, and the MLP's normalized input. The rows start at row `row` of the pass.
     void attention_tail(const LayerPlan& p, float* h, const float* y, int t,
-                        __nv_bfloat16* mlp_x) {
+                        __nv_bfloat16* mlp_x, int row = 0) {
         kernels::TailArgs a;
         a.h         = h;
         a.y         = y;
         a.hidden    = hidden;
         a.tokens    = t;
         a.lora           = p.attention_lora;
-        a.lora.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+        a.lora.sequences = sequences_from(row);
         a.direction = p.attention_direction;
         a.strength  = p.attention_strength;
         a.post_norm = p.post_attention_norm;
@@ -1313,49 +1350,109 @@ struct Executor::Impl {
         kernels::tail(a, stream);
     }
 
-    // The MLP of rows mlp_x into the residual, and the next block's normalized input (`next_out`,
-    // and with `next_f32` FP32 too): its [gate; up] product in planes of kMlpRows tokens, SwiGLU,
-    // the down product over every row, the ablation and the post norm.
-    void mlp(const LayerPlan& p, float* h, const __nv_bfloat16* mlp_x, int t,
-             const float* next_norm, __nv_bfloat16* next_out, float* next_f32, bool gemv_order) {
-        auto scope = workspace->scope();
-        auto* mid  = static_cast<__nv_bfloat16*>(
+    // Row `row`'s sequence and those after it (null: none staged).
+    [[nodiscard]] const std::int32_t* sequences_from(int row) const {
+        const auto* first = static_cast<const std::int32_t*>(d_sequences.p);
+        return first == nullptr ? nullptr : first + row;
+    }
+
+    // The MLP's middle rows of rows mlp_x, BF16 [T][width] for the down product: its [gate; up]
+    // product in planes of kMlpRows tokens, whose room it gives back, and SwiGLU.
+    [[nodiscard]] const __nv_bfloat16* mlp_middle(const LayerPlan& p, const __nv_bfloat16* mlp_x,
+                                                  int t, bool gemv_order) {
+        auto* mid = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(t) * width * 2).data);
-        {
-            auto plane_scope = workspace->scope();
-            const int rows   = std::min(t, kMlpRows);
-            auto* gate_up    = static_cast<float*>(
-                workspace->alloc_bytes(std::size_t(rows) * 2 * width * 4).data);
-            for (int at = 0; at < t; at += kMlpRows) {
-                const int n = std::min(kMlpRows, t - at);
-                project(mlp_x + std::int64_t(at) * hidden, p.gate_up, gate_up, n, gemv_order);
-                kernels::swiglu(gate_up, n, width, mid + std::int64_t(at) * width, stream);
-            }
+        auto scope     = workspace->scope();
+        const int rows = std::min(t, kMlpRows);
+        auto* gate_up  = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(rows) * 2 * width * 4).data);
+        for (int at = 0; at < t; at += kMlpRows) {
+            const int n = std::min(kMlpRows, t - at);
+            project(mlp_x + std::int64_t(at) * hidden, p.gate_up, gate_up, n, gemv_order);
+            kernels::swiglu(gate_up, n, width, mid + std::int64_t(at) * width, stream);
         }
-        auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
-        if (team != nullptr) {
-            // Every rank's partial of its run of the middle rows, summed in FP32 into y.
-            project(mid, p.down, team->partial(rank), t);
-            team->exchange(rank, y, std::int64_t(t) * hidden, team->ranks());
-        } else {
-            project(mid, p.down, y, t, gemv_order);
-        }
+        return mid;
+    }
+
+    // The MLP's output y of rows [row, row + t) of the pass into their residual h, and block
+    // `li + 1`'s normalized input (`next_out`), or after the last block the final-normed rows
+    // (into `final_f32` too, when the drafter reads them).
+    void mlp_tail(std::size_t li, float* h, const float* y, int t, __nv_bfloat16* next_out,
+                  float* final_f32, int row = 0) {
+        const LayerPlan& p = layers[li];
+        const bool last    = li + 1 == layers.size();
         kernels::TailArgs a;
         a.h         = h;
         a.y         = y;
         a.hidden    = hidden;
         a.tokens    = t;
         a.lora           = p.mlp_lora;
-        a.lora.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+        a.lora.sequences = sequences_from(row);
         a.direction = p.mlp_direction;
         a.strength  = p.mlp_strength;
         a.post_norm = p.post_ffn_norm;
         a.post_eps  = post_eps;
-        a.next_norm = next_norm;
+        a.next_norm = last ? final_norm : layers[li + 1].input_norm;
         a.next_eps  = eps;
         a.next_out  = next_out;
-        a.next_f32  = next_f32;
+        a.next_f32  = last ? final_f32 : nullptr;
         kernels::tail(a, stream);
+    }
+
+    // Takes back run `index` of the MLP exchange under way, if any, into its rows' residual and
+    // next input.
+    void settle_run(std::size_t index) {
+        if (piped.block < 0) { return; }
+        const RowRun& run     = piped.runs[index];
+        const std::int64_t at = std::int64_t(run.row) * hidden;
+        team->take_back(rank, index);
+        mlp_tail(std::size_t(piped.block), piped.h + at, piped.y + at, run.rows, piped.x + at,
+                 piped.final_f32 == nullptr ? nullptr : piped.final_f32 + at, run.row);
+    }
+
+    // Every run of it.
+    void settle() {
+        if (piped.block < 0) { return; }
+        for (std::size_t i = 0; i < piped.runs.size(); ++i) { settle_run(i); }
+        piped.block = -1;
+    }
+
+    // Sends run `index` of the partial off on the side streams.
+    void cross_run(std::size_t index, std::size_t contributors) {
+        const RowRun& run     = piped.runs[index];
+        const std::int64_t at = std::int64_t(run.row) * hidden;
+        team->exchange_piece(rank, {.index = index, .offset = at}, piped.y + at,
+                             std::int64_t(run.rows) * hidden, contributors, partials,
+                             index + 1 == piped.runs.size());
+    }
+
+    // The o-projection of run `index`'s gated attention rows (`gated`: the pass's; null past the KV
+    // heads), sent off.
+    void cross_attention(const LayerPlan& p, const __nv_bfloat16* gated, std::size_t index) {
+        const RowRun& run = piped.runs[index];
+        if (gated != nullptr) {
+            project(gated + std::int64_t(run.row) * query_heads * head_dim, p.output,
+                    team->partial(rank) + std::int64_t(run.row) * hidden, run.rows);
+        }
+        cross_run(index, attending);
+    }
+
+    // A block's rest in runs of rows, from the attention's exchange up to the MLP's.
+    void piped_rest(std::size_t li, __nv_bfloat16* mlp_x) {
+        const LayerPlan& p = layers[li];
+        for (std::size_t i = 0; i < piped.runs.size(); ++i) {
+            const RowRun& run     = piped.runs[i];
+            const std::int64_t at = std::int64_t(run.row) * hidden;
+            team->take_back(rank, i);
+            attention_tail(p, piped.h + at, piped.y + at, run.rows, mlp_x + at, run.row);
+            {
+                auto scope = workspace->scope();
+                project(mlp_middle(p, mlp_x + at, run.rows, false), p.down,
+                        team->partial(rank) + at, run.rows);
+            }
+            cross_run(i, team->ranks());
+        }
+        piped.block = std::ptrdiff_t(li);
     }
 
     // The o-projection of the gated attention rows (BF16 [T][Hq D]) and the block's rest: the MLP
@@ -1370,15 +1467,23 @@ struct Executor::Impl {
             auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
             if (team != nullptr) {
                 if (kv_heads > 0) { project(gated, p.output, team->partial(rank), t); }
-                team->exchange(rank, y, std::int64_t(t) * hidden, attending);
+                team->exchange(rank, y, std::int64_t(t) * hidden, attending, partials);
             } else {
                 project(gated, p.output, y, t, gemv_order);
             }
             attention_tail(p, h, y, t, mlp_x);
         }
-        const bool last = li + 1 == layers.size();
-        mlp(p, h, mlp_x, t, last ? final_norm : layers[li + 1].input_norm, x,
-            last ? final_f32 : nullptr, gemv_order);
+        auto scope      = workspace->scope();
+        const auto* mid = mlp_middle(p, mlp_x, t, gemv_order);
+        auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+        if (team != nullptr) {
+            // Every rank's partial of its run of the middle rows, summed in FP32 into y.
+            project(mid, p.down, team->partial(rank), t);
+            team->exchange(rank, y, std::int64_t(t) * hidden, team->ranks(), partials);
+        } else {
+            project(mid, p.down, y, t, gemv_order);
+        }
+        mlp_tail(li, h, y, t, x, final_f32);
     }
 
     // The head of `rows` final-normed rows x into logits_bf16 columns [first, first + rows), on
@@ -1561,17 +1666,40 @@ struct Executor::Impl {
         if (kv_heads == 0) {
             // A rank past the KV heads: the block's rest, where the attending ranks run it.
             if (kv_only && p.full && li + 1 == layers.size() && !last_tap) { return false; }
-            block_rest(li, h, nullptr, t, x, mlp_x, final_f32);
+            if (piped.runs.empty()) {
+                block_rest(li, h, nullptr, t, x, mlp_x, final_f32);
+            } else {
+                for (std::size_t i = 0; i < piped.runs.size(); ++i) {
+                    settle_run(i);
+                    cross_attention(p, nullptr, i);
+                }
+                piped_rest(li, mlp_x);
+            }
             return true;
         }
         auto layer_scope   = workspace->scope();
         auto* qkvg =
             static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * qkvg_rows * 4).data);
-        project(x, p.qkvg, qkvg, t);
+        const auto project_run = [&](std::size_t i) {
+            const RowRun& run = piped.runs[i];
+            settle_run(i);
+            project(x + std::int64_t(run.row) * hidden, p.qkvg,
+                    qkvg + std::int64_t(run.row) * qkvg_rows, run.rows);
+        };
         auto* q = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
         const bool quantized = p.full && kv.quantized();
         const bool seals     = p.full && kv.sealed();
         const bool attends   = !(kv_only && p.full && li + 1 == layers.size() && !last_tap);
+        // Runs that attend on their own, so that each one's exchange crosses beside the next's
+        // attention.
+        const bool runs_attend = !piped.runs.empty() && pieces.size() == 1 && !branching &&
+                                 !quantized && !seals && attends;
+        if (piped.runs.empty()) {
+            project(x, p.qkvg, qkvg, t);
+        } else if (!runs_attend) {
+            for (std::size_t i = 0; i < piped.runs.size(); ++i) { project_run(i); }
+            piped.block = -1;
+        }
         float* attn          = nullptr;
         void* fa_space       = nullptr;
         std::size_t fa_bytes = 0;
@@ -1594,6 +1722,18 @@ struct Executor::Impl {
             // Pascal's flash attention keeps no stream-k partials: its workspace is empty.
             if (fa_bytes != 0) { fa_space = workspace->alloc_bytes(fa_bytes).data; }
         }
+        const auto gate_rows = [&](int row, int rows) {
+            kernels::GateArgs g;
+            g.attn        = seals ? nullptr : attn + std::int64_t(row) * q_floats;
+            g.attn_bf16   = seals ? gated + std::int64_t(row) * q_floats : nullptr;
+            g.qkvg        = qkvg + std::int64_t(row) * qkvg_rows;
+            g.qkvg_stride = qkvg_rows;
+            g.gate        = (query_heads + 2 * kv_heads) * head_dim;
+            g.width       = q_floats;
+            g.tokens      = rows;
+            g.out         = gated + std::int64_t(row) * q_floats;
+            kernels::gate(g, stream);
+        };
         for (const PassPiece& pc : pieces) {
             const int first = int(pc.first);
             kernels::QkvArgs qa;
@@ -1662,7 +1802,7 @@ struct Executor::Impl {
                 qa.seq_stride  = 0;
                 qa.head_stride = p.head_stride;
             }
-            kernels::qkv_post(qa, stream);
+            if (!runs_attend) { kernels::qkv_post(qa, stream); }
             if (quantized) {
                 // The piece's rows into the planes (slot = position, a branch pass's too), then
                 // every row up to the piece's end back into the staging as the planes hold them.
@@ -1707,7 +1847,33 @@ struct Executor::Impl {
             fa.windows = (p.full ? windows.full : windows.ring) + 2 * std::size_t(pc.row);
             fa.out     = attn + std::int64_t(pc.row) * q_floats;
             fa.scale   = 1.0f / std::sqrt(float(head_dim));
-            gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+            if (runs_attend) {
+                const int tile = gguf::flash_attention_tile_rows(head_dim);
+                for (std::size_t i = 0; i < piped.runs.size(); ++i) {
+                    const auto [row, rows] = piped.runs[i];
+                    project_run(i);
+                    auto run_qa      = qa;
+                    run_qa.qkvg      = qa.qkvg + std::int64_t(row) * qkvg_rows;
+                    run_qa.q_out     = qa.q_out + std::int64_t(row) * q_floats;
+                    run_qa.positions = qa.positions + row;
+                    run_qa.tokens    = rows;
+                    kernels::qkv_post(run_qa, stream);
+                    auto run_fa           = fa;
+                    run_fa.q              = fa.q + std::int64_t(row) * q_floats;
+                    run_fa.out            = fa.out + std::int64_t(row) * q_floats;
+                    run_fa.mask           = static_cast<const __half*>(fa.mask) +
+                                            std::int64_t(row) * fa.mask_row_halves;
+                    run_fa.windows        = fa.windows + 2 * std::int64_t(row / tile);
+                    run_fa.first_position = first + row;
+                    run_fa.tokens         = rows;
+                    gguf::flash_attention(run_fa, fa_space, fa_bytes, stream);
+                    gate_rows(row, rows);
+                    cross_attention(p, gated, i);
+                }
+                piped.block = -1;
+            } else {
+                gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+            }
             // The window that ends the sequence's rows of the piece goes back: all of them, or a
             // branch pass's shared rows (the branches' rows lie past them, later in the ring).
             const int kept = first + (branching ? int(shared) : pc.t);
@@ -1725,18 +1891,19 @@ struct Executor::Impl {
             }
         }
         if (!attends) { return false; }
-        kernels::GateArgs g;
-        g.attn        = attn;
-        g.attn_bf16   = seals ? gated : nullptr;
-        g.qkvg        = qkvg;
-        g.qkvg_stride = qkvg_rows;
-        g.gate        = (query_heads + 2 * kv_heads) * head_dim;
-        g.width       = q_floats;
-        g.tokens      = t;
-        g.out         = gated;
-        kernels::gate(g, stream);
-        block_rest(li, h, gated, t, x, mlp_x, final_f32);
-        store_tap(spine ? spine_tap_after[li] : -1, h, tap_first, tap_rows);
+        if (!runs_attend) { gate_rows(0, t); }
+        const int tap = spine ? spine_tap_after[li] : -1;
+        if (piped.runs.empty()) {
+            block_rest(li, h, gated, t, x, mlp_x, final_f32);
+        } else {
+            for (std::size_t i = 0; i < piped.runs.size() && !runs_attend; ++i) {
+                cross_attention(p, gated, i);
+            }
+            piped_rest(li, mlp_x);
+            // The drafter reads the residual after this block, whole.
+            if (tap >= 0 && tap_rows > 0) { settle(); }
+        }
+        store_tap(tap, h, tap_first, tap_rows);
         return true;
     }
 
@@ -1851,6 +2018,17 @@ struct Executor::Impl {
                                   ? static_cast<float*>(
                                      workspace->alloc_bytes(std::size_t(t) * hidden * 4).data)
                                   : nullptr;
+        piped = {};
+        if (const int rows = run_rows(t); team != nullptr && rows < t) {
+            piped.y = static_cast<float*>(
+                workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+            piped.h         = h;
+            piped.x         = x;
+            piped.final_f32 = final_f32;
+            for (int row = 0; row < t; row += rows) {
+                piped.runs.push_back({row, std::min(rows, t - row)});
+            }
+        }
         bool finished = true;
         for (std::size_t li = 0; li < layers.size(); ++li) {
             if (!run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring, mask_full, windows,
@@ -1860,6 +2038,8 @@ struct Executor::Impl {
                 break;
             }
         }
+        settle();
+        piped = {};
         if (finished && last_tap) { store_tap(spine_final_tap, final_f32, tap_first, tap_rows); }
         if (spine && tap_rows > 0) {
             for (const PassPiece& pc : pieces) {
@@ -2546,6 +2726,8 @@ TensorParallelExchangeOptions team_exchange(const Model& model, const ExecutorOp
                               std::max<std::size_t>(ops::kMaximumDecodeRows, options.lookup_tokens + 1));
     exchange.slot_bytes = rows * model.config().hidden_size * sizeof(float);
     exchange.transport  = options.tensor_transport;
+    exchange.rounded_partials = options.tensor_prompt_partials;
+    exchange.stage_pieces     = true;
     return exchange;
 }
 

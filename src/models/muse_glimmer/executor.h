@@ -101,6 +101,9 @@ struct ExecutorOptions {
     qwen3_5::VisionEmbeddings embeddings;
     // Tensor parallelism: how the ranks exchange their partial sums (--tensor-transport).
     TensorParallelTransport tensor_transport = TensorParallelTransport::Auto;
+    // How the partial sums of a prompt pass cross between the ranks
+    // (--tensor-parallel-prompt-partials); decode and drafted verification keep them in FP32.
+    TensorParallelPartials tensor_prompt_partials = TensorParallelPartials::Fp32;
 };
 
 // One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).

@@ -233,6 +233,7 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
             device,
             TensorParallelExchangeOptions{.slot_bytes = tensor_parallel_slot_bytes(plan),
                                           .transport  = plan.features.tensor_parallel_transport,
+                                          .stage_pieces = parameters.text.dense_ffns(),
                                           .rounded_partials = tp.prompt_partials});
         for (std::size_t rank = 1; rank < stages; ++rank) { tp.joined.emplace_back(device.rank(rank)); }
         // A divided head's rows come back to rank 0, each rank's logits over its own link.

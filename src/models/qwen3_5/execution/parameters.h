@@ -217,6 +217,13 @@ struct TextParameters {
 
     [[nodiscard]] bool split_execution() const noexcept { return rank_count > 1; }
     [[nodiscard]] bool tensor_parallel() const noexcept { return !rank_layers.empty(); }
+    // Whether every layer's FFN is dense: a prompt's exchanges then run in pieces (Prompt pieces in
+    // docs/maintainer/tensor-parallelism.md).
+    [[nodiscard]] bool dense_ffns() const noexcept {
+        return std::all_of(layers.begin(), layers.end(), [](const BlockParameters& block) {
+            return std::holds_alternative<DenseParameters>(block.ffn);
+        });
+    }
     [[nodiscard]] std::uint32_t stage_end(std::size_t stage) const {
         return stage + 1 < stage_begin.size() ? stage_begin[stage + 1]
                                               : static_cast<std::uint32_t>(layers.size());

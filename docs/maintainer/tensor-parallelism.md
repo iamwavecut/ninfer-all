@@ -210,9 +210,12 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
 - **Prompt pieces.** A text prompt chunk of at least 768 tokens of a model with dense FFNs
   exchanges each step in two to four pieces of whole 64-column blocks, each at least 384 columns
   wide (`run_tensor_parallel`; Pieces in `core/tensor_parallel.h`). Every rank computes a piece on
-  its own stream and hands it to a side stream of its own, which publishes, reduces and completes
-  that piece's exchange while the rank's stream computes the next piece; the rank's next step on a
-  piece waits for that piece's exchange. A piece attends over the keys up to its own last position
+  its own stream and hands it to two streams of its own (`publish_piece`): the first publishes the
+  piece, the second reduces and completes its exchange, so that one piece leaves while the piece
+  before arrives and the rank's stream computes the next; the rank's next step on a piece waits for
+  that piece's exchange. Over host memory the second stream copies the other ranks' partials to its
+  card before it adds them (`stage_pieces`, a slot of them per other rank): a kernel that reads them
+  over the bus holds the shaders meanwhile. A piece attends over the keys up to its own last position
   and carries the Gated DeltaNet state to the next piece, so it computes what a prompt chunk of its
   width computes: in pieces of 384, 384 and 221 columns a 989-token prompt gave the greedy text of
   `--prefill-chunk 384` without pieces, character for character. Verification, DFlash taps,
@@ -227,15 +230,23 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   prefills a 6,773-token prompt at 1,506 tok/s against 1,194 and a 994-token one at 1,361 against
   1,087 on four RTX 5060 Ti (host transport), and at 1,615 against 1,492 and 1,510 against 1,330 on
   four RTX A4000s (peer-write, capped at 110 W). A pieces build's text can differ from an unpieced
-  one's as one prompt-chunk width's differs from another's.
+  one's as one prompt-chunk width's differs from another's. The device copies and the two streams
+  of an exchange, over host memory, against pieces with neither (24 December 2026, Qwen3.8-27B
+  GSQ-RCO IQ3_S, no drafts, prompt tok/s at 4,073 and 11,444 tokens, one run each): on two RTX 5060 Ti
+  (PCIe 3.0 x8) 1,300 and 1,320 become 1,380 and 1,430 with FP32 partials, 1,530 and 1,550 become
+  2,000 and 1,730 with BF16, 1,510 and 1,530 become 2,170 and 2,200 with 8-bit ones; on two
+  RTX 3090s (PCIe 4.0 x8) 2,250 and 2,240 become 2,570 and 2,600 with FP32, 2,370 and 2,280 become
+  2,840 and 2,840 with BF16, 2,540 and 2,550 become 2,910 and 2,840 with 8-bit ones. The one BF16 run at 11,444 tokens on the RTX 5060 Ti is slower than
+  the device copies alone (1,970).
 - **Rounded prompt partials** (`--tensor-parallel-prompt-partials bf16|int8`; Rounded partials
   in `core/tensor_parallel.h`). Where transfers bound prefill, a prompt chunk's exchanges can move
   each rank's partial rounded: to BF16, half the bytes, or to 8-bit blocks of 32 values with an
   FP32 scale, 9/32 of them. A publish rounds the partial into a device copy and moves the copy as
   its transport moves partials (host slots, peer-write inbox rows, or the copy the other ranks read
   by peer), and a reduce adds the rounded partials in FP32 in rank order, so the replicas stay
-  identical. Whole reduces and reduce-scatters round on every transport, for Qwen3.5-core models
-  and Qwen3.8-Flash-Next; decode, verification, the MTP layer, words and scatter flags keep FP32.
+  identical. Whole reduces and reduce-scatters round on every transport, for Qwen3.5-core models,
+  Qwen3.8-Flash-Next and Muse Glimmer; decode, verification, the MTP layer, words and scatter flags
+  keep FP32.
   Rounded partials move fewer bytes, so the startup measurement also times the whole and scatter
   routes with partials rounded as asked, and a rounded exchange takes its route from those times
   (the startup log lists them after `bf16 partials:` or `int8 partials:`). The rounding adds one
@@ -573,9 +584,7 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   route and run its own tokens. A chunk therefore gives what chunks of 1,024 give, and the default
   chunk of 2,048 the tokens of the former default of 1,024. The mixer's exchange stores into a plane
   of its own, which the experts' exchange of the piece before cannot overwrite. A media prompt, a
-  verification, a branch pass and a chunk exchanged in BF16 or 8-bit prompt partials
-  (`--tensor-parallel-prompt-partials`) run whole: those partials cross the bus fast enough that
-  with BF16 the pieces prefilled 1.6-2.0% slower than whole chunks of 2,048. Measured
+  verification and a branch pass run whole. Measured
   (2026-11-04, two RTX 3090s without peer access, GSQ-RCO Q2_0, BF16 KV, two runs each): a
   9,741-token prompt prefilled at 2,618-2,633 tok/s against 2,232-2,254 with whole chunks of 1,024
   and a 31,869-token prompt at 2,564-2,582 against 2,188-2,213 (+17%), with the same tokens,
@@ -583,7 +592,13 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   Pieces of 512 in chunks of 1,024 or 2,048 prefilled 1.3-2.1% slower than whole chunks: their
   narrower projections and expert calls lost more than the overlap gained. With the other
   eight KV formats (one run of the 9,741-token prompt each) prefill rose 13-17%, with the same
-  tokens.
+  tokens. Rounded partials cross in pieces too, copied to each device and published on a stream of
+  their own as in dense models. Qwen4-35B-A3B NVFP4 (24 December 2026, no drafts, prompt tok/s at 4,078
+  and 11,433 tokens): on two RTX 5060 Ti (PCIe 3.0 x8) FP32 pieces rose from 3,860 and 3,490 to 5,030
+  and 4,770, and pieces read 5,900 and 5,650 with `bf16` partials against 3,870 and 3,850 whole, 5,950
+  and 5,790 with `int8` ones against 4,290 and 4,250; on two RTX 3090s (PCIe 4.0 x8) FP32 pieces rose
+  from 5,710 and 5,630 to 6,810 and 6,520, and pieces read 6,880 and 6,690 with `bf16` against 5,410
+  and 5,700 whole, 7,040 and 6,970 with `int8` against 6,400 and 6,310.
 - **Graphs and branches.** A segment forks the other ranks' streams from rank 0's and joins them
   back, so the decode and verification graphs capture every rank's work; each segment makes an
   even number of exchanges and starts in slot 0. A replay is launched on rank 0's stream and
@@ -652,6 +667,32 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
   between two sets of events. A pass exchanges twice a block, 104 times a decode step (102 when the
   last block skips its MLP). The decode and verification graphs are captured once over every rank's
   stream.
+- **Prompt passes in runs.** A pass of 512 rows or more divides its rows into up to four runs of
+  whole 64-row blocks (at least 256 rows, but for the last), and each run is a piece of both of a
+  block's exchanges (`RankTeam::exchange_piece`): its partials cross on streams beside the compute
+  stream, which goes on with the next run. A run attends over the keys up to its own last row; a
+  pass of several sequences or branches, or over quantized or sealed keys, attends in one call. The
+  block's MLP exchange stays under way into the next block, whose first step on each run adds it to
+  the residual. Two things keep the crossing off the compute stream's time: with rounded partials
+  over host memory, a card copies the other ranks' partials into device memory before it adds them
+  (`stage_pieces`), since a kernel that reads them over the bus holds the shaders meanwhile; and
+  each card publishes on a stream of its own, so that one run leaves while the run before arrives.
+  Prompt tok/s of the NVFP4 artifact without peer access, whole exchanges against runs (24 December
+  2026, no drafts, chunks of 2,048 tokens, 4,081 / 11,659 prompt tokens):
+
+  | GPUs | Partials | Whole | Runs |
+  | --- | --- | ---: | ---: |
+  | Two RTX 5060 Ti, PCIe 3.0 x8 | FP32 | 935 / 933 | 1,770 / 1,800 |
+  | | `bf16` | 1,510 / 1,500 | 3,100 / 3,240 |
+  | | `int8` | 1,790 / 1,800 | 3,660 / 3,840 |
+  | Two RTX 3090, PCIe 4.0 x8 | FP32 | 1,170 / 1,160 | 1,900 / 1,950 |
+  | | `bf16` | 1,460 / 1,450 | 1,850 / 1,940 |
+  | | `int8` | 1,680 / 1,670 | 1,910 / 1,930 |
+
+  On the RTX 5060 Ti `int8` runs without the second stream read 3,460 / 3,520 tok/s, without the
+  device copies 2,000 / 2,030. A 63,807-token prompt with `int8` KV reads at 1,620 tok/s with FP32
+  partials and at 3,300 with `int8` ones. Perplexity over 95,557 tokens of WikiText (windows of 4,096)
+  on the RTX 5060 Ti is 5.9428 with FP32 partials, 5.9518 with `bf16` and 5.9446 with `int8`.
 - **Numerics.** A rank's partial is its own heads' or rows' FP32 sum; the exchange adds the
   partials in rank order, so the result differs from one device's sum in the last bits and the
   greedy text can differ from one card's. One device keeps its own path, bit for bit as before.
