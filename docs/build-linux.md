@@ -34,6 +34,9 @@ Configure refuses the CUDA releases that are known to compile NInfer's kernels w
   ([#255](https://github.com/iamwavecut/ninfer-all/issues/255); llama.cpp sees the same,
   [ggml-org/llama.cpp#21255](https://github.com/ggml-org/llama.cpp/issues/21255)).
 
+For `120a` prefer CUDA 13.3 or newer. Compilers before 13.2 lack the instructions that widen FP8 and
+FP4 pairs on Blackwell, and the FP8 and NVFP4 kernels then widen them in software, to the same values.
+
 The 13.2 finding was measured on 2026-11-08 with master e38464e9b. `ninfer_linear_gguf_test`
 compares every GGUF format's products with an FP64 oracle. On an RTX 5060 Ti (driver 580.95.05)
 the `120a` build of 13.2.0 fails IQ1_S, IQ2_S and IQ3_S at every tested width from 9 to 257
