@@ -519,10 +519,11 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_v
 
 // Feeds `text` a byte at a time; `streamed` collects the content.
 fi::Mistral5ToolCallDecoder::Terminal run(std::string_view text, std::string& streamed,
-                                          std::string_view forced = {}) {
+                                          std::string_view forced = {},
+                                          bool ended_by_model     = true) {
     fi::Mistral5ToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(ended_by_model);
     streamed += terminal.content;
     return terminal;
 }
@@ -608,6 +609,40 @@ void test_decoder() {
         terminal = run("[TOOL_CALLS]get_wea", streamed);
         expect(terminal.tool_calls.empty() && streamed == "[TOOL_CALLS]get_wea",
                "a call cut in its name returns to content: " + streamed);
+    }
+    {
+        // The model ends the turn after a whole list and leaves out the brackets around it.
+        const std::string open =
+            R"({"questions": [{"header": "Auth", "options": [{"label": "SSH"}, {"label": "Skip"}]})";
+        const Json whole = Json::parse(open + "]}");
+        std::string streamed;
+        auto terminal = run("Hm. [TOOL_CALLS]question[ARGS]" + open + "\n", streamed);
+        expect(streamed == "Hm. " && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "question" &&
+                   arguments_are(terminal.tool_calls[0], whole) && terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 1 &&
+                   terminal.diagnostics.structured_call_count == 1,
+               "a call without its last brackets is read: " + streamed);
+        streamed.clear();
+        terminal = run(open, streamed, "question");
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   arguments_are(terminal.tool_calls[0], whole),
+               "a forced call without its last brackets is read: " + streamed);
+        // The same text cut at the output limit, and arguments that end inside a value or close a
+        // bracket that is not open, stay text.
+        streamed.clear();
+        terminal = run("[TOOL_CALLS]question[ARGS]" + open, streamed, {}, false);
+        expect(terminal.tool_calls.empty() && streamed == "[TOOL_CALLS]question[ARGS]" + open &&
+                   !terminal.diagnostics.recovered,
+               "a call cut at the limit returns to content: " + streamed);
+        for (const std::string broken :
+             {std::string(R"({"a": [1, 2)"), std::string(R"({"a": {"b": 1},)"),
+              std::string(R"({"a": "b")"), std::string(R"({"a": [1})"), std::string("{")}) {
+            streamed.clear();
+            terminal = run("[TOOL_CALLS]f[ARGS]" + broken, streamed);
+            expect(terminal.tool_calls.empty() && streamed == "[TOOL_CALLS]f[ARGS]" + broken,
+                   "arguments that end inside a value return to content: " + streamed);
+        }
     }
     {
         // A forced call: the prompt holds `[TOOL_CALLS]get_weather[ARGS]`.
