@@ -128,11 +128,13 @@ text remains in `content`.
 Across Chat Completions, Responses, and Anthropic Messages, a parameter's declared types decide how
 the untyped argument text of Qwen, Flint, Hy4-Flash and Muse Glimmer calls is read. They come from
 `type`, `enum` and `const`, through local `$ref`s, `allOf`, `anyOf` and `oneOf`, for the parameters
-that the tool's schema declares itself, refers to or combines. A value stays a string where the
-schema admits strings; where it lists them (`enum`, `const`) beside another type, text that is none
-of them is read as that type. Other declared types are decoded as JSON without coercion, and a
-parameter without one takes JSON where the text is JSON. NInfer does not validate generated
-arguments against the full JSON Schema.
+that the tool's schema declares itself, refers to or combines. Where the schema admits strings, a
+value stays a string, but a whole JSON array, object, `true` or `false` is read as such if the
+schema admits that type too. Numbers stay text there, since they may be identifiers. Where the
+schema lists its strings (`enum`, `const`) beside another type, text that is none of them is read as
+that type. Other declared types are decoded as JSON without coercion, and a parameter without one
+takes JSON where the text is JSON. Other text is a string with its white space as written. NInfer
+does not validate generated arguments against the full JSON Schema.
 
 Tool calls are read in the Qwen form (`<tool_call>` around `<function=NAME>` with
 `<parameter=NAME>` values) and in the forms agent harnesses write: `<function name="NAME">`,
@@ -145,12 +147,26 @@ value text, while `<` or the end of the output, after optional whitespace, makes
 value. A value therefore cannot contain a closing parameter tag followed by markup, nor an unmatched
 nested parameter opener; either makes the call malformed.
 
-The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escape either. A value of
-theirs may quote whole calls; a closing tag inside a value ends it only when the next argument or the
-end of the call follows. A string of a Gemma 4 call may quote calls that hold no strings. When a call
-breaks off inside a value, the text after it arrives at the end of the turn, and the call stays text
-when the output was cut there. A repeated argument keeps its last value. A number keeps the digits
-the model wrote, also an integer past 64 bits.
+The tags of Flint, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer calls have no escape either. A string
+there is all that stands between its tags, its first and last line breaks included; Qwen's syntax
+puts a line break of its own on each side, which is not part of the value. A value of theirs may
+quote whole calls; a closing tag inside a value ends it only when the next argument or the end of the
+call follows. A string of a Gemma 4 call may quote calls that hold no strings. When a call breaks off
+inside a value, the text after it arrives at the end of the turn, and the call stays text when the
+output was cut there. A repeated argument keeps its last value. A number keeps the digits the model
+wrote, also an integer past 64 bits.
+
+A value of a parameter declared as an array or an object, and not as a string, ends with its last
+bracket, whatever its strings quote. A model may leave out the closing tags or brackets behind such a
+value. The call is still returned when the model ended its message there, wrote the end of the block
+or opened the next call: each call keeps its own arguments, and the operational log notes a recovery.
+The call's own closing tag may also be missing behind a number, `true`, `false` or `null`, and behind
+a closed string that ends the message. In the tags of Qwen, Hy4-Flash, DeepSeek-V4.1 and Muse Glimmer
+a call without that tag needs every argument that its tool requires, and one at least where the tool
+has parameters. A value that the output limit or a stop string cut, and a string without its closing
+tag, complete no call. Where the next call's opening tag follows a string's closing tag, the string
+may quote both: unless its own closing tags follow further on, nothing is run, and the calls stay
+text (Qwen's becomes `malformed_tool_call`).
 
 A marker inside Markdown code is a quoted example and stays text: inside a fenced block (a run of
 three or more backticks or tildes, closed by a run of the same character at least as long on a line
@@ -227,10 +243,12 @@ calls enters the template as two messages of one turn, so that its text renders 
 ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html)). The maintained Qwen templates keep system/developer messages at
 their original positions. A template without the `developer` role, one that raises on it or leaves
 the message out (DeepSeek-V4.1's, Inkling 2's, Mistral 5's), gets the message as a system message in
-the same place. With `--assistant-prefill` a final assistant
-message is an assistant prefill, as on `/v1/messages`: generation continues that turn in place
-instead of opening a new assistant turn after it. The prefill must be text only, and a prefill whose
-thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
+the same place. The assistant's turn opens after any last message: where the template writes no
+generation prompt after an answer or a leading system message, as Hy4-Flash's and DeepSeek-V4.1's
+do, NInfer adds the one that it writes after a user message. With `--assistant-prefill` a final
+assistant message is an assistant prefill, as on `/v1/messages`: generation continues that turn in
+place instead of opening a new assistant turn after it. The prefill must be text only, and a prefill
+whose thinking is not explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
 `reasoning_effort: "none"`) is refused with `assistant_prefill_not_supported`, unless the server's
 default is thinking off (`--no-thinking`, or Gemma 4).
 

@@ -528,7 +528,7 @@ Optional runtime context-cost preset registry.
 
 `--max-request-mib N` · **Default** `384`
 
-Body-size limit before JSON parsing.
+Body-size limit before JSON parsing. The JSON of a request may nest 128 levels of arrays and objects, and so may the JSON in its strings (the arguments of a history call, a schema); a deeper one gets HTTP 400.
 
 #### `--media-cache-mib`
 
@@ -1292,7 +1292,8 @@ Disk tier under the Host tier; see [Disk tier](https://iamwavecut.github.io/ninf
 
 `--disk-kv-gib N` · **Default** `64`
 
-Disk tier budget in GiB.
+Disk tier budget in GiB of the running model and profile; the files of others under `DIR` do not
+count and are never deleted.
 
 #### `--disk-kv-restore`
 

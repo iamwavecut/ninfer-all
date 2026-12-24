@@ -1130,6 +1130,54 @@ int test_developer_role_without_template_support() {
     return failures;
 }
 
+// A template may write its generation prompt only behind some roles. The assistant's turn opens
+// behind any last message with what the template writes behind a user message, except where the
+// template leaves the final answer open and where it never writes a generation prompt.
+int test_generation_prompt_behind_any_message() {
+    using enum ninfer::ChatRole;
+    const auto rendered = [](const std::string& prompt, std::string_view end, auto... turns) {
+        const std::vector<fi::ChatMessage> messages{turns...};
+        return fi::CompiledChatTemplate::resolve(
+                   "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                   "{% if not loop.last or m.role != 'assistant' or " +
+                   std::string(end) + " %}<|im_end|>\n{% endif %}{% endfor %}" + prompt)
+            .render(messages, {.enable_thinking = false});
+    };
+    const auto system = chat_message(System, "s"), user = chat_message(User, "q"),
+               answer = chat_message(Assistant, "a"), tool = chat_message(Tool, "t");
+    constexpr std::string_view kOpener = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const std::string opener           = "<|im_start|>assistant\n{% if enable_thinking %}<think>\n"
+                                         "{% else %}<think>\n\n</think>\n\n{% endif %}";
+    const std::string after_user =
+        "{% if add_generation_prompt and messages[-1].role == 'user' %}" + opener + "{% endif %}";
+    const std::string always = "{% if add_generation_prompt %}" + opener + "{% endif %}";
+
+    int failures = 0;
+    for (const std::string& prompt : {after_user, always}) {
+        const auto instruction = rendered(prompt, "true", system);
+        failures += check(
+            instruction.text == "<|im_start|>system\ns<|im_end|>\n" + std::string(kOpener) &&
+                !instruction.starts_in_reasoning &&
+                instruction.message_boundaries.back() == instruction.text.size() - kOpener.size(),
+            "no turn opened behind an instruction");
+        const auto answered = rendered(prompt, "true", user, answer);
+        failures +=
+            check(answered.text == "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\na"
+                                   "<|im_end|>\n" +
+                                       std::string(kOpener) &&
+                      answered.message_boundaries.back() == answered.text.size() - kOpener.size(),
+                  "no turn opened behind an answer");
+    }
+    failures += check(rendered(after_user, "false", user, answer).text.ends_with("assistant\na"),
+                      "a turn opened behind an answer that the template leaves open");
+    failures += check(rendered(after_user, "true", user, answer, tool)
+                          .text.ends_with("<|im_start|>tool\nt<|im_end|>\n"),
+                      "a turn opened behind a tool result, whose model turn may be open");
+    failures += check(rendered("", "true", user, answer).text.ends_with("assistant\na<|im_end|>\n"),
+                      "a turn opened for a template without a generation prompt");
+    return failures;
+}
+
 // A template may leave a developer message out without raising, everywhere or only after the first
 // message; the instruction then renders as the system message in its place. What the template does
 // with the text of a role it prints is its own matter.
@@ -6408,6 +6456,7 @@ int main() {
     failures += test_rendered_special_tokens();
     failures += test_developer_role_without_template_support();
     failures += test_developer_role_left_out();
+    failures += test_generation_prompt_behind_any_message();
     failures += test_repeated_special_tokens_scan_linearly();
     failures += test_bounded_tokenizer_prefix();
     failures += test_context_capacity_guard();

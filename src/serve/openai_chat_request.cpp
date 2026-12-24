@@ -345,6 +345,7 @@ std::string require_history_arguments(const Json& call, const std::string& param
     }
     std::string arguments = call.at("arguments").get<std::string>();
     if (arguments.find_first_not_of(" \t\r\n") == std::string::npos) { return "{}"; }
+    refuse_deep_json(arguments, "function call of the history", param);
     const Json value = Json::parse(arguments, nullptr, false);
     if (value.is_null()) { return "{}"; }
     if (!value.is_object()) {

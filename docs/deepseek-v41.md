@@ -265,6 +265,13 @@ python -m tools.convert --model models/deepseek-v4.1/hf --recipe deepseek_v41_gg
 Its text and vision objects are the same bytes as with the STQ drafter; the file is
 129,946,453,248 bytes (121.0 GiB).
 
+NInfer's template opens the assistant's turn after any last message and puts the `<｜Assistant｜>`
+header before a reply that follows the leading system message. The release's encoder and its
+template leave the header out after a system message that starts the conversation and after a final
+answer; from their text of a request with only a system message, the model continues that message. An
+artifact that stores an earlier state of NInfer's template renders with the current one, which is
+part of the binary; a line of the startup log says so.
+
 ## DeepSeek-V4.1-Flash-1214
 
 DeepSeek released [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)

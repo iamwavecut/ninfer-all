@@ -614,6 +614,11 @@ int test_types_through_references_and_lists() {
               {"mode_or_count", Json{{"anyOf", Json::array({mode, Json{{"type", "integer"}}})}}},
               {"text_or_count",
                Json{{"anyOf", Json::array({mode, ref, Json{{"type", "integer"}}})}}},
+              {"paths", Json{{"anyOf", Json::array({ref, Json{{"type", "array"}}})}}},
+              {"body", Json{{"type", Json::array({"string", "object", "null"})}}},
+              {"flag", Json{{"type", Json::array({"boolean", "string"})}}},
+              {"any",
+               Json{{"type", Json::array({"string", "number", "boolean", "array", "object"})}}},
               {"loop", Json{{"$ref", "#/$defs/Loop"}}},
               {"tree", Json{{"$ref", "#/$defs/Tree"}}},
               {"missing", Json{{"$ref", "#/$defs/None"}}}}}};
@@ -631,25 +636,44 @@ int test_types_through_references_and_lists() {
     };
 
     int failures = 0;
-    for (const Case& item : std::vector<Case>{{"id", "2026", "2026"},
-                                              {"id", " a ", " a "},
-                                              {"optional_id", "2026", "2026"},
-                                              {"optional_id", "null", nullptr},
-                                              {"wrapped_id", "true", "true"},
-                                              {"listed", "2026", "2026"},
-                                              {"fixed", "7", "7"},
-                                              {"count", "2", 2},
-                                              {"mode_or_count", "auto", "auto"},
-                                              {"mode_or_count", "2", "2"},
-                                              {"mode_or_count", "3", 3},
-                                              {"mode_or_count", "other", "other"},
-                                              {"text_or_count", "3", "3"},
-                                              {"loop", "7", 7},
-                                              {"tree", "7", 7},
-                                              {"missing", "7", 7},
-                                              {"base", "7", "7"},
-                                              {"left", "7", "7"},
-                                              {"right", "7", 7}}) {
+    for (const Case& item :
+         std::vector<Case>{{"id", "2026", "2026"},
+                           {"id", " a ", " a "},
+                           {"optional_id", "2026", "2026"},
+                           {"optional_id", "null", nullptr},
+                           {"wrapped_id", "true", "true"},
+                           {"listed", "2026", "2026"},
+                           {"fixed", "7", "7"},
+                           {"count", "2", 2},
+                           {"mode_or_count", "auto", "auto"},
+                           {"mode_or_count", "2", "2"},
+                           {"mode_or_count", "3", 3},
+                           {"mode_or_count", "other", "other"},
+                           {"text_or_count", "3", "3"},
+                           {"paths", "a.txt", "a.txt"},
+                           {"paths", "[\"a\", \"b\"]", {"a", "b"}},
+                           {"paths", " [1]\n", {1}},
+                           {"paths", "[a, b]", "[a, b]"},
+                           {"paths", "[1] and [2]", "[1] and [2]"},
+                           {"paths", "{\"a\":1}", "{\"a\":1}"},
+                           {"paths", "true", "true"},
+                           {"body", "{\"a\":[1]}", Json{{"a", {1}}}},
+                           {"body", "[1]", "[1]"},
+                           {"body", "{\"a\":", "{\"a\":"},
+                           {"body", "null", nullptr},
+                           {"flag", "false", false},
+                           {"flag", "False", "False"},
+                           {"flag", "\"false\"", "\"false\""},
+                           {"any", "[]", Json::array()},
+                           {"any", "true", true},
+                           {"any", "1.10", "1.10"},
+                           {"any", "123456789012345678901", "123456789012345678901"},
+                           {"loop", "7", 7},
+                           {"tree", "7", 7},
+                           {"missing", "7", 7},
+                           {"base", "7", "7"},
+                           {"left", "7", "7"},
+                           {"right", "7", 7}}) {
         const auto parsed = fi::parse_qwen_tool_call_output(
             tool_call("f", {{item.name, item.text}}), 64, *contract);
         const Json value = parsed.tool_calls.size() == 1
@@ -777,6 +801,17 @@ int test_schema_mismatches_remain_structured() {
     failures += check_parameter_schema_mismatch(
         contract, "array_value", "['a', None]", "\"['a', None]\"",
         "Python array mismatch was not preserved for client validation");
+    // The arguments nest 128 levels at most, as a request's JSON does.
+    const std::string deep = std::string(128, '[') + std::string(128, ']');
+    failures += check_parameter_schema_mismatch(contract, "array_value", deep, '"' + deep + '"',
+                                                "an array of 128 levels was not kept as text");
+    const std::string whole = deep.substr(1, 254);
+    const auto parsed       = fi::parse_qwen_tool_call_output(
+        tool_call("configure", {{"array_value", whole}}), 64, contract);
+    failures +=
+        check(parsed.tool_calls.size() == 1 && Json::parse(parsed.tool_calls[0].arguments_json) ==
+                                                   Json{{"array_value", Json::parse(whole)}},
+              "an array of 127 levels was not read");
     return failures;
 }
 

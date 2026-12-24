@@ -423,14 +423,23 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
             throw std::invalid_argument("cannot read chat template: " + name);
         }
     }
-    auto compiled         = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
-    const auto maintained = qwen && override_path.empty() ? fi::maintained_template(source)
-                                                          : std::nullopt;
-    if (maintained) {
+    const auto maintained = override_path.empty() ? fi::maintained_template(source) : std::nullopt;
+    const DiagnosticObserver observer = diagnostics ? *diagnostics : DiagnosticObserver{};
+    if (maintained && maintained->replaces) {
+        runtime::publish_diagnostic(
+            observer, DiagnosticLevel::Info,
+            "chat template: the artifact stores an earlier text of NInfer's %.*s template; the "
+            "current one renders in its place",
+            static_cast<int>(maintained->release.size()), maintained->release.data());
+        return fi::CompiledChatTemplate::resolve(maintained->source, std::string(maintained->name),
+                                                 std::move(tokens));
+    }
+    auto compiled = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
+    if (maintained && qwen) {
         compiled.set_fallback(fi::CompiledChatTemplate::resolve(
             maintained->source, std::string(maintained->name), std::move(tokens)));
         runtime::publish_diagnostic(
-            diagnostics ? *diagnostics : DiagnosticObserver{}, DiagnosticLevel::Info,
+            observer, DiagnosticLevel::Info,
             "chat template: %.*s's official text; NInfer's %.*s renders the conversations it "
             "refuses (a system or developer message after the first message, tool results without "
             "their user message)",

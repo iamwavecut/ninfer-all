@@ -83,6 +83,7 @@ in Matroska and TIFF. The Windows archives decode through the FFmpeg DLLs they s
 vcpkg and have a different set of formats; PNG images decode without FFmpeg there.
 
 A JPEG, PNG or WebP image with an Exif orientation reaches the model upright, as a viewer shows it.
+A transparent image or animation reaches it over white, on every platform.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. The Vision tower encodes a
