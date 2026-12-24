@@ -834,6 +834,20 @@ void test_prompt_and_output() {
                    admits(grammar, joined({think, oslo}), kEotId) &&
                    admits(grammar, joined({think, to("user"), {kMessageId}, bytes("Hi")}), kEotId),
                "strict tools constrain call blocks only");
+        // A tag quoted in the reasoning or in the answer is text: the message can end behind it.
+        const auto quoted = bytes("Calls open with `<atem:function_calls>");
+        expect(admits(grammar, joined({to("self"), {kMessageId}, quoted}), '`') &&
+                   admits(grammar, joined({to("self"), {kMessageId}, quoted}), kEomId) &&
+                   admits(grammar, joined({think, to("user"), {kMessageId}, quoted}), '`') &&
+                   admits(grammar, joined({think, to("user"), {kMessageId}, quoted}), kEotId),
+               "a quoted tag does not start a call");
+        // Whatever a message's recipient, a block that opens it is a call.
+        expect(!admits(grammar,
+                       joined({to("search"),
+                               {kMessageId},
+                               bytes("<atem:function_calls>\n<atem:invoke name=\"")}),
+                       'x'),
+               "a block that opens a message is constrained");
         const Turn turn = generate(frontend, strict_prompt, joined({think, oslo}), false);
         expect(turn.calls.size() == 1 && turn.calls[0].name == "get_weather" &&
                    Json::parse(turn.calls[0].arguments_json) == Json{{"city", "Oslo"}},

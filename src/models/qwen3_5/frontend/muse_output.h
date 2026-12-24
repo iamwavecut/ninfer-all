@@ -101,12 +101,12 @@ enum class MuseBlock : std::uint8_t { None, Header, Reasoning, Content, Call };
                                               ToolCallParseDiagnostics& diagnostics);
 
 // Grammars of Muse Glimmer's calls, XGrammar structural-tag formats over the turn's text, its
-// message markers included. Every `<atem:function_calls>` block holds invokes of declared tools,
-// each parameter written as the chat template writes it; a strict tool's parameters follow its
-// JSON Schema (XGrammar's muse_atem_xml style). The text around blocks (headers, reasoning and
-// content) is free. A forced call starts the format inside its invoke, after the head the prompt
-// ends with. A strict tool's schema that strict arguments cannot honor throws
-// std::invalid_argument.
+// message markers included. Every `<atem:function_calls>` block that opens a message holds invokes
+// of declared tools, each parameter written as the chat template writes it; a strict tool's
+// parameters follow its JSON Schema (XGrammar's muse_atem_xml style). Other text (headers,
+// reasoning and content, also a tag quoted in them) is free. A forced call starts the format inside
+// its invoke, after the head the prompt ends with. A strict tool's schema that strict arguments
+// cannot honor throws std::invalid_argument.
 //
 // A response without a structured final format: the turn's messages, calls as above.
 [[nodiscard]] std::string muse_tool_call_text_format(const ToolCallOutputContract& contract);
