@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -96,6 +97,13 @@ struct ParsedToolCallOutput {
     std::vector<GeneratedToolCall> tool_calls;
     ToolCallParseDiagnostics diagnostics;
 };
+
+// `json` with the closers of the objects and arrays it leaves open, when its last byte outside
+// whitespace closes one: the model ended the call after a whole value and dropped only the closers
+// that follow it. Nothing when a string is open, a closer has no opener, nothing is open, or the
+// text ends inside a value (an opener, a comma, a colon, a key, a number, a literal or a string),
+// where appending closers would invent where the model's value ends.
+[[nodiscard]] std::optional<std::string> close_trailing_containers(std::string_view json);
 
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,

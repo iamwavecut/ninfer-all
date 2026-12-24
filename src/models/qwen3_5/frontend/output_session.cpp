@@ -2234,7 +2234,8 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.tool_calls  = std::move(flint.tool_calls);
             terminal.diagnostics = flint.diagnostics;
         } else if (impl_->mistral5_tools) {
-            auto mistral5        = impl_->mistral5_tools->finish();
+            auto mistral5        = impl_->mistral5_tools->finish(
+                impl_->preview_finish_reason == FinishReason::StopToken);
             terminal.content     = std::move(mistral5.content);
             terminal.tool_calls  = std::move(mistral5.tool_calls);
             terminal.diagnostics = mistral5.diagnostics;

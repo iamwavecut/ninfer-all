@@ -100,45 +100,6 @@ bool read_call(const nlohmann::ordered_json& call, std::string_view forced,
     return true;
 }
 
-// `region` with the closers of the objects and arrays it leaves open, when its last byte outside
-// whitespace closes one: the model ended the call after a whole value and dropped only the closers
-// that follow it. Nothing when a string is open, a closer has no opener, nothing is open, or the
-// region ends inside a value (an opener, a comma, a colon, a key, a number, a literal or a
-// string), where appending closers would invent where the model's value ends.
-std::optional<std::string> close_trailing_containers(std::string_view region) {
-    std::vector<char> open;
-    bool in_string = false;
-    bool escaped   = false;
-    for (const char c : region) {
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        if (c == '"') {
-            in_string = true;
-        } else if (c == '{' || c == '[') {
-            open.push_back(c == '{' ? '}' : ']');
-        } else if (c == '}' || c == ']') {
-            if (open.empty() || open.back() != c) { return std::nullopt; }
-            open.pop_back();
-        }
-    }
-    const std::size_t last = region.find_last_not_of(" \t\r\n");
-    if (in_string || open.empty() || last == std::string_view::npos ||
-        (region[last] != '}' && region[last] != ']')) {
-        return std::nullopt;
-    }
-    std::string closed(region.substr(0, last + 1));
-    closed.append(open.rbegin(), open.rend());
-    return closed;
-}
-
 } // namespace
 
 std::string inkling_tool_call_text_format(const ToolCallOutputContract& contract) {

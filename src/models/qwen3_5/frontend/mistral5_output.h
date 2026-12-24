@@ -43,7 +43,8 @@ inline constexpr std::string_view kMistral5CallId     = "[CALL_ID]";
 // as it arrives (a possible opener's prefix is held back). A call is complete when its JSON object
 // closes, and becomes a structured call; text after a call that opens no further call is the model
 // predicting a tool result, and is dropped. A call whose arguments are not one JSON object, or that
-// the turn cuts off, returns to content.
+// the turn cuts off, returns to content. Where the model ended the turn itself after a whole object
+// or list and left out only the closers around it, the call is read with them.
 //
 // A forced call is one the prompt already opened: it ends with `[TOOL_CALLS]NAME[ARGS]`, so
 // generation resumes in its arguments. The model never emits those bytes, so they never join the
@@ -59,7 +60,8 @@ public:
     explicit Mistral5ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+    // `ended_by_model`: the turn ended with the model's stop token, not at a limit or a stop string.
+    [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
     enum class Mode : std::uint8_t { Text, Name, CallId, Arguments, BetweenCalls };

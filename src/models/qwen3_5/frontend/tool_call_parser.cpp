@@ -992,6 +992,40 @@ bool MarkdownCodeTracker::in_code() const noexcept {
                1;
 }
 
+std::optional<std::string> close_trailing_containers(std::string_view json) {
+    std::vector<char> open;
+    bool in_string = false;
+    bool escaped   = false;
+    for (const char c : json) {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            open.push_back(c == '{' ? '}' : ']');
+        } else if (c == '}' || c == ']') {
+            if (open.empty() || open.back() != c) { return std::nullopt; }
+            open.pop_back();
+        }
+    }
+    const std::size_t last = json.find_last_not_of(" \t\r\n");
+    if (in_string || open.empty() || last == std::string_view::npos ||
+        (json[last] != '}' && json[last] != ']')) {
+        return std::nullopt;
+    }
+    std::string closed(json.substr(0, last + 1));
+    closed.append(open.rbegin(), open.rend());
+    return closed;
+}
+
 std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
                                 std::string_view forced_tool_name) {

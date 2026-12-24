@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -251,7 +252,7 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
     }
 }
 
-Mistral5ToolCallDecoder::Terminal Mistral5ToolCallDecoder::finish() {
+Mistral5ToolCallDecoder::Terminal Mistral5ToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     switch (mode_) {
     case Mode::Text:
@@ -263,9 +264,23 @@ Mistral5ToolCallDecoder::Terminal Mistral5ToolCallDecoder::finish() {
             diagnostics_.trailing_content_dropped = true;
         }
         break;
+    case Mode::Arguments: {
+        const std::optional<std::string> closed =
+            ended_by_model ? close_trailing_containers(arguments_) : std::nullopt;
+        const Json arguments = closed ? Json::parse(*closed, nullptr, false) : Json(nullptr);
+        const std::string name(trim(name_));
+        if (arguments.is_object() && !name.empty()) {
+            calls_.push_back(GeneratedToolCall{.name = name, .arguments_json = arguments.dump()});
+            ++diagnostics_.structured_call_count;
+            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+            diagnostics_.recovered       = true;
+            ++diagnostics_.recovered_call_count;
+            break;
+        }
+        [[fallthrough]];
+    }
     case Mode::Name:
     case Mode::CallId:
-    case Mode::Arguments:
         // The turn ended inside a call: its arguments are incomplete.
         region_.append(pending_);
         fail_call(out.content);
