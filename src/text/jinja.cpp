@@ -121,7 +121,7 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
                                                 tags, literal));
         }
         jinja::runtime runtime(context);
-        const auto rendered = jinja::runtime::gather_string_parts(runtime.execute(impl_->program));
+        const auto rendered = runtime.execute(impl_->program);
         TemplateOutput result;
         for (const auto& part : rendered->val_str.parts) {
             const auto begin = result.text.size();
