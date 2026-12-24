@@ -1292,7 +1292,8 @@ Disk tier under the Host tier; see [Disk tier](https://iamwavecut.github.io/ninf
 
 `--disk-kv-gib N` · **Default** `64`
 
-Disk tier budget in GiB.
+Disk tier budget in GiB of the running model and profile; the files of others under `DIR` do not
+count and are never deleted.
 
 #### `--disk-kv-restore`
 
