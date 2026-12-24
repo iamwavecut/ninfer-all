@@ -1618,7 +1618,8 @@ void calibrate_gguf_moe_products(ops::DeviceRouteProfile& profile, Timer& timer,
         profile.routes[key] = std::move(bands);
         ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
     };
-    // Every product takes a call's pairs as the bound of its active experts, as the models' do.
+    // A call's pairs bound its active experts, as in a model that has at least as many: the routes
+    // of the columns a pass serve such calls alone.
     const gguf::MoeTable rows = table(0, shape.up_rows, shape.hidden);
     DeviceBuffer up_out(static_cast<std::size_t>(rows.rows) * max_pairs * sizeof(float));
     measure(keys[0], &Family::exact_f32, up_out, static_cast<std::size_t>(rows.rows) * per_token,
