@@ -235,8 +235,9 @@ void run_case(const char* name, QType format, int k, int tokens, std::mt19937& r
         gate_out.f32 = static_cast<float*>(d_gate.p);
         gguf::moe_vector_product(type, gate_table, routing, pairs, kTopK, kTopK, token_x.p, tokens,
                                  gate_out, chunk, nullptr);
-        gguf::moe_vector_swiglu(type, gate_table, up_table, routing, pairs, kTopK, token_x.p,
-                                tokens, static_cast<__nv_bfloat16*>(d_fused.p), chunk, nullptr);
+        gguf::moe_vector_swiglu(type, gate_table, up_table, routing, pairs, kTopK, kTopK,
+                                token_x.p, tokens, static_cast<__nv_bfloat16*>(d_fused.p), chunk,
+                                nullptr);
         gguf::MoeOutput gated;
         gated.bf16 = static_cast<__nv_bfloat16*>(d_gated.p);
         gated.gate = static_cast<const float*>(d_gate.p);

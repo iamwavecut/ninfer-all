@@ -1670,7 +1670,7 @@ struct Executor::Impl {
             gguf::moe_vector_swiglu_pair(p.gate_up_type, p.up_type, gate, up, routing, max_active,
                                          k, k, act, t, gates, middle, chunk, on);
         } else {
-            gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
+            gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, k, act, t,
                                     middle, chunk, on, gguf::GateActivation::Silu, scales);
         }
     }

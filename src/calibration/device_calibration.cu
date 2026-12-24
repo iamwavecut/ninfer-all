@@ -1639,8 +1639,9 @@ void calibrate_gguf_moe_products(ops::DeviceRouteProfile& profile, Timer& timer,
             [&](const Sample& sample, const gguf::MoeRouting& routes, std::int32_t tokens,
                 std::size_t first, cudaStream_t stream) {
                 gguf::moe_vector_swiglu(
-                    format.ggml, gate, up, routes, tokens * per_token, per_token, sample.x.p,
-                    tokens, static_cast<__nv_bfloat16*>(fused_out.p) + first, tokens, stream);
+                    format.ggml, gate, up, routes, tokens * per_token, per_token, per_token,
+                    sample.x.p, tokens, static_cast<__nv_bfloat16*>(fused_out.p) + first, tokens,
+                    stream);
             });
     const gguf::MoeTable down = table(2, shape.down_rows, shape.down_k);
     std::vector<float> factors(max_pairs);

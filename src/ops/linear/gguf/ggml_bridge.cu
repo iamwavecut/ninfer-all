@@ -1220,12 +1220,12 @@ void moe_vector_product(GgmlType type, const MoeTable& table, const MoeRouting& 
 }
 
 void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
-                       const MoeRouting& routing, int max_active, int column_group,
+                       const MoeRouting& routing, int max_active, int column_group, int per_token,
                        const void* activation, int columns, __nv_bfloat16* out, int chunk,
                        cudaStream_t stream, GateActivation gate_activation, const float* scales) {
     if (out == nullptr) { throw std::invalid_argument("gguf moe swiglu: invalid output"); }
     require_multiplied(type, scales != nullptr);
-    auto args       = moe_args(gate, &up, routing, column_group, 1, activation, columns);
+    auto args = moe_args(gate, &up, routing, column_group, per_token, activation, columns);
     args.out_bf16   = out;
     args.activation = static_cast<int>(gate_activation);
     args.scales     = scales;

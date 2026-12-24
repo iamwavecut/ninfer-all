@@ -412,13 +412,16 @@ void install(const ninfer::ops::DeviceRouteProfile& profile) {
 }
 
 // How moe_launch runs `product` over rows of `k` values under the installed profile, in a call that
-// asks for `chunk` columns a pass and routes 64 pairs to at most `experts` experts.
+// asks for `chunk` columns a pass and routes `tokens` tokens' eight pairs each to at most `experts`
+// experts.
 template <ggml_type Type>
-vec::MoeSchedule schedule_of(vec::MoeProduct product, int k, int chunk, int experts = 64) {
+vec::MoeSchedule schedule_of(vec::MoeProduct product, int k, int chunk, int experts = 64,
+                             int tokens = 8) {
     unsigned long long sums = 0;
     MoeVecArgs args{};
-    args.k        = k;
-    args.pairs    = 64;
+    args.k         = k;
+    args.per_token = 8;
+    args.pairs     = tokens * args.per_token;
     args.weighted = product == vec::MoeProduct::Down ? &sums : nullptr;
     return vec::moe_schedule<Type>(args, experts, product == vec::MoeProduct::Fused, chunk);
 }
@@ -459,13 +462,21 @@ void moe_schedules() {
                     if (schedule_of<Type>(product, k, chunk, 8).columns != chunk) {
                         throw std::runtime_error("a route of sparse calls split a dense one");
                     }
+                    // Calls wider than the measured ones, still of fewer pairs than experts.
+                    for (const int tokens : {9, 32, 64}) {
+                        if (schedule_of<Type>(product, k, chunk, 512, tokens).columns != chunk) {
+                            throw std::runtime_error("a route of short calls split a wide one");
+                        }
+                    }
                 }
             }
             // The up launch of a pair of two block types runs as the fused launch of a pair of one.
             const float gate = 0;
             MoeVecArgs apart{};
-            apart.k    = k;
-            apart.gate = &gate;
+            apart.k         = k;
+            apart.per_token = 1;
+            apart.pairs     = 1;
+            apart.gate      = &gate;
             if (vec::moe_schedule<Type>(apart, 1, false, 4).columns !=
                 (routed == vec::MoeProduct::Fused ? 1 : 4)) {
                 throw std::runtime_error("a gated up product left the fused product's route");

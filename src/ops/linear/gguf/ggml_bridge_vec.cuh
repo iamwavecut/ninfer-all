@@ -2542,11 +2542,12 @@ struct MoeSchedule {
     bool cooperative = false;
 };
 
-// The columns' routes are measured on calls in which few pairs share an expert, and serve the calls
-// of no more pairs than the experts they may reach (`max_active`). Where the pairs share them, as a
-// shared expert's or a grouped projection's do, one column a pass reads and decodes a row once a
-// pair: eight groups of 1024 Q5_K rows over 4096 values took a Quadro RTX 6000 159 us instead of 60
-// at four tokens.
+// The columns' routes are measured on calls of up to kShareTokens tokens in which few pairs share an
+// expert, and serve such calls alone: no more pairs than the experts they may reach (`max_active`).
+// Where the pairs share them, as a shared expert's or a grouped projection's do, one column a pass
+// reads and decodes a row once a pair: eight groups of 1024 Q5_K rows over 4096 values took a Quadro
+// RTX 6000 159 us instead of 60 at four tokens. A wider call keeps the columns its caller measured
+// (kDividedVectorChunk of moe_experts_gguf.cu).
 template <ggml_type type>
 MoeSchedule moe_schedule(const MoeVecArgs& args, int max_active, bool fused, int chunk) {
     // `gate`: the up launch of a pair of two block types, which keeps a block per expert as the
@@ -2556,7 +2557,7 @@ MoeSchedule moe_schedule(const MoeVecArgs& args, int max_active, bool fused, int
                                                              : MoeProduct::Up;
     const int slices         = args.k / 32;
     MoeSchedule schedule{chunk, false};
-    if (chunk > 1 && args.pairs <= max_active) {
+    if (chunk > 1 && args.pairs <= kShareTokens * args.per_token && args.pairs <= max_active) {
         const bool spread = kSpreadForm<type> && slices % 32 != 0;
         if (device_route_schedule(moe_columns_key<type>(spread, product), chunk) == "one") {
             schedule.columns = 1;
