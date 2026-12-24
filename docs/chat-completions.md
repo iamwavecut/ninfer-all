@@ -211,6 +211,13 @@ the reasoning there, as the close marker would, and is read as a call: Gemma 4 c
 Each of these models opens a call with one token. DeepSeek-V4.1 opens a calls block with several
 tokens of text, so a block inside its reasoning stays reasoning.
 
+These models, Hy4-Flash included, sometimes write a call in the XML form of an agent harness in place
+of their own: `<invoke name="NAME">` or `<function=NAME>`, bare or inside `<function_calls>` or
+`<tool_call>`. Such calls are returned when they are complete, name declared tools and run to the end
+of an answer without a call in the model's own form; the operational log notes them as recovered.
+From the opener of such a call on, a streamed answer waits for its end. Everything else stays text,
+also a call quoted in Markdown code.
+
 Messages enter the selected template in their input order, except for the results of parallel tool
 calls. The templates print no call id, so the tool messages that directly follow an assistant
 message take the order of its `tool_calls`; if one of them names no call of that message, or two

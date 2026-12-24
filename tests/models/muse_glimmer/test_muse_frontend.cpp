@@ -536,6 +536,23 @@ void test_prompt_and_output() {
         }
     }
     {
+        // A call message, or an answer, that writes the call without the ATEM names.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools      = frontend.prepare(std::move(input));
+        const std::string xml = "<function_calls>\n<invoke name=\"get_weather\">\n<parameter "
+                                "name=\"city\">Paris</parameter>\n</invoke>\n</function_calls>";
+        for (const std::string_view recipient : {"get_weather", "user"}) {
+            for (const bool streamed : {false, true}) {
+                const Turn turn = generate(
+                    frontend, tools, joined({to(recipient), {kMessageId}, bytes(xml)}), streamed);
+                expect(turn.content.empty() && turn.calls.size() == 1 &&
+                           Json::parse(turn.calls[0].arguments_json) == Json({{"city", "Paris"}}),
+                       "an XML call: [" + turn.content + "] " + std::to_string(turn.calls.size()));
+            }
+        }
+    }
+    {
         // An empty message to a function that requires no parameter is a call without arguments.
         // One that requires some, or that nobody declared, is nothing; so is a message cut at its
         // start.

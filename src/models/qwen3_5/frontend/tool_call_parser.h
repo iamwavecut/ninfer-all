@@ -331,7 +331,17 @@ public:
     ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
                           std::size_t max_tool_name_length);
 
+    // A reader for the answers of a model with another call syntax, which can still write its calls
+    // in these forms. The text from the opener of a call to a declared tool on, outside Markdown
+    // code, is held to the end of the answer; everything else is text as it stands.
+    [[nodiscard]] static ToolCallOutputDecoder
+    foreign(std::shared_ptr<const ToolCallOutputContract> contract,
+            std::size_t max_tool_name_length);
+
     [[nodiscard]] std::string feed(std::string_view text);
+    // The end of a foreign answer: the held calls when they reach its end, unless the answer has
+    // calls in the model's own syntax (`native_calls`), and text otherwise.
+    [[nodiscard]] Terminal finish_foreign(bool native_calls);
     // `open_reasoning` is the thinking of a turn that ended without closing it. When the turn ended
     // on the model's stop token and no content was fed, complete declared calls that end that
     // thinking become the structured turn.
@@ -364,6 +374,7 @@ private:
     bool saw_tool_marker_             = false;
     bool fed_content_                 = false;
     bool forced_                      = false;
+    bool foreign_                     = false;
     bool finished_                    = false;
 };
 

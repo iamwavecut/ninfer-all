@@ -1935,7 +1935,41 @@ ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutpu
     forced_              = true;
 }
 
+ToolCallOutputDecoder
+ToolCallOutputDecoder::foreign(std::shared_ptr<const ToolCallOutputContract> contract,
+                               std::size_t max_tool_name_length) {
+    ToolCallOutputDecoder out(nullptr, max_tool_name_length);
+    out.contract_ = std::move(contract);
+    out.foreign_  = true;
+    return out;
+}
+
 namespace {
+
+// Bytes of `held`, a region of a foreign answer behind its leading white space, that are text
+// because their opener names no declared function; 0 while the region can still be calls.
+std::size_t foreign_text_bytes(std::string_view held, const Contract& contract) {
+    constexpr std::size_t kMaxHeader = 1024; // bytes between a function's marker and its '>'
+    std::size_t pos                  = held.find('<');
+    for (const std::string_view wrapper : {kFunctionCallsOpen, kToolOpen}) {
+        if (!starts_with_at(held, pos, wrapper)) { continue; }
+        pos += wrapper.size();
+        const std::size_t opened = pos;
+        skip_format_whitespace(held, pos);
+        const std::string_view rest = held.substr(pos);
+        if (could_open_marker(rest)) { return 0; }
+        if (!opens_marker(rest)) { return opened; }
+    }
+    const TagForm* function = tag_form_at(held, pos, kFunctionForms);
+    if (function == nullptr) { return pos + 1; }
+    std::size_t tag_end         = 0;
+    const std::string_view name = tag_name(tag_header(held, pos, *function, tag_end));
+    if (tag_end == std::string_view::npos) {
+        return held.size() - pos > kMaxHeader ? pos + function->open.size() : 0;
+    }
+    return find_tool_contract(contract, declared_tool_name(name, contract)) == nullptr ? tag_end + 1
+                                                                                       : 0;
+}
 
 // Bytes of `held`, a call behind an unpaired backtick that starts at `marker`, which are settled as
 // quoted: its opener, or its first call when other text follows the calls. 0 while they may still
@@ -1990,7 +2024,14 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
     while (!text.empty()) {
         if (saw_tool_marker_) {
             tool_region_.append(text);
-            break;
+            const std::size_t read = foreign_ ? foreign_text_bytes(tool_region_, *contract_) : 0;
+            if (read == 0) { break; }
+            publish(std::string_view(tool_region_).substr(0, read), visible);
+            settled = tool_region_.substr(read);
+            text    = settled;
+            tool_region_.clear();
+            saw_tool_marker_ = false;
+            continue;
         }
         if (open_code_call_.empty()) {
             text.remove_prefix(scan(text, visible));
@@ -2018,7 +2059,8 @@ std::size_t ToolCallOutputDecoder::scan(std::string_view text, std::string& visi
                 MarkdownCodeTracker before_marker = code_;
                 before_marker.feed(trailing_whitespace_);
                 const bool in_code = before_marker.in_code();
-                if (in_code && (pending_marker_ != kToolOpen || before_marker.in_fence())) {
+                if (in_code &&
+                    (foreign_ || pending_marker_ != kToolOpen || before_marker.in_fence())) {
                     // A quoted example inside Markdown code: the marker is text.
                     publish(trailing_whitespace_, visible);
                     trailing_whitespace_.clear();
@@ -2056,6 +2098,33 @@ std::size_t ToolCallOutputDecoder::scan(std::string_view text, std::string& visi
         }
     }
     return text.size();
+}
+
+ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish_foreign(bool native_calls) {
+    if (finished_) { throw std::logic_error("tool-call output decoder is already finished"); }
+    finished_ = true;
+    Terminal out;
+    if (saw_tool_marker_ && !native_calls) {
+        const AcceptedRegion region = find_accepted_region(tool_region_, max_tool_name_length_,
+                                                           *contract_, region_code_, false, true);
+        if (region.begin != std::string_view::npos) {
+            ParsedToolCallOutput parsed;
+            publish_region_calls(region, *contract_, parsed);
+            const auto count = static_cast<std::uint32_t>(parsed.tool_calls.size());
+            out.content =
+                rtrim_format_whitespace(std::string_view(tool_region_).substr(0, region.begin));
+            out.tool_calls                        = std::move(parsed.tool_calls);
+            out.diagnostics                       = parsed.diagnostics;
+            out.diagnostics.marker_seen           = true;
+            out.diagnostics.fallback_reason       = FallbackReason::MalformedStructure;
+            out.diagnostics.recovered             = true;
+            out.diagnostics.recovered_call_count  = count;
+            out.diagnostics.structured_call_count = count;
+            return out;
+        }
+    }
+    out.content = trailing_whitespace_ + pending_marker_ + tool_region_;
+    return out;
 }
 
 ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reason,
