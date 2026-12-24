@@ -84,10 +84,14 @@ struct ExecutorOptions {
     bool nvfp4_int8 = false;
     // The blocks' and the head's packed INT4 projections take INT8 activations (--int4-w4a8).
     bool int4_int8 = false;
-    // Prompt passes (prompt chunks and causal scoring) run the blocks' NVFP4 projections on the
-    // int8 tensor cores as nvfp4_int8 does; decode, drafted verification, the head and the vision
-    // tower keep their routes (--fast-prefill, on the cards where that is faster).
-    bool fast_prefill = false;
+    // Wide prompt passes (prompt chunks and causal scoring) multiply the blocks' NVFP4 matrices as
+    // int8 through cuBLAS, a scale per row and per token, where that is faster on the card
+    // (ops::detail::nvfp4_cublas_int8_takes); decode, drafted verification, the head and the
+    // vision tower keep their routes (--fast-prefill, --prefill-cublas).
+    // `fast_prefill_attention` covers the attention's input projection too
+    // (--prefill-cublas-projections).
+    bool fast_prefill           = false;
+    bool fast_prefill_attention = true;
     // The full-attention blocks' KV storage (kv_format.h).
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
@@ -160,6 +164,8 @@ public:
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
+    // Whether fast_prefill reaches some matrix on some rank.
+    [[nodiscard]] bool int8_prompts() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
     [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // The sequence holds nothing; with the shared KV page pool its pages go back unless

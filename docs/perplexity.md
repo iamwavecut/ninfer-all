@@ -52,7 +52,7 @@ each format's size and decode speed, are in [`docs/config-calculator.html`](http
 an `fp8` cache with its in-register dequant kernel (as
 `ninfer-serve --fast-prefill-kernel` prefills); `report.json` records it as `fast_prefill_kernel`.
 `--fast-prefill` scores through the lossy prompt routes it turns on (Mistral 5's integer
-products, Muse Glimmer's int8 tensor cores on Ada cards); `report.json` records it as `fast_prefill`.
+products, Muse Glimmer's int8 matrices through cuBLAS); `report.json` records it as `fast_prefill`.
 `--gguf-shared-scales` scores a GGUF's products with one activation scale per 128 values;
 `report.json` records it as `gguf_shared_scales`. `--int4-w4a8` scores packed INT4 weights with INT8 activations (`int4_w4a8`).
 Use the [experimental MoE routing options](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing) to compare expert
@@ -87,7 +87,8 @@ scale.
 ```
 
 A window runs in calls of up to 512 tokens (256 for Gemma 4, Flint, Hy4-Flash, Inkling 2,
-DeepSeek-V4.1, Mistral 5 Nano and Muse Glimmer), the rows one call of the output head takes. Where the model runs its prompts in
+DeepSeek-V4.1 and Mistral 5 Nano), the rows one call of the output head takes. The Qwen3.5 core and
+Muse Glimmer run calls of up to 1,024 tokens and hand their rows to the head in pieces. Where the model runs its prompts in
 [spans](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution), a window does too: each layer takes a span's calls
 one after another, so its experts in host memory or on disk cross the bus once a span, and the calls'
 widths, and with them the results, stay the same.
