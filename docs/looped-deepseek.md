@@ -225,7 +225,7 @@ A 1214 adapter attaches to a 1214 artifact the same way:
 ```bash
 hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all \
   DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
-ninfer-serve WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all \
+ninfer-serve WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all:DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninferall-v4.ninfer \
   --ngram-table models/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --expert-residency host \
   --loop-adapter WaveCut/Looped-DeepSeek-V4.1-Flash-1214-Adapter-NInfer-all:Looped-DeepSeek-V4.1-Flash-1214-0xMagnus-adapter-ninfer-v3.ninfer
 ```
