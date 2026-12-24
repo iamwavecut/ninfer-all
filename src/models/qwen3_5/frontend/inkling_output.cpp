@@ -173,11 +173,25 @@ bool parse_inkling_call(std::string_view region, std::string_view forced, Genera
 }
 
 bool parse_closed_inkling_call(std::string_view region, std::string_view forced,
-                               GeneratedToolCall& out, bool& repaired) {
+                               const ToolCallOutputContract* contract, GeneratedToolCall& out,
+                               bool& repaired) {
     repaired = false;
     if (parse_inkling_call(region, forced, out)) { return true; }
-    const std::optional<std::string> closed = close_trailing_containers(region);
-    if (!closed || !read_call(text::parse_exact_json(*closed), forced, out)) { return false; }
+    // The call's name stands before its arguments, whose names lie one object deeper.
+    constexpr std::string_view kArguments = "\"args\"";
+    CallJson json;
+    if (const std::size_t at = region.find(kArguments); at != std::string_view::npos) {
+        GeneratedToolCall head;
+        if (parse_inkling_call(std::string(region.substr(0, at)).append(kArguments).append(":{}}"),
+                               forced, head)) {
+            json = CallJson(declared_tool(head.name, contract), 2);
+        }
+    }
+    for (const char byte : region) { (void)json.take(byte); }
+    const std::optional<std::string> closed = close_trailing_containers(json.text());
+    if (!read_call(text::parse_exact_json(closed ? *closed : json.text()), forced, out)) {
+        return false;
+    }
     repaired = true;
     return true;
 }
@@ -218,10 +232,10 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
         GeneratedToolCall call;
         bool repaired = false;
         // The model closed this call itself, so a JSON that lacks only the closers after its last
-        // whole value is read with them supplied. A call cut off before its close stays strict
-        // (finish()): its arguments may be incomplete.
+        // whole value, or a quote before a parameter's name, is read with them supplied. A call cut
+        // off before its close stays strict (finish()): its arguments may be incomplete.
         const bool read = parse_closed_inkling_call(
-            region_, forced_ ? contract_->forced_tool_name : "", call, repaired);
+            region_, forced_ ? contract_->forced_tool_name : "", contract_.get(), call, repaired);
         if (read) {
             calls_.push_back(std::move(call));
             ++diagnostics_.structured_call_count;

@@ -221,6 +221,42 @@ struct ParsedToolCallOutput {
 // where appending closers would invent where the model's value ends.
 [[nodiscard]] std::optional<std::string> close_trailing_containers(std::string_view json);
 
+// A call's JSON, read a byte at a time: where its value ends, and its text with the opening quotes
+// that the model left out of parameter names (`{"path": "a", line": 1}`). Only a declared
+// parameter of `tool` gets one, in the object of the arguments, `arguments_depth` objects deep;
+// JSON without such a name comes back as it is.
+class CallJson {
+public:
+    explicit CallJson(const ToolCallOutputContract::Tool* tool = nullptr,
+                      std::uint32_t arguments_depth            = 1)
+        : tool_(tool), arguments_depth_(arguments_depth) {}
+
+    // Whether the value is complete with this byte.
+    bool take(char byte);
+
+    // Whether a value has begun and has not ended.
+    [[nodiscard]] bool open() const noexcept { return depth_ != 0; }
+
+    [[nodiscard]] const std::string& text() const noexcept { return text_; }
+
+    // Whether the text has quotes that the model left out.
+    [[nodiscard]] bool repaired() const noexcept { return repaired_; }
+
+private:
+    // Where a name can begin or lies, in the object of the arguments.
+    enum class Key : std::uint8_t { None, Expected, Bare };
+
+    const ToolCallOutputContract::Tool* tool_;
+    std::uint32_t arguments_depth_;
+    std::uint32_t depth_ = 0;
+    bool in_string_      = false;
+    bool escaped_        = false;
+    bool repaired_       = false;
+    Key key_             = Key::None;
+    std::size_t bare_    = 0; // where the name without its opening quote begins
+    std::string text_;
+};
+
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
                                 std::string_view forced_tool_name = {});
@@ -232,6 +268,10 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 // `contract`.
 [[nodiscard]] std::string_view declared_tool_name(std::string_view name,
                                                   const ToolCallOutputContract& contract);
+
+// The declared tool that a generated name means, null when there is none or no contract.
+[[nodiscard]] const ToolCallOutputContract::Tool*
+declared_tool(std::string_view name, const ToolCallOutputContract* contract);
 
 // A call whose arguments came as untyped text, (name, value) pairs in order (Qwen's syntax and
 // Flint's), with each value read by its declared parameter's types; a mismatch or an undeclared
