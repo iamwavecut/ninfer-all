@@ -1725,7 +1725,7 @@ struct Executor::Impl {
                 gguf::quantize_vector_activation(x, hidden, t, nullptr, own, on);
                 act = own;
             }
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+            const int chunk = gguf::moe_columns(t);
             void* act2      = space.alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
             float* gates    = gate_plane(p, pairs, space);
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, on));
@@ -2252,7 +2252,7 @@ struct Executor::Impl {
                                   options.nvfp4_a4};
         const int max_active = std::min(pairs, e);
         if (vector) {
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+            const int chunk = gguf::moe_columns(t);
             // route_select cleared the sum of a narrow call.
             if (!narrow) { CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream)); }
             gguf::MoeOutput out;

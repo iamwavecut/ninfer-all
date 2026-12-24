@@ -2568,7 +2568,7 @@ struct Executor::Impl {
             return;
         }
         if (act != nullptr) {
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+            const int chunk = gguf::moe_columns(t);
             void* act2      = space.alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, on));
             // Another rank's pairs keep zero rows; their middles are never read.
@@ -3838,7 +3838,7 @@ struct Executor::Impl {
         auto* gu = static_cast<float*>(
             workspace->alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
         if (vector) {
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+            const int chunk = gguf::moe_columns(t);
             void* act2 = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
             gguf::MoeOutput rows;
             rows.f32 = gu;
