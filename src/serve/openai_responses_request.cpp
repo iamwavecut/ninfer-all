@@ -391,13 +391,22 @@ std::string parse_reasoning_item(const Json& item, Json& canonical, bool lenient
         text += part.at("text").get<std::string>();
         content.push_back(Json{{"type", "reasoning_text"}, {"text", part.at("text")}});
     }
-    // A client may replay only the display summary or opaque encrypted_content. In lenient
-    // mode those fields stay on the canonical Item. Only reasoning_text enters the prompt.
+    // This server's own mirror of the text stands in for a client that keeps nothing else.
+    if (text.empty() && has_encrypted) {
+        const std::string& mirror = item.at("encrypted_content").get_ref<const std::string&>();
+        if (mirror.starts_with(kReasoningMirror) && mirror.size() > kReasoningMirror.size()) {
+            text    = mirror.substr(kReasoningMirror.size());
+            content = Json::array({Json{{"type", "reasoning_text"}, {"text", text}}});
+        }
+    }
+    // A client may replay only the display summary or another server's encrypted_content. In
+    // lenient mode those fields stay on the canonical Item. Only raw reasoning enters the prompt.
     if (!lenient && text.empty() &&
         (has_encrypted || (item.contains("summary") && !item.at("summary").is_null() &&
                            !item.at("summary").empty()))) {
-        bad_request("reasoning Items require raw reasoning_text; summary or encrypted content "
-                    "cannot reconstruct the model context",
+        bad_request("reasoning Items require raw reasoning_text or the encrypted_content this "
+                    "server wrote; a summary or other encrypted content cannot reconstruct the "
+                    "model context",
                     "input", "reasoning_content_not_supported");
     }
 

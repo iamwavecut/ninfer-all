@@ -99,7 +99,7 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `refusal` | assistant-message replay part; its text enters assistant history |
 | `input_image` | user- or assistant-message part with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `image_url`; `detail` `auto`, `high` or `low` (see [image detail](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#image-detail)); requires server `--vision` |
 | `input_video` | NInfer extension with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `video_url`; requires server `--vision` |
-| `reasoning` | only `reasoning_text` enters the prompt. Replaying a summary or `encrypted_content` without raw text fails with `reasoning_content_not_supported` by default. With `--lenient-assistant-history`, the server retains these fields as input metadata |
+| `reasoning` | its `reasoning_text` enters the prompt, or else the `encrypted_content` this server wrote. An Item with neither, only a summary or another server's `encrypted_content`, fails with `reasoning_content_not_supported` by default. With `--lenient-assistant-history`, the server retains these fields as input metadata |
 | `function_call` | completed assistant call with optional `id` and namespace, plus required `call_id`, `name`, and JSON-object string `arguments`; `async` may only be `false` |
 | `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`/`input_image` parts |
 
@@ -213,8 +213,9 @@ A terminal wire response has `object: "response"`, one of `completed`, `incomple
 - one or more `function_call` Items.
 
 When the client requests `include:["reasoning.encrypted_content"]`, each reasoning Item also
-carries its raw `reasoning_text` in `encrypted_content`. This field contains **plaintext**.
-When replaying an Item, supply `reasoning_text` in `content` to retain that text in the prompt.
+carries its raw `reasoning_text` in `encrypted_content`, after the mark `ninfer-reasoning-v1:`.
+This field contains **plaintext**. A client that returns an Item with this field alone, as Codex
+does, keeps the reasoning in the prompt, as one that returns `reasoning_text` in `content` does.
 
 Ordinary model/string stops produce `completed`. Output-token or context-capacity exhaustion
 produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`. Errors accepted after
