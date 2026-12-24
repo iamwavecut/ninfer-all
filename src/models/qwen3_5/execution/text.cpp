@@ -2823,8 +2823,6 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     }
     if (weight_ahead != nullptr) { weight_ahead->join(ctx_.stream); }
     if (read_ahead != nullptr) { read_ahead->join(ctx_.stream); }
-    // Later passes are stream-ordered behind this one.
-    layer_ready_ = {};
 }
 
 namespace {
@@ -3017,7 +3015,8 @@ std::uint32_t TextContext::issue_stages(Tensor& x, Phase ph, Tap& tap, bool retu
             features->sent.wait(ctx_.stream);
         }
     }
-
+    // Every stage's layers have waited; later passes are stream-ordered behind this one.
+    layer_ready_ = {};
     return slot;
 }
 
@@ -3473,7 +3472,11 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         loop_layer         = layer;
         try {
             if (layer < layer_ready_.size()) {
-                CUDA_CHECK(cudaStreamWaitEvent(entry_stream, layer_ready_[layer], 0));
+                // The event follows the copies of every rank's share of the layer.
+                for (std::size_t rank = 0; rank < ranks; ++rank) {
+                    CUDA_CHECK(
+                        cudaStreamWaitEvent(ctx_.stream_for_rank(rank), layer_ready_[layer], 0));
+                }
             }
             if (loop != nullptr) {
                 // Every replica enters a later pass and mixes the previous one alike.
@@ -3597,6 +3600,8 @@ template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     if (!parameters_.text.split_execution()) {
         run_stage_layers(0, x, ph, tap);
+        // Later passes are stream-ordered behind this one.
+        layer_ready_ = {};
         return;
     }
     if (stage_runtime_ == nullptr) {

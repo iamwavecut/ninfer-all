@@ -47,8 +47,8 @@ RankStreams on_every_rank(cudaStream_t stream) {
 
 } // namespace
 
-HybridPrefixCache::HybridPrefixCache(const PrefixIndexConfig& config, TapPlannerConfig taps,
-                                     LogicalKVPageStore& text_pages,
+HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIndexConfig& config,
+                                     TapPlannerConfig taps, LogicalKVPageStore& text_pages,
                                      LogicalKVPageStore* backend_pages, StateImageStore& states,
                                      qwen3_5::StateImageDevicePool& state_pool,
                                      const HybridHostLayout& host,
@@ -56,7 +56,7 @@ HybridPrefixCache::HybridPrefixCache(const PrefixIndexConfig& config, TapPlanner
                                      StartupPhaseScope* pin_progress)
     : config_(config), taps_(taps), text_pages_(&text_pages), backend_pages_(backend_pages),
       states_(&states), state_pool_(&state_pool), host_layout_(host), images_(config.max_snapshots),
-      layers_(std::move(layers)) {
+      layers_(std::move(layers)), produced_(device) {
     if (host.backend.has_value() != (backend_pages != nullptr)) {
         throw std::invalid_argument("hybrid Host layout does not match the backend KV pool");
     }
@@ -341,23 +341,16 @@ cudaEvent_t HybridPrefixCache::take_event() {
     return event;
 }
 
-void HybridPrefixCache::order_after(cudaStream_t producer, cudaStream_t consumer) {
-    cudaEvent_t ready = take_event();
-    try {
-        CUDA_CHECK(cudaEventRecord(ready, producer));
-        CUDA_CHECK(cudaStreamWaitEvent(consumer, ready, 0));
-    } catch (...) {
-        spare_events_.push_back(ready);
-        throw;
-    }
-    // The wait captured the recorded work; the event may be re-recorded.
-    spare_events_.push_back(ready);
+void HybridPrefixCache::order_after(RankStreams producers, cudaStream_t consumer) {
+    // The waits capture the recorded work, so the next call may record the events again.
+    produced_.record(producers);
+    produced_.wait_all(consumer);
 }
 
 // ---- Host write-through ------------------------------------------------------------------------
 
 bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, SnapshotRef keep,
-                                                  cudaStream_t producer, cudaStream_t transfer) {
+                                                  RankStreams producers, cudaStream_t transfer) {
     if (!host_tier() || !index_->valid(snapshot) || !images_[snapshot.index].valid()) {
         return false;
     }
@@ -390,7 +383,7 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         for (std::uint32_t i = 0; i < host_layout_.image_slabs; ++i) {
             segments.push_back(slab(view.host_slabs[i]));
         }
-        order_after(producer, transfer);
+        order_after(producers, transfer);
         state_pool_->copy_to_host_segments(states_->physical_slot(images_[snapshot.index]),
                                            segments, host_layout_.slab_bytes,
                                            on_every_rank(transfer));
@@ -422,7 +415,7 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
 }
 
 void HybridPrefixCache::start_block_host_writes(std::span<const NodeRef> nodes, SnapshotRef keep,
-                                                double claim, cudaStream_t producer,
+                                                double claim, RankStreams producers,
                                                 cudaStream_t transfer) {
     if (!host_tier()) { return; }
     PendingWrite write;
@@ -459,7 +452,7 @@ void HybridPrefixCache::start_block_host_writes(std::span<const NodeRef> nodes, 
         abort_batch();
     };
     try {
-        order_after(producer, transfer);
+        order_after(producers, transfer);
         enqueue_to_host(write_scratch_, transfer);
         write.done = take_event();
         CUDA_CHECK(cudaEventRecord(write.done, transfer));
@@ -523,11 +516,11 @@ void HybridPrefixCache::drain() {
 
 // ---- Host restores -----------------------------------------------------------------------------
 
-void HybridPrefixCache::open_restore(cudaStream_t producer) {
+void HybridPrefixCache::open_restore(RankStreams producers) {
     if (!host_tier() || restore_.open) {
         throw std::logic_error("hybrid restore cannot be opened");
     }
-    order_after(producer, restore_stream_);
+    order_after(producers, restore_stream_);
     restore_.open = true;
 }
 
@@ -656,9 +649,11 @@ void HybridPrefixCache::submit_restore() {
         (restore_.image ? host_layout_.image_bytes : 0U);
 }
 
-std::uint64_t HybridPrefixCache::land_restore(cudaStream_t consumer) {
+std::uint64_t HybridPrefixCache::land_restore(RankStreams consumers) {
     if (!restore_.submitted) { throw std::logic_error("hybrid restore was not submitted"); }
-    CUDA_CHECK(cudaStreamWaitEvent(consumer, restore_.prelude, 0));
+    for (std::size_t rank = 0; rank < consumers.size(); ++rank) {
+        CUDA_CHECK(cudaStreamWaitEvent(consumers[rank], restore_.prelude, 0));
+    }
     // The admission's own pins end at activation; the copies' sources and destinations stay
     // pinned by the batch until it lands.
     for (const NodeRef node : restore_.nodes) { index_->pin_node(node); }
@@ -709,12 +704,13 @@ HybridPrefixCache::restore_layer_events(std::uint64_t ticket) const noexcept {
     return {};
 }
 
-void HybridPrefixCache::order_after_restore(std::uint64_t ticket, cudaStream_t consumer) const {
+void HybridPrefixCache::order_after_restore(std::uint64_t ticket, RankStreams consumers) const {
     for (const RestoreBatch& batch : landing_) {
-        if (batch.ticket == ticket) {
-            CUDA_CHECK(cudaStreamWaitEvent(consumer, batch.layers.back(), 0));
-            return;
+        if (batch.ticket != ticket) { continue; }
+        for (std::size_t rank = 0; rank < consumers.size(); ++rank) {
+            CUDA_CHECK(cudaStreamWaitEvent(consumers[rank], batch.layers.back(), 0));
         }
+        return;
     }
 }
 

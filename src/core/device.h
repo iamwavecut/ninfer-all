@@ -311,6 +311,8 @@ public:
     void record(RankStreams streams);
     // Makes rank r's stream wait for rank r's event.
     void wait(RankStreams streams) const;
+    // Makes one stream, on any rank, wait for every rank's event.
+    void wait_all(cudaStream_t stream) const;
     [[nodiscard]] bool ready() const;
     void synchronize() const;
 

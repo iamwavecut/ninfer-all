@@ -739,6 +739,10 @@ void RankFenceSet::wait(RankStreams streams) const {
     for (std::size_t rank = 0; rank < events_.size(); ++rank) { events_[rank].wait(streams[rank]); }
 }
 
+void RankFenceSet::wait_all(cudaStream_t stream) const {
+    for (const CudaCompletionEvent& event : events_) { event.wait(stream); }
+}
+
 bool RankFenceSet::ready() const {
     for (const CudaCompletionEvent& event : events_) {
         if (!event.ready()) { return false; }
