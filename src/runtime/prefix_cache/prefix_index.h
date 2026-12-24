@@ -112,11 +112,18 @@ struct MatchCandidate {
     std::uint32_t frontier         = 0;
     std::uint32_t path_blocks      = 0; // full blocks up to and including the anchor
     std::uint32_t host_only_blocks = 0; // path blocks without a device copy (needing H2D)
-    std::uint32_t filling_blocks   = 0; // path blocks another admission is already restoring
+    std::uint32_t filling_blocks   = 0; // path blocks another restore is still copying
     bool tail                      = false;
     bool tail_on_device            = false;
+    bool tail_filling              = false; // another restore is still copying the tail
     bool image_on_device           = false;
-    std::uint64_t restore_bytes    = 0;
+    std::uint64_t restore_bytes    = 0; // what resuming from it copies from the Host tier
+    // What other restores copy before its own copies run and before it can be resumed: its blocks
+    // and tail among them, or those restores as a whole where the caller knows their size.
+    std::uint64_t landing_bytes = 0;
+
+    // Whether part of it still arrives: it can be resumed once that restore has landed.
+    [[nodiscard]] bool filling() const noexcept { return filling_blocks != 0 || tail_filling; }
 };
 
 struct MatchResult {

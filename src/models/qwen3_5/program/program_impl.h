@@ -904,7 +904,7 @@ public:
 
     [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPromptData& prompt,
                                                     const RequestBasePlan& base,
-                                                    runtime::LaneId destination);
+                                                    runtime::LaneId destination, bool may_wait);
     [[nodiscard]] bool hybrid_reservable(const HybridAdmissionQuote& quote,
                                          runtime::CancellationFlagView cancellation) const noexcept;
     [[nodiscard]] runtime::ContextTransactionReserveStatus

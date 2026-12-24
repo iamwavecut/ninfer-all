@@ -332,11 +332,30 @@ void test_backed_before_unbacked() {
     index.acquire_path(match.path);
     const std::uint32_t id = backend.allocate();
     index.begin_device_fill(match.path[0], id);
-    require(index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
-                    .candidates[0]
-                    .filling_blocks == 1,
+    const MatchCandidate filling =
+        index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size())).candidates[0];
+    require(filling.filling_blocks == 1 && filling.filling() && !filling.tail_filling,
             "a filling block must be reported");
+    // Waiting for the copy costs no more than making it: the prediction stays what it was when
+    // both blocks were on the Host only.
+    const auto prompt_tokens = static_cast<std::uint32_t>(prompt.size());
+    require(index.choose(index.match(prompt, hashes, {}, prompt_tokens), prompt_tokens)
+                    .predicted_seconds == index.choose(match, prompt_tokens).predicted_seconds,
+            "a filling block must count as one to copy");
+    // The copies ahead of that block on the restore stream delay it: past the time to compute the
+    // prompt, the root is faster.
+    MatchResult delayed = index.match(prompt, hashes, {}, prompt_tokens);
+    require(delayed.candidates[0].landing_bytes == index.config().block_bytes &&
+                index.choose(delayed, prompt_tokens).candidate.has_value(),
+            "a filling block alone is worth the wait");
+    delayed.candidates[0].landing_bytes = std::uint64_t{1} << 40U;
+    require(!index.choose(delayed, prompt_tokens).candidate.has_value(),
+            "a restore longer than the prompt's prefill must not be waited for");
     index.complete_device_fill(match.path[0]);
+    require(!index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
+                 .candidates[0]
+                 .filling(),
+            "a landed block must not be reported as filling");
     index.release_path(match.path);
     index.check_invariants();
 }
@@ -585,7 +604,23 @@ void test_tail_device_fill() {
     require(backend.live.count(first) == 0, "an aborted tail fill must return its page");
     const std::uint32_t second = backend.allocate();
     index.begin_tail_device_fill(endpoint.snapshot, second);
+    // Another request that would resume here sees the copy under way: it can neither read the
+    // tail nor start a second copy of it.
+    const auto candidate = [&] {
+        return index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
+            .candidates.at(0);
+    };
+    const std::uint64_t others = candidate().host_only_blocks * index.config().block_bytes +
+                                 (candidate().image_on_device ? 0U : index.config().image_bytes);
+    require(candidate().tail_filling && candidate().filling() && !candidate().tail_on_device &&
+                candidate().landing_bytes == index.config().block_bytes &&
+                candidate().restore_bytes == others,
+            "a filling tail must be reported, and counted once");
+    require_throws([&] { index.begin_tail_device_fill(endpoint.snapshot, second); },
+                   "a second fill of a filling tail");
     index.complete_tail_device_fill(endpoint.snapshot);
+    require(!candidate().filling() && candidate().tail_on_device,
+            "a landed tail must be resumable");
     index.unpin_snapshot(endpoint.snapshot);
     index.check_invariants();
     const SnapshotView restored = index.snapshot(endpoint.snapshot);

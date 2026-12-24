@@ -124,7 +124,7 @@ public:
 
     [[nodiscard]] Inspection inspect(Program& program, const PreparedPrompt& prompt,
                                      const RequestBasePlan& base, std::uint64_t publication_order,
-                                     PlanningAllowance /*allowance*/ = {}) {
+                                     PlanningAllowance allowance = {}) {
         if (open_lane_ || program.has_context_transaction()) {
             return {.readiness = Readiness::TemporarilyBlocked};
         }
@@ -142,7 +142,7 @@ public:
             }
         }
         if (!destination) { return {.readiness = Readiness::TemporarilyBlocked}; }
-        Quote quote = program.hybrid_quote(prompt, base, *destination);
+        Quote quote = program.hybrid_quote(prompt, base, *destination, !allowance.behind_head);
         if (quote.readiness != Readiness::Ready) { return {.readiness = quote.readiness}; }
         return {.readiness = Readiness::Ready, .choice = Choice(std::move(quote))};
     }

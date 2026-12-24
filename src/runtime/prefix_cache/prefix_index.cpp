@@ -183,11 +183,17 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
         candidate.filling_blocks   = path_blocks == 0 ? 0U : filling[path_blocks - 1U];
         candidate.tail             = snapshot.tail_len != 0;
         candidate.tail_on_device   = snapshot.tail_device_copy == CopyState::Resident;
+        candidate.tail_filling     = snapshot.tail_device_copy == CopyState::Filling;
         candidate.image_on_device  = snapshot.device_slot != kNoId;
         candidate.restore_bytes =
             static_cast<std::uint64_t>(candidate.host_only_blocks) * config_.block_bytes +
             (candidate.image_on_device ? 0ULL : config_.image_bytes) +
-            (candidate.tail && !candidate.tail_on_device ? config_.block_bytes : 0ULL);
+            (snapshot.tail_len != 0 && snapshot.tail_device_copy == CopyState::Absent
+                 ? config_.block_bytes
+                 : 0ULL);
+        candidate.landing_bytes =
+            (candidate.filling_blocks + (candidate.tail_filling ? 1ULL : 0ULL)) *
+            config_.block_bytes;
         result.candidates.push_back(candidate);
     };
     for (const std::uint32_t snapshot : root_snapshots_) { consider(snapshot, 0); }
@@ -210,8 +216,9 @@ AdmissionChoice PrefixCacheIndex::choose(const MatchResult& match,
     std::uint64_t best_restore = 0;
     for (std::size_t i = 0; i < match.candidates.size(); ++i) {
         const MatchCandidate& candidate = match.candidates[i];
+        // The restores share one stream, so the ones it waits for come before its own copies.
         const double seconds =
-            config_.cost.restore_seconds(candidate.restore_bytes) +
+            config_.cost.restore_seconds(candidate.landing_bytes + candidate.restore_bytes) +
             config_.cost.prefill_seconds(candidate.frontier, prompt_tokens - candidate.frontier);
         const bool better = seconds < best.predicted_seconds ||
                             (seconds == best.predicted_seconds && best.candidate &&

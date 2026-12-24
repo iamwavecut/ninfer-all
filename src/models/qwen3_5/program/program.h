@@ -1277,11 +1277,12 @@ public:
 
     // Hybrid prefix cache mode (ContextCacheMode::Hybrid). Admission runs as the same context
     // transaction the Engine drives for Legacy materialization: quote, reserve, then
-    // progress_context_transaction publishes the started sequence.
+    // progress_context_transaction publishes the started sequence. Without `may_wait` a quote
+    // reports TemporarilyBlocked where it would otherwise wait for copies in flight.
     [[nodiscard]] bool hybrid_prefix_cache() const noexcept;
     [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPrompt& prompt,
                                                     const RequestBasePlan& base,
-                                                    runtime::LaneId destination);
+                                                    runtime::LaneId destination, bool may_wait);
     [[nodiscard]] runtime::ContextTransactionReserveStatus
     hybrid_reserve_materialization(HybridAdmissionQuote&& quote, PreparedPrompt&& prompt,
                                    runtime::CancellationFlagView cancellation);

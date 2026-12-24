@@ -220,8 +220,15 @@ public:
     void detach_prefetch();
     // Whether a prefetch batch may still be landing.
     [[nodiscard]] bool prefetch_landing() const noexcept;
-    // Waits for every landing prefetch batch and publishes it.
-    void settle_prefetch();
+    // The bytes of every batch that is landing: what a new restore waits behind.
+    [[nodiscard]] std::uint64_t landing_bytes() const noexcept;
+    // The bytes that land up to the end of the last batch that copies a block of `path` or the
+    // tail of `snapshot`: what a request that resumes from them waits for. 0 when none does.
+    [[nodiscard]] std::uint64_t landing_bytes(std::span<const runtime::prefix_cache::NodeRef> path,
+                                              runtime::prefix_cache::SnapshotRef snapshot) const;
+    // Waits for those batches and publishes them.
+    void settle_restores(std::span<const runtime::prefix_cache::NodeRef> path,
+                         runtime::prefix_cache::SnapshotRef snapshot);
 
     // Releases every reference the cache holds. The index is rebuilt empty.
     void clear() noexcept;
@@ -291,8 +298,14 @@ private:
         // Pins a landing batch holds on its snapshot (tail or image source) until it lands.
         std::optional<runtime::prefix_cache::SnapshotRef> pinned_snapshot;
         // Copies blocks for a waiting request; no lane waits on its events.
-        bool prefetch = false;
+        bool prefetch       = false;
+        std::uint64_t bytes = 0;
     };
+
+    // How many batches of `landing_` have to land before `path` and the tail of `snapshot` are
+    // on the Device.
+    [[nodiscard]] std::size_t batches_before(std::span<const runtime::prefix_cache::NodeRef> path,
+                                             runtime::prefix_cache::SnapshotRef snapshot) const;
 
     [[nodiscard]] std::uint32_t allocate_block_id(HybridBlockPages pages);
     void free_block_id(std::uint32_t id) noexcept;
