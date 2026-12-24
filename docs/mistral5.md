@@ -450,6 +450,12 @@ OpenUncensored adapter, means of two runs; the products on the recorded inputs o
 | prose, 1,200 tokens, seeds 1 / 2 | 94.2 / 95.8 tok/s | 97.8 / 99.5 tok/s | +3.9 / +3.9% |
 | reading 6.7K / 120K / 193K tokens | 3,667 / 3,737 / 3,514 tok/s | 3,715 / 3,770 / 3,546 tok/s | +1.3 / +0.9 / +0.9% |
 
+On an RTX 5090 (600 W, PCIe 5.0 x16) the
+[Uncensored edition](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all) with its
+experts in RAM decoded five greedy prompts of 40 to 3,856 tokens at 174.4 tok/s from column tiles and
+169.8 from rows without drafts (+1.7 to +3.8%), and at 270.1 and 255.7 with the automatic drafts (+5.2 to
++6.3%), the same texts each time (harmonic means of two runs, December 24, 2026).
+
 Every card reads the layout, with the experts on the GPU, in RAM or on disk. Both products of a
 call's experts from synthetic weights, 14% of `w2`'s inputs other than zero, rows → column tiles:
 medians of 24 calls over 384 experts (320 on the RTX 5060 Ti, 192 on the GTX 1080 Ti) at stock power
@@ -887,9 +893,10 @@ python3.11 -m tools.artifact.pack repack NemoChonk-Nano-95B-A7B-Preview-MXFP4-ni
   NemoChonk-Nano-95B-A7B-Preview-MXFP4-tiles.ninfer --expert-layout tiles
 ```
 
-`--expert-layout rows` turns such an artifact back into rows, which releases before 2026-12-24 need.
+`--expert-layout rows` turns such an artifact back into rows, which releases before 2026-12-24.3 need.
 
 The same command converts a release with the Preview's tensors and files, such as
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
 its [artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all)
-comes from the edit's v2 weights.
+comes from the edit's v2 weights (revision `ebe02149`), with `w2` in [column tiles](#expert-columns). The
+published Preview file keeps them in rows.

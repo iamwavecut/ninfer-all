@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -224,15 +225,43 @@ std::string cached_commit(const fs::path& repository) {
                : std::string();
 }
 
-// A repository may keep a model's earlier container beside the current one for the programs that name
-// it, NAME-ninfer-v3.ninfer beside NAME-ninferall-v4.ninfer. The repository's name means the current
-// one.
+// A model's file by its name, which ends in -ninfer-v3.ninfer, -ninferall-v4.ninfer or, for a later
+// conversion of a model whose first one the repository keeps, -r2-ninferall-v4.ninfer (r3, ...).
+// Without that first file -r16 belongs to the model's name, as a LoRA's rank does.
+struct Container {
+    std::string_view model;
+    int revision = -1; // rises with every newer file of the model; -1: a name of another form
+};
+
+Container container_of(std::string_view file, const std::vector<std::string>& files) {
+    constexpr std::string_view v3 = "-ninfer-v3.ninfer", v4 = "-ninferall-v4.ninfer";
+    if (file.ends_with(v3)) { return {file.substr(0, file.size() - v3.size()), 0}; }
+    if (!file.ends_with(v4)) { return {file, -1}; }
+    file.remove_suffix(v4.size());
+    const std::size_t mark = file.rfind("-r");
+    int revision           = 0;
+    if (mark != std::string_view::npos) {
+        const char* const end = file.data() + file.size();
+        const auto [last, error] = std::from_chars(file.data() + mark + 2, end, revision);
+        const std::string model(file.substr(0, mark));
+        const auto kept = [&](std::string_view suffix) {
+            return std::find(files.begin(), files.end(), model + std::string(suffix)) != files.end();
+        };
+        if (error == std::errc() && last == end && revision > 1 && (kept(v4) || kept(v3))) {
+            return {file.substr(0, mark), revision};
+        }
+    }
+    return {file, 1};
+}
+
+// A repository may keep a model's earlier files beside the current one for the programs that name
+// them. The repository's name means the current one.
 bool superseded(std::string_view file, const std::vector<std::string>& files) {
-    constexpr std::string_view earlier = "-ninfer-v3.ninfer";
-    if (!file.ends_with(earlier)) { return false; }
-    file.remove_suffix(earlier.size());
-    return std::find(files.begin(), files.end(), std::string(file) + "-ninferall-v4.ninfer") !=
-           files.end();
+    const Container own = container_of(file, files);
+    return own.revision >= 0 && std::any_of(files.begin(), files.end(), [&](const std::string& name) {
+        const Container other = container_of(name, files);
+        return other.model == own.model && other.revision > own.revision;
+    });
 }
 
 std::string choose_file(const Reference& reference, const std::vector<std::string>& files) {

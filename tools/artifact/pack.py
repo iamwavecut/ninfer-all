@@ -358,7 +358,7 @@ def main():
         "--expert-layout",
         choices=sorted(EXPERT_LAYOUTS),
         help="Mistral 5 Nano: store the experts' w2 in column tiles, whose products read only the "
-        "columns with inputs other than zero, or in rows, which releases before 2026-12-24 need",
+        "columns with inputs other than zero, or in rows, which releases before 2026-12-24.3 need",
     )
     p.add_argument(
         "--resource",

@@ -151,7 +151,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
 | [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) | 56.91 | MXFP4 routed experts, MXFP8 matrices, BF16 ones in 12 bits, Q4_0 draft head | ✓ | MTP | [One GPU](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), optional host or disk experts, [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism), Tekken v15 |
-| [NemoChonk Nano 95B-A7B Uncensored](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all) | 57.79 | as the Preview, with BF16 in place of MXFP8 | ✓ | MTP | OpenUncensored's v2 weights, which change 72 matrices of 28 layers. The 112 matrices that the Preview file stores as MXFP8 are BF16 here with their FP32 scales |
+| [NemoChonk Nano 95B-A7B Uncensored](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all) | 56.91 | as the Preview | ✓ | MTP | OpenUncensored's v2 weights: 72 matrices of 28 layers differ, every other weight is the Preview's value for value. Its experts are in [column tiles](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns), which need release `2026-12-24.3` or newer |
 | [NemoChonk Flash 422B-A24B Uncensored](https://huggingface.co/WaveCut/NemoChonk-Flash-422B-A24B-Preview-Uncensored-MXFP4-NInfer-all) | 236.01 | MXFP4 routed experts, BF16 matrices in 12 bits, Q4_0 draft head | ✓ | MTP | Work in progress: mrfakename's abliterated Flash Preview, [host experts on one GPU](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#flash-422b-a24b) |
 
 ## Flint
