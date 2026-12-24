@@ -1189,12 +1189,13 @@ std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context) {
 
 namespace {
 
-// Whether two ranks' cards are one model: the same name, memory, multiprocessors and capability.
+// Whether two ranks' cards are one model: the same name, multiprocessors, capability and memory.
+// Cards of one model can report a few MiB more or less, versions of one name differ by gigabytes.
 bool same_card_model(const DeviceContext& context, std::size_t a, std::size_t b) {
     const cudaDeviceProp& x = context.rank(a).props;
     const cudaDeviceProp& y = context.rank(b).props;
-    return std::strncmp(x.name, y.name, sizeof(x.name)) == 0 &&
-           x.totalGlobalMem == y.totalGlobalMem &&
+    const auto [less, more] = std::minmax(x.totalGlobalMem, y.totalGlobalMem);
+    return std::strncmp(x.name, y.name, sizeof(x.name)) == 0 && more - less <= more / 100 &&
            x.multiProcessorCount == y.multiProcessorCount && x.major == y.major &&
            x.minor == y.minor;
 }

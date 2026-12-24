@@ -79,9 +79,9 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   no device demand.
 - **The weights.** `--tensor-split A,B,...` gives them, one per device. Without it the engine
   measures each card's device-to-device copy bandwidth (`rank_copy_bandwidth`, 128 MiB; ranks on one
-  card divide its figure; cards of one model, by name, memory, multiprocessors and capability, take
-  the mean of theirs, since a share that followed the noise between them moved from start to start
-  and changed the partial sums the ranks add) as its speed, works out how much of the divided weights, GDN state and KV
+  card divide its figure; cards of one model, by name, memory within 1 %, multiprocessors and
+  capability, take the mean of theirs, since a share that followed the noise between them moved from
+  start to start and changed the partial sums the ranks add) as its speed, works out how much of the divided weights, GDN state and KV
   cache for the configured context and concurrency each card can hold beside what every rank holds
   and, on rank 0, the embedding, the head and, as selected, MTP's layer, the proposal head, a
   DFlash drafter and a resident Vision tower, the heads' row ranges and MTP's attention with its KV
