@@ -32,6 +32,8 @@ struct Reader {
     bool supplied = false;
     // Whether a string's end is a guess: the brackets read behind it may be its own.
     bool guessed = false;
+    // Arrays and objects open at `at`: value() and object() call each other for each of them.
+    std::size_t depth = 0;
 
     void skip() {
         while (at < text.size() && std::isspace(static_cast<unsigned char>(text[at])) != 0) { ++at; }
@@ -187,16 +189,22 @@ struct Reader {
         }
         if (text[at] == '{') { return object(); }
         if (text[at] == '[') {
+            if (depth == text::kMaxJsonNesting) { return std::nullopt; }
             ++at;
+            ++depth;
             Json array = Json::array();
-            if (take("]")) { return array; }
+            if (take("]")) {
+                --depth;
+                return array;
+            }
             for (;;) {
                 auto item = value();
                 if (!item) { return std::nullopt; }
                 array.push_back(std::move(*item));
                 if (take(",")) { continue; }
-                if (close("]", array.back())) { return array; }
-                return std::nullopt;
+                if (!close("]", array.back())) { return std::nullopt; }
+                --depth;
+                return array;
             }
         }
         // A bare scalar up to the next separator.
@@ -232,9 +240,13 @@ struct Reader {
     }
 
     std::optional<Json> object() {
-        if (!take("{")) { return std::nullopt; }
+        if (depth == text::kMaxJsonNesting || !take("{")) { return std::nullopt; }
+        ++depth;
         Json out = Json::object();
-        if (take("}")) { return out; }
+        if (take("}")) {
+            --depth;
+            return out;
+        }
         for (;;) {
             auto k = key();
             if (!k || !take(":")) { return std::nullopt; }
@@ -242,8 +254,9 @@ struct Reader {
             if (!v) { return std::nullopt; }
             const Json& last = out[*k] = std::move(*v);
             if (take(",")) { continue; }
-            if (close("}", last)) { return out; }
-            return std::nullopt;
+            if (!close("}", last)) { return std::nullopt; }
+            --depth;
+            return out;
         }
     }
 };

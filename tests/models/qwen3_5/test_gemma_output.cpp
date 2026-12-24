@@ -759,6 +759,19 @@ int main() {
         expect(!parse_gemma_call("get_weather{city:Paris}", call), "reject a region without call:");
     }
     {
+        // A model that repeats a bracket until its output ends.
+        const auto nested = [](std::size_t levels) {
+            return "call:f{a:" + std::string(levels, '[') + std::string(levels, ']') + "}";
+        };
+        ninfer::GeneratedToolCall call;
+        expect(parse_gemma_call(nested(127), call), "128 levels of arguments");
+        expect(!parse_gemma_call(nested(128), call), "129 levels of arguments");
+        expect(!parse_gemma_call(nested(200000), call), "200,000 levels of arguments");
+        std::string flat = "call:f{a:[[]";
+        for (int i = 0; i < 1000; ++i) { flat += ",[],{},{b:[1]}"; }
+        expect(parse_gemma_call(flat + "]}", call), "values beside one another nest nothing");
+    }
+    {
         // Keys the model put in plain quotes name the parameter without them.
         ninfer::GeneratedToolCall call;
         expect(parse_gemma_call("call:f{\"a:b\":1,'c':" + q + "x" + q + "}", call),

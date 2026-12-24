@@ -74,6 +74,7 @@ std::string ngram_generation_comment(const NgramArchiveStats& stats) {
 }
 
 RequestJson parse_json_body(const httplib::Request& request) {
+    refuse_deep_json(request.body, "request body", {});
     try {
         return RequestJson::parse(request.body);
     } catch (const std::exception&) { bad_request("request body is not valid JSON"); }

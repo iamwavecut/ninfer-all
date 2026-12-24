@@ -801,6 +801,17 @@ int test_schema_mismatches_remain_structured() {
     failures += check_parameter_schema_mismatch(
         contract, "array_value", "['a', None]", "\"['a', None]\"",
         "Python array mismatch was not preserved for client validation");
+    // The arguments nest 128 levels at most, as a request's JSON does.
+    const std::string deep = std::string(128, '[') + std::string(128, ']');
+    failures += check_parameter_schema_mismatch(contract, "array_value", deep, '"' + deep + '"',
+                                                "an array of 128 levels was not kept as text");
+    const std::string whole = deep.substr(1, 254);
+    const auto parsed       = fi::parse_qwen_tool_call_output(
+        tool_call("configure", {{"array_value", whole}}), 64, contract);
+    failures +=
+        check(parsed.tool_calls.size() == 1 && Json::parse(parsed.tool_calls[0].arguments_json) ==
+                                                   Json{{"array_value", Json::parse(whole)}},
+              "an array of 127 levels was not read");
     return failures;
 }
 
