@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -586,6 +587,19 @@ int test_composed_schema_types() {
     failures += check_parameter_schema_mismatch(
         contract, "count", "7.5", "7.5",
         "fractional anyOf integer/null mismatch was not structured");
+
+    // OpenAPI 3.0's nullable.
+    const auto nullable =
+        contract_for("configure", Json{{"text", Json{{"type", "string"}, {"nullable", true}}},
+                                       {"count", Json{{"type", "integer"}, {"nullable", true}}},
+                                       {"word", Json{{"type", "string"}, {"nullable", false}}}});
+    const auto nulls = fi::parse_qwen_tool_call_output(
+        tool_call("configure", {{"text", "null"}, {"count", "null"}, {"word", "null"}}), 64,
+        nullable);
+    failures += check(nulls.tool_calls.size() == 1 &&
+                          Json::parse(nulls.tool_calls.front().arguments_json) ==
+                              Json{{"text", nullptr}, {"count", nullptr}, {"word", "null"}},
+                      "a nullable parameter was not read as null");
     return failures;
 }
 
@@ -2052,6 +2066,41 @@ int test_strict_tool_arguments() {
                       "strict call rejected beside a final format");
     failures += check(!accepts(final_format, "plan</think>" + call("Paris", "0")),
                       "strict call beside a final format escaped its bound");
+
+    // The forms of schemas that generators write, here a nullable enumeration and bound.
+    const std::vector<std::string> forms{
+        R"({"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":["string","null"],"enum":["Oslo",null]},"days":{"type":["integer","null"],"minimum":1}},"required":["city","days"],"additionalProperties":false}}})"};
+    const auto formed         = contract_from_definitions(forms);
+    const auto formed_grammar = compiler.compile_format(fi::tool_call_text_format(*formed));
+    failures += check(accepts(formed_grammar, call("Oslo", "3")) &&
+                          accepts(formed_grammar, call("null", "null")) &&
+                          !accepts(formed_grammar, call("Rome", "3")) &&
+                          !accepts(formed_grammar, call("Oslo", "0")),
+                      "a strict nullable parameter escaped its schema");
+    const auto nulls = fi::parse_qwen_tool_call_output(call("null", "null"), 64, *formed);
+    failures += check(nulls.tool_calls.size() == 1 &&
+                          nulls.tool_calls.front().arguments_json == R"({"city":null,"days":null})",
+                      "strict nulls did not parse back");
+
+    // Text of a strict parameter that is no string of its schema is the value the grammar meant.
+    const std::vector<std::string> mixed{
+        R"({"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":["object","null"],"properties":{"city":{"type":["integer","string"],"pattern":"^[a-z]+$"},"days":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}},{"$ref":"#/$defs/range"}]}},"required":["city","days"],"$defs":{"range":{"type":"object","properties":{"to":{"type":"integer"}},"required":["to"]}}}}})"};
+    const auto mixed_contract = contract_from_definitions(mixed);
+    const auto mixed_grammar  = compiler.compile_format(fi::tool_call_text_format(*mixed_contract));
+    for (const auto& [city, days, expected] :
+         std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"5", R"(["mon"])", R"({"city":5,"days":["mon"]})"},
+             {"oslo", "[1]", R"({"city":"oslo","days":"[1]"})"},
+             {"oslo", R"({"to":3})", R"({"city":"oslo","days":{"to":3}})"},
+             {"oslo", R"({"to":"3"})", R"({"city":"oslo","days":"{\"to\":\"3\"}"})"},
+             {"oslo", "5", R"({"city":"oslo","days":"5"})"}}) {
+        failures += check(accepts(mixed_grammar, call(city, days)),
+                          "a strict parameter of several types was refused");
+        const auto read = fi::parse_qwen_tool_call_output(call(city, days), 64, *mixed_contract);
+        failures +=
+            check(read.tool_calls.size() == 1 && read.tool_calls.front().arguments_json == expected,
+                  "a strict parameter was read against its schema");
+    }
 
     const std::vector<std::string> unique{
         R"({"type":"function","function":{"name":"tags","strict":true,"parameters":{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"},"uniqueItems":true}}}}})"};
