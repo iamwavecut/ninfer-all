@@ -528,7 +528,7 @@ Optional runtime context-cost preset registry.
 
 `--max-request-mib N` · **Default** `384`
 
-Body-size limit before JSON parsing.
+Body-size limit before JSON parsing. The JSON of a request may nest 128 levels of arrays and objects, and so may the JSON in its strings (the arguments of a history call, a schema); a deeper one gets HTTP 400.
 
 #### `--media-cache-mib`
 

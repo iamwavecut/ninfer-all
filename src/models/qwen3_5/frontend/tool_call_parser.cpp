@@ -1,5 +1,6 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 
+#include "text/exact_json.h"
 #include "text/schema_normalization.h"
 #include "text/structured_output.h"
 
@@ -619,8 +620,14 @@ bool json_number_is_integer(std::string_view number) {
     return fraction_digits <= trailing_zeros - exponent_value;
 }
 
+// Whether an argument's text is JSON that the arguments' own object can hold.
+bool is_json_value(std::string_view value) {
+    return Json::accept(value.begin(), value.end()) &&
+           !text::nests_too_deep(value, text::kMaxJsonNesting - 1);
+}
+
 bool classify_json_value(std::string_view value, JsonValueKind& kind) {
-    if (value.empty() || !Json::accept(value.begin(), value.end())) { return false; }
+    if (value.empty() || !is_json_value(value)) { return false; }
     switch (value.front()) {
     case 'n':
         kind = JsonValueKind::Null;
@@ -735,7 +742,7 @@ NormalizedParameter normalize_parameter(std::string_view encoded_value,
     }
 
     const std::string_view value = trim_format_whitespace(encoded_value);
-    if (Json::accept(value.begin(), value.end())) { return {.json_value = std::string(value)}; }
+    if (is_json_value(value)) { return {.json_value = std::string(value)}; }
     return {.json_value = encode_json_string(syntax_frames ? value : encoded_value)};
 }
 
@@ -778,7 +785,7 @@ JsonContainer json_container(std::string_view text, std::size_t at, std::string_
             ++depth;
         } else if ((byte == ']' || byte == '}') && --depth == 0) {
             const std::string_view value = text.substr(at, end + 1 - at);
-            if (!Json::accept(value.begin(), value.end())) { return {}; }
+            if (!is_json_value(value)) { return {}; }
             return {.end = end + 1};
         }
     }
