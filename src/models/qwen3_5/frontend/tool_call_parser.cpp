@@ -263,48 +263,172 @@ bool schema_type(std::string_view name, SchemaType& type) {
     return true;
 }
 
-bool compile_direct_types(const Json& type_definition, TypeSet& types) {
-    types = {};
-    if (type_definition.is_string()) {
+// What a schema admits: types, and the only strings where it lists them. Every type is what a
+// schema that says nothing about types admits.
+struct Admitted {
+    static constexpr std::uint8_t kEvery = 0x7F;
+
+    TypeSet types{kEvery};
+    std::optional<std::vector<std::string>> strings;
+};
+
+// The types that a `type` keyword names. A number may be an integer.
+Admitted named_types(const Json& definition) {
+    Admitted out{.types = {}};
+    const auto add = [&](const Json& name) {
         SchemaType type;
-        if (!schema_type(type_definition.get_ref<const std::string&>(), type)) { return false; }
-        types.bits = type_bit(type);
+        if (!name.is_string() || !schema_type(name.get_ref<const std::string&>(), type)) {
+            return false;
+        }
+        out.types.bits |= type_bit(type);
+        if (type == SchemaType::Number) { out.types.bits |= type_bit(SchemaType::Integer); }
         return true;
-    }
-    if (!type_definition.is_array() || type_definition.empty()) { return false; }
-    for (const Json& member : type_definition) {
-        if (!member.is_string()) { return false; }
-        SchemaType type;
-        if (!schema_type(member.get_ref<const std::string&>(), type)) { return false; }
-        types.bits |= type_bit(type);
-    }
-    return types.bits != 0;
+    };
+    const bool read = definition.is_array()
+                          ? !definition.empty() && std::ranges::all_of(definition, add)
+                          : add(definition);
+    return read ? out : Admitted{};
 }
 
-bool compile_schema_types(const Json& schema, TypeSet& types) {
-    if (!schema.is_object()) { return false; }
-    const auto direct = schema.find("type");
-    if (direct != schema.end()) { return compile_direct_types(*direct, types); }
-
-    const auto any_of     = schema.find("anyOf");
-    const auto one_of     = schema.find("oneOf");
-    const bool has_any_of = any_of != schema.end();
-    const bool has_one_of = one_of != schema.end();
-    if (has_any_of == has_one_of) { return false; }
-
-    const Json& alternatives = has_any_of ? *any_of : *one_of;
-    if (!alternatives.is_array() || alternatives.empty()) { return false; }
-
-    TypeSet combined;
-    for (const Json& alternative : alternatives) {
-        TypeSet branch;
-        if (!compile_schema_types(alternative, branch)) { return false; }
-        combined.bits |= branch.bits;
+// The types of the values that `enum` or `const` lists.
+Admitted listed_values(std::span<const Json> values) {
+    Admitted out{.types = {}, .strings = std::vector<std::string>{}};
+    for (const Json& value : values) {
+        SchemaType type = SchemaType::Null;
+        if (value.is_string()) {
+            type = SchemaType::String;
+            out.strings->push_back(value.get<std::string>());
+        } else if (value.is_boolean()) {
+            type = SchemaType::Boolean;
+        } else if (value.is_number_integer()) {
+            type = SchemaType::Integer;
+        } else if (value.is_number()) {
+            type = SchemaType::Number;
+        } else if (value.is_object()) {
+            type = SchemaType::Object;
+        } else if (value.is_array()) {
+            type = SchemaType::Array;
+        }
+        out.types.bits |= type_bit(type);
     }
-    if (combined.bits == 0) { return false; }
-    types = combined;
-    return true;
+    return out;
 }
+
+void intersect(Admitted& with, Admitted other) {
+    with.types.bits &= other.types.bits;
+    if (with.strings && other.strings) {
+        std::erase_if(*with.strings, [&](const std::string& value) {
+            return std::ranges::find(*other.strings, value) == other.strings->end();
+        });
+    } else if (other.strings) {
+        with.strings = std::move(other.strings);
+    }
+}
+
+void unite(Admitted& with, Admitted other) {
+    const bool strings = admits_type(with.types, SchemaType::String);
+    with.types.bits |= other.types.bits;
+    if (!admits_type(other.types, SchemaType::String)) { return; }
+    if (!strings) {
+        with.strings = std::move(other.strings);
+    } else if (with.strings && other.strings) {
+        with.strings->insert(with.strings->end(), other.strings->begin(), other.strings->end());
+    } else {
+        with.strings.reset();
+    }
+}
+
+using Parameters = std::vector<std::pair<std::string, Admitted>>;
+
+// Reads what a tool's schema says about its parameters. A schema may refer to itself, so the depth
+// and the number of the parts read are bounded; a part past a bound admits anything.
+class SchemaReader {
+public:
+    explicit SchemaReader(const Json& root) : root_(root) {}
+
+    // The parameters that the schema declares itself and those of the schemas it refers to and
+    // combines. A name declared more than once admits what any of them does.
+    [[nodiscard]] Parameters parameters() {
+        Parameters out;
+        collect(root_, 0, out);
+        return out;
+    }
+
+private:
+    static constexpr int kMaxDepth = 16;
+
+    bool enter(const Json& schema, int depth) {
+        return schema.is_object() && depth <= kMaxDepth && parts_left_ > 0 && --parts_left_ > 0;
+    }
+
+    // The schema that a local `$ref` names, or null.
+    [[nodiscard]] const Json* referred(const Json& schema) const {
+        const auto ref = schema.find("$ref");
+        if (ref == schema.end() || !ref->is_string()) { return nullptr; }
+        const auto& path = ref->get_ref<const std::string&>();
+        if (!path.starts_with('#')) { return nullptr; }
+        try {
+            const Json::json_pointer pointer(path.substr(1));
+            return root_.contains(pointer) ? &root_.at(pointer) : nullptr;
+        } catch (const Json::exception&) { return nullptr; }
+    }
+
+    // What `schema` admits: all of its keywords hold together.
+    Admitted admitted(const Json& schema, int depth) {
+        Admitted out;
+        if (!enter(schema, depth)) { return out; }
+        if (const Json* target = referred(schema)) { intersect(out, admitted(*target, depth + 1)); }
+        if (const auto type = schema.find("type"); type != schema.end()) {
+            intersect(out, named_types(*type));
+        }
+        if (const auto value = schema.find("const"); value != schema.end()) {
+            intersect(out, listed_values({&*value, 1}));
+        }
+        if (const auto values = schema.find("enum"); values != schema.end() && values->is_array()) {
+            intersect(out, listed_values(values->get_ref<const Json::array_t&>()));
+        }
+        if (const auto all = schema.find("allOf"); all != schema.end() && all->is_array()) {
+            for (const Json& part : *all) { intersect(out, admitted(part, depth + 1)); }
+        }
+        for (const char* key : {"anyOf", "oneOf"}) {
+            const auto alternatives = schema.find(key);
+            if (alternatives == schema.end() || !alternatives->is_array() ||
+                alternatives->empty()) {
+                continue;
+            }
+            Admitted any{.types = {}};
+            for (const Json& alternative : *alternatives) {
+                unite(any, admitted(alternative, depth + 1));
+            }
+            intersect(out, std::move(any));
+        }
+        return out;
+    }
+
+    void collect(const Json& schema, int depth, Parameters& out) {
+        if (!enter(schema, depth)) { return; }
+        if (const auto properties = schema.find("properties");
+            properties != schema.end() && properties->is_object()) {
+            for (const auto& [name, property] : properties->items()) {
+                const auto known = std::ranges::find(out, name, &Parameters::value_type::first);
+                if (known == out.end()) {
+                    out.emplace_back(name, admitted(property, 0));
+                } else {
+                    unite(known->second, admitted(property, 0));
+                }
+            }
+        }
+        if (const Json* target = referred(schema)) { collect(*target, depth + 1, out); }
+        for (const char* key : {"allOf", "anyOf", "oneOf"}) {
+            const auto parts = schema.find(key);
+            if (parts == schema.end() || !parts->is_array()) { continue; }
+            for (const Json& part : *parts) { collect(part, depth + 1, out); }
+        }
+    }
+
+    const Json& root_;
+    std::size_t parts_left_ = 100000;
+};
 
 Contract::Tool compile_tool_contract(const Json& definition) {
     Contract::Tool contract;
@@ -324,21 +448,25 @@ Contract::Tool compile_tool_contract(const Json& definition) {
                                    : std::string(R"({"type":"object","properties":{}})");
     }
     if (schema == function->end() || !schema->is_object()) { return contract; }
-    const auto properties = schema->find("properties");
-    if (properties == schema->end() || !properties->is_object()) { return contract; }
+    Parameters parameters = SchemaReader(*schema).parameters();
     const auto required = schema->find("required");
     contract.requires_arguments =
         required != schema->end() && required->is_array() &&
         std::any_of(required->begin(), required->end(), [&](const auto& name) {
-            return name.is_string() && properties->contains(name.template get<std::string>());
+            return name.is_string() &&
+                   std::ranges::find(parameters, name.template get_ref<const std::string&>(),
+                                     &Parameters::value_type::first) != parameters.end();
         });
 
-    contract.parameters.reserve(properties->size());
-    for (const auto& [parameter_name, property] : properties->items()) {
+    contract.parameters.reserve(parameters.size());
+    for (auto& [name, admitted] : parameters) {
         Contract::Parameter parameter;
-        parameter.name = parameter_name;
-        if (compile_schema_types(property, parameter.types)) {
-            parameter.policy = NormalizationPolicy::DeclaredTypes;
+        parameter.name = std::move(name);
+        // A schema that admits every type, or none, says nothing about how to read a value.
+        if (admitted.types.bits != 0 && admitted.types.bits != Admitted::kEvery) {
+            parameter.policy  = NormalizationPolicy::DeclaredTypes;
+            parameter.types   = admitted.types;
+            parameter.strings = std::move(admitted.strings);
         }
         contract.parameters.push_back(std::move(parameter));
     }
@@ -354,7 +482,7 @@ bool same_contract(const Contract::Tool& lhs, const Contract::Tool& rhs) {
         const Contract::Parameter& left  = lhs.parameters[i];
         const Contract::Parameter& right = rhs.parameters[i];
         if (left.name != right.name || left.policy != right.policy ||
-            left.types.bits != right.types.bits) {
+            left.types.bits != right.types.bits || left.strings != right.strings) {
             return false;
         }
     }
@@ -530,12 +658,22 @@ bool admits_value(TypeSet types, JsonValueKind kind) {
 
 std::string encode_json_string(std::string_view value) { return Json(std::string(value)).dump(); }
 
-NormalizedParameter normalize_declared_parameter(std::string_view encoded_value, TypeSet types) {
+NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
+                                                 const Contract::Parameter& parameter) {
+    const TypeSet types           = parameter.types;
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
     if (admits_type(types, SchemaType::String)) {
         // An optional string is null only as the bare word, which the templates write for it.
         if (admits_type(types, SchemaType::Null) && ascii_case_equal(framed, "null")) {
             return {.json_value = "null"};
+        }
+        // Text that is none of the listed strings may be a value of another type.
+        if (parameter.strings &&
+            std::ranges::find(*parameter.strings, framed) == parameter.strings->end()) {
+            Contract::Parameter other = parameter;
+            other.types.bits &= static_cast<std::uint8_t>(~type_bit(SchemaType::String));
+            NormalizedParameter value = normalize_declared_parameter(encoded_value, other);
+            if (value.disposition == ParameterNormalization::Emitted) { return value; }
         }
         return {.json_value = encode_json_string(framed)};
     }
@@ -561,7 +699,7 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
 NormalizedParameter normalize_parameter(std::string_view encoded_value,
                                         const Contract::Parameter* parameter) {
     if (parameter != nullptr && parameter->policy == NormalizationPolicy::DeclaredTypes) {
-        return normalize_declared_parameter(encoded_value, parameter->types);
+        return normalize_declared_parameter(encoded_value, *parameter);
     }
 
     const std::string_view value = trim_format_whitespace(encoded_value);
@@ -725,8 +863,10 @@ private:
         std::size_t candidate = text_.find(form.open, scan);
         while (candidate != std::string_view::npos && candidate < limit) {
             std::size_t tag_end = 0;
+            // A tag that closes itself (`<parameter name="a"/>`) opens nothing.
             if (opens_tag(text_, candidate, form) &&
-                !tag_name(tag_header(text_, candidate, form, tag_end)).empty() && tag_end < limit) {
+                !tag_name(tag_header(text_, candidate, form, tag_end)).empty() && tag_end < limit &&
+                text_[tag_end - 1] != '/') {
                 open_end = tag_end + 1;
                 return true;
             }

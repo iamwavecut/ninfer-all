@@ -124,10 +124,14 @@ the explicit `--model-id` override. A Chat Completions request that omits `model
 or empty, as the llama.cpp WebUI does, is served by the loaded model. Reasoning is returned separately as `reasoning_content`; answer
 text remains in `content`.
 
-Across Chat Completions, Responses, and Anthropic Messages, an explicit top-level tool-parameter
-type controls conversion of Qwen's untyped parameter text. String-admitting values remain strings;
-other explicitly typed values are decoded as JSON without coercion. NInfer does not validate
-generated arguments against the full JSON Schema.
+Across Chat Completions, Responses, and Anthropic Messages, a parameter's declared types decide how
+the untyped argument text of Qwen, Flint, Hy4-Flash and Muse Glimmer calls is read. They come from
+`type`, `enum` and `const`, through local `$ref`s, `allOf`, `anyOf` and `oneOf`, for the parameters
+that the tool's schema declares itself, refers to or combines. A value stays a string where the
+schema admits strings; where it lists them (`enum`, `const`) beside another type, text that is none
+of them is read as that type. Other declared types are decoded as JSON without coercion, and a
+parameter without one takes JSON where the text is JSON. NInfer does not validate generated
+arguments against the full JSON Schema.
 
 Tool calls are read in the Qwen form (`<tool_call>` around `<function=NAME>` with
 `<parameter=NAME>` values) and in the forms agent harnesses write: `<function name="NAME">`,
