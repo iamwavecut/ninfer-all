@@ -328,14 +328,24 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
-        if args.recipe == "mistral5_mxfp4":
+        if args.recipe in ("mistral5_mxfp4", "mistral5_gguf"):
             from . import mistral5
 
-            if (paths or overrides or args.layers or args.proposal or args.components or
+            if (overrides or args.layers or args.proposal or args.components or
                     args.override or args.ngram_sha256 or args.loop_passes):
-                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER")
-            index = args.model / "consolidated.safetensors.index.json"
-            model = mistral5.build_model(stack.enter_context(SafetensorsSource(index)))
+                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER, or "
+                                 "with mistral5_gguf from its --source files")
+            if args.recipe == "mistral5_gguf":
+                if "gguf" not in paths or set(paths) - {"gguf", "mtp", "mmproj"}:
+                    raise ValueError("mistral5_gguf reads --source gguf=FILE and optionally "
+                                     "--source mtp=FILE and --source mmproj=FILE")
+                files = {name: stack.enter_context(open_gguf(path)) for name, path in paths.items()}
+                model = mistral5.build_gguf_model(args.model, **files)
+            else:
+                if paths:
+                    raise ValueError("mistral5_mxfp4 reads --model FOLDER alone")
+                index = args.model / "consolidated.safetensors.index.json"
+                model = mistral5.build_model(stack.enter_context(SafetensorsSource(index)))
             recipe = Recipe(model)
             mistral5.configure(model, recipe)
             report = convert(

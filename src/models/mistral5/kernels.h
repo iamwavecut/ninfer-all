@@ -128,6 +128,16 @@ template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream, bool fast = false);
+// The products of a call of a layer whose experts are ggml blocks of other types than MXFP4
+// (Layer::gguf, experts_gguf.cu), over inputs quantized to q8_1. `table` is needed for experts on
+// the device too; `workspace` holds gguf_workspace_bytes. A call of fewer than grouped_pairs pairs
+// leaves the product row of a pair whose ID is -1 alone.
+template <class G>
+void gguf_experts(const Layer& layer, const void* const* table, int count, const int* ids,
+                  const B* input, B* intermediate, B* products, void* workspace, int n, int routes,
+                  cudaStream_t stream);
+template <class G>
+std::size_t gguf_workspace_bytes(int n, int routes);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
@@ -269,7 +279,8 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows
 // [first, first + rows) of an encoded one, for the products of a wide call.
 inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, int cols) {
-    return m.coded    ? rows * (cols / 256) * 400
+    return m.blocks   ? rows * m.row_bytes
+           : m.coded  ? rows * (cols / 256) * 400
            : m.scales ? rows * cols
                       : rows * cols * std::int64_t(sizeof(B));
 }

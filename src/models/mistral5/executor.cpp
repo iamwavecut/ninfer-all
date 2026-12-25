@@ -25,6 +25,7 @@
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/gguf/gguf_linear.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
 #include <cublas_v2.h>
@@ -239,6 +240,7 @@ struct Core {
     // The side stream of fork_experts().
     struct Side {
         cudaStream_t stream = nullptr;
+        std::unique_ptr<WorkspaceArena> block_space; // its own, as Core::block_space
 
         ~Side() {
             if (stream) { (void)cudaStreamDestroy(stream); }
@@ -301,6 +303,10 @@ struct Core {
     DeviceBuffer page_table, masks, counts, list_positions, key_window, value_window;
     DeviceBuffer branch_edges; // a sequence's edge store before its branches
     std::unique_ptr<WorkspaceArena> sealed_space;
+    std::unique_ptr<WorkspaceArena> block_space; // gguf_project's, for matrices in ggml blocks
+    // By device rank: the addresses of the experts the devices keep whole, as ExpertDelivery's
+    // tables list a bank's (resident()).
+    std::vector<DeviceBuffer> resident_tables;
 
     // One sequence's rows of a call: all of them, or beside other sequences' a few from `first` on.
     struct Part {
@@ -540,7 +546,7 @@ struct Core {
                 for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate,
                                         &l.idx_q, &l.idx_k, &l.idx_w, &l.up, &l.down, &l.compress,
                                         &l.expand}) {
-                    sum += *w ? rounded_bytes(w->values) : 0;
+                    sum += *w && !w->blocks ? rounded_bytes(w->values) : 0;
                 }
                 most = std::max(most, sum);
             }
@@ -585,7 +591,8 @@ struct Core {
         kept_tokens = growing ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
                               : std::uint32_t(n);
         reserve(scratch, scratch_bytes(kept_tokens));
-        reserve(routing, kernels::expert_workspace_bytes<G>(int(n), routes));
+        reserve(routing, grouping_bytes(int(n), routes));
+        list_residents();
         if (m.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
@@ -625,6 +632,16 @@ struct Core {
         if (ahead && !ahead->active()) { ahead.reset(); }
         if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
+        }
+        if (!m.blocks.empty()) {
+            const std::size_t space = block_workspace(std::numeric_limits<int>::max());
+            block_space             = std::make_unique<WorkspaceArena>(space);
+            memory.workspace_bytes += space;
+            if (side.stream) {
+                const std::size_t few = block_workspace(kernels::projection_tokens);
+                side.block_space      = std::make_unique<WorkspaceArena>(few);
+                memory.workspace_bytes += few;
+            }
         }
         if (const auto& lora = options.lora) {
             if (lora->sites.size() != model.layers.size() || lora->adapters == 0 ||
@@ -688,7 +705,7 @@ struct Core {
                 const std::size_t kept = peer.elastic ? std::size_t(kept_tokens) : n;
                 peer.local        = DeviceBuffer(kept * routes * sizeof(int));
                 peer.intermediate = DeviceBuffer(kept * routes * width * sizeof(B));
-                peer.workspace = DeviceBuffer(kernels::expert_workspace_bytes<G>(int(kept), routes));
+                peer.workspace         = DeviceBuffer(grouping_bytes(int(kept), routes));
             }
             plan_place();
         }
@@ -703,7 +720,7 @@ struct Core {
             // but the delivery's two transfer banks.
             const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
             const std::uint64_t lent =
-                borrows ? borrowed_bytes(span_tokens) + 2 * expert_slot() * held : 0;
+                borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
@@ -762,7 +779,8 @@ struct Core {
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
             if (dma_share < 1) {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
-                cpu_experts = std::make_unique<CpuExperts>(latent, width, routes, model.tiled);
+                cpu_experts = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
+                                                           bank_formats());
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
@@ -778,7 +796,8 @@ struct Core {
                 peer.cpu                   = {};
                 if (dma_share < 1 && threads[r] != 0) {
                     const int most       = (kernels::grouped_pairs - 1) / routes;
-                    peers[r].cpu = std::make_unique<CpuExperts>(latent, width, routes, model.tiled);
+                    peers[r].cpu = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
+                                                                bank_formats());
                     peer.cpu.products      = peers[r].cpu.get();
                     peer.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
                     peer.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
@@ -957,13 +976,28 @@ struct Core {
         pages->trim(slot, std::max(tokens, sequences.at(slot).position));
     }
 
-    // An expert's bytes in a device slot.
-    std::uint64_t expert_slot() const {
+    // The bytes of one expert of a bank in a device slot. The banks of a GGUF differ in their
+    // formats, so in their experts' sizes.
+    static std::uint64_t expert_slot(const ExpertBanks& bank) {
         std::uint64_t slot = 0;
-        for (const auto& blob : model.banks.front().delivery.experts.front()) {
+        for (const auto& blob : bank.delivery.experts.front()) {
             slot += (blob.bytes + blob.zero_tail + 255) / 256 * 256;
         }
         return slot;
+    }
+
+    // An expert's bytes in the delivery's transfer banks, each of which holds any layer's experts.
+    std::uint64_t transfer_slot() const {
+        std::uint64_t most = 0;
+        for (const ExpertBanks& bank : model.banks) { most = std::max(most, expert_slot(bank)); }
+        return most;
+    }
+
+    // One expert of every bank.
+    std::uint64_t expert_slots() const {
+        std::uint64_t sum = 0;
+        for (const ExpertBanks& bank : model.banks) { sum += expert_slot(bank); }
+        return sum;
     }
 
     // A call's input to the other devices: its latent rows, then its routes.
@@ -993,8 +1027,7 @@ struct Core {
             const auto own = [&](std::size_t r) -> std::uint64_t {
                 const std::size_t kept = peer_elastic(r) ? std::size_t(kept_tokens) : n;
                 return n * routes * latent * sizeof(B) + input_bytes(int(n)) +
-                       kept * routes * width * sizeof(B) +
-                       kernels::expert_workspace_bytes<G>(int(kept), routes) +
+                       kept * routes * width * sizeof(B) + grouping_bytes(int(kept), routes) +
                        ExpertDeliveryOptions{}.keep_free_bytes;
             };
             const auto free = rank_free_bytes(device);
@@ -1007,7 +1040,7 @@ struct Core {
                           : free[r] > keep           ? double(free[r] - keep)
                                                      : 0.0;
             }
-            const double all = double(expert_slot()) * experts * double(model.banks.size());
+            const double all = double(expert_slots()) * experts;
             weights = rank_delivery_shares(device, room, all);
         }
         if (weights.size() != device.size()) {
@@ -1068,7 +1101,7 @@ struct Core {
         if (chunk < 64) { return chunk; }
         if (model.banks.empty()) { return coded_span(); }
         const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-        const std::uint64_t bank = expert_slot() * held, all = bank * model.banks.size();
+        const std::uint64_t bank = transfer_slot() * held, all = expert_slots() * held;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t fixed = launch_reserve() + (growing ? kKvHeadroom : 0) +
@@ -1164,7 +1197,7 @@ struct Core {
     std::size_t peer_bytes(int n) const {
         const std::size_t pairs = std::size_t(n) * routes;
         return aligned(pairs * sizeof(int)) + aligned(pairs * width * sizeof(B)) +
-               kernels::expert_workspace_bytes<G>(n, routes);
+               grouping_bytes(n, routes);
     }
 
     // Under expert parallelism beside an elastic expert cache, before a prompt call of `n` tokens
@@ -1332,8 +1365,87 @@ struct Core {
         }
     }
 
+    // The tokens of one pass of a wide product over matrices of ggml blocks, whose FP32 sums of
+    // `rows` rows then take at most kBlockSums.
+    static constexpr std::int64_t kBlockSums = 64 << 20;
+
+    static int block_tokens(int rows) {
+        return int(std::clamp<std::int64_t>(kBlockSums / (std::int64_t(rows) * 4), 16, 1024));
+    }
+
+    // The largest workspace of block_products() of up to `tokens` tokens over any of `matrices`
+    // with one input: for each of them as the widest of a call, which sets the tokens of a pass,
+    // all that may join it.
+    static std::size_t block_bytes(std::span<const Matrix* const> matrices, int tokens) {
+        std::size_t most = 0;
+        for (const Matrix* w : matrices) {
+            if (!w->blocks) { continue; }
+            std::vector<ops::detail::GgufShape> shapes;
+            for (const Matrix* other : matrices) {
+                const ninfer::Weight* o = other->blocks;
+                if (o && o->k == w->blocks->k && o->n <= w->blocks->n) {
+                    shapes.push_back({o->qtype, o->n, o->k});
+                }
+            }
+            most =
+                std::max(most, ops::detail::gguf_project_workspace_bytes(
+                                   shapes, 1, std::min(tokens, block_tokens(int(w->blocks->n)))));
+        }
+        return most;
+    }
+
+    std::size_t block_workspace(int tokens) const {
+        std::size_t most = block_bytes(std::array{&model.head}, tokens);
+        const auto layer = [&](const Layer& l) {
+            most =
+                std::max(most, block_bytes(std::array{&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta,
+                                                      &l.gate, &l.idx_q, &l.idx_k, &l.idx_w, &l.up,
+                                                      &l.down, &l.router, &l.compress, &l.expand},
+                                           tokens));
+        };
+        for (const Layer& l : model.layers) { layer(l); }
+        if (model.mtp) {
+            layer(model.mtp->layer);
+            most = std::max(most, block_bytes(std::array{&model.mtp->linear}, tokens));
+        }
+        return most;
+    }
+
+    // Products of matrices in ggml blocks over the same input rows, which are quantized once.
+    void block_products(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
+        int widest = 0;
+        for (const auto& p : parts) { widest = std::max(widest, p.rows); }
+        const int step = block_tokens(widest);
+        for (int first = 0; first < n; first += step) {
+            const int m = std::min(step, n - first);
+            std::array<Tensor, kernels::projection_parts> outs;
+            std::array<ops::detail::GgufProduct, kernels::projection_parts> products;
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                const auto& p  = parts[i];
+                const auto row = std::int64_t(first) * p.rows;
+                auto& product  = products[i];
+                product.weight = p.weights.blocks;
+                if (p.fp32) {
+                    product.f32      = static_cast<float*>(p.out) + row;
+                    product.f32_rows = p.rows;
+                } else {
+                    outs[i]     = Tensor(static_cast<B*>(p.out) + row, DType::BF16, {p.rows, m});
+                    product.out = &outs[i];
+                }
+            }
+            const Tensor in(const_cast<B*>(x) + std::int64_t(first) * cols, DType::BF16, {cols, m});
+            ops::detail::gguf_project(in, std::span(products).first(parts.size()), *block_space,
+                                      stream);
+        }
+    }
+
     void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
                 bool fp32 = false) {
+        if (w.blocks) {
+            const kernels::Projection one{w, out, rows, fp32};
+            block_products(std::span(&one, 1), x, cols, n);
+            return;
+        }
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
@@ -1377,6 +1489,17 @@ struct Core {
 
     // Several matrices over one input: in one launch for a few tokens.
     void linears(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
+        const auto in_blocks = [](const kernels::Projection& p) {
+            return p.weights.blocks != nullptr;
+        };
+        if (std::ranges::any_of(parts, in_blocks)) {
+            std::array<kernels::Projection, kernels::projection_parts> blocks, words;
+            const auto of_blocks = std::ranges::copy_if(parts, blocks.begin(), in_blocks).out;
+            const auto of_words  = std::ranges::remove_copy_if(parts, words.begin(), in_blocks).out;
+            block_products({blocks.begin(), of_blocks}, x, cols, n);
+            if (of_words != words.begin()) { linears({words.begin(), of_words}, x, cols, n); }
+            return;
+        }
         if (n <= kernels::projection_tokens) {
             kernels::project(parts.data(), int(parts.size()), x, cols, n, stream);
             return;
@@ -1672,6 +1795,77 @@ struct Core {
         linear(l.out, a.out, y, hidden, attention_width, n);
     }
 
+    // The formats of each bank's w1 and w2, where some layer's take the GGUF kernels.
+    std::vector<CpuExperts::Formats> bank_formats() const {
+        std::vector<CpuExperts::Formats> formats;
+        if (!model.gguf_experts) { return formats; }
+        formats.resize(std::size_t(model.routed));
+        const auto add = [&](const Layer& l) {
+            if (l.bank >= 0) { formats[std::size_t(l.bank)] = {l.up_format, l.down_format}; }
+        };
+        for (const Layer& l : model.layers) { add(l); }
+        if (model.mtp) { add(model.mtp->layer); }
+        return formats;
+    }
+
+    // The experts' workspace for n tokens (kernels::expert_products, kernels::gguf_experts).
+    std::size_t grouping_bytes(int n, int per_token) const {
+        return std::max(kernels::expert_workspace_bytes<G>(n, per_token),
+                        model.gguf_experts ? kernels::gguf_workspace_bytes<G>(n, per_token) : 0);
+    }
+
+    [[nodiscard]] int held_experts(std::size_t r) const {
+        return model.owners.empty() ? experts : int(model.ends[r + 1] - model.ends[r]);
+    }
+
+    // The GGUF kernels reach every expert through a table of addresses: w1's of a bank, two unused
+    // lists, then w2's.
+    void list_residents() {
+        if (!model.gguf_experts || !model.banks.empty()) { return; }
+        const std::size_t ranks = model.owners.empty() ? 1 : model.owners.front().size();
+        resident_tables.resize(ranks);
+        for (std::size_t r = 0; r < ranks; ++r) {
+            const std::size_t count = std::size_t(held_experts(r));
+            std::vector<const void*> table(std::size_t(model.routed) * 4 * count, nullptr);
+            const auto list = [&](const Layer& l) {
+                if (!l.gguf()) { return; }
+                const auto stride = [](QType format, int rows, int k) {
+                    const auto shape = gguf_block_shape(format);
+                    return std::int64_t(rows) * (k / shape.elements) * shape.bytes;
+                };
+                const void* w1 = l.w1;
+                const void* w2 = l.w2;
+                if (!model.owners.empty()) {
+                    const auto& piece = model.pieces[r][std::size_t(l.bank)];
+                    w1 = piece.w1, w2 = piece.w2;
+                }
+                const auto up     = stride(l.up_format, width, latent),
+                           down   = stride(l.down_format, latent, width);
+                const void** bank = table.data() + std::size_t(l.bank) * 4 * count;
+                for (std::size_t e = 0; e < count; ++e) {
+                    bank[e] = static_cast<const std::byte*>(w1) + std::int64_t(e) * up;
+                    bank[3 * count + e] =
+                        static_cast<const std::byte*>(w2) + std::int64_t(e) * down;
+                }
+            };
+            for (const Layer& l : model.layers) {
+                if (l.bank >= 0) { list(l); }
+            }
+            if (model.mtp) { list(model.mtp->layer); }
+            RankBinding bind(device, r);
+            resident_tables[r] = DeviceBuffer(table.size() * sizeof(void*));
+            resident_tables[r].copy_from_host(table.data(), resident_tables[r].bytes);
+        }
+    }
+
+    // The table of a bank whose experts device rank r keeps whole; null for kernels::Layer's own
+    // MXFP4 rows, which the kernels of experts.cu number from w1 and w2.
+    const void* const* resident(const Layer& l, std::size_t r) const {
+        if (!l.gguf()) { return nullptr; }
+        return static_cast<const void* const*>(resident_tables[r].p) +
+               std::size_t(l.bank) * 4 * std::size_t(held_experts(r));
+    }
+
     // A call whose pairs run one by one, in two stages around the transfer of missing experts.
     bool narrow(int n) const { return n * routes < kernels::grouped_pairs; }
 
@@ -1713,11 +1907,18 @@ struct Core {
                               void* workspace, int n, cudaStream_t on) {
         const auto table = from.tables(l.bank);
         if (narrow(n)) {
-            kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products, n,
-                                       routes, on);
+            const auto stage = [&](const int* which) {
+                if (l.gguf()) {
+                    kernels::gguf_experts<G>(l, table, count, which, x, intermediate, products,
+                                             workspace, n, routes, on);
+                } else {
+                    kernels::narrow_experts<G>(l, table, count, which, x, intermediate, products, n,
+                                               routes, on);
+                }
+            };
+            stage(c.cached_ids);
             from.await(on);
-            kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                       routes, on);
+            stage(c.missing_ids);
         } else {
             from.await(on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
@@ -1749,11 +1950,10 @@ struct Core {
                 Layer piece = l;
                 piece.w1    = model.pieces[r][std::size_t(l.bank)].w1;
                 piece.w2    = model.pieces[r][std::size_t(l.bank)].w2;
-                kernels::expert_products<G>(piece, nullptr, int(last - first), mine,
-                                         reinterpret_cast<const B*>(input),
-                                         peer.products(),
-                                         static_cast<B*>(exchange->part(r)), peer.grouping(), n,
-                                         routes, peer.stream, fast_experts);
+                kernels::expert_products<G>(piece, resident(l, r), int(last - first), mine,
+                                            reinterpret_cast<const B*>(input), peer.products(),
+                                            static_cast<B*>(exchange->part(r)), peer.grouping(), n,
+                                            routes, peer.stream, fast_experts);
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
                 continue;
             }
@@ -1787,14 +1987,14 @@ struct Core {
         const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * routes * width;
         if (!delivery && ranges.empty()) {
-            kernels::moe<G>(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, routes,
-                            stream, fast_experts);
+            kernels::moe<G>(l, resident(l, 0), ids, share, down, tmp, products, sum, routing.p, n,
+                            routes, stream, fast_experts);
         } else {
             if (!delivery) {
                 // Rank 0's piece of the banks (the layer's own w1 and w2).
-                kernels::expert_products<G>(l, nullptr, int(ranges[0].second),
-                                         static_cast<const int*>(local.p), down, tmp, products,
-                                         routing.p, n, routes, stream, fast_experts);
+                kernels::expert_products<G>(l, resident(l, 0), int(ranges[0].second),
+                                            static_cast<const int*>(local.p), down, tmp, products,
+                                            routing.p, n, routes, stream, fast_experts);
             } else {
                 // A narrow call's experts at hand run while the others arrive or the CPU computes
                 // them.
@@ -1831,8 +2031,10 @@ struct Core {
         CUDA_CHECK(cudaEventRecord(forked.event, stream));
         CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
         std::swap(stream, side.stream);
+        std::swap(block_space, side.block_space);
         route(l, routed, down, n);
         routed_experts(l, down, sum, routed, tmp, n);
+        std::swap(block_space, side.block_space);
         std::swap(stream, side.stream);
     }
 
@@ -1844,6 +2046,14 @@ struct Core {
     // Their projections must not take cuBLAS, whose handle runs on one stream.
     bool forks(int n) const { return side.stream && n <= kernels::projection_tokens; }
 
+    // Where the kernels read the embeddings of the tokens `ids`: the numbers and the table of their
+    // rows, or, with a table in ggml blocks, no numbers and its n rows decoded into `rows`.
+    std::pair<const int*, Weight> embedded(const int* ids, int n, B* rows) {
+        if (!model.table) { return {ids, model.embedding}; }
+        ops::detail::table_rows(*model.table, ids, n, rows, hidden, stream);
+        return {nullptr, rows};
+    }
+
     // Only the MTP block's keys, values and index keys survive a target pass.
     // The target token at p pairs with the previous hidden state in cell p-1.
     void advance_draft(Sequence& seq, const int* ids, const int* at, B* current, B* tmp, int n,
@@ -1851,11 +2061,13 @@ struct Core {
         auto& d     = *model.mtp;
         auto& l     = d.layer;
         auto* prior = last_hidden(seq);
-        kernels::draft_input<G>(image ? nullptr : ids, image ? image_input.p : model.embedding, prior,
-                             current, d.norm_e, d.norm_h, tmp, n, stream);
+        B* projected = tmp + 2 * n * hidden;
+        const auto [at_row, rows] =
+            image ? std::pair{static_cast<const int*>(nullptr), Weight(image_input.p)}
+                  : embedded(ids, n, projected);
+        kernels::draft_input<G>(at_row, rows, prior, current, d.norm_e, d.norm_h, tmp, n, stream);
         CUDA_CHECK(cudaMemcpyAsync(prior, current + (n - 1) * hidden, hidden * sizeof(B),
                                    cudaMemcpyDeviceToDevice, stream));
-        B* projected = tmp + 2 * n * hidden;
         linear(d.linear, tmp, projected, hidden, 2 * hidden, n);
         kernels::residual_norm<G>(projected, nullptr, nullptr, l.mixer.norm, nullptr, tmp, n, stream);
         kernels::Attention a{};
@@ -1887,8 +2099,9 @@ struct Core {
         auto* ids       = static_cast<int*>(draft_ids.p);
         auto* state     = static_cast<B*>(draft_state.p);
         const Part part = {&seq, 0, 1, {}};
-        kernels::draft_input<G>(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
-                             d.norm_e, d.norm_h, tmp, 1, stream);
+        const auto [number, row] = embedded(ids + j, 1, sum);
+        kernels::draft_input<G>(number, row, j ? state : last_hidden(seq), nullptr, d.norm_e,
+                                d.norm_h, tmp, 1, stream);
         linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
         const bool forked = forks(1);
         const auto routes = [&] {
@@ -2009,7 +2222,12 @@ struct Core {
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
         B* tmp          = down + chunk * latent;
-        kernels::embed<G>(ids, model.embedding, residual, n, stream);
+        for (int from = 0; from < n; from += model.table ? chunk : n) {
+            const int count         = model.table ? std::min(chunk, n - from) : n;
+            const auto [token, row] = embedded(ids + from, count, x);
+            kernels::embed<G>(token, row, residual + std::int64_t(from) * 3 * hidden, count,
+                              stream);
+        }
         const bool image = model.vision && parts.size() == 1 && n == chunk &&
                            inject(*parts.front().sequence, n, residual);
         if (image && model.mtp) {
@@ -2148,8 +2366,15 @@ struct Core {
         } else {
             CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
             auto* x = static_cast<B*>(scratch.p);
-            linear(model.layers.front().up ? model.layers.front().up : model.head, x,
-                   x + n * hidden, latent, hidden, n);
+            // The first rows of a dense matrix. One in ggml blocks runs whole, so there it is a
+            // matrix of that many rows.
+            const Matrix* one = model.layers.front().up ? &model.layers.front().up : &model.head;
+            if (one->blocks) {
+                one = &std::ranges::find_if(model.layers, [](const Layer& l) {
+                           return bool(l.compress);
+                       })->compress;
+            }
+            linear(*one, x, x + n * hidden, latent, hidden, n);
         }
     }
 
