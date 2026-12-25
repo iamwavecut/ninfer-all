@@ -111,6 +111,12 @@ enum class QType : std::uint16_t {
     // TQ1_G: 48 five-trit bytes, four four-trit bytes, sixteen two-bit gains and two
     // logarithmic scales. Its GGUF wire id overlaps TQ2_T, resolved during conversion.
     GGUF_TQ1_G = 53,
+    // TernaryNet's routed-expert types (its llama.cpp fork, GgufBlocks), whose layouts and digits
+    // ggml-common.h describes. T3_2: 512 values {-1, 0, 1} in four groups of 128, each times one
+    // entry of a fixed grid of 256 FP32 scales. P5_1: 128 values {-2 .. 2} times one binary16 d.
+    // One bank mixes experts of both (ops::GgufExpertTable).
+    GGUF_T3_2 = 54,
+    GGUF_P5_1 = 55,
 };
 
 // Bits a weight of an STQ format; 0 for every other one.
@@ -129,13 +135,19 @@ enum class QType : std::uint16_t {
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
            format == QType::GGUF_MXFP4 || format == QType::GGUF_NVFP4 ||
-           format == QType::GGUF_PTQ1_0 || format == QType::GGUF_TQ1_G ||
+           format == QType::GGUF_PTQ1_0 ||
+           (format >= QType::GGUF_TQ1_G && format <= QType::GGUF_P5_1) ||
            (format >= QType::GGUF_Q1_0 && format <= QType::GGUF_TQP7);
 }
 
 // Agention's trellis types, whose expert rows multiply a rotated input (ops::GgufMoeWeights::rotation).
 [[nodiscard]] constexpr bool is_gguf_trellis(QType format) {
     return format >= QType::GGUF_TQ2_T && format <= QType::GGUF_TQP7;
+}
+
+// The formats of routed experts alone: no dense product, embedding row or shared expert takes them.
+[[nodiscard]] constexpr bool is_gguf_expert_only(QType format) {
+    return is_gguf_trellis(format) || format == QType::GGUF_T3_2 || format == QType::GGUF_P5_1;
 }
 
 struct GgufBlockShape {
@@ -180,6 +192,10 @@ struct GgufBlockShape {
     case QType::GGUF_TQP5: return {128, 42};
     case QType::GGUF_TQP6: return {128, 50};
     case QType::GGUF_TQP7: return {128, 58};
+    case QType::GGUF_T3_2:
+        return {512, 108};
+    case QType::GGUF_P5_1:
+        return {128, 40};
     default: return {};
     }
 }

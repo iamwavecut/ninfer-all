@@ -65,7 +65,7 @@ constexpr Format kFormats[] = {
     {"Q5_1", gguf::GgmlType::Q5_1},       {"TQ2_T", gguf::GgmlType::TQ2_T},
     {"TQK6", gguf::GgmlType::TQK6},       {"TQK7", gguf::GgmlType::TQK7},
     {"TQP5", gguf::GgmlType::TQP5},       {"TQP6", gguf::GgmlType::TQP6},
-    {"TQP7", gguf::GgmlType::TQP7},
+    {"TQP7", gguf::GgmlType::TQP7},       {"T3_2", gguf::GgmlType::T3_2},
 };
 
 std::vector<std::string> split(const std::string& text) {

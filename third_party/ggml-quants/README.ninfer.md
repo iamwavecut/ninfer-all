@@ -26,6 +26,12 @@ the state definitions and the int8 codebook in `ggml-common.h` and the lane deco
 NInfer keeps none of its encoders. The matrix tile loader (`ggml_cuda_mmq_load_tiles_tq`) and the Ampere and
 Pascal config entries, copied from IQ2_XXS's, are NInfer's. They run for routed experts only.
 
+TernaryNet's T3_2 and P5_1 (GGML types 67 and 64) come from [its llama.cpp](https://github.com/TernaryNet/llama.cpp),
+branch `qwen4`, under the same license: the block structs and the scale grid in `ggml-common.h`. The decoders in
+`ggml-cuda/ternary.cuh`, the matrix tile loader and the config entries are NInfer's. They run for routed experts only, and the
+kernels of T3_2 take a P5_1 expert where bit 0 of its pointer is set. NInfer keeps none of TernaryNet's encoders. Its U27_1 and
+U81_1 matrices become Q5_0 and Q8_0 blocks when they are converted.
+
 NInfer compiles ggml's integer tensor-core matrix multiplication (`ggml-cuda/mmq.cuh`) and its
 dequantizers through the bridge in `src/ops/linear/gguf/`, as a separate archive, and keeps only the
 headers that code includes. Products of up to eight tokens use NInfer's own kernel

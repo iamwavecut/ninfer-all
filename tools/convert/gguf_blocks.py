@@ -50,13 +50,13 @@ import numpy as np
 import torch
 
 from tools.artifact.codecs.fp8_row import encode_fp8_row_interleaved
-from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
+from tools.artifact.formats import GGUF_FORMATS_BY_TYPE, GGUF_P5_1, GGUF_T3_2
 
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
 from .rotated_gguf import (TERNARY_TYPES, Rotation, is_rotated, read_rotation, ternary_rows)
 from .sources.gguf import (TYPE_BF16, TYPE_F8_E4M3, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, TYPE_TQ1_G, GGUFFile,
-                           decode_ptq1_0)
+                           decode_ptq1_0, lane_trits)
 from .sources.logical import EncodedRows, LogicalSource, array_source, select_rows
 from .ternary import (
     ATTENTION_HEAD_DIM,
@@ -692,16 +692,56 @@ def dequantize_tq1_g(blocks: np.ndarray) -> np.ndarray:
     return digits.reshape(len(blocks), -1)
 
 
+# T3_2's scales: code k stands for fp32(2^((k - 328) / 32)), code 0 for zero.
+T3_2_GRID = np.exp2((np.arange(256, dtype=np.float64) - 328) / 32).astype(np.float32)
+T3_2_GRID[0] = 0.0
+
+
+def dequantize_t3_2(blocks: np.ndarray) -> np.ndarray:
+    """TernaryNet T3_2 rows: 512 values {-1, 0, 1} per 108-byte block in four groups of 128, group s
+    times the grid's entry at byte s; its digits are bytes 4 + 2 s and 5 + 2 s (four a byte) and the
+    24 bytes from 12 + 24 s (five a byte), in `lane_trits` order."""
+
+    b = np.ascontiguousarray(blocks).reshape(-1, 108)
+    trits = lane_trits(b[:, 12:].reshape(-1, 4, 24), b[:, 4:12].reshape(-1, 4, 2))
+    values = (trits.astype(np.float32) - 1) * T3_2_GRID[b[:, :4]][..., None]
+    return values.reshape(blocks.shape[0], -1)
+
+
+def dequantize_p5_1(blocks: np.ndarray) -> np.ndarray:
+    """TernaryNet P5_1 rows: 128 values {-2 .. 2} times a binary16 d per 40-byte block, d last.
+
+    Each 32 values of chunk c have bytes a_j = 8 c + j and b_j = 8 c + 4 + j (j < 4) and three bits
+    12 c + 3 j of the 48-bit little-endian word at byte 32. The upper seven bits of a_j hold values
+    j, 4 + j, 8 + j and those of b_j values 12 + j, 16 + j, 20 + j as fractions of 256 in base 5; the
+    bytes' lowest bits and the three bits above them, times 8, hold 24 + j and 28 + j."""
+
+    b = np.ascontiguousarray(blocks).reshape(-1, 40).astype(np.uint16)
+    a, c = (b[:, :32].reshape(-1, 4, 2, 4)[:, :, i] for i in (0, 1))
+    wide = np.ascontiguousarray(blocks).reshape(-1, 40)[:, 32:].copy().view("<u8")
+    pair = (wide >> np.arange(0, 48, 3, dtype=np.uint64)).astype(np.uint16).reshape(-1, 4, 4) & 7
+    digits = []
+    for fraction, count in ((a & 0xFE, 3), (c & 0xFE, 3), ((a & 1 | (c & 1) << 1 | pair << 2) << 3, 2)):
+        for _ in range(count):
+            scaled = fraction * 5
+            digits.append(scaled >> 8)
+            fraction = scaled & 0xFF
+    codes = np.stack(digits, axis=2).reshape(-1, 128).astype(np.float32) - 2
+    d = np.ascontiguousarray(blocks).reshape(-1, 40)[:, 38:].copy().view("<f2").astype(np.float32)
+    return (codes * d).reshape(blocks.shape[0], -1)
+
+
 _LOCAL_DECODERS = {GGML_Q2_0: dequantize_q2_0, GGML_Q4_0: dequantize_q4_0,
                    GGML_Q8_0: dequantize_q8_0, GGML_MXFP4: dequantize_mxfp4,
                    GGML_NVFP4: dequantize_nvfp4, GGML_Q1_0: dequantize_q1_0,
-                   TYPE_PTQ1_0: dequantize_ptq1_0, TYPE_TQ1_G: dequantize_tq1_g}
+                   TYPE_PTQ1_0: dequantize_ptq1_0, TYPE_TQ1_G: dequantize_tq1_g,
+                   GGUF_T3_2.ggml_type: dequantize_t3_2, GGUF_P5_1.ggml_type: dequantize_p5_1}
 
 
 def dequantize_blocks(type_id: int, blocks: np.ndarray) -> torch.Tensor:
     """FP32 values ``[rows, columns]`` of encoded ggml rows ``blocks`` (``uint8 [rows, row
     bytes]``) of block type `type_id`: local decoders for Q1_0, Q2_0, Q4_0, Q8_0, MXFP4, NVFP4,
-    PTQ1_0 and TQ1_G, gguf-py's for the others."""
+    PTQ1_0, TQ1_G, T3_2 and P5_1, gguf-py's for the others."""
 
     rows = blocks.shape[0]
     local = _LOCAL_DECODERS.get(type_id)
@@ -731,6 +771,8 @@ def _dequantize_rows(gguf: GGUFFile, tensor: str, blocks: np.ndarray) -> torch.T
 
 # Agention's trellis types (artifact formats gguf_tq2_t .. gguf_tqp7).
 TRELLIS_TYPES = frozenset(range(144, 150))
+# The types with products in routed experts alone: the trellis blocks and TernaryNet's T3_2 and P5_1.
+EXPERT_TYPES = TRELLIS_TYPES | {GGUF_T3_2.ggml_type, GGUF_P5_1.ggml_type}
 TRELLIS_STATE_BITS = "agention.trellis.state_bits"
 
 
@@ -765,16 +807,16 @@ def block_source(
 
     An NVFP4 matrix whose product llama.cpp multiplies by a factor of its own (matrix_multiplier) is
     an error unless the caller, which passes ``scaled``, stores that factor. So is a matrix over
-    rotated inputs (refuse_rotated) unless the caller passes ``rotated``. Trellis blocks have
+    rotated inputs (refuse_rotated) unless the caller passes ``rotated``. EXPERT_TYPES have
     products in routed experts alone.
     """
 
     if not rotated:
         refuse_rotated(gguf.kv, tensor)
-    if gguf.info(tensor).type_id in TRELLIS_TYPES:
-        if not tensor.endswith("_exps.weight"):
+    if gguf.info(tensor).type_id in EXPERT_TYPES:
+        if not tensor.endswith(("_exps.weight", "_exps_hi.weight")):
             raise ValueError(f"{tensor}: {gguf.info(tensor).type_name} outside the routed experts")
-        if gguf.kv.get(TRELLIS_STATE_BITS, 15) != 15:
+        if gguf.info(tensor).type_id in TRELLIS_TYPES and gguf.kv.get(TRELLIS_STATE_BITS, 15) != 15:
             raise ValueError(f"{gguf.path}: {TRELLIS_STATE_BITS} = {gguf.kv[TRELLIS_STATE_BITS]!r}, "
                              "expected 15")
     factors = None if scaled else matrix_multiplier(gguf, tensor)

@@ -42,6 +42,7 @@ enum class GgmlType : int {
     NVFP4   = 40,
     Q1_0    = 41,
     Q2_0    = 42,
+    T3_2    = 67,  // TernaryNet's ternary experts, among them P5_1 ones (moe_experts.h)
     PTQ1_0  = 143, // PrismML's ternary blocks (dense products only)
     TQ2_T   = 144, // Agention's trellis types (routed experts only)
     TQK6    = 145,
@@ -61,9 +62,9 @@ struct BlockShape {
 // Streaming multiprocessors of the current device (cached per device).
 [[nodiscard]] int multiprocessor_count();
 
-// Agention's trellis types.
-[[nodiscard]] constexpr bool is_trellis(GgmlType type) {
-    return type >= GgmlType::TQ2_T && type <= GgmlType::TQP7;
+// Agention's trellis types and T3_2, which have products over routed experts only.
+[[nodiscard]] constexpr bool is_expert_only(GgmlType type) {
+    return (type >= GgmlType::TQ2_T && type <= GgmlType::TQP7) || type == GgmlType::T3_2;
 }
 // Whether the integer tensor-core prefill kernel exists for the type's dense products. IQ1_M's and
 // MXFP4's wide dense products dequantize and take a BF16 GEMM; IQ1_M's routed experts do have one

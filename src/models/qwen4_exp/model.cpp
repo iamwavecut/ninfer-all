@@ -699,11 +699,31 @@ bool fp8_text_experts(const artifact::Reader& reader) {
            reader.geometry(gate->second.parts.front().object).format == QType::FP8_E4M3FN_ROW_BF16;
 }
 
+// Whether the first routed expert of the block at `prefix` is stored in TernaryNet's formats, whose
+// CPU rows and per-expert sizes the host and disk placements do not have yet.
+bool ternary_experts(const artifact::Reader& reader, const std::string& prefix) {
+    const auto found = reader.directory().bindings.find(prefix + "experts/0/gate");
+    if (found == reader.directory().bindings.end() || found->second.parts.empty()) { return false; }
+    const QType format = reader.geometry(found->second.parts.front().object).format;
+    return format == QType::GGUF_T3_2 || format == QType::GGUF_P5_1;
+}
+
+[[noreturn]] void throw_undivided() {
+    throw std::invalid_argument(
+        "this artifact's matrices are ternary or stored in a rotated basis: it "
+        "runs on one device or in pipeline stages (--devices without "
+        "--tensor-parallel)");
+}
+
 MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
                     ExpertResidency residency, std::span<const double> split = {},
                     bool stream_fp8 = false) {
     const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
     const std::string m = p + "moe/", input = p + "ffn_input";
+    if (residency != ExpertResidency::Device && ternary_experts(b.binder.reader(), m)) {
+        throw std::invalid_argument("ternary routed experts run from device memory: "
+                                    "--expert-residency device");
+    }
     MoeWeights out;
     out.router       = b.parameter(m + "router", {c.num_experts, h}, {input});
     out.shared_score = b.parameter(m + "shared_score", {1, h}, {input});
@@ -1081,6 +1101,7 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     experts.latent_moe.reset();
     experts.expert_output_scales = false;
     experts.expert_rotation      = false;
+    experts.shared_expert_rotation = false;
     // Keep the draft layer resident for streamed FP8 text experts. GGUF draft
     // experts beside GGUF text use their own pool, as before. Native draft experts
     // beside GGUF text (UD-Q8_K_XL) always stay on the device.
@@ -1461,11 +1482,15 @@ ops::WeightInput Model::input(WeightId id, std::string_view use_name) const {
     if (use == parameter.uses.end()) {
         throw std::invalid_argument(parameter.name + ": no use " + std::string(use_name));
     }
-    if (use->hadamard_signs) {
-        throw std::invalid_argument(parameter.name +
-                                    ": Hadamard-rotated matrices are not supported");
-    }
     ops::WeightInput result{parameter.view, use->policy, use->activation_input_divisor};
+    if (use->hadamard_signs) {
+        // The input the executor rotates (Projection::signs): a whole matrix's, since a rotated
+        // artifact has no tensor-parallel pieces.
+        const auto& signs = weight(*use->hadamard_signs).view;
+        result.basis =
+            HadamardSigns{replicas_.on_rank(bound_, *use->hadamard_signs, parameter.rank),
+                          static_cast<std::int32_t>(qwen3_5::hadamard_block(signs.shape))};
+    }
     if (use->input_columns) {
         result.input_columns = replicas_.on_rank(bound_, *use->input_columns, parameter.rank);
     }
@@ -1630,6 +1655,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         if (!options.stage_layers.empty()) {
             throw std::invalid_argument("--tensor-parallel and --stage-layers exclude each other");
+        }
+        // Their middles and mixer inputs rotate in blocks that a device's share would cut, and the
+        // ranks' expert tables take one block type.
+        if (config.shared_expert_rotation || ternary_experts(reader, "text/layers/0/moe/")) {
+            throw_undivided();
         }
     }
     artifact::Binder binder(reader);
@@ -1916,6 +1946,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     for (const auto& record : reader.directory().files) {
         files.push_back(record.path ? options.artifact.parent_path() / *record.path
                                     : options.artifact);
+    }
+    if (!options.tensor_split.empty() &&
+        std::any_of(b.weights.begin(), b.weights.end(), [](const auto& weight) {
+            return std::any_of(weight.uses.begin(), weight.uses.end(),
+                               [](const auto& use) { return use.hadamard_signs.has_value(); });
+        })) {
+        throw_undivided();
     }
     // The FP8 A8 / NVFP4 A4 permissions a stored weight asked for, and what this load did with
     // them: one line per load so the serve log shows the activation policy that is live. An

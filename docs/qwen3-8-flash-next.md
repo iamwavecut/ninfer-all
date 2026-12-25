@@ -74,7 +74,8 @@ the blocks, stores the signs as `moe/input_signs` and `moe/middle_signs` in ever
 `expert_rotation` in the text config. The routed experts then read `H D m` for `gate` and `up` and
 `H D middle` for `down`, each rounded to BF16, on the GPU, on the CPU share and in every tensor-parallel
 part; the shared expert, router and MTP block read their inputs as in the other releases. The recipe
-refuses a file whose rotated tensors are not exactly the text layers' expert banks.
+refuses a file that rotates some of the text layers' expert banks only. TernaryNet's releases rotate the
+shared expert and the mixers' matrices too ([T-Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-ternarynets-ggufs)).
 
 The files without the n-gram table (`noPLE`) need `--ngram-table` as the other table-less models do.
 The release's MTP GGUF converts with `--source mtp=`; its copies of the token table and head are

@@ -52,6 +52,11 @@ TYPE_TQ1_0 = 34
 TYPE_TQ2_0 = 35
 TYPE_F8_E4M3 = 43
 TYPE_Q2_0 = 42
+# TernaryNet's types of 27 and 81 levels (its llama.cpp fork): 128 values of one binary16 scale.
+TYPE_U27_1 = 66
+TYPE_U81_1 = 68
+TYPE_Q5_0 = 6
+TYPE_Q8_0 = 8
 
 # ggml block types stored unchanged in a `gguf_blocks_v1` object, keyed by GGUF type id.
 BLOCK_FORMATS = {
@@ -70,6 +75,8 @@ TYPE_NAMES = {
     TYPE_TQ1_0: "TQ1_0",
     TYPE_TQ2_0: "TQ2_0",
     TYPE_F8_E4M3: "F8_E4M3",
+    TYPE_U27_1: "U27_1",
+    TYPE_U81_1: "U81_1",
     **{
         type_id: fmt.name.removeprefix("gguf_").upper()
         for type_id, fmt in BLOCK_FORMATS.items()
@@ -90,6 +97,8 @@ BLOCK_GEOMETRY = {
     TYPE_TQ1_0: (256, 54),
     TYPE_TQ2_0: (256, 66),
     TYPE_F8_E4M3: (1, 1),
+    TYPE_U27_1: (128, 80),
+    TYPE_U81_1: (128, 108),
     **{
         type_id: (fmt.block_elements, fmt.block_bytes)
         for type_id, fmt in BLOCK_FORMATS.items()
@@ -97,9 +106,11 @@ BLOCK_GEOMETRY = {
 }
 # Types whose tensors GGUFFile presents as another type, converted as they are read without changing
 # a value: TQ1_0 and TQ2_0 as Q2_0 (each 256-value scale repeated for its four 64-value blocks),
-# F8_E4M3 as BF16. PTQ1_0 has dense products of its own; a routed-expert bank (`*_exps.weight`) of
-# it becomes Q2_0.
-STORED_AS = {TYPE_TQ1_0: TYPE_Q2_0, TYPE_TQ2_0: TYPE_Q2_0, TYPE_F8_E4M3: TYPE_BF16}
+# F8_E4M3 as BF16, U27_1 (codes -13 .. 13) as Q5_0 and U81_1 (-40 .. 40) as Q8_0, whose four 32-value
+# blocks repeat the scale. PTQ1_0 has dense products of its own; a routed-expert bank
+# (`*_exps.weight`) of it becomes Q2_0.
+STORED_AS = {TYPE_TQ1_0: TYPE_Q2_0, TYPE_TQ2_0: TYPE_Q2_0, TYPE_F8_E4M3: TYPE_BF16,
+             TYPE_U27_1: TYPE_Q5_0, TYPE_U81_1: TYPE_Q8_0}
 # Types of a GGUF that no product of llama.cpp reads as a weight.
 NOT_WEIGHTS = {9: "Q8_1", 15: "Q8_K", 25: "I16", 28: "F64"}
 TERNARY_GROUP = 128
@@ -508,6 +519,69 @@ def ptq1_0_as_q2_0(blocks: np.ndarray, name: str) -> np.ndarray:
     return _q2_0_blocks((ternary.values[0] + 1).astype(np.uint8), blocks[:, 26:28])
 
 
+def lane_trits(qs: np.ndarray, qh: np.ndarray) -> np.ndarray:
+    """The 128 digits 0 .. 2 of each group of TernaryNet's ternary layout: 24 bytes of five base-3
+    digits and two of four, ``[..., 24]`` and ``[..., 2]`` to ``uint8 [..., 128]``.
+
+    Each 32 values read six bytes and two digits of their own: values 4 i + k are digit i of byte
+    4 c + k (i < 5), 20 + k and 24 + k digit k of bytes 16 + 2 c and 17 + 2 c, 28 and 29 those
+    bytes' digit 4, 30 and 31 digits 2 (c % 2) and 2 (c % 2) + 1 of byte c / 2 of `qh`. Digit t of
+    byte q is ((q 3^t mod 256) 3) >> 8."""
+
+    def digits(bytes_: np.ndarray) -> np.ndarray:
+        scaled = (bytes_[..., None].astype(np.uint16) * _POW3[:5]) & 0xFF
+        return ((scaled * 3) >> 8).astype(np.uint8)
+
+    five, four = digits(qs), digits(qh)
+    out = np.empty((*qs.shape[:-1], 128), dtype=np.uint8)
+    for c in range(4):
+        chunk = out[..., 32 * c:32 * c + 32]
+        chunk[..., :20] = np.moveaxis(five[..., 4 * c:4 * c + 4, :], -1, -2).reshape(
+            *qs.shape[:-1], 20)
+        for half in (0, 1):
+            pair = five[..., 16 + 2 * c + half, :]
+            chunk[..., 20 + 4 * half:24 + 4 * half] = pair[..., :4]
+            chunk[..., 28 + half] = pair[..., 4]
+        chunk[..., 30:] = four[..., c // 2, 2 * (c % 2):2 * (c % 2) + 2]
+    return out
+
+
+def _u_codes(blocks: np.ndarray, parts: int) -> np.ndarray:
+    """The codes of U27_1 (three parts) and U81_1 (four) blocks, ``int16 [blocks, 128]``: a binary16
+    scale, then each part's digits, the most significant part first. Part a stores its four-digit
+    bytes before its five-digit ones, b after, c before, e after."""
+
+    code = np.zeros((blocks.shape[0], 128), dtype=np.int16)
+    for begin, four_first in ((2, True), (28, False), (54, True), (80, False))[:parts]:
+        part = blocks[:, begin:begin + 26]
+        trits = lane_trits(part[:, 2:], part[:, :2]) if four_first else lane_trits(
+            part[:, :24], part[:, 24:])
+        code = code * 3 + trits
+    return code - (3**parts - 1) // 2
+
+
+def u27_1_as_q5_0(blocks: np.ndarray, name: str) -> np.ndarray:
+    """``[blocks, 80]`` U27_1 blocks as ``[blocks, 88]``, four Q5_0 blocks each: the binary16 scale,
+    a word whose bit j is value j's fifth bit, and the low nibbles of value + 16, value j < 16 in
+    the low half of byte j and value j + 16 in its high half."""
+
+    codes = (_u_codes(blocks, 3) + 16).astype(np.uint8).reshape(-1, 4, 32)
+    out = np.empty((blocks.shape[0], 4, 22), dtype=np.uint8)
+    out[..., :2] = blocks[:, None, :2]
+    out[..., 2:6] = np.packbits(codes >> 4, axis=-1, bitorder="little")
+    out[..., 6:] = (codes[..., :16] & 15) | (codes[..., 16:] & 15) << 4
+    return out
+
+
+def u81_1_as_q8_0(blocks: np.ndarray, name: str) -> np.ndarray:
+    """``[blocks, 108]`` U81_1 blocks as ``[blocks, 136]``, four Q8_0 blocks each."""
+
+    out = np.empty((blocks.shape[0], 4, 34), dtype=np.uint8)
+    out[..., :2] = blocks[:, None, :2]
+    out[..., 2:] = _u_codes(blocks, 4).astype(np.int8).view(np.uint8).reshape(-1, 4, 32)
+    return out
+
+
 def _q2_0_blocks(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     """Rows of 64 g two-bit codes and a binary16 scale as g Q2_0 blocks of that scale each."""
 
@@ -539,7 +613,8 @@ def _e4m3_bf16_words() -> np.ndarray:
 _POW3 = np.array([1, 3, 9, 27, 81, 243], dtype=np.uint16)
 _E4M3_BF16 = _e4m3_bf16_words()
 _CONVERSIONS = {TYPE_TQ1_0: tq1_0_as_q2_0, TYPE_TQ2_0: tq2_0_as_q2_0, TYPE_PTQ1_0: ptq1_0_as_q2_0,
-                TYPE_F8_E4M3: f8_e4m3_as_bf16}
+                TYPE_F8_E4M3: f8_e4m3_as_bf16, TYPE_U27_1: u27_1_as_q5_0,
+                TYPE_U81_1: u81_1_as_q8_0}
 
 
 # llama.cpp's name for one shard of a split GGUF (`gguf-split`).
@@ -846,6 +921,8 @@ __all__ = [
     "TYPE_TQ1_G",
     "TYPE_TQ1_0",
     "TYPE_TQ2_0",
+    "TYPE_U27_1",
+    "TYPE_U81_1",
     "TensorInfo",
     "TernaryBlocks",
     "align_up",
@@ -853,5 +930,6 @@ __all__ = [
     "decode_ptq1_0",
     "encode_pq2_0",
     "encode_ptq1_0",
+    "lane_trits",
     "write_gguf",
 ]

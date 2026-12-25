@@ -79,6 +79,13 @@ std::uint32_t load32(const std::uint8_t* p) {
     return value;
 }
 
+// Digit `place` of a byte that holds base-3 digits as a fraction of 256, the first the most
+// significant.
+unsigned base3_digit(unsigned byte, int place) {
+    constexpr unsigned kPow3[5] = {1, 3, 9, 27, 81};
+    return ((byte * kPow3[place] & 0xFFU) * 3U) >> 8;
+}
+
 std::int8_t signed_by(int value, unsigned negative) {
     return static_cast<std::int8_t>(negative ? -value : value);
 }
@@ -170,6 +177,50 @@ void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice
             const std::uint16_t point = tq_lut_i8[trellis_index(format, block + 2, 16 * (slice % 4) + pair)];
             out.weights[2 * pair]     = static_cast<std::int8_t>(point & 255U);
             out.weights[2 * pair + 1] = static_cast<std::int8_t>(point >> 8);
+        }
+        return;
+    }
+    case QType::GGUF_T3_2: {
+        // A 512-value block is four groups of 128 with a scale each, a group four slices.
+        const std::uint8_t* block = row + std::size_t(slice / 16) * 108;
+        const int group = slice / 4 % 4, c = slice % 4;
+        out.factor[0]          = t3_2_grid[block[group]];
+        const std::uint8_t* qs = block + 12 + 24 * group;
+        const unsigned last    = block[4 + 2 * group + c / 2];
+        for (int j = 0; j < 32; ++j) {
+            const int i = j / 4, k = j % 4;
+            unsigned digit = 0;
+            if (i < 5) {
+                digit = base3_digit(qs[4 * c + k], i);
+            } else if (i < 7) {
+                digit = base3_digit(qs[16 + 2 * c + i - 5], k);
+            } else {
+                digit = k < 2 ? base3_digit(qs[16 + 2 * c + k], 4)
+                              : base3_digit(last, 2 * (c % 2) + k - 2);
+            }
+            out.weights[j] = static_cast<std::int8_t>(int(digit) - 1);
+        }
+        return;
+    }
+    case QType::GGUF_P5_1: {
+        // A 128-value block is four slices: 38 code bytes, then d.
+        const std::uint8_t* block = row + std::size_t(slice / 4) * 40;
+        const int c               = slice % 4;
+        out.factor[0]             = half_to_float(load16(block + 38));
+        const std::uint8_t* a     = block + 8 * c;
+        const std::uint64_t high  = load32(block + 32) | std::uint64_t(load16(block + 36)) << 32;
+        for (int j = 0; j < 4; ++j) {
+            const unsigned rest =
+                (a[j] & 1U) | (a[4 + j] & 1U) << 1 | unsigned(high >> (12 * c + 3 * j) & 7U) << 2;
+            const unsigned fractions[3] = {a[j] & 0xFEU, a[4 + j] & 0xFEU, rest << 3};
+            for (int part = 0; part < 3; ++part) {
+                unsigned f = fractions[part];
+                for (int n = 0; n < (part < 2 ? 3 : 2); ++n) {
+                    f *= 5U;
+                    out.weights[12 * part + 4 * n + j] = static_cast<std::int8_t>(int(f >> 8) - 2);
+                    f &= 0xFFU;
+                }
+            }
         }
         return;
     }
@@ -605,7 +656,10 @@ bool gguf_cpu_supported(QType format) noexcept {
     case QType::GGUF_TQK7:
     case QType::GGUF_TQP5:
     case QType::GGUF_TQP6:
-    case QType::GGUF_TQP7: return true;
+    case QType::GGUF_TQP7:
+    case QType::GGUF_T3_2:
+    case QType::GGUF_P5_1:
+        return true;
     default: return false;
     }
 }
@@ -815,15 +869,15 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
     gguf_cpu_detail::rows_scalar(w, x, row_begin, row_end, y, y_stride);
 }
 
-void gguf_cpu_rotate_bf16(std::uint16_t* values, const float* signs, int k) {
-    constexpr int kBlock = 128;
-    for (int at = 0; at < k; at += kBlock) {
-        float v[kBlock];
-        for (int i = 0; i < kBlock; ++i) {
+void gguf_cpu_rotate_bf16(std::uint16_t* values, const float* signs, int k, int block) {
+    const float factor = block == 512 ? 0.044194173824159224F : 0.08838834764831845F;
+    for (int at = 0; at < k; at += block) {
+        float v[512];
+        for (int i = 0; i < block; ++i) {
             v[i] = std::bit_cast<float>(std::uint32_t(values[at + i]) << 16) * signs[at + i];
         }
-        for (int half = 1; half < kBlock; half *= 2) {
-            for (int from = 0; from < kBlock; from += 2 * half) {
+        for (int half = 1; half < block; half *= 2) {
+            for (int from = 0; from < block; from += 2 * half) {
                 for (int i = from; i < from + half; ++i) {
                     const float a = v[i], b = v[i + half];
                     v[i]        = a + b;
@@ -831,8 +885,8 @@ void gguf_cpu_rotate_bf16(std::uint16_t* values, const float* signs, int k) {
                 }
             }
         }
-        for (int i = 0; i < kBlock; ++i) {
-            values[at + i] = gguf_cpu_detail::float_to_bf16(v[i] * 0.08838834764831845F);
+        for (int i = 0; i < block; ++i) {
+            values[at + i] = gguf_cpu_detail::float_to_bf16(v[i] * factor);
         }
     }
 }
