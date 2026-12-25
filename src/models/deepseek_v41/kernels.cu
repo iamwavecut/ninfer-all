@@ -1536,13 +1536,19 @@ constexpr int kMaxTopK    = kMaxExpertsPerToken;
 __global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                              int experts, int top_k, float scale, std::int32_t* __restrict__ ids,
                              float* __restrict__ weights, const float* __restrict__ image_bias,
-                             const std::uint8_t* __restrict__ image, ExpertRouteBias held) {
+                             const std::uint8_t* __restrict__ image, ExpertRouteBias held,
+                             RouteGuard guard) {
     __shared__ float cand[kMaxExperts / 32 * kMaxTopK];
     __shared__ int cand_id[kMaxExperts / 32 * kMaxTopK];
     __shared__ float chosen_s[kMaxTopK];
     __shared__ int chosen_id[kMaxTopK];
     const int t = blockIdx.x, e = threadIdx.x;
-    if (image != nullptr && image[t]) { bias = image_bias; }
+    const bool pictured = image != nullptr && image[t];
+    if (guard.bias != nullptr && guard.tokens[t] != guard.first_token) {
+        bias = pictured ? guard.image_bias : guard.bias;
+    } else if (pictured) {
+        bias = image_bias;
+    }
     float s = 0.0f, mine = -INFINITY;
     if (e < experts) {
         const float x  = logits[std::int64_t(t) * experts + e];
@@ -2182,17 +2188,22 @@ void attention_output(const __nv_bfloat16* o, int tokens, int heads, int groups,
 
 void route(const float* logits, const float* bias, int tokens, int experts, int top_k, float scale,
            std::int32_t* ids, float* weights, cudaStream_t stream, const float* image_bias,
-           const std::uint8_t* image, const ExpertRouteBias& held) {
+           const std::uint8_t* image, const ExpertRouteBias& held, const RouteGuard& guard) {
     if (experts > kMaxExperts || top_k > kMaxTopK || top_k > experts) {
         throw std::invalid_argument("deepseek_v41 route: at most 16 of 512 experts");
     }
     if (image != nullptr && image_bias == nullptr) {
         throw std::invalid_argument("deepseek_v41 route: image tokens need the image bias");
     }
+    if (guard.bias != nullptr &&
+        (guard.tokens == nullptr || (image != nullptr && guard.image_bias == nullptr))) {
+        throw std::invalid_argument(
+            "deepseek_v41 route: a guard needs the rows' tokens, and beside "
+            "image tokens its image bias");
+    }
     if (tokens <= 0) { return; }
-    route_kernel<<<tokens, (experts + 31) / 32 * 32, 0, stream>>>(logits, bias, experts, top_k, scale,
-                                                                  ids, weights, image_bias, image,
-                                                                  held);
+    route_kernel<<<tokens, (experts + 31) / 32 * 32, 0, stream>>>(
+        logits, bias, experts, top_k, scale, ids, weights, image_bias, image, held, guard);
     check_launch("route");
 }
 

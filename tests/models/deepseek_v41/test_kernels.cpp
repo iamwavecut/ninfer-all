@@ -29,7 +29,8 @@
 //  - the grouped output projection of one to eight tokens as one vector product over the groups:
 //    every value the bits of its group's own vector product (Q5_K).
 //  - route (ties to the lower id, the softplus branch past 20, image rows by the image routing
-//    bias; a NaN row takes experts 0..top_k-1, the other rows select as without it),
+//    bias, the rows of a guard; a NaN row takes experts 0..top_k-1, the other rows select as
+//    without it),
 //    clamped_swiglu (the clamps, rows scaled per token), clamped_swiglu_matrix (the bytes
 //    gguf::quantize_moe_matrix_activation writes over clamped_swiglu's middles, every schedule
 //    and NVFP4's 4-bit activations on Blackwell),
@@ -1919,8 +1920,11 @@ void attention_output(bool token_major, std::mt19937& rng) {
 
 // The router of `tokens` rows; with `ties`, no bias and row t's logits equal in the experts e with
 // e % 7 == t % 7 and below them elsewhere: that group's lowest ids, across warps.
-// With `images`, every third row is an image's, which selects by the image routing bias.
-void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int top = kTopK) {
+// With `images`, every third row is an image's, which selects by the image routing bias. With
+// `guard`, only every fourth row holds the first token: the others rank the experts below 8 and
+// each row's highest logit's expert last, image rows from their own bias.
+void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int top = kTopK,
+           bool guard = false) {
     std::normal_distribution<float> normal(0.0f, 2.0f);
     std::uniform_real_distribution<float> uniform(-0.1f, 0.1f);
     std::vector<float> logits(std::size_t(tokens) * kExperts), bias(kExperts), image_bias(kExperts);
@@ -1937,24 +1941,37 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int to
         logits[std::size_t(t) * kExperts + (t * 37) % kExperts] = 25.0f;
     }
     const float scale = 1.5f;
+    std::vector<float> guard_bias = bias, guard_image_bias = image_bias;
+    std::vector<std::int32_t> row_tokens(static_cast<std::size_t>(tokens));
+    for (int t = 0; t < tokens; ++t) { row_tokens[std::size_t(t)] = t % 4 == 0 ? 7 : 100 + t; }
+    for (int i = 0; i < 8 + tokens; ++i) {
+        const auto e        = std::size_t(i < 8 ? i : ((i - 8) * 37) % kExperts);
+        guard_bias[e]       = -1.0e4f;
+        guard_image_bias[e] = -1.0e4f;
+    }
     DeviceBuffer dl = upload(logits), db = upload(bias), di = upload(image_bias),
-                 dm = upload(image), ids(std::size_t(tokens) * top * 4),
+                 dm = upload(image), dg = upload(guard_bias), dgi = upload(guard_image_bias),
+                 dt = upload(row_tokens), ids(std::size_t(tokens) * top * 4),
                  weights(std::size_t(tokens) * top * 4);
     k::route(as<float>(dl), as<float>(db), tokens, kExperts, top, scale, as<std::int32_t>(ids),
              as<float>(weights), nullptr, images ? as<float>(di) : nullptr,
-             images ? as<std::uint8_t>(dm) : nullptr);
+             images ? as<std::uint8_t>(dm) : nullptr, {},
+             guard ? k::RouteGuard{as<float>(dg), as<float>(dgi), as<std::int32_t>(dt), 7}
+                   : k::RouteGuard{});
     sync("route");
     const auto got_ids = download<std::int32_t>(ids, std::size_t(tokens) * top);
     const auto got_w   = download<float>(weights, std::size_t(tokens) * top);
     std::size_t wrong = 0, close = 0;
     double worst = 0.0;
     for (int t = 0; t < tokens; ++t) {
+        const bool guarded   = guard && row_tokens[std::size_t(t)] != 7;
+        const auto& row_bias = image[std::size_t(t)] ? (guarded ? guard_image_bias : image_bias)
+                                                     : (guarded ? guard_bias : bias);
         std::vector<double> s(kExperts), sel(kExperts);
         for (int e = 0; e < kExperts; ++e) {
             s[std::size_t(e)] =
                 std::sqrt(std::log1p(std::exp(double(logits[std::size_t(t) * kExperts + e]))));
-            sel[std::size_t(e)] =
-                s[std::size_t(e)] + (image[std::size_t(t)] ? image_bias : bias)[std::size_t(e)];
+            sel[std::size_t(e)] = s[std::size_t(e)] + row_bias[std::size_t(e)];
         }
         std::vector<int> order(kExperts);
         std::iota(order.begin(), order.end(), 0);
@@ -1980,7 +1997,7 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int to
     }
     report(wrong == 0 && worst <= 1e-5 && (tokens < 4 || close * 4 <= std::size_t(tokens)),
            std::string("route ") + (ties ? "ties" : std::to_string(tokens) + " rows") +
-               (images ? " with image rows" : "") + ": " +
+               (images ? " with image rows" : "") + (guard ? " and a guard" : "") + ": " +
                std::to_string(wrong) + " wrong ids, weights " + num(worst) + ", " +
                std::to_string(close) + " rows too close to judge");
 }
@@ -2928,6 +2945,9 @@ int main() {
         route(9, true, rng);
         route(9, false, rng, true);
         route(9, false, rng, true, 16);
+        route(1, false, rng, false, kTopK, true);
+        route(40, false, rng, false, kTopK, true);
+        route(9, false, rng, true, 16, true);
         route_nan(rng);
         swiglu(5, true, rng);
         swiglu(3, false, rng);

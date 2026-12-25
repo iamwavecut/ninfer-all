@@ -498,15 +498,18 @@ int run_tests() {
         const auto defaults = parse({"ninfer-cli", "model.ninfer", "--prompt", "x"});
         failures += check(defaults.ngram_table.dedupe && defaults.ngram_table.read_ahead &&
                               defaults.prompt_routes.prefill_tail == ninfer::PrefillTail::Exact &&
-                              defaults.prompt_routes.iq1m_expert_matrix,
+                              defaults.prompt_routes.iq1m_expert_matrix &&
+                              !defaults.prompt_routes.first_token_expert_guard,
                           "CLI did not default to deduplicated, read-ahead Engram rows, the exact "
-                          "prefill tail and IQ1_M experts on the matrix kernel");
+                          "prefill tail, IQ1_M experts on the matrix kernel and no first-token "
+                          "expert guard");
         const auto off = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--ngram-dedupe",
                                 "off", "--ngram-read-ahead", "off", "--prefill-tail", "full",
-                                "--iq1m-experts", "vector"});
+                                "--iq1m-experts", "vector", "--bos-expert-guard"});
         failures += check(!off.ngram_table.dedupe && !off.ngram_table.read_ahead &&
                               off.prompt_routes.prefill_tail == ninfer::PrefillTail::Full &&
-                              !off.prompt_routes.iq1m_expert_matrix,
+                              !off.prompt_routes.iq1m_expert_matrix &&
+                              off.prompt_routes.first_token_expert_guard,
                           "CLI did not preserve the n-gram read and prompt route switches");
         const auto rows = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--prefill-tail",
                                  "512"});
