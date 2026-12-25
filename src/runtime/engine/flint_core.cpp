@@ -157,7 +157,8 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::flint::default_expert_split(
-                reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine);
+                reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine,
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const auto config = models::flint::parse_text_config(

@@ -174,6 +174,7 @@ private:
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
                                                        std::span<const std::uint64_t> free_bytes,
                                                        std::span<const double> speed,
-                                                       const std::filesystem::path& dspine = {});
+                                                       const std::filesystem::path& dspine  = {},
+                                                       std::optional<std::uint64_t> reserve = {});
 
 } // namespace ninfer::models::flint

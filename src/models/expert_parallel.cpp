@@ -24,29 +24,46 @@ std::uint64_t stored_bytes(const artifact::Reader& reader,
     return total;
 }
 
+std::vector<double> expert_capacities(std::span<const std::uint64_t> free_bytes,
+                                      std::uint64_t first, std::uint64_t divided,
+                                      std::optional<std::uint64_t> reserve) {
+    // Beside the weights: the sequences' state, KV and the activation planes on rank 0, a peer's
+    // planes, workspace and exchange buffers.
+    constexpr std::uint64_t kFirstMargin = 3ULL << 30, kPeerMargin = 1ULL << 30;
+    std::vector<double> capacity(free_bytes.size());
+    double peers = 0.0;
+    for (std::size_t rank = free_bytes.size(); rank-- > 0;) {
+        std::uint64_t room       = free_bytes[rank];
+        const std::uint64_t kept = rank == 0 ? reserve.value_or(kFirstMargin) : kPeerMargin;
+        room -= std::min(room, kept);
+        if (rank == 0) { room -= std::min(room, first); }
+        capacity[rank] = double(room) / double(divided);
+        if (rank != 0) { peers += capacity[rank]; }
+    }
+    if (!capacity.empty()) {
+        // An expert on every rank, and with `reserve` on rank 0 what the peers leave (past their
+        // room by more than the sum's rounding).
+        capacity.front() =
+            std::max(capacity.front(), (reserve ? std::max(0.0, 1.0 - peers) : 0.0) + 1e-6);
+    }
+    return capacity;
+}
+
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          const std::function<bool(std::string_view)>& loaded,
                                          const std::function<bool(std::string_view)>& expert,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed,
+                                         std::optional<std::uint64_t> reserve) {
     if (free_bytes.size() < 2 || speed.size() != free_bytes.size()) {
         throw std::invalid_argument("an expert split needs the free bytes and speed of each rank");
     }
-    // State, workspace and the CUDA context beside the weights: the sequences' state and the
-    // activation planes on rank 0, a peer's planes, workspace and exchange buffers.
-    constexpr std::uint64_t kFirstMargin = 3ULL << 30, kPeerMargin = 1ULL << 30;
     const std::uint64_t divided =
         stored_bytes(reader, [&](std::string_view name) { return loaded(name) && expert(name); });
     const std::uint64_t first =
         stored_bytes(reader, [&](std::string_view name) { return loaded(name) && !expert(name); });
     if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
-    std::vector<double> capacity(free_bytes.size());
-    for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {
-        const std::uint64_t whole = rank == 0 ? kFirstMargin + first : kPeerMargin;
-        capacity[rank] =
-            free_bytes[rank] > whole ? double(free_bytes[rank] - whole) / double(divided) : 0.0;
-    }
-    return fill_shares(speed, capacity);
+    return fill_shares(speed, expert_capacities(free_bytes, first, divided, reserve));
 }
 
 ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,

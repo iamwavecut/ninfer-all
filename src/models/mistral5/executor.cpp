@@ -1282,7 +1282,7 @@ struct Core {
     // residual rows and a layer's words take at most half the free memory.
     std::uint32_t coded_span() const {
         const std::uint32_t chunk = options.prefill_chunk;
-        if (!model.coded) { return chunk; }
+        if (!model.coded || !options.wide_spans) { return chunk; }
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t words = std::uint64_t(layer_values()) * sizeof(B);

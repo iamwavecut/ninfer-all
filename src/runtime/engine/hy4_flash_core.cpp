@@ -216,7 +216,8 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
-                reader, rank_free_bytes(device), rank_copy_bandwidth(device));
+                reader, rank_free_bytes(device), rank_copy_bandwidth(device),
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
