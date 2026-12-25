@@ -151,6 +151,13 @@ struct IndexerScoreArgs {
 };
 void indexer_scores(const IndexerScoreArgs& args, cudaStream_t stream);
 
+// The same scores of a prompt's run, one sequence at positions first_position + t, as FP32 matrix
+// products over tiles of tokens and pools; the rows of the tokens before `first_token`, whose
+// attention reads every key, stay as they are.
+[[nodiscard]] std::size_t indexer_prompt_scores_bytes(int index_heads, int index_dim);
+void indexer_prompt_scores(const IndexerScoreArgs& args, int first_position, int first_token,
+                           void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
 // Select top `n_top_pool` pools from scores[t][0 .. group), expand each pool g to kpool positions
 // (sorted ascending), and append tail positions [group*kpool .. pos] when select_tail is true.
 // Writes out_pos[t][0..top_k-1] and out_count[t]. When group <= n_top_pool, sets out_count[t] = 0
@@ -188,6 +195,33 @@ struct MlaAttentionArgs {
                                                          int splits);
 void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream);
 
+// The same attention of a prompt's run of tokens, one sequence at positions first_position + t, as
+// matrix products over groups of tokens: a group's queries against the keys its tokens see, the
+// softmax with FP16 weights, and the weighted values. Every head reads the same latent rows, so a
+// group of a sliding window's or a dense prefix's tokens shares one run of keys, and a token of the
+// sparse mode its selected rows, gathered. Weights are held at 2^15 their value, so that FP16
+// keeps those down to 2^-39.
+struct MlaPromptArgs {
+    const __half* q = nullptr; // [T][heads][kv_lora + qk_rope]
+    int tokens = 0, heads = 32, kv_lora = 512, qk_rope = 64;
+    int first_position          = 0;
+    const __half* cache         = nullptr; // the sequence's [slots][kv_lora + qk_rope]
+    int ring                    = 0;       // > 0: a ring of so many slots, at least
+                                           // window_size - 1 + tokens
+    int window_size             = 0;       // > 0: a sliding window
+    int dense_below             = 0;       // sparse mode: positions below it see every key
+    const std::int32_t *vis_pos = nullptr, *vis_count = nullptr; // as in MlaAttentionArgs
+    int top_k          = 0;
+    const float* sinks = nullptr; // [heads]
+    float scale        = 0.0625F;
+    __nv_bfloat16* out = nullptr; // [T][heads][kv_lora]
+};
+
+// The workspace of any mla_prompt_attention() call of up to these sizes.
+[[nodiscard]] std::size_t mla_prompt_attention_bytes(int heads, int kv_lora, int qk_rope, int keys);
+void mla_prompt_attention(const MlaPromptArgs& args, void* workspace, std::size_t workspace_bytes,
+                          cudaStream_t stream);
+
 // out[t][i] = bf16(attn[t][i] * sigmoid(gate[t][i])).
 void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, __nv_bfloat16* out,
                   cudaStream_t stream);
@@ -213,6 +247,9 @@ struct EngramApplyArgs {
     int tokens = 0, streams = 4, hidden = 0;
 };
 void engram_apply(const EngramApplyArgs& args, cudaStream_t stream);
+
+// The most experts a router ranks and gives a token.
+inline constexpr int kMaxRoutedExperts = 1024, kMaxExpertsPerToken = 32;
 
 // Sigmoid + optional bias top-k routing: scores = sigmoid(logits), pick top_k by scores + bias
 // (+ held.bias when device-held), weights = scores[picked] / max(sum, 1e-20) * scale.
