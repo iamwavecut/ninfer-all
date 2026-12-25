@@ -65,13 +65,15 @@ struct HyperConnectionWeights {
 
 // The cluster and narrow schedules accumulate in different orders. For independent
 // decode columns use the schedule of one token for the whole call (up to eight tokens).
-enum class HyperConnectionOrder { Profiled, Decode };
+// DecodeColumns keeps that schedule, and with it the bits of every column, in a call of up to
+// kHyperConnectionColumns tokens, whose matrices are loaded once for all of them.
+enum class HyperConnectionOrder { Profiled, Decode, DecodeColumns };
+inline constexpr std::int32_t kHyperConnectionColumns = 64;
 
 // `inject_weights` must be null exactly when `weights.inject` is absent. Up to eight tokens the
-// products accumulate in FP32 over FP32 activations; wider calls multiply BF16 activations by BF16
-// weights (Q8_0 values rounded to BF16) on the tensor cores. In a 12-bit block the narrow products
-// take a value below the block's range as the difference of two FP32 terms, both far below the
-// block's largest value.
+// products accumulate in FP32 over FP32 activations; wider calls, other than in the DecodeColumns
+// order, multiply BF16 activations by BF16 weights (Q8_0 values rounded to BF16) on the tensor
+// cores.
 void hyper_connection_read(const Tensor& stack, const HyperConnectionWeights& weights, float eps,
                            WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
                            cudaStream_t stream,

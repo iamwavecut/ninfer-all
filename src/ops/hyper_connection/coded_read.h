@@ -2,7 +2,8 @@
 
 // The hyper-connection products over 12-bit BF16 blocks (coded_read.cu;
 // HyperConnectionMatrix::Format::BF16_C12): the down and up products of a read of up to eight
-// tokens, and a matrix decoded to the BF16 words the wider products read.
+// tokens or of independent columns (column_groups.cuh), and a matrix decoded to the BF16 words the
+// wider products read.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -18,7 +19,7 @@ namespace ninfer::ops::detail {
 
 // low [hidden / 8, tokens] = silu(down . normalized / 4) and, for the rows past hidden / 8,
 // inject_out [4, tokens] = 2 sigmoid(inject . normalized / 4), with `rows` of [down; inject]. Each
-// token accumulates in the same order at every `tokens` up to eight.
+// token accumulates in the same order at every `tokens`.
 void launch_coded_down(int hidden, int tokens, const float* normalized, const void* down,
                        const void* inject, int rows, float* low, float* inject_out,
                        cudaStream_t stream);

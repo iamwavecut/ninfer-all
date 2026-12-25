@@ -1,4 +1,5 @@
 #include "ops/hyper_connection/coded_bf16.cuh"
+#include "ops/hyper_connection/column_groups.cuh"
 
 #include "core/arena.h"
 #include "core/device_launch.h"
@@ -38,9 +39,8 @@ __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + __ex
 
 __device__ __forceinline__ float bf16_float(unsigned bits) { return __uint_as_float(bits << 16); }
 
-__device__ __forceinline__ void coded_values(unsigned low0, unsigned low1, unsigned codes,
-                                             unsigned base4, float (&out)[8]) {
-    const uint4 words = coded_words(low0, low1, codes, base4);
+// Eight BF16 words of coded_words as floats.
+__device__ __forceinline__ void coded_values(const uint4& words, float (&out)[8]) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         out[2 * i]     = bf16_float(coded_word(words, i) & 0xffffu);
@@ -48,30 +48,29 @@ __device__ __forceinline__ void coded_values(unsigned low0, unsigned low1, unsig
     }
 }
 
-// A value below the block's range: the value itself and what its code stands for, which the
-// products added with the rest of the block.
-struct Fix {
-    int index      = -1; // in the block; none
-    float value    = 0.0f;
-    float replaced = 0.0f;
-};
-
-template <int Block>
-__device__ __forceinline__ Fix read_fix(const std::uint8_t* block, const uint4& tail, int k) {
-    Fix fix;
-    if (k >= coded_exceptions(tail)) { return fix; }
-    const unsigned record = coded_exception(tail, k);
-    fix.index             = record & 511u;
-    const int e           = fix.index & 7;
-    const unsigned code   = block[Block + (fix.index >> 3) * 4 + (e & 3)] >> (e & 4);
-    const unsigned rest   = block[fix.index] | (code & 8u) << 12;
-    fix.value             = bf16_float(rest | (record >> 9) << 8);
-    fix.replaced          = bf16_float(rest | (tail.x & 0xffu) << 8);
-    return fix;
+// Values `first` .. `first` + 8 N of a block in registers, eight a uint4: their words with the
+// block's exceptions, which most blocks lack, in place.
+template <int N>
+__device__ __forceinline__ void place_exceptions(uint4 (&words)[N], const uint4& tail, int first) {
+    for (int k = 0; k < coded_exceptions(tail); ++k) {
+        const unsigned record = coded_exception(tail, k);
+        const int index       = static_cast<int>(record & 511u) - first;
+        if (index < 0 || index >= 8 * N) { continue; }
+        const int shift     = 16 * (index & 1) + 8;
+        const unsigned mask = 0x7fu << shift, high = record >> 9 << shift;
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const auto place = [&](unsigned& pair, int at) {
+                if (index >> 1 == 4 * i + at) { pair = (pair & ~mask) | high; }
+            };
+            place(words[i].x, 0), place(words[i].y, 1), place(words[i].z, 2), place(words[i].w, 3);
+        }
+    }
 }
 
-__device__ __forceinline__ float fixed(const Fix& fix, float x, float sum) {
-    return fmaf(-fix.replaced, x, fmaf(fix.value, x, sum));
+__device__ __forceinline__ void load_f32x4(const float* p, float* out) {
+    const float4 a = *reinterpret_cast<const float4*>(p);
+    out[0] = a.x, out[1] = a.y, out[2] = a.z, out[3] = a.w;
 }
 
 __device__ __forceinline__ void load_f32x8(const float* p, float (&out)[8]) {
@@ -81,20 +80,29 @@ __device__ __forceinline__ void load_f32x8(const float* p, float (&out)[8]) {
     out[4] = b.x, out[5] = b.y, out[6] = b.z, out[7] = b.w;
 }
 
-// One block per G::kDownRows rows of [down; inject], a thread 32 consecutive inputs of every one.
-// The weights arrive ahead of the wait for the normalized stack (core/pdl_arch.cuh).
-template <class G, int T>
+// A warp's 256 vectors of four consecutive values of a row change hands in shared memory: lane l
+// stores vectors 8 l + i and reads l + 32 i. Within each sixteen vectors, the 128 bytes that shared
+// memory serves at once, a vector's place turns with the sixteen's number, so that both the stores
+// and the reads of a warp spread evenly over them.
+__device__ __forceinline__ int traded_vector(int v) { return (v & ~15) | ((v + (v >> 4)) & 15); }
+
+// One block per G::kDownRows rows of [down; inject], a warp 1,024 consecutive inputs of every one.
+// A lane loads and decodes 32 consecutive weights and then takes the warp's vectors l + 32 i of
+// four, so that a warp's activation loads are contiguous. The weights arrive ahead of the wait for
+// the normalized stack (core/pdl_arch.cuh).
+template <class G, class Columns>
 __global__ void __launch_bounds__(G::kDownThreads)
     coded_down_kernel(const float* __restrict__ normalized, const std::uint8_t* __restrict__ down,
                       const std::uint8_t* __restrict__ inject, int rows, float* __restrict__ low,
-                      float* __restrict__ inject_weights) {
+                      float* __restrict__ inject_weights, Columns columns) {
+    constexpr int T     = Columns::kGroup;
     constexpr int kRows = G::kDownRows, kWarps = G::kDownThreads / 32, kParts = G::kBlock / 32;
-    __shared__ float partial[kWarps][kRows][T];
+    __shared__ float partial[Columns::kBuffers][kWarps][kRows][T];
+    __shared__ uint2 traded[kWarps][256];
     const int row0  = static_cast<int>(blockIdx.x) * kRows;
     const int block = threadIdx.x / kParts, part = threadIdx.x % kParts;
-    uint4 bytes[kRows][2], codes[kRows];
-    unsigned base4[kRows];
-    Fix fix[kRows];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    uint4 bytes[kRows][2], codes[kRows], tail[kRows];
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
         const int row = min(row0 + r, rows - 1);
@@ -103,81 +111,89 @@ __global__ void __launch_bounds__(G::kDownThreads)
                  ? down + static_cast<std::int64_t>(row) * G::kDownRowSize
                  : inject + static_cast<std::int64_t>(row - G::kLowrank) * G::kDownRowSize) +
             block * G::kBytes;
-        bytes[r][0]      = ninfer::pdl::arch_load_weights(p + 32 * part);
-        bytes[r][1]      = ninfer::pdl::arch_load_weights(p + 32 * part + 16);
-        codes[r]         = ninfer::pdl::arch_load_weights(p + G::kBlock + 16 * part);
-        const uint4 tail = ninfer::pdl::arch_load_weights(p + G::kBlock / 2 * 3);
-        base4[r]         = coded_base4(tail);
-        // Fewer exceptions than a block has threads.
-        fix[r] = read_fix<G::kBlock>(p, tail, part);
+        bytes[r][0] = ninfer::pdl::arch_load_weights(p + 32 * part);
+        bytes[r][1] = ninfer::pdl::arch_load_weights(p + 32 * part + 16);
+        codes[r]    = ninfer::pdl::arch_load_weights(p + G::kBlock + 16 * part);
+        tail[r]     = ninfer::pdl::arch_load_weights(p + G::kBlock / 2 * 3);
+    }
+    uint4 words[kRows][4];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        const unsigned base4 = coded_base4(tail[r]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint4& b = bytes[r][i >> 1];
+            words[r][i]    = coded_words(coded_word(b, (i & 1) * 2), coded_word(b, (i & 1) * 2 + 1),
+                                         coded_word(codes[r], i), base4);
+        }
+        place_exceptions(words[r], tail[r], 32 * part);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint4& w                                    = words[r][i];
+            traded[warp][traded_vector(8 * lane + 2 * i)]     = make_uint2(w.x, w.y);
+            traded[warp][traded_vector(8 * lane + 2 * i + 1)] = make_uint2(w.z, w.w);
+        }
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint2 a = traded[warp][traded_vector(lane + 64 * i)];
+            const uint2 b = traded[warp][traded_vector(lane + 64 * i + 32)];
+            words[r][i]   = make_uint4(a.x, a.y, b.x, b.y);
+        }
+        __syncwarp();
     }
     ninfer::pdl::arch_wait_release();
     const float* const xn = ninfer::pdl::arch_coherent(normalized);
-    float acc[kRows][T]   = {};
+    for (int group = 0; group < columns.groups(); ++group) {
+        auto& sums          = partial[columns.buffer(group)];
+        float acc[kRows][T] = {};
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float v[kRows][8];
+        for (int i = 0; i < 4; ++i) {
+            float v[kRows][8];
 #pragma unroll
-        for (int r = 0; r < kRows; ++r) {
-            const uint4& b = bytes[r][i >> 1];
-            coded_values(coded_word(b, (i & 1) * 2), coded_word(b, (i & 1) * 2 + 1),
-                         coded_word(codes[r], i), base4[r], v[r]);
-        }
-#pragma unroll
-        for (int j = 0; j < T; ++j) {
-            float x[8];
-            load_f32x8(xn + static_cast<std::int64_t>(j) * G::kWidth + 32 * threadIdx.x + 8 * i, x);
-#pragma unroll
-            for (int r = 0; r < kRows; ++r) {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) { acc[r][j] = fmaf(v[r][e], x[e], acc[r][j]); }
-            }
-        }
-    }
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-#pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-        if (fix[r].index >= 0) {
-            const float* const x = xn + block * G::kBlock + fix[r].index;
+            for (int r = 0; r < kRows; ++r) { coded_values(words[r][i], v[r]); }
 #pragma unroll
             for (int j = 0; j < T; ++j) {
-                acc[r][j] = fixed(fix[r], x[static_cast<std::int64_t>(j) * G::kWidth], acc[r][j]);
+                float x[8];
+                const float* const from =
+                    xn + columns.at(group, j) * G::kWidth + 1024 * warp + 4 * (lane + 64 * i);
+                load_f32x4(from, x);
+                load_f32x4(from + 128, x + 4);
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[r][j] = fmaf(v[r][e], x[e], acc[r][j]); }
+                }
             }
         }
+        store_warp_sums(acc, sums[warp], lane);
+        __syncthreads();
+        if (threadIdx.x >= kRows * T) { continue; }
+        const int r = threadIdx.x / T, j = threadIdx.x % T;
+        const int row = row0 + r;
+        if (row >= rows || !columns.holds(group, j)) { continue; }
+        const std::int64_t t = columns.at(group, j);
+        float v              = 0.0f;
 #pragma unroll
-        for (int j = 0; j < T; ++j) {
-            float sum = acc[r][j];
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-            }
-            if (lane == 0) { partial[warp][r][j] = sum; }
+        for (int w = 0; w < kWarps; ++w) { v += sums[w][r][j]; }
+        v /= kStreams;
+        if (row < G::kLowrank) {
+            low[t * G::kLowrank + row] = v * sigmoid_f(v);
+        } else {
+            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_f(v);
         }
-    }
-    __syncthreads();
-    if (threadIdx.x >= kRows * T) { return; }
-    const int r = threadIdx.x / T, t = threadIdx.x % T;
-    const int row = row0 + r;
-    if (row >= rows) { return; }
-    float v = 0.0f;
-#pragma unroll
-    for (int w = 0; w < kWarps; ++w) { v += partial[w][r][t]; }
-    v /= kStreams;
-    if (row < G::kLowrank) {
-        low[static_cast<std::int64_t>(t) * G::kLowrank + row] = v * sigmoid_f(v);
-    } else {
-        inject_weights[static_cast<std::int64_t>(t) * kStreams + row - G::kLowrank] =
-            2.0f * sigmoid_f(v);
     }
 }
 
 // One block per eight consecutive hidden indices: their gate rows of every stream, a thread 64
 // consecutive inputs of a row, then mixed[d] = (1/n) sum_c sigmoid(gate_c) xn[c, d].
-template <class G, int T>
+template <class G, class Columns>
 __global__ void __launch_bounds__(G::kUpThreads)
     coded_up_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
-                    const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed) {
-    constexpr int kParts = G::kUpParts, kSubs = G::kBlock / 64, kFixes = (7 + kSubs - 1) / kSubs;
+                    const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed,
+                    Columns columns) {
+    constexpr int T      = Columns::kGroup;
+    constexpr int kParts = G::kUpParts, kSubs = G::kBlock / 64;
     __shared__ float gates[kStreams][kUpRows][T][kParts];
     __shared__ __align__(16) float staged[T][G::kLowrank];
     const int c = threadIdx.x / (kUpRows * kParts), r = threadIdx.x / kParts % kUpRows;
@@ -198,54 +214,53 @@ __global__ void __launch_bounds__(G::kUpThreads)
     }
     const uint4 tail     = ninfer::pdl::arch_load_weights(p + G::kBlock / 2 * 3);
     const unsigned base4 = coded_base4(tail);
-    Fix fix[kFixes];
-#pragma unroll
-    for (int i = 0; i < kFixes; ++i) { fix[i] = read_fix<G::kBlock>(p, tail, sub + kSubs * i); }
     ninfer::pdl::arch_wait_release();
     normalized = ninfer::pdl::arch_coherent(normalized);
     low        = ninfer::pdl::arch_coherent(low);
-    for (int i = threadIdx.x; i < T * G::kLowrank / 4; i += G::kUpThreads) {
-        reinterpret_cast<float4*>(&staged[0][0])[i] = reinterpret_cast<const float4*>(low)[i];
-    }
-    __syncthreads();
-    float acc[T] = {};
+    uint4 words[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        float v[8];
-        coded_values(coded_word(bytes[i >> 1], (i & 1) * 2),
-                     coded_word(bytes[i >> 1], (i & 1) * 2 + 1), coded_word(codes[i >> 2], i & 3),
-                     base4, v);
+        const uint4& b = bytes[i >> 1];
+        words[i]       = coded_words(coded_word(b, (i & 1) * 2), coded_word(b, (i & 1) * 2 + 1),
+                                     coded_word(codes[i >> 2], i & 3), base4);
+    }
+    place_exceptions(words, tail, 64 * sub);
+    for (int group = 0; group < columns.groups(); ++group) {
+        // The group before has read its gates and inputs.
+        if (group != 0) { __syncthreads(); }
+        columns.template stage<G::kLowrank, kParts, G::kUpThreads>(low, group, &staged[0][0]);
+        __syncthreads();
+        float acc[T] = {};
 #pragma unroll
-        for (int j = 0; j < T; ++j) {
-            float x[8];
-            load_f32x8(&staged[j][64 * part + 8 * i], x);
+        for (int i = 0; i < 8; ++i) {
+            float v[8];
+            coded_values(words[i], v);
 #pragma unroll
-            for (int e = 0; e < 8; ++e) { acc[j] = fmaf(v[e], x[e], acc[j]); }
+            for (int j = 0; j < T; ++j) {
+                float x[8];
+                load_f32x4(&staged[j][4 * staged_vector<kParts>(part, 2 * i)], x);
+                load_f32x4(&staged[j][4 * staged_vector<kParts>(part, 2 * i + 1)], x + 4);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { acc[j] = fmaf(v[e], x[e], acc[j]); }
+            }
         }
-    }
 #pragma unroll
-    for (int i = 0; i < kFixes; ++i) {
-        if (fix[i].index < 0) { continue; }
+        for (int j = 0; j < T; ++j) { gates[c][r][j][part] = acc[j]; }
+        __syncthreads();
+        if (threadIdx.x >= kUpRows * T) { continue; }
+        const int d = threadIdx.x / T, j = threadIdx.x % T;
+        if (!columns.holds(group, j)) { continue; }
+        const std::int64_t t = columns.at(group, j);
+        float sum            = 0.0f;
 #pragma unroll
-        for (int j = 0; j < T; ++j) {
-            acc[j] = fixed(fix[i], staged[j][block * G::kBlock + fix[i].index], acc[j]);
+        for (int s = 0; s < kStreams; ++s) {
+            float gate = 0.0f;
+#pragma unroll
+            for (int q = 0; q < kParts; ++q) { gate += gates[s][d][j][q]; }
+            sum += sigmoid_f(gate) * normalized[t * G::kWidth + s * G::kHidden + d0 + d];
         }
+        mixed[t * G::kHidden + d0 + d] = __float2bfloat16_rn(sum / kStreams);
     }
-#pragma unroll
-    for (int j = 0; j < T; ++j) { gates[c][r][j][part] = acc[j]; }
-    __syncthreads();
-    if (threadIdx.x >= kUpRows * T) { return; }
-    const int d = threadIdx.x / T, t = threadIdx.x % T;
-    float sum = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        float gate = 0.0f;
-#pragma unroll
-        for (int q = 0; q < kParts; ++q) { gate += gates[s][d][t][q]; }
-        sum += sigmoid_f(gate) *
-               normalized[static_cast<std::int64_t>(t) * G::kWidth + s * G::kHidden + d0 + d];
-    }
-    mixed[static_cast<std::int64_t>(t) * G::kHidden + d0 + d] = __float2bfloat16_rn(sum / kStreams);
 }
 
 // A thread per 32 consecutive values.
@@ -271,43 +286,19 @@ void with_geometry(int hidden, F&& f) {
     }
 }
 
-template <class F>
-void with_tokens(int tokens, F&& f) {
-    switch (tokens) {
-    case 1:
-        return f(std::integral_constant<int, 1>{});
-    case 2:
-        return f(std::integral_constant<int, 2>{});
-    case 3:
-        return f(std::integral_constant<int, 3>{});
-    case 4:
-        return f(std::integral_constant<int, 4>{});
-    case 5:
-        return f(std::integral_constant<int, 5>{});
-    case 6:
-        return f(std::integral_constant<int, 6>{});
-    case 7:
-        return f(std::integral_constant<int, 7>{});
-    case 8:
-        return f(std::integral_constant<int, 8>{});
-    default:
-        throw std::invalid_argument("hyper_connection: the narrow read takes 1 to 8 tokens");
-    }
-}
-
 } // namespace
 
 void launch_coded_down(int hidden, int tokens, const float* normalized, const void* down,
                        const void* inject, int rows, float* low, float* inject_out,
                        cudaStream_t stream) {
     with_geometry(hidden, [&](auto g) {
-        with_tokens(tokens, [&](auto t) {
+        with_columns(tokens, [&](auto columns) {
             using G = decltype(g);
             ninfer::pdl::launch_arch(
                 dim3((rows + G::kDownRows - 1) / G::kDownRows), dim3(G::kDownThreads), 0, stream,
-                coded_down_kernel<G, decltype(t)::value>, normalized,
+                coded_down_kernel<G, decltype(columns)>, normalized,
                 static_cast<const std::uint8_t*>(down), static_cast<const std::uint8_t*>(inject),
-                rows, low, inject_out);
+                rows, low, inject_out, columns);
         });
     });
     CUDA_CHECK(cudaGetLastError());
@@ -316,11 +307,11 @@ void launch_coded_down(int hidden, int tokens, const float* normalized, const vo
 void launch_coded_up(int hidden, int tokens, const float* normalized, const float* low,
                      const void* up, __nv_bfloat16* mixed, cudaStream_t stream) {
     with_geometry(hidden, [&](auto g) {
-        with_tokens(tokens, [&](auto t) {
+        with_columns(tokens, [&](auto columns) {
             using G = decltype(g);
             ninfer::pdl::launch_arch(dim3(G::kHidden / kUpRows), dim3(G::kUpThreads), 0, stream,
-                                     coded_up_kernel<G, decltype(t)::value>, normalized, low,
-                                     static_cast<const std::uint8_t*>(up), mixed);
+                                     coded_up_kernel<G, decltype(columns)>, normalized, low,
+                                     static_cast<const std::uint8_t*>(up), mixed, columns);
         });
     });
     CUDA_CHECK(cudaGetLastError());
