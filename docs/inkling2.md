@@ -212,6 +212,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   budget (`--thinking-budget`, `--default-thinking-budget`, a request's) counts the tokens of the
   thinking blocks the model opens, at `none` too (which a forced tool call also sets); once
   reached, the engine closes the open block with Qwen's early-close guidance and `<|end_message|>`,
+  opens the next message with `<|message_model|>`, so that the turn does not end without an answer,
   masks `<|content_thinking|>` for the rest of the response and decodes it without drafts.
   `--reasoning-loop conclude` closes it the same way ([Serving](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)).
 - **Sampling defaults.** The release's: temperature 1.0 (top-k 64, the candidates the sampler

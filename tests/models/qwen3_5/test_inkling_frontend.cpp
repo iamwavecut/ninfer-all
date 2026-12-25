@@ -1185,8 +1185,8 @@ void test_image_prompt() {
 void test_thinking_control_and_loop() {
     const auto frontend = inkling_frontend();
     const auto prompt   = frontend.prepare(user_prompt("Hi"));
-    // Thinking budget triggers early-close control (<guidance><|end_message|>) and suppresses
-    // re-opening <|content_thinking|> until a non-thinking block opens.
+    // Thinking budget triggers early-close control (<guidance><|end_message|><|message_model|>) and
+    // suppresses re-opening <|content_thinking|> until a non-thinking block opens.
     {
         auto session = frontend.make_output_session(
             prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
@@ -1199,23 +1199,20 @@ void test_thinking_control_and_loop() {
                    decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
                "Inkling thinking budget requests ApplyTargetControl");
         const auto pending = session.pending_control_tokens();
-        expect(!pending.empty() && pending.back() == kEndId,
-               "Inkling thinking control span ends with <|end_message|>");
+        expect(pending.size() > 2 && pending[pending.size() - 2] == kEndId &&
+                   pending.back() == kModelId,
+               "Inkling's thinking control span ends the block and opens the next message");
         if (!pending.empty()) {
             const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
             (void)session.preview_control(control, 250);
             (void)session.commit_preview();
             const auto stats = session.thinking_stats();
             expect(session.reasoning_closed() && stats.applied &&
-                       stats.model_thinking_tokens == 4 && stats.injected_tokens == control.size() &&
+                       stats.model_thinking_tokens == 4 &&
+                       stats.injected_tokens == control.size() &&
                        session.banned_token() == std::optional<ninfer::TokenId>(kThinkingId),
                    "Inkling control excludes injected tokens from model_thinking_tokens and bans "
-                   "<|content_thinking|>");
-            const auto header = std::vector<ninfer::TokenId>{kModelId};
-            (void)session.preview_model(header, 200, ninfer::FinishReason::OutputLimit);
-            (void)session.commit_preview();
-            expect(session.banned_token() == std::optional<ninfer::TokenId>(kThinkingId),
-                   "Inkling keeps <|content_thinking|> banned inside next header");
+                   "<|content_thinking|> in the header it opened");
             const auto answer = joined({{kTextId}, bytes("OK"), {kEndId, kEosId}});
             (void)session.preview_model(answer, 199, ninfer::FinishReason::OutputLimit);
             const auto out = session.commit_preview();
@@ -1261,7 +1258,8 @@ void test_thinking_control_and_loop() {
                "Inkling answer now did not close the open thinking block");
         const auto pending = session.pending_control_tokens();
         const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
-        expect(!control.empty() && control.back() == kEndId,
+        expect(control.size() > 2 && control[control.size() - 2] == kEndId &&
+                   control.back() == kModelId,
                "Inkling answer now control span does not end the block");
         if (!control.empty()) {
             (void)session.preview_control(control, 252);
