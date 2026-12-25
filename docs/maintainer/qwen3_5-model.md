@@ -77,7 +77,7 @@ stored in config. Both have untied embedding and output matrices. Qwen3.6-27B an
 this Dense geometry, while training results, representations and frontend semantics can differ.
 
 The smaller dense Qwen3.5 releases share every row that this table leaves out, run from
-[GGUF blocks](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen3-5-9b-4b-2b-and-0-8b) and tie their
+[GGUF blocks](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen35-9b-4b-2b-and-08b) and tie their
 output head to the embedding, except 9B:
 
 | Quantity | 9B | 4B | 2B | 0.8B |

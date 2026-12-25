@@ -172,6 +172,8 @@ kernels for the 27B's and the 35B's shapes.
   tokenizer's `eos_token` and the configuration's `eos_token_id`, and prints them.
 - Their `mmproj` files hold smaller Vision towers (24 blocks of width 1024, or 12 of width 768),
   which run as the 27B's does. An `-MTP` GGUF's block becomes the `mtp` component.
+- An RTX 3060 writes 95 tok/s with 4B and 165 with three MTP drafts after a 4,066-token prompt
+  ([every size](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen35-9b-4b-2b-and-08b)).
 
 ```bash
 python3 -m tools.convert \
