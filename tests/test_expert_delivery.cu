@@ -473,7 +473,7 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
     options.pair_capacity = kPairs;
     options.cache_bytes   = 6ULL << 20;
     options.top_k         = top_k;
-    options.tier          = {.every = 4, .decay = 0.75F, .min_gain = 1.5F, .gain_ratio = 1.5F};
+    options.tier          = {.every = 4, .decay = 0.75F};
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     // Expert e < 8 routed 100 - e times: a layer holds its lowest experts, the highest of them
     // coldest, so a settle replaces them highest first and never reaches 0 and 1.
@@ -581,7 +581,7 @@ int lent_landing(DeviceContext& device, bool disk, const std::filesystem::path& 
     std::vector<std::int32_t> held(slots);
     for (int e = 0; e < slots; ++e) { held[e] = e; }
     // Two passes fill both layers' slots; from the third the banks are lent, and layer 1's expert
-    // x, which the tier does not admit against experts its call routes, takes a lent slot.
+    // x takes a free lent slot before any expert leaves the cache.
     const int x = slots;
     for (int pass = 0; pass < 2; ++pass) {
         call(0, held);
@@ -752,8 +752,8 @@ int admission_boundaries(DeviceContext& device) {
 }
 
 // Two layers of twelve experts with a four-slot cache, every call narrow: misses fill the free
-// slots; once they are full, a miss enters only when its routes beat a cold expert its call does
-// not route by the tier's gain.
+// slots; once they are full, a miss takes the slot of the coldest expert of either layer, by routes
+// and age, that its call does not route.
 int tier_policy(DeviceContext& device) {
     constexpr int experts = 12, slots = 4;
     std::vector<std::unique_ptr<PinnedHostBuffer>> sources;
@@ -772,7 +772,8 @@ int tier_policy(DeviceContext& device) {
     options.copy_kernel = copy_kernel;
     options.pair_capacity = 64;
     options.cache_bytes = slots * 256;
-    options.tier.every = 1; // a round at every pass
+    options.lend_banks    = false;
+    options.tier.every    = 0; // admissions only
     ExpertDelivery delivery(device.rank(0), {}, layers, options);
     if (delivery.memory().cache_slots != slots) { throw std::runtime_error("tier: slot count"); }
     DeviceBuffer ids(64 * 4);
@@ -796,21 +797,23 @@ int tier_policy(DeviceContext& device) {
     call(0, {0, 1});
     auto stats = call(1, {0, 1});
     expect(stats.admissions == 4 && stats.evictions == 0, "free slots take every miss");
-    // Pass 2: one pair of a new expert does not beat a held expert's route by 1.5.
+    // Pass 2 routes layer 0's experts again: a new one takes the slot of layer 1's expert 0.
     call(0, {0, 1});
     stats = call(0, {2});
-    expect(stats.evictions == 0 && stats.admissions == 4, "a weak miss stays out of a full cache");
-    stats = call(1, {0, 1});
-    // Pass 3: twenty pairs of expert 3 beat the coldest expert its call does not route.
-    stats = call(0, std::vector<std::int32_t>(20, 3));
-    expect(stats.evictions == 1 && stats.admissions == 5, "a strong miss takes the coldest slot");
-    const auto after = call(0, std::vector<std::int32_t>(20, 3));
-    expect(after.pair_hits - stats.pair_hits == 20, "the admitted expert hits");
-    // The slots serve every layer: a strong miss of layer 1, whose call routes its own held
-    // experts, takes the slot of layer 0's cold expert 1.
-    stats = call(1, {0, 1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9});
-    expect(stats.evictions == 2 && call(0, {1}).misses == stats.misses + 1,
-           "a strong miss takes another layer's cold expert");
+    expect(stats.evictions == 1 && stats.admissions == 5, "a miss takes the coldest slot");
+    auto after = call(1, {1});
+    expect(after.hits - stats.hits == 1 && after.evictions == 1, "one expert left");
+    // Pass 3: every expert layer 0 holds was routed in this pass, expert 2 the fewest times, and
+    // layer 1's call routes its own expert 1.
+    stats = call(0, {0, 1, 2});
+    expect(stats.hits - after.hits == 3, "the admitted expert hits");
+    after = call(1, {1, 9});
+    expect(after.hits - stats.hits == 1 && after.evictions == 2 && after.admissions == 6,
+           "a miss never takes a slot of its call's experts");
+    stats = call(0, {0, 1});
+    expect(stats.hits - after.hits == 2, "the experts routed more often stay");
+    stats = call(1, {1, 9});
+    expect(stats.hits - after.hits == 4 && stats.evictions == 2, "layer 1 holds its two");
     std::printf("tier policy admissions=%llu evictions=%llu hits=%llu %s\n",
                 (unsigned long long)stats.admissions, (unsigned long long)stats.evictions,
                 (unsigned long long)stats.pair_hits, failures ? "FAIL" : "PASS");
@@ -1183,8 +1186,8 @@ __global__ void sampled(const void* const* table, const std::int32_t* ids, int p
 // Layers of two sizes, 64 KiB experts in layers 0 and 1 and 32 KiB ones in layers 2 and 3, 64
 // each: the cache gives every layer as many slots, each its own size, and an expert enters only a
 // slot of its size. An explicit cache of eight slots per layer holds 32 slots where slots of the
-// largest expert would hold 24; once every layer's eight experts fill them, a strong miss of layer
-// 2 takes a slot of its own pool and layers 0 and 1 keep theirs. An elastic cache of every expert
+// largest expert would hold 24; once every layer's eight experts fill them, a miss of layer 2 takes
+// a slot of its own pool and layers 0 and 1 keep theirs. An elastic cache of every expert
 // gives back at least what is asked and keeps each layer's routed experts; it gives back
 // everything and takes it again. Every pair reads its expert's bytes.
 int slot_pools(DeviceContext& device) {
@@ -1253,10 +1256,12 @@ int slot_pools(DeviceContext& device) {
         expect(delivery.memory().cache_slots == 32, "eight slots of its own size for every layer");
         expect(pass(delivery).admissions == 32, "every layer's eight experts enter free slots");
         expect(pass(delivery).hits == 32, "and hit");
-        const auto strong = run_call(delivery, 2, std::vector<std::int32_t>(20, 9));
-        expect(strong.admissions == 1 && strong.evictions == 1, "a strong miss takes a slot");
-        const auto rest = pass(delivery);
-        expect(rest.hits == 31 && rest.misses == 1, "it took one of its own size");
+        const auto miss = run_call(delivery, 2, {9});
+        expect(miss.admissions == 1 && miss.evictions == 1, "a miss takes a slot");
+        ExpertDeliveryStats others, own;
+        for (int l = 0; l < 2; ++l) { others = others + run_call(delivery, l, eight); }
+        for (int l = 2; l < 4; ++l) { own = own + run_call(delivery, l, eight); }
+        expect(others.hits == 16 && own.misses != 0, "it took one of its own size");
     }
     {
         ExpertDeliveryOptions options;

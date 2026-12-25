@@ -575,7 +575,7 @@ cannot save a pass this way. This test covers one input and one KV format.
 ### Disk expert reuse
 
 The [expert stream](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#slots-of-the-expert-stream) evicts the experts with the
-smallest share of their layers' routes, first those of the layers a prompt span has passed.
+smallest share of their layers' routes for their age, first those of the layers a prompt span has passed.
 The measurements below are from 2026-12-14, with the order before that one: CLOCK, and a frequency
 policy that first took slots of the preceding layer's least frequent experts.
 For wide prompts the engine builds the list of experts in a single

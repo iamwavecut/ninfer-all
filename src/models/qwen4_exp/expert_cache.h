@@ -6,19 +6,19 @@
 // pinned host block. The kernels never see the difference, so no pass waits on the cache.
 //
 // Which experts the slots hold follows the shared expert tier (core/expert_tier.h), one pool per
-// layer: decode and verification routes raise decayed counts, and every few decode passes a round
-// swaps the most routed missing experts into the slots of the least routed cached ones. The passes
-// until the next round start an even share of its swaps each, copied on a side stream beside the
-// draft and the next pass, so a round never holds the bus for longer than a pass's share; a
-// candidate's table entries move to its slot once its copy has landed. The expert misses may also
-// place a miss they copy anyway into a slot at once, by the same rule (admit), and a wide prompt
-// call an expert it copies anyway into a free slot (admit_free). A recorded routing
-// profile fills the slots at startup and, through the ranking of its counts over every layer, sizes
-// each layer's share of them.
+// layer: decode and verification routes raise decayed counts, a miss that the expert misses copy to
+// the GPU takes the slot of the coldest expert its call does not route (admit), and a wide prompt
+// call's a free slot (admit_free). Every few decode passes a round swaps the warmest missing
+// experts into the slots of the coldest cached ones, as far as the misses did not enter
+// themselves. The passes until the next round start an even share of its swaps each, copied on a
+// side stream beside the draft and the next pass, so a round never holds the bus for longer than a
+// pass's share; a candidate's table entries move to its slot once its copy has landed. A recorded
+// routing profile fills the slots at startup and, through the ranking of its counts over every
+// layer, sizes each layer's share of them.
 //
 // Between prompts the cache also holds the device buffers that only wide calls write, those they
 // copy a layer's uncached experts into, a prompt span's stack and the workspace that only a span's
-// wide expert calls reach (lend): a wide pass takes them back (reclaim), keeping the most routed of
+// wide expert calls reach (lend): a wide pass takes them back (reclaim), keeping the warmest of
 // the experts they held in colder slots of the cache's own, and the next decode pass returns them
 // empty (give_back), to fill as decode routes.
 //
@@ -116,7 +116,8 @@ public:
     [[nodiscard]] const void* cached(std::size_t layer, int k, std::int32_t expert) const;
     [[nodiscard]] ExpertCacheStats stats() const noexcept;
     // Fills every layer's slots with its most routed experts of `counts` (a recorded profile of
-    // the same layers), before the first pass.
+    // the same layers), before the first pass. The tier does not count them: seeded with them it
+    // kept the profile's experts too long (docs/flash-experts.md#the-expert-cache).
     void seed(const std::vector<std::vector<std::uint64_t>>& counts);
     // Every route each layer's experts took since startup.
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
@@ -184,13 +185,17 @@ public:
         std::int32_t victim = -1;                 // the expert that left the slot, or -1
         std::array<const void*, 3> victim_entry{}; // the victim's entries as the device table named them
     };
+
     // Takes a slot of a handed-over `layer` for the uncached `expert`, which the call copies to the
-    // GPU anyway and routes `pairs` times: a free one, else the tier's victim among the experts
-    // `in_use` (a flag per expert) does not mark. False when none qualifies. The caller copies the
-    // expert in and updates the device tables before the layer's next call; a route of the expert
-    // counts as a miss until the next observe.
-    bool admit(std::size_t layer, std::int32_t expert, int pairs,
-               std::span<const unsigned char> in_use, Admitted& out);
+    // GPU anyway: a free one, else that of the coldest expert `in_use` (a flag per expert, the
+    // call's routes) does not mark. False when none qualifies. The caller copies the expert in and
+    // updates the device tables before the layer's next call; a route of the expert counts as a
+    // miss until the next observe.
+    bool admit(std::size_t layer, std::int32_t expert, std::span<const unsigned char> in_use,
+               Admitted& out);
+    // The tier's count of each of `experts` by its miss's cost, by expert.
+    void counts(std::size_t layer, std::span<const std::int32_t> experts,
+                std::span<float> out) const;
     // As admit, but only into a free slot: no expert leaves the cache. A wide prompt call's slot
     // pool copies the uncached experts it routes this way first, while a handed-over layer's slots
     // are not all taken.
@@ -259,8 +264,10 @@ private:
     void drop(Layer& layer, std::size_t index, std::int32_t expert);
 
     std::vector<Copy> copies_;          // a round's copies in flight
-    // The last round's swaps that no pass has started yet, best gain first.
+    // The last round's swaps that no pass has started yet, best gain first, and how many of them a
+    // pass starts.
     std::vector<ExpertTier::Swap> queued_;
+    std::size_t share_ = 0;
     std::size_t mtp_ = ~std::size_t{0}; // the MTP block's layer, which the draft reads
     std::vector<std::vector<std::uint64_t>> profile_; // construction's, which grow continues
     // By rank: events of landed copies, reused on that rank's side stream (CUDA records an event

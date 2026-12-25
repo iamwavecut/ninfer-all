@@ -50,7 +50,7 @@ constexpr std::size_t kReadThreads = 8;
 // scale, which times the activation's zero padding is NaN.
 constexpr std::uint64_t kTail = 256;
 // A route's weight in its expert's share of the layer's routes.
-constexpr float kRouteWeight = 1.0F / 256.0F;
+constexpr float kRouteWeight = 1.0F / 1024.0F;
 // The blocks a pool borrows at most: a span's stack and its expert groups' workspace.
 constexpr std::size_t kLoans = 2;
 
@@ -202,10 +202,10 @@ struct Pool {
 } // namespace
 
 struct ExpertStream::Impl {
-    // A layer's resident with the smallest share of its routes that the running call can spare.
+    // A layer's resident of the lowest score that the running call can spare.
     struct Coldest {
         std::int32_t expert = -1; // none
-        float share         = 0.0F;
+        float score         = 0.0F;
         std::size_t held    = 0; // the layer's residents
         bool known          = false;
     };
@@ -215,9 +215,21 @@ struct ExpertStream::Impl {
         std::size_t pool = 0;
         std::vector<std::int32_t> slot_of;
         // Each expert's share of the layer's routes, averaged over its calls: a route weighs
-        // 1/256, a token of 8 about 3 %, and a call half at most, so that a prompt's end counts
-        // more than its start and the steps after it soon count more than the prompt.
+        // kRouteWeight and a call half at most, so that a prompt's end counts more than its start.
+        // The share over the calls since the layer last routed to the expert, plus one, is the
+        // expert's score (core/expert_tier.h), so the steps after a prompt soon count more than it.
         std::vector<float> share;
+        std::vector<std::uint32_t> last; // the call that last routed to each expert
+        std::vector<float> cost;         // of a miss on each, by where its bytes lie
+        std::uint32_t calls = 0;
+
+        [[nodiscard]] float weight(std::size_t expert) const {
+            return share[expert] * cost[expert];
+        }
+
+        [[nodiscard]] float score(std::size_t expert) const {
+            return weight(expert) / float(calls - last[expert] + 1);
+        }
         // As the calls of other layers found it, until the layer's shares or residents change.
         Coldest coldest;
         // A row-scaled FP8 bank materializes the native kernel's Weight operands in the layer
@@ -305,6 +317,13 @@ struct ExpertStream::Impl {
             missing.reserve(experts);
             layer.slot_of.assign(experts, -1);
             layer.share.assign(experts, 0.0F);
+            layer.last.assign(experts, 0);
+            layer.cost.assign(experts, 1.0F);
+            for (const auto& bank : spec.experts) {
+                for (std::size_t e = 0; e < experts; ++e) {
+                    layer.cost[e] = std::max(layer.cost[e], bank[e].miss_cost());
+                }
+            }
             for (auto& mirror : layer.mirror) {
                 mirror.assign(experts * layer.entry_size, std::byte{0});
             }
@@ -828,16 +847,18 @@ struct ExpertStream::Impl {
             const std::int32_t slot = layer.slot_of[id];
             if (slot < 0) { continue; }
             ++out.held;
-            if (pool.slots[slot].call != call && (out.expert < 0 || layer.share[id] < out.share)) {
+            if (pool.slots[slot].call == call) { continue; }
+            const float score = layer.score(id);
+            if (out.expert < 0 || score < out.score) {
                 out.expert = static_cast<std::int32_t>(id);
-                out.share  = layer.share[id];
+                out.score  = score;
             }
         }
         return out;
     }
 
-    // The slot a miss of layer `index` takes: an empty one, or that of the expert with the smallest
-    // share of its layer's routes. A span runs the layers in order and each of them routes to
+    // The slot a miss of layer `index` takes: an empty one, or that of the expert of the lowest
+    // score. A span runs the layers in order and each of them routes to
     // nearly all its experts, so there the layers that already ran give theirs first, beginning
     // with what they hold beyond three quarters of an equal part of the pool, and then those still
     // to run, the last one first. None when the running call holds every slot.
@@ -848,7 +869,7 @@ struct ExpertStream::Impl {
             return slot;
         }
         const std::size_t part = pool.live() * 3 / (4 * pool.members.size());
-        // The smallest pair wins: whose turn it is, then the expert's share or the layer's place.
+        // The smallest pair wins: whose turn it is, then the expert's score or the layer's place.
         std::pair<int, float> least{3, 0.0F};
         Layer* from         = nullptr;
         std::int32_t expert = -1;
@@ -862,7 +883,7 @@ struct ExpertStream::Impl {
             }
             const Coldest& coldest = m == index ? own : layer.coldest;
             if (coldest.expert < 0) { continue; }
-            std::pair<int, float> key{0, coldest.share};
+            std::pair<int, float> key{0, coldest.score};
             if (span != SpanCall::None) {
                 if (m > index) {
                     key = {2, -static_cast<float>(m)};
@@ -893,8 +914,11 @@ struct ExpertStream::Impl {
             for (float& share : layer.share) {
                 share = std::max(share * (1.0F - weight * routes) - 1e-20F, 0.0F);
             }
+            ++layer.calls;
             for (const std::int32_t id : ids) {
-                if (id >= 0 && id < experts) { layer.share[id] += weight; }
+                if (id < 0 || id >= experts) { continue; }
+                layer.share[id] += weight;
+                layer.last[id] = layer.calls;
             }
         }
         layer.coldest.known = false;
@@ -1239,6 +1263,13 @@ bool ExpertStream::admit(std::size_t layer, std::int32_t expert,
                          std::span<const unsigned char> in_use, Admitted& out) {
     std::lock_guard lock(impl_->mutex);
     return impl_->admit(layer, expert, in_use, out);
+}
+
+void ExpertStream::counts(std::size_t layer, std::span<const std::int32_t> experts,
+                          std::span<float> out) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto& own = impl_->layers.at(layer);
+    for (const std::int32_t e : experts) { out[std::size_t(e)] = own.weight(std::size_t(e)); }
 }
 
 bool ExpertStream::prefetch(std::size_t layer, std::size_t keep, cudaStream_t copies,

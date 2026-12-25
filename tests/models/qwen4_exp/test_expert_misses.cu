@@ -1088,15 +1088,22 @@ void use_geometry(int hidden) {
     WideFixture::kTokens   = a3b ? 32 : 16;
 }
 
-// Missing ties keep the split kernel's ascending order. The cache must protect experts
+// Among equal pairs the experts routed most so far come first, then the split kernel's ascending
+// order. The cache must protect experts
 // that the split excludes from the miss list, even if a rank also has no local expert.
 void check_demand() {
     const std::int32_t ids[] = {7, 3, 511, -1, 0, 3, 7, 511, 9, 511, 0, 3};
     const std::int32_t missing[] = {0, 3, 7, 511};
     RoutedExperts in_use{};
-    const auto order = expert_demand(ids, missing, in_use);
+    std::array<float, ninfer::models::qwen4_exp::kMaxExperts> past{};
+    const auto order = expert_demand(ids, missing, past, in_use);
     const std::vector<std::pair<int, std::int32_t>> expected = {{3, 3}, {3, 511}, {2, 0}, {2, 7}};
-    if (order != expected || !in_use[9] || !in_use[511] || in_use[1]) {
+    past[7]                                                  = 1.5F;
+    past[0]                                                  = 1.0F;
+    past[511]                                                = 0.5F;
+    const auto warm = expert_demand(ids, missing, past, in_use);
+    const std::vector<std::pair<int, std::int32_t>> warmest = {{3, 511}, {3, 3}, {2, 7}, {2, 0}};
+    if (order != expected || warm != warmest || !in_use[9] || !in_use[511] || in_use[1]) {
         throw std::runtime_error("Incorrect expert demand order or eviction protection");
     }
 }

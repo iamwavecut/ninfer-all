@@ -5,8 +5,8 @@
 // experts decode routes most and swap a much more routed expert for a cold one, with the victim's
 // entries back on the host at once and the candidate's moved only once its copy has landed; prompt
 // routes must not steer them. A routing profile must size each layer's share of the slots and fill
-// them. An admission takes a free slot, else the coldest expert its call does not route when the
-// newcomer's count beats it, and counts the newcomer's routes in that call as misses; a free
+// them. An admission takes a free slot, else that of the coldest expert its call does not route,
+// and counts the newcomer's routes in that call as misses; a free
 // admission (a wide prompt call's) takes only a free slot. Lent buffers are free slots until a
 // wide pass reclaims them: their most routed experts move into colder slots of the cache's own,
 // no entry points inside them while the pass writes them, and they come back
@@ -146,10 +146,11 @@ bool holds(const std::vector<int>& set, int expert) {
     return std::find(set.begin(), set.end(), expert) != set.end();
 }
 
-// Rounds every four decode passes (the default tier).
+// Rounds every four decode passes, each pass starting sixteen swaps of a small round.
 void rounds(DeviceContext& device) {
     Model model;
-    ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400});
+    ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400}, nullptr,
+                      false, ExpertTierOptions{.every = 4, .swaps = 256});
     require(cache.stats().slots == 12 + 12,
             "without a profile every layer gets the same slots: " + std::to_string(cache.stats().slots));
     const auto pass = [&](const std::vector<std::int32_t>& ids, bool learn) {
@@ -209,9 +210,9 @@ void rounds(DeviceContext& device) {
             "a route to a cached expert is a hit");
 }
 
-// A round's swaps start over the passes until the next round, an even share of the tier's swaps
-// a pass (rounds every four passes of up to eight swaps: two a pass), best gain first, so one pass
-// never copies a whole round.
+// A round's swaps start over the passes until the next round, an even share a pass (rounds every
+// four passes of up to eight swaps: two a pass), best gain first, so one pass never copies a whole
+// round.
 void paced(DeviceContext& device) {
     Model model;
     ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400}, nullptr,
@@ -238,8 +239,11 @@ void paced(DeviceContext& device) {
     // The fifth pass after the round lands its last share; the next round takes 1 and 0.
     pass();
     require(model.cached(0, "round done").size() == 8, "the round's eight swaps have landed");
+    // It has two swaps, and a round starts at least a sixteenth of the tier's swaps a pass: one.
     pass();
-    require(model.cached(0, "next round").size() == 10, "the next round fills the rest");
+    require(model.cached(0, "next round").size() == 9, "a small round starts one swap a pass");
+    pass();
+    require(model.cached(0, "next round done").size() == 10, "the next round fills the rest");
     require(cache.stats().admitted == 10, "every swap started once");
 }
 
@@ -264,10 +268,10 @@ void fill(const Model& model, std::size_t l, std::int32_t expert, const ExpertCa
     }
 }
 
-ExpertCache::Admitted admit(ExpertCache& cache, const Model& model, std::size_t l, std::int32_t expert,
-                            int pairs, const std::vector<unsigned char>& in_use) {
+ExpertCache::Admitted admit(ExpertCache& cache, const Model& model, std::size_t l,
+                            std::int32_t expert, const std::vector<unsigned char>& in_use) {
     ExpertCache::Admitted out;
-    if (cache.admit(l, expert, pairs, in_use, out)) { fill(model, l, expert, out); }
+    if (cache.admit(l, expert, in_use, out)) { fill(model, l, expert, out); }
     return out;
 }
 
@@ -325,7 +329,7 @@ void loans(DeviceContext& device) {
     std::vector<unsigned char> in_use(kExperts, 0);
     // Experts 0..3 take the cache's own slots, 4..7 the lent ones; expert e routes 5(e + 1) times.
     for (std::int32_t e = 0; e < 8; ++e) {
-        const auto out = admit(cache, model, 0, e, 1, in_use);
+        const auto out = admit(cache, model, 0, e, in_use);
         require(out.slot[0] != nullptr && inside(out.slot[0]) == (e >= 4),
                 "the cache's own free slots come before the lent ones");
     }
@@ -346,8 +350,10 @@ void loans(DeviceContext& device) {
     require(cudaMemsetAsync(buffer.p, 0xab, buffer.bytes, transfer) == cudaSuccess, "a wide pass writes it");
     require(cudaStreamSynchronize(transfer) == cudaSuccess, "the wide pass");
     require(model.cached(0, "written").size() == 4, "the buffer's writes reach no cached expert");
-    const auto refused = admit(cache, model, 0, 20, 1, in_use);
-    require(refused.slot[0] == nullptr || !inside(refused.slot[0]), "no admission into a reclaimed buffer");
+    std::vector<unsigned char> held(kExperts, 0);
+    std::fill(held.begin() + 4, held.begin() + 8, 1);
+    require(admit(cache, model, 0, 20, held).slot[0] == nullptr,
+            "no admission into a reclaimed buffer or a slot of the call's experts");
 
     // The next decode pass returns it zeroed. Layer 0's returned slots take the experts that left
     // (0..3, the most routed outside the cache), which serve once their copies have landed.
@@ -366,7 +372,7 @@ void loans(DeviceContext& device) {
     // Layer 1 routed nothing: its returned slots stay free for the admissions past its own.
     cache.hand_over(1);
     for (std::int32_t e = 0; e < 5; ++e) {
-        const auto out = admit(cache, model, 1, 9 + e, 1, in_use);
+        const auto out = admit(cache, model, 1, 9 + e, in_use);
         require(out.slot[0] != nullptr && inside(out.slot[0]) == (e == 4),
                 "a returned slot takes a miss after the cache's own free slots");
     }
@@ -538,7 +544,7 @@ void three_loans(DeviceContext& device) {
     std::vector<unsigned char> in_use(kExperts, 0);
     // Experts 0..3 take the cache's own slots, 4..9 the lent ones, buffer by buffer.
     for (std::int32_t e = 0; e < 10; ++e) {
-        const auto out = admit(cache, model, 0, e, 1, in_use);
+        const auto out = admit(cache, model, 0, e, in_use);
         require(out.slot[0] != nullptr && which(out.slot[0]) == (e < 4 ? -1 : (e - 4) / 2),
                 "expert " + std::to_string(e) + " takes the next slot in order");
     }
@@ -610,7 +616,8 @@ void located(DeviceContext& device) {
     require(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking) == cudaSuccess, "a stream");
     cache.lend(
         std::vector<ExpertCache::Loan>{{.rank = 0, .base = buffer.p, .bytes = buffer.bytes}});
-    // Expert e of 0..15 routes 60 - 3e times a pass, so the order of the counts is the order of e.
+    // Expert e of 0..15 routes 60 - 3e times a pass. A miss on one in the files costs four times
+    // a pinned one's (0, 3, 6, ...), so the files' warmest eight score above every pinned expert.
     std::vector<std::int32_t> ids;
     for (int e = 0; e < 16; ++e) { ids.insert(ids.end(), std::size_t(60 - 3 * e), e); }
     const auto until = [&](std::size_t l, std::size_t size, const std::string& label) {
@@ -628,21 +635,22 @@ void located(DeviceContext& device) {
         cache.observe(0, ids, true);
         cache.adapt();
     }
-    require(until(0, 8, "a round from the files") == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7}),
-            "a round fills the slots from both places, the most routed experts first");
+    const std::vector<int> costly{1, 2, 4, 5, 7, 8, 10, 11};
+    require(until(0, 8, "a round from the files") == costly,
+            "a round fills the slots with the experts whose misses would cost the most");
     require(files.read_bytes() >= 5 * 10240 && cache.stats().admitted == 8,
             "the files serve the experts without pinned bytes");
 
-    // A wide pass takes the lent half back; its return refills it from both places.
+    // A wide pass takes the lent half back; its return refills it.
     cache.reclaim(0, transfer);
     require(cudaMemsetAsync(buffer.p, 0xab, buffer.bytes, transfer) == cudaSuccess &&
                 cudaStreamSynchronize(transfer) == cudaSuccess,
             "a wide pass writes the buffer");
-    require(model.cached(0, "reclaimed") == std::vector<int>({0, 1, 2, 3}),
-            "the most routed experts stay");
+    require(model.cached(0, "reclaimed") == std::vector<int>({1, 2, 4, 5}),
+            "the costliest experts stay");
     cache.give_back(0, transfer);
-    require(until(0, 8, "a refill from the files") == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7}),
-            "the returned slots take the most routed experts again");
+    require(until(0, 8, "a refill from the files") == costly,
+            "the returned slots take the costliest experts again");
 
     // An admission taken back leaves its slot and a null entry; a pinned expert's is its bytes.
     cache.hand_over(1);
@@ -697,6 +705,9 @@ void located(DeviceContext& device) {
     require(model.cached(0, "seeded from the files").size() == 8 &&
                 model.cached(1, "seeded from the files").size() == 20,
             "a profile fills the slots from the files");
+    std::vector<float> routed(kExperts, 0);
+    seeded.counts(0, std::vector<std::int32_t>{0, 8}, routed);
+    require(routed[0] == 0 && routed[8] == 0, "and leaves the tier's counts to the conversation");
 }
 
 void admissions(DeviceContext& device) {
@@ -705,13 +716,13 @@ void admissions(DeviceContext& device) {
     // Layer 1 admits from now on: the caller copies the expert in and patches the tables, as the
     // expert misses do.
     cache.hand_over(1);
-    const auto admit = [&](std::int32_t expert, int pairs, const std::vector<unsigned char>& in_use) {
-        return ::admit(cache, model, 1, expert, pairs, in_use);
+    const auto admit = [&](std::int32_t expert, const std::vector<unsigned char>& in_use) {
+        return ::admit(cache, model, 1, expert, in_use);
     };
     std::vector<unsigned char> in_use(kExperts, 0);
     // Free slots take any miss.
     for (std::int32_t e = 0; e < 12; ++e) {
-        const auto out = admit(e, 1, in_use);
+        const auto out = admit(e, in_use);
         require(out.slot[0] != nullptr && out.victim < 0, "a free slot takes a miss");
     }
     require(model.cached(1, "filled").size() == 12, "every free slot holds its expert");
@@ -726,17 +737,20 @@ void admissions(DeviceContext& device) {
     require(cache.stats().hits == before.hits + spread.size(), "afterwards they are hits");
     cache.adapt(); // a pass ends: the tier ranks the held experts
 
-    // A newcomer enters when its pairs reach 1.5 times a victim's routes plus 2.
-    const auto refused = admit(40, 3, in_use);
-    require(refused.slot[0] == nullptr && cache.cached(1, 0, 40) == nullptr,
-            "a newcomer that does not beat the coldest expert by the gain stays out");
+    std::vector<float> counts(kExperts, -1.0F);
+    cache.counts(1, std::vector<std::int32_t>{0, 3, 40}, counts);
+    require(counts[0] == 20 && counts[3] == 3 && counts[40] == 0 && counts[1] == -1,
+            "the counts of the listed experts");
+    const std::vector<unsigned char> all(kExperts, 1);
+    require(admit(40, all).slot[0] == nullptr && cache.cached(1, 0, 40) == nullptr,
+            "a call whose experts hold every slot admits none");
     in_use[1] = 1;
-    const auto taken = admit(41, 5, in_use);
+    const auto taken = admit(41, in_use);
     require(taken.slot[0] != nullptr && taken.victim == 2,
             "the coldest expert the call does not route leaves");
     require(cache.cached(1, 0, 41) == taken.slot[0] && cache.cached(1, 0, 2) == nullptr,
             "the newcomer holds the victim's slot");
-    const auto next = admit(42, 10, in_use);
+    const auto next = admit(42, in_use);
     require(next.victim == 3, "each victim leaves once; the next coldest follows");
     const auto cached = model.cached(1, "admitted");
     require(cached.size() == 12 && holds(cached, 41) && holds(cached, 42) && !holds(cached, 2) &&
@@ -753,7 +767,7 @@ void admissions(DeviceContext& device) {
     const auto ranges_after = cache.storage(1);
     require(ranges_after[1].second - ranges_after[1].first == 4 * 5888, "layer 1's second block");
     std::fill(in_use.begin(), in_use.end(), 0);
-    const auto grown = admit(43, 1, in_use);
+    const auto grown = admit(43, in_use);
     const auto at    = reinterpret_cast<std::uintptr_t>(grown.slot[0]);
     require(grown.victim < 0 && at >= ranges_after[1].first && at < ranges_after[1].second,
             "a grown layer admits into a free slot of its second block");
@@ -822,7 +836,9 @@ void two_ranks(int devices) {
                               .down   = banks[3 * l + 2]->view()});
         }
         // Twelve slots a layer (10,496 and 5,888 bytes a slot).
-        ExpertCache cache(pair, std::move(layers), std::vector<std::uint64_t>{12 * 10496, 12 * 5888});
+        ExpertCache cache(pair, std::move(layers),
+                          std::vector<std::uint64_t>{12 * 10496, 12 * 5888}, nullptr, false,
+                          ExpertTierOptions{.every = 4, .swaps = 256});
         require(cache.stats().slots == 24, "each rank's layer takes its own budget");
         const auto cached = [&](std::size_t l, const std::string& label) {
             RankBinding bind(pair, l);

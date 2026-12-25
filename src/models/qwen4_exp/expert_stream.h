@@ -4,8 +4,9 @@
 // device slots for all its routed experts and updates the layer's pointer tables on its stream.
 // Parallel reads use the OS page cache and a page-locked staging ring for buffered I/O.
 //
-// A call protects the slots it needs. It takes empty slots first, then those of the experts with
-// the smallest share of their layers' routes, averaged over the layers' calls. A prompt span runs
+// A call protects the slots it needs. It takes empty slots first, then those of the coldest
+// experts: those of the smallest share of their layers' routes, averaged over the layers' calls,
+// over the calls since they last had one. A prompt span runs
 // the layers one after another and routes to nearly every expert of each, an order in which any
 // recency rule evicts the next layers' experts for the current layer's. So in a span the layers
 // that already ran give their experts first. Each device shares a pool sized for its widest
@@ -83,8 +84,7 @@ public:
     // Makes every expert in `ids` resident for `layer` and its tables point at them, on the
     // layer's stream. Returns once the copies are queued; the staging ring is reused only after
     // the copies that read it finish. Once every slot holds an expert, a miss takes that of the
-    // expert with the smallest share of its layer's latest routes; in a span, first one of a layer
-    // the span has passed.
+    // coldest one; in a span, first one of a layer the span has passed.
     void prepare(std::size_t layer, std::span<const std::int32_t> ids, SpanCall span);
 
     // A prompt span's whole layer before its calls, so that they skip prepare() and the copies
@@ -111,15 +111,19 @@ public:
         void* zero               = nullptr;
         std::uint64_t zero_bytes = 0;
     };
+
     // The misses' admission, from their service thread while `layer`'s call runs, after the
     // call's routes counted (observe()): a slot of the layer's pool for its uncached `expert`, as
-    // prepare() takes one outside a span -- an empty slot, else that of the expert with the
-    // smallest share of its layer's routes, never one of `layer`'s experts that `in_use` (a flag
-    // per expert, the call's routes) marks. False when every slot is the call's. The caller copies
+    // prepare() takes one outside a span -- an empty slot, else that of the coldest expert, never
+    // one of `layer`'s that `in_use` (a flag per expert, the call's routes) marks. False when
+    // every slot is the call's. The caller copies
     // the expert in and points the device tables of both layers at the change before the layer's
     // next call (tables()).
     bool admit(std::size_t layer, std::int32_t expert, std::span<const unsigned char> in_use,
                Admitted& out);
+    // The share of its layer's routes of each of `experts` by its miss's cost, by expert.
+    void counts(std::size_t layer, std::span<const std::int32_t> experts,
+                std::span<float> out) const;
     // Takes back admissions whose copies could not be made (a failed read) and whose table entries
     // the caller did not patch: their slots are empty, and the pool's tables go up at the next
     // publish().

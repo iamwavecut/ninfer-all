@@ -255,10 +255,10 @@ int run(int devices, bool direct, bool mirror) {
         auto hits = fresh.stats().hits;
         check(0, {0, 1, 2, 5, 6}, "layer 0 after the misses");
         check(1, {0, 1, 2, 3, 4}, "layer 1 after the misses");
-        require(fresh.stats().hits - hits == 10, "a miss takes the least routed expert's slot");
+        require(fresh.stats().hits - hits == 10, "a miss takes the coldest expert's slot");
         // A wide call to one expert of layer 1 halves the shares of its others, and the next misses
         // of layer 0 take two of their slots.
-        check(1, std::vector<std::int32_t>(128, 0), "layer 1 narrows to one expert");
+        check(1, std::vector<std::int32_t>(800, 0), "layer 1 narrows to one expert");
         check(0, {7, 8}, "two more misses");
         hits = fresh.stats().hits;
         check(0, {0, 1, 2, 5, 6, 7, 8}, "layer 0 keeps its experts");
@@ -283,7 +283,7 @@ int run(int devices, bool direct, bool mirror) {
         ExpertStream::Admitted admitted;
         require(fresh.admit(2, 4, in_use, admitted) && admitted.victim == 3 &&
                     admitted.victim_layer == 2,
-                "a miss takes the least routed expert's slot");
+                "a miss takes the coldest expert's slot");
         fresh.observe(2, std::vector<std::int32_t>{5}, 1);
         in_use.assign(kExperts, 0);
         in_use[5] = 1;
@@ -297,7 +297,7 @@ int run(int devices, bool direct, bool mirror) {
         ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
         checked = &fresh;
         std::vector<std::int32_t> first, second;
-        for (int i = 0; i < 60; ++i) {
+        for (int i = 0; i < 160; ++i) {
             first.insert(first.end(), {0, 1, 2, 3, 4});
             second.insert(second.end(), {5, 6, 7, 8, 9});
         }
@@ -314,7 +314,7 @@ int run(int devices, bool direct, bool mirror) {
         // three. In the first one layer 0 holds seven experts, routed to 3-6 more, and layer 1's
         // three misses past the empty slots take 0, 1 and 2. In the second, misses of layer 0 take
         // slots of layer 1, which the span still comes to, before 3-6, which layer 0's last call
-        // routes to; and of layer 1 the least routed ones.
+        // routes to; and of layer 1 the coldest ones.
         ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
         checked = &fresh;
         check(0, {0, 1, 2, 3, 4, 5, 6, 3, 4, 5, 6}, "a span's start", SpanCall::Inner);
@@ -327,7 +327,7 @@ int run(int devices, bool direct, bool mirror) {
         require(fresh.stats().hits - hits == 4, "a span's later calls find their experts");
         hits = fresh.stats().hits;
         check(1, {2, 3, 4, 5}, "the next layer", SpanCall::Last);
-        require(fresh.stats().hits - hits == 4, "the least routed experts leave first");
+        require(fresh.stats().hits - hits == 4, "the coldest experts leave first");
         checked = &stream;
     }
     {

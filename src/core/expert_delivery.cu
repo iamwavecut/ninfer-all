@@ -813,7 +813,25 @@ struct ExpertDelivery::Impl {
             allocation.experts += widths.back();
             layer_pools.push_back(layer.pool);
         }
-        tier = std::make_unique<ExpertTier>(widths, layer_pools, options.tier);
+        // A round's victims leave at once and their slots serve nobody until post work has copied
+        // the candidates in, so a round swaps no more than the calls until the next one copy.
+        ExpertTierOptions rule = options.tier;
+        rule.swaps             = std::uint32_t(std::min<std::uint64_t>(
+            rule.swaps, std::uint64_t(rule.every) * layers.size() *
+                            std::max<std::uint64_t>(
+                                kRoundBytes / std::max<std::uint64_t>(largest_expert, 1), 1)));
+        tier                   = std::make_unique<ExpertTier>(widths, layer_pools, rule);
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (std::size_t e = 0; e < widths[li]; ++e) {
+                float cost = 1.0F;
+                for (const auto& blob : layers[li].source.experts[e]) {
+                    for (const auto& extent : blob.extents) {
+                        cost = std::max(cost, extent.memory ? kStagedMissCost : kFileMissCost);
+                    }
+                }
+                tier->weigh(li, std::int32_t(e), cost);
+            }
+        }
         set_free();
         if (disk && !direct) {
             round_staging = std::make_unique<PinnedHostBuffer>(
@@ -1205,7 +1223,7 @@ struct ExpertDelivery::Impl {
     }
 
     // The lent slot a narrow call of layer li fills next, other than those it took (`taken`): a
-    // free one, else the least routed expert (the tier's counts, then the oldest use) that the call
+    // free one, else the coldest expert (the tier's scores, then the oldest use) that the call
     // does not route, the lower slot first among equals. -1: none. A call's misses take them one
     // by one; nothing they change moves another slot's place in this order.
     [[nodiscard]] std::int32_t next_lent(std::size_t li,
@@ -1222,7 +1240,7 @@ struct ExpertDelivery::Impl {
                 const auto key =
                     slot.layer < 0
                         ? std::tuple{0, 0.0F, std::uint64_t(0)}
-                        : std::tuple{1, tier->count(std::size_t(slot.layer), slot.expert),
+                        : std::tuple{1, tier->score(std::size_t(slot.layer), slot.expert),
                                      slot.used};
                 if (best < 0 || key < best_key) {
                     best     = l;
@@ -1252,6 +1270,7 @@ struct ExpertDelivery::Impl {
         }
         point_lent(li, e, l);
         ++delta.lent_admissions;
+        tier->admitted(li, 1);
     }
 
     // One copy per changed table, from a pinned copy no earlier upload still reads.
@@ -1468,18 +1487,24 @@ struct ExpertDelivery::Impl {
         ++delta.evictions;
     }
 
-    // A free slot for the served call's missing expert e of layer li, routed `pairs` times, else
-    // the slot of the coldest expert the call does not route when the tier admits e. -1: none.
-    std::int32_t admit_slot(std::size_t li, std::int32_t e, std::uint32_t pairs,
-                            ExpertDeliveryStats& delta) {
+    // A free slot for a missing expert of the served call of layer li, else that of the coldest
+    // expert the call does not route. -1: none, or the lent slot `lent` (next_lent) is free or
+    // holds a colder expert.
+    std::int32_t admit_slot(std::size_t li, std::int32_t lent, ExpertDeliveryStats& delta) {
         auto& free = pool_of(li).free;
         if (!free.empty()) {
             const auto s = free.back();
             free.pop_back();
             return s;
         }
-        const auto victim = tier->admission_victim(li, e, float(pairs), call_routed);
-        if (victim.expert < 0) { return -1; }
+        const auto* other = lent < 0 ? nullptr : &lent_slots[std::size_t(lent)];
+        if (other != nullptr && other->layer < 0) { return -1; }
+        const auto victim = tier->admission_victim(li, call_routed);
+        if (victim.expert < 0 ||
+            (other != nullptr && tier->score(std::size_t(other->layer), other->expert) <=
+                                     tier->score(victim.layer, victim.expert))) {
+            return -1;
+        }
         const auto s = layers[victim.layer].slot_of[std::size_t(victim.expert)];
         if (s < 0 || slots[std::size_t(s)].pending) { return -1; }
         evict(s, delta);
@@ -1739,8 +1764,7 @@ struct ExpertDelivery::Impl {
     }
 
     // The CPU's share of a call's misses that neither a slot nor the layer's bank holds:
-    // the experts with the fewest pairs (a copy serves all of an expert's pairs at once, the CPU's
-    // work grows with each). Marks them in call_cpu.
+    // the last ones of rank_expert_misses' order. Marks them in call_cpu.
     std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held) {
         const auto& layer = layers[li];
         ExpertOrder order;
@@ -1751,7 +1775,7 @@ struct ExpertDelivery::Impl {
             if (held >= 0 && bank_state[std::size_t(held)].valid[std::size_t(e)]) { continue; }
             order.emplace_back(int(needed[e] & kCountMask), e);
         }
-        rank_expert_misses(order);
+        rank_expert_misses(order, [&](std::int32_t e) { return tier->weight(li, e); });
         std::size_t count = 0;
         if (options.cpu.balance) {
             std::vector<int> pairs;
@@ -1994,8 +2018,10 @@ struct ExpertDelivery::Impl {
             // later call takes its bank back.
             if (layer.lent_of[std::size_t(e)] >= 0) { continue; }
             // A round's candidate whose copy is still in flight is served from the bank.
+            std::int32_t l = -1;
             if (!wide && s < 0) {
-                const auto slot = admit_slot(li, e, needed[e] & kCountMask, delta);
+                if (lent && pool_of(li).free.empty()) { l = next_lent(li, lent_taken); }
+                const auto slot = admit_slot(li, l, delta);
                 if (slot >= 0) {
                     occupy(slot, li, e, false);
                     for (std::size_t b = 0; b < layer.source.experts[std::size_t(e)].size(); ++b) {
@@ -2004,13 +2030,14 @@ struct ExpertDelivery::Impl {
                         slot_written(slot, b, blob.bytes);
                     }
                     ++delta.admissions;
+                    tier->admitted(li, 1);
                     point_slot(li, e, slot);
                     continue;
                 }
             }
             if (lent) {
                 // Lent banks take every miss no cache slot took, so none needs a bank.
-                const auto l = next_lent(li, lent_taken);
+                if (l < 0) { l = next_lent(li, lent_taken); }
                 if (l < 0) {
                     throw std::logic_error("expert delivery: no lent slot for a narrow call's miss");
                 }
@@ -2163,9 +2190,10 @@ struct ExpertDelivery::Impl {
             if (!experts.empty() && !bank_lent[std::size_t(k)]) {
                 leave_ahead();
                 claim_bank(k, next);
-                std::stable_sort(experts.begin(), experts.end(), [&](std::int32_t a, std::int32_t b) {
-                    return tier->count(next, a) > tier->count(next, b);
-                });
+                std::stable_sort(experts.begin(), experts.end(),
+                                 [&](std::int32_t a, std::int32_t b) {
+                                     return tier->score(next, a) > tier->score(next, b);
+                                 });
                 ahead.bank    = k;
                 ahead.layer   = next;
                 ahead.next    = 0;
@@ -2326,7 +2354,7 @@ struct ExpertDelivery::Impl {
 
     // An elastic cache, quiesced and locked: gives back at least `bytes` of whole granules, or
     // every slot, taking slots from the pools whose layers hold the most each (trim_pools). Each
-    // pool keeps the most routed experts it holds (the tier's decayed counts, then the routes since
+    // pool keeps the warmest experts it holds (the tier's scores, then the routes since
     // prime()), moved into its remaining slots when they sat past them; the others leave, and so
     // do a round's candidates whose copies were not issued yet.
     std::uint64_t shrink(std::uint64_t bytes) {
@@ -2345,7 +2373,7 @@ struct ExpertDelivery::Impl {
         queued.clear();
         const auto rank_of = [&](std::int32_t s) {
             const auto& slot = slots[std::size_t(s)];
-            return std::pair{tier->count(std::size_t(slot.layer), slot.expert),
+            return std::pair{tier->score(std::size_t(slot.layer), slot.expert),
                              layers[std::size_t(slot.layer)].total[std::size_t(slot.expert)]};
         };
         for (std::size_t p = 0; p < pools.size(); ++p) {

@@ -751,10 +751,9 @@ struct Core {
             transport.pair_capacity = options.prefill_chunk * routes;
             transport.top_k         = routes;
             // Nano's cache halves its counts every four decode passes where the other families keep
-            // 95% of them, so a reply's routes displace a long prompt's sooner. RTX 3090, host
-            // experts, two drafts a round: 91.5 -> 100.2 tok/s over 256 new tokens after 64,000
-            // prompt tokens, 101.9 -> 105.6 over 512 after 4,096; the same answers and rounds, 14%
-            // fewer admissions, 2-3% fewer bytes copied. Flash keeps 95%: not measured.
+            // 97.5% of them, so a reply's routes displace a long prompt's sooner. RTX 4090, host
+            // experts, two drafts a round, 256 new tokens after 64,000 prompt tokens: 147.4 tok/s
+            // against 142.0 and 141.7, the same answer, 6% fewer bytes copied. Flash: not measured.
             if constexpr (std::is_same_v<G, Nano>) { transport.tier.decay = 0.5F; }
             transport.cache_bytes   = options.expert_cache_bytes;
             // A growing cache's next positions come from the headroom before the expert cache has
