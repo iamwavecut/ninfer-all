@@ -19,6 +19,9 @@ namespace ninfer::models::mistral5 {
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
+    // Rows in all, anchors included, that a round of several requests may verify, of which the
+    // Engine plans each request's drafts (runtime::SharedRoundPlanner); 0: at most one draft each.
+    std::uint32_t shared_rows{};
     bool checkpoints{}, cuda_graphs{};
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
     std::uint32_t experts_per_token{};
@@ -102,6 +105,9 @@ struct Piece {
 class Executor {
 public:
     static constexpr std::uint32_t kMaxLogitRows = 256;
+    // A round's verification that reads the fixed weights once for its requests
+    // (Options::shared_rows).
+    static constexpr std::uint32_t kMaxSharedRows = 16;
     Executor(const Model& model, DeviceContext& device, Options options);
     ~Executor();
     const Options& options() const;

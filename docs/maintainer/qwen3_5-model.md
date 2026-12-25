@@ -420,18 +420,37 @@ unrounded values, so a column of their output differs from the engine's by up to
 projections of two Qwen3.8-27B layers at 2, 3 and 4 bits).
 
 Time of the four products of one GDN layer of Qwen3.8-27B (input projection, mixer output, FFN gate
-and up, FFN down) on an RTX 4060 Ti at 165 W, in microseconds. The packages have one rotation round
-and INT8 activations; Q4_0 is the GGUF format with the routes of the card's built-in profile:
+and up, FFN down), in microseconds, the mean of two runs. The packages have one rotation round and
+INT8 activations; Q4_0 is the GGUF format with the routes of each card's built-in profile. RTX 3090 at
+390 W:
 
 | Columns | Q4_0 | STQ 4 bits | STQ 3 bits | STQ 2 bits |
 |---:|---:|---:|---:|---:|
-| 1 | 766 | 757 | 559 | 446 |
-| 4 | 792 | 877 | 809 | 761 |
-| 8 | 824 | 864 | 768 | 596 |
-| 32 | 956 | 915 | 882 | 708 |
-| 128 | 1,469 | 1,575 | 1,563 | 1,500 |
-| 512 | 5,969 | 4,803 | 4,833 | 4,789 |
-| 2,048 | 23,546 | 19,468 | 19,464 | 19,286 |
+| 1 | 269 | 322 | 321 | 287 |
+| 4 | 284 | 770 | 734 | 624 |
+| 8 | 384 | 574 | 593 | 550 |
+| 32 | 538 | 648 | 653 | 616 |
+| 128 | 1,040 | 1,203 | 1,207 | 1,163 |
+| 512 | 3,715 | 2,754 | 2,750 | 2,712 |
+| 2,048 | 14,580 | 11,592 | 11,520 | 11,466 |
+
+RTX 4060 Ti at 165 W:
+
+| Columns | Q4_0 | STQ 4 bits | STQ 3 bits | STQ 2 bits |
+|---:|---:|---:|---:|---:|
+| 1 | 763 | 731 | 526 | 428 |
+| 4 | 790 | 852 | 780 | 758 |
+| 8 | 822 | 823 | 735 | 576 |
+| 32 | 953 | 876 | 850 | 689 |
+| 128 | 1,493 | 1,516 | 1,502 | 1,445 |
+| 512 | 6,072 | 4,578 | 4,594 | 4,531 |
+| 2,048 | 23,938 | 18,599 | 18,522 | 18,234 |
+
+The tiles take fewer bytes than Q4_0 blocks and more arithmetic to read. On the RTX 4060 Ti they take at
+most 8 % longer than Q4_0 (4 bits at 4 columns) and less time at most widths. The RTX 3090, with three
+times the memory bandwidth, reads Q4_0 sooner than it decodes tiles in calls of up to 128 columns, most
+of all at 4, the last width that runs without tensor cores. From 512 columns both cards are faster with
+STQ.
 
 The tables of one basis are uploaded once for all matrices that share it, and once to each further
 device whose layers read them. A tensor-parallel rank can hold rows of an STQ matrix, not columns, so

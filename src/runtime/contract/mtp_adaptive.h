@@ -1138,10 +1138,37 @@ public:
         return std::min(1.0F, MtpPackedPlanner::kLookupSurvival * ratio());
     }
 
+    // The copies of a request that shares its rounds. That half of a copy survives is a guess, and
+    // only rounds that verify copies correct it: where the guess pays no row, or too few survived
+    // before, the plan leaves them out (leave_out). The drafter then takes the request's rows, if
+    // it has one (rests), and after kRest matches the copies count as certain until one fails
+    // (copy_yield).
+    void leave_out() noexcept { left_out_ = trusted() ? 1U : left_out_ + 1U; }
+
+    void rest() noexcept {
+        skip();
+        if (left_out_ != 0) { ++left_out_; }
+    }
+
+    [[nodiscard]] bool rests() const noexcept {
+        return !trusted() && (left_out_ != 0 || ratio() < 0.5F);
+    }
+
+    [[nodiscard]] float copy_yield() const noexcept { return trusted() ? 2.0F : ratio(); }
+
+    void observe_copy(float predicted, std::uint32_t accepted) noexcept {
+        observe(predicted, accepted);
+        if (accepted == 0 || !trusted()) { left_out_ = 0; }
+    }
+
 private:
-    static constexpr float kAlpha = 1.0F / 16.0F;
-    float predicted_              = 1.0F;
-    float accepted_               = 1.0F;
+    [[nodiscard]] bool trusted() const noexcept { return left_out_ >= kRest; }
+
+    static constexpr float kAlpha        = 1.0F / 16.0F;
+    static constexpr std::uint32_t kRest = 8;
+    float predicted_                     = 1.0F;
+    float accepted_                      = 1.0F;
+    std::uint32_t left_out_              = 0; // matches since the plan gave a copy no row
 };
 
 // The width, anchor included, of a round whose requests all verify the same number of tokens: of
@@ -1356,6 +1383,9 @@ public:
         }
     };
 
+    // The most rows in all, anchors included, that a round's verification takes.
+    void limit(std::uint32_t rows) noexcept { most_rows_ = rows; }
+
     // The time a verification of `rows` rows in all took before the requests came.
     void seed(std::uint32_t rows, double seconds) noexcept {
         for (SharedRoundCosts& costs : costs_) { costs.seed(rows, seconds); }
@@ -1399,7 +1429,9 @@ public:
         }
         std::array<float, kMaximumRequests * kAdaptiveMtpMaximumDrafts + 1U> verify{};
         for (std::uint32_t drafts = 0; drafts <= total; ++drafts) {
-            verify[drafts] = costs_[b - 1U].seconds(static_cast<std::uint32_t>(b) + drafts);
+            const std::uint32_t round = static_cast<std::uint32_t>(b) + drafts;
+            if (round > most_rows_) { break; }
+            verify[drafts] = costs_[b - 1U].seconds(round);
         }
         // The tokens a second of the best plan that spends at most `most` of each request's drafts.
         const auto spend = [&](std::uint32_t most, std::span<std::uint32_t> out) {
@@ -1496,6 +1528,7 @@ private:
     static constexpr float kAlpha               = 1.0F / 16.0F;
     static constexpr float kRowShare            = 0.012F;
 
+    std::uint32_t most_rows_ = kSharedRoundTotals.back();
     std::array<SharedRoundCosts, kMaximumRequests> costs_{};
     std::array<Depth, kMaximumRequests> depths_{};
     // passes_[n - 1][k - 1]: the drafter's time for k drafts of each of n requests.

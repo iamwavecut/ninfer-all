@@ -42,6 +42,15 @@ The combine-loop barrier in `fattn-mma-f16.cuh` includes the exact condition fro
 [`1bb2b9fcbe85c35c4e3b787e1c868ef05ca702f3`](https://github.com/ggml-org/llama.cpp/commit/1bb2b9fcbe85c35c4e3b787e1c868ef05ca702f3)
 (PR #30103). It synchronizes before reusing the shared combine tile when
 `nbatch_combine != DKQ/2`, including the Turing 512-wide 16/32-column configurations.
+For a span of more than 4,096 live key slots, NInfer uses a second instantiation of the
+tensor-core kernel. Each tile still computes its probability and value product in half precision.
+Across key tiles, the running numerator and its softmax rescaling use FP32. Similar keys can
+otherwise saturate the half sum or make it infinite before the final division. Before the
+half-precision exchange between warps, each partial sum with mass greater than one divides
+both numerator and denominator by that mass and adds its logarithm to the local maximum.
+This preserves the relative weight of the partial result in both the warp and stream-k reductions.
+The short-span kernel and Pascal's FP32 SIMT path keep their own accumulators.
+
 Outside the sparse form, the kernel's `KV_max` argument holds a window per query tile,
 `{first key block, block count}` (`FlashAttentionArgs::windows`, derived from the mask by
 `flash_attention_windows`): the tile runs that many key blocks from the first one, past the last

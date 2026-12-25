@@ -399,7 +399,7 @@ after a document of 4,066 or 64,020 tokens, tok/s, December 25, 2026:
 |---|---:|---:|---:|---:|---:|
 | 9B | 2.36 | 10,300 / 7,090 | 368.8 / 185.6 | 567.4 / 310.3 | 11.1 GiB |
 | 4B | 1.19 | 17,300 / 9,840 | 561.3 / 234.7 | 788.4 / 365.7 | 12.1 GiB |
-| 2B | 0.59 | 40,700 / 25,300 | 929.1 / 431.5 | no MTP block | 14.0 GiB |
+| 2B | 0.59 | 40,700 / 25,300 | 929.1 / 466.1 | no MTP block | 14.0 GiB |
 
 `llama-bench` on the same card, F16 KV, flash attention and a batch of 2,048, at 4,066 and 64,000
 tokens: PrismML's fork (30256a2) with the `PTQ1_0` files, and upstream llama.cpp with the `Q2_0`
@@ -411,7 +411,7 @@ ones:
 | 4B | 13,310 / 7,770 | 435.0 / 204.2 | 11,290 / 8,030 | 347.7 / 183.3 |
 | 2B | 31,920 / 21,160 | 763.7 / 440.3 | 26,200 / 19,560 | 631.0 / 390.1 |
 
-After 64,000 tokens the fork decodes the 2B 2% faster than NInfer. NInfer is faster in the other rows.
+NInfer is faster in every row.
 
 Without `--spec` the 9B and 4B draft with three MTP drafts too. Two drafts decoded 543.4 / 271.6 tok/s
 with the 9B and 767.9 / 388.1 with the 4B. Each size named the shape and the colors of a test

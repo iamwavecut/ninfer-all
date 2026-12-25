@@ -1982,13 +1982,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     order_pinned_experts(materialization, device, reader,
                          config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily, pieces,
                          options.expert_pinning);
-    auto backing = artifact::materialize(
-        reader, std::move(materialization), device, observer, nullptr,
-        {.files_after_bytes    = options.expert_host_bytes,
-         .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
-         .locked_after_bytes   = options.expert_locked_bytes,
-         .device_shortage_hint =
-             qwen3_5::loading::device_experts_hint(options.experts, !config.dense())});
+    auto backing =
+        artifact::materialize(reader, std::move(materialization), device, observer, nullptr,
+                              {.files_after_bytes    = options.expert_host_bytes,
+                               .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
+                               .required_pins_bytes  = options.expert_pinning.required_pins_bytes,
+                               .locked_after_bytes   = options.expert_locked_bytes,
+                               .device_shortage_hint = qwen3_5::loading::device_experts_hint(
+                                   options.experts, !config.dense())});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     std::optional<qwen3_5::VisionOverlayLayout> vision_overlay;
     if (vision_weights && options.vision_overlay) {

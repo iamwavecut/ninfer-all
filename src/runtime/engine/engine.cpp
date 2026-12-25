@@ -501,15 +501,22 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_inkling2_artifact(options.artifact_path)) {
-        // Inkling 2 drafts with the DSpark drafter its artifact carries while it serves one request
-        // at a time, on one device or over its expert parallelism, a lone round's width adapting
-        // to how far the drafts survive. A context lookup beside it proposes the rows of tables.
-        // GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy tokens of a numbered JSON array: 650 tok/s
-        // with a lookup against 459 with device experts and 596 against 417 with host experts, the
-        // same texts. Its copies gained nothing on the drafter: a chat, an essay, code, Russian
-        // and a proof changed by -2.4 to +2.1% with device experts and -2.9 to +1.8% with host
-        // experts, a document's summary and quotes by -1.8 and +0.5%.
-        if (options.max_concurrency != 1 ||
+        // Inkling 2 drafts with the DSpark drafter its artifact carries, on one device or over its
+        // expert parallelism, a lone round's width adapting to how far the drafts survive. A
+        // context lookup beside it proposes the rows of tables. On a server of several slots two or
+        // three requests that decode together divide a round of eight rows (SharedRoundPlanner): an
+        // RTX 3090 with eight slots and device experts, greedy answers of up to 300 tokens, decoded
+        // 143, 182 and 231 tok/s for one client (chat, code, file edits) against 129, 134 and 130
+        // without drafts, 201, 248 and 296 against 196, 207 and 205 for two, 230, 274 and 316
+        // against 245, 263 and 254 for three, and up to 4% less for four to eight, which run plain
+        // steps. GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy tokens of a numbered JSON array: 650
+        // tok/s with a lookup against 459 with device experts and 596 against 417 with host
+        // experts, the same texts. Its copies gained nothing on the drafter: a chat, an essay,
+        // code, Russian and a proof changed by -2.4 to +2.1% with device experts and -2.9 to +1.8%
+        // with host experts, a document's summary and quotes by -1.8 and +0.5%.
+        const bool device     = options.expert_residency == ExpertResidency::Device;
+        const bool one_device = options.devices.size() <= 1;
+        if (options.max_concurrency > (device && one_device ? kMaximumSpeculativeRows : 1) ||
             !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
             return options;
         }
@@ -549,15 +556,17 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // 206.5, 209.1, 240.2 and 217.7 against 206.6, 197.6, 235.4 and 221.2 with host experts, and
         // 209.3, 212.2, 243.6 and 220.0 against 209.4, 199.4, 238.2 and 221.0 with disk experts. Four
         // lookup drafts instead of seven lost 0.8% with device experts. With host experts it also
-        // drafts while it serves two requests at once: on an RTX 3090, two clients each sending
-        // the four prompts for 512 tokens decoded 120.2 tok/s together against 109.7 without
-        // drafts (120.0 without the lookup) and 117.7 against 108.7 at the release's sampling;
-        // four decoded 125.5 against 137.2 and eight 182.2 against 188.9.
-        const bool drafted_concurrency =
-            options.max_concurrency == 1 ||
-            (options.expert_residency == ExpertResidency::Host &&
-             options.max_concurrency <= SpeculativeOptions::kAutomaticHostDraftConcurrency);
-        if (drafted_concurrency &&
+        // drafts while it serves two requests at once: on an RTX 3090, two clients sending chat and
+        // coding prompts decoded 152.2 and 152.1 tok/s together against 143.7 and 138.8 without
+        // drafts, one of them 109.4 and 113.3 against 91.4 and 88.8; four on more slots decoded
+        // 125.5 against 137.2 and eight 182.2 against 188.9.
+        const std::uint32_t drafted_requests =
+            options.expert_residency == ExpertResidency::Device
+                ? SpeculativeOptions::kAutomaticNanoDraftConcurrency
+            : options.expert_residency == ExpertResidency::Host
+                ? SpeculativeOptions::kAutomaticHostDraftConcurrency
+                : 1U;
+        if (options.max_concurrency <= drafted_requests &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             int major = 0, minor = 0;
             if (options.expert_residency != ExpertResidency::Device) {
@@ -694,13 +703,21 @@ EngineOptions with_family_speculation(EngineOptions options) {
     // Qwen4-35B-A3B drafts with up to kMaximumMtpRows requests on one device: the Engine's batch
     // gate runs plain steps for the counts of requests whose plain steps commit faster.
     const bool few    = options.max_concurrency <= kMaximumMtpRows && options.devices.size() <= 1;
+    // Gemma 4 26B-A4B with device experts drafts with several slots too: requests that decode
+    // together divide a round of eight rows (SharedRoundPlanner). On an RTX 3090 a server of eight
+    // slots, greedy answers of up to 300 tokens, decoded 333, 413 and 684 tok/s for one client
+    // (chat, code, file edits) against 232, 233 and 225 without drafts, 453-680 against 350-363 for
+    // two, 540-685 against 426-456 for three, 589-701 against 508-543 for four, 631-705 against
+    // 607-671 for six, and up to 3% less for eight, which run plain steps.
+    const bool gemma_slots = gemma_moe && options.devices.size() <= 1 &&
+                             options.max_concurrency <= kMaximumSpeculativeRows;
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
     // Qwen3.8-Flash-Next with device experts takes either drafter on one device, and over tensor
     // parallelism DFlash2 alone: the MTP block's answers there differed from those without drafts.
     const bool flash =
         moe && !a3b && lone && (single || (!stages && components.contains("dflash2")));
     const bool device_drafts =
-        (single && (gemma_moe || gemma_dense)) || (few && a3b) || (lone && latent) || flash;
+        gemma_slots || (single && gemma_dense) || (few && a3b) || (lone && latent) || flash;
     const bool device = options.expert_residency == ExpertResidency::Device;
     const bool disk   = options.expert_residency == ExpertResidency::Disk;
     if ((device && !device_drafts) ||
@@ -769,9 +786,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     // Qwen4-35B-A3B on one device also verifies a context lookup, up to
     // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
     // where the MTP block's chain stops at its first unlikely draft. With device
-    // experts it does for several requests too, which share the round's columns. Gemma 4 26B-A4B
-    // with device experts does while it serves one request.
-    const bool lookup = single ? a3b || (gemma_moe && device) : few && a3b && device;
+    // experts it does for several requests too, which share the round's columns, and so does Gemma
+    // 4 26B-A4B.
+    const bool lookup = (single && a3b) || (device && (gemma_slots || (few && a3b)));
     if (lookup && speculative.lookup_ngram == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }

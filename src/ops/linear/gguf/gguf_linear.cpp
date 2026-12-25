@@ -354,7 +354,9 @@ gguf::GgmlType gguf_type(QType format) {
     throw std::invalid_argument("gguf: not a GGUF block format");
 }
 
-bool gguf_or_bf16(QType format) noexcept { return is_gguf(format) || format == QType::BF16; }
+bool gguf_or_bf16(QType format) noexcept {
+    return (is_gguf(format) && format != QType::GGUF_TQ1_G) || format == QType::BF16;
+}
 
 void require_gguf(const Weight& w, const char* label) {
     const auto block = gguf_block_shape(w.qtype);

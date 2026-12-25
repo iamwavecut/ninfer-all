@@ -21,7 +21,10 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
   -v "$PWD/models:/models" -v ninfer-cache:/cache "$image" run bonsai2.5-27b-pq2_0
 ```
 
-When the server is ready, send a chat request from a second terminal.
+When the server is ready, open its [chat page](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#webui) at `http://localhost:8080/`
+or send a request from a second terminal.
+The container listens on every address of the host, so give the server a key on a shared network:
+`run <model> -- --api-key KEY`.
 
 ```bash
 curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \

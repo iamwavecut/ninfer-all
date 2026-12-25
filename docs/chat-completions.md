@@ -354,8 +354,8 @@ counts the model's thinking tokens for every Qwen thinking request, with or with
 DeepSeek-V4.1 counts its thinking tokens, and a reached budget closes its reasoning with the
 guidance and its `</think>` token, as Qwen's does. Inkling 2 counts the tokens of every thinking
 block it opens in a response (not their headers and end markers); a reached budget closes the open
-block with the guidance and `<|end_message|>`, and the rest of the response can open no thinking
-block (`<|content_thinking|>` is masked). Flint counts the tokens of the `<think>` block it opens
+block with the guidance and `<|end_message|>` and opens the next message with `<|message_model|>`,
+and the rest of the response can open no thinking block (`<|content_thinking|>` is masked). Flint counts the tokens of the `<think>` block it opens
 and Gemma 4 those of its thought channel (not the channel's name); a reached budget closes the
 block with the guidance and `</think>` (Gemma 4: `<channel|>`), and the rest of the response can
 open no other (`<think>` or `<|channel>` is masked). Muse Glimmer counts the tokens of its `to=self`
@@ -396,8 +396,8 @@ because every pass varies a little.
 - **Gemma 4, Flint, Inkling 2 and Muse Glimmer.** The guard reads the thought channel (Flint: the
   `<think>` block; Inkling 2: its `<|content_thinking|>` blocks, counted across the blocks of one
   response; Muse Glimmer: its `to=self` messages) the model opens and counts its tokens, and
-  `conclude` closes it as a reached budget does: Inkling 2 with the guidance and `<|end_message|>`,
-  Flint with the guidance and `</think>`, Gemma 4 with the guidance and `<channel|>`, Muse Glimmer
+  `conclude` closes it as a reached budget does: Inkling 2 with the guidance, `<|end_message|>` and
+  the next message's `<|message_model|>`, Flint with the guidance and `</think>`, Gemma 4 with the guidance and `<channel|>`, Muse Glimmer
   with the guidance, `<|eom|>` and the next message's header. DeepSeek-V4.1 concludes as Qwen does, with the same guidance and
   its own `</think>` token.
 - It applies to constrained requests too (tool constraints, `response_format`): the control span

@@ -559,7 +559,10 @@ struct Core {
         }
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
-        reserve(position, kSpanChunks * sizeof(int));
+        // A call's first positions, or those of every draft step of several sequences (propose()).
+        reserve(position, std::max({kSpanChunks, std::uint32_t(kernels::projection_tokens),
+                                    options.mtp_tokens * draft_rows()}) *
+                              sizeof(int));
         reserve(router, n * experts * sizeof(float));
         reserve(indices, n * routes * sizeof(int));
         reserve(weights, n * routes * sizeof(float));
@@ -614,17 +617,19 @@ struct Core {
             }
         }
         if (m.mtp) {
-            draft_ids   = DeviceBuffer((1 + options.mtp_tokens) * sizeof(int));
-            draft_probs = DeviceBuffer(options.mtp_tokens * sizeof(float));
-            draft_state = DeviceBuffer(hidden * sizeof(B));
-            auto bytes  = ops::argmax_logprobs_workspace_bytes(vocab, 1);
+            const std::uint32_t rows = draft_rows();
+            draft_ids                = DeviceBuffer((1 + options.mtp_tokens) * rows * sizeof(int));
+            draft_probs              = DeviceBuffer(options.mtp_tokens * rows * sizeof(float));
+            draft_state              = DeviceBuffer(rows * hidden * sizeof(B));
+            auto bytes               = ops::argmax_logprobs_workspace_bytes(vocab, int(rows));
             if (const auto& head = m.mtp->head) {
-                bytes = std::max(
-                    bytes, ops::linear_workspace_capacity_bytes(head->qtype, vocab, hidden,
-                                                                ops::LinearPolicy::AllowA8, 1, 1));
+                bytes = std::max(bytes, ops::linear_workspace_capacity_bytes(
+                                            head->qtype, vocab, hidden, ops::LinearPolicy::AllowA8,
+                                            1, int(rows)));
             }
             head_space = std::make_unique<WorkspaceArena>(bytes);
-            drafted    = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
+            drafted =
+                std::make_unique<PinnedHostBuffer>(options.mtp_tokens * rows * 2 * sizeof(float));
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
@@ -2054,18 +2059,27 @@ struct Core {
 
     // Only the MTP block's keys, values and index keys survive a target pass.
     // The target token at p pairs with the previous hidden state in cell p-1.
-    void advance_draft(Sequence& seq, const int* ids, const int* at, B* current, B* tmp, int n,
+    // Sequence i of `parts`, whose first position is in cell at[i], has its rows after sequence
+    // i-1's.
+    void advance_draft(Parts parts, const int* ids, const int* at, B* current, B* tmp, int n,
                        bool image) {
-        auto& d     = *model.mtp;
-        auto& l     = d.layer;
-        auto* prior = last_hidden(seq);
+        auto& d = *model.mtp;
+        auto& l = d.layer;
+        kernels::Sequences sequences;
+        sequences.count = int(parts.size());
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            sequences.cache[i]    = layer_cache(*parts[i].sequence, l.state);
+            sequences.position[i] = at + i;
+            sequences.prior[i]    = last_hidden(*parts[i].sequence);
+            sequences.first[i]    = parts[i].first;
+        }
         B* projected = tmp + 2 * n * hidden;
         const auto [at_row, rows] =
             image ? std::pair{static_cast<const int*>(nullptr), Weight(image_input.p)}
                   : embedded(ids, n, projected);
-        kernels::draft_input<G>(at_row, rows, prior, current, d.norm_e, d.norm_h, tmp, n, stream);
-        CUDA_CHECK(cudaMemcpyAsync(prior, current + (n - 1) * hidden, hidden * sizeof(B),
-                                   cudaMemcpyDeviceToDevice, stream));
+        kernels::draft_input<G>(at_row, rows, sequences, current, d.norm_e, d.norm_h, tmp, n,
+                                stream);
+        kernels::draft_prior<G>(sequences, current, n, stream);
         linear(d.linear, tmp, projected, hidden, 2 * hidden, n);
         kernels::residual_norm<G>(projected, nullptr, nullptr, l.mixer.norm, nullptr, tmp, n, stream);
         kernels::Attention a{};
@@ -2080,96 +2094,125 @@ struct Core {
             linear(l.idx_k, tmp, a.idx_k, 128, hidden, n);
             kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
         }
-        kernels::draft_cache<G>(a, layer_cache(seq, l.state), at, n, stream);
+        kernels::draft_cache<G>(a, sequences, n, stream);
     }
 
-    // Draft step j of `seq`, whose position is in cell j; `limit` is the context after it.
-    void draft_step(Sequence& seq, int j, int limit) {
+    // The sequences that draft together, a row each.
+    std::uint32_t draft_rows() const {
+        return std::min(options.sequences, std::uint32_t(kernels::projection_tokens));
+    }
+
+    // Draft step j of the sequences of `parts`, a row each, whose positions, tokens and
+    // probabilities are in row j of their cells; `limit` is the longest context after it.
+    void draft_step(Parts parts, int j, int limit) {
+        const int n               = int(parts.size());
         const auto& d   = *model.mtp;
         const auto& l   = d.layer;
         B* x            = static_cast<B*>(scratch.p);
-        B* y            = x + hidden;
-        B* routed       = y + hidden;
-        B* sum          = routed + hidden;
-        B* down         = sum + hidden;
-        B* tmp          = down + latent;
-        const int* at   = static_cast<int*>(position.p) + j;
-        auto* ids       = static_cast<int*>(draft_ids.p);
+        B* y                      = x + n * hidden;
+        B* routed                 = y + n * hidden;
+        B* sum                    = routed + n * hidden;
+        B* down                   = sum + n * hidden;
+        B* tmp                    = down + n * latent;
+        const int* at             = static_cast<int*>(position.p) + j * n;
+        auto* ids                 = static_cast<int*>(draft_ids.p) + j * n;
         auto* state     = static_cast<B*>(draft_state.p);
-        const Part part = {&seq, 0, 1, {}};
-        const auto [number, row] = embedded(ids + j, 1, sum);
-        kernels::draft_input<G>(number, row, j ? state : last_hidden(seq), nullptr, d.norm_e,
-                                d.norm_h, tmp, 1, stream);
-        linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
-        const bool forked = forks(1);
+        const auto [number, rows] = embedded(ids, n, sum);
+        kernels::Sequences sequences;
+        sequences.count = n;
+        for (int i = 0; i < n; ++i) {
+            sequences.first[i] = i;
+            sequences.prior[i] = j ? state + i * hidden : last_hidden(*parts[i].sequence);
+        }
+        kernels::draft_input<G>(number, rows, sequences, nullptr, d.norm_e, d.norm_h, tmp, n,
+                                stream);
+        linear(d.linear, tmp, sum, hidden, 2 * hidden, n);
+        const bool forked = forks(n);
         const auto routes = [&] {
             if (forked) {
-                fork_experts(l, routed, 1);
+                fork_experts(l, routed, n);
             } else {
-                route(l, routed, down, 1);
+                route(l, routed, down, n);
             }
         };
         // Nano's routed experts take the block's normed input (its shortcut), Flash's the FFN's.
         if constexpr (G::mtp_shortcut) {
-            kernels::residual_norm<G>(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, 1, stream);
+            kernels::residual_norm<G>(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, n,
+                                      stream);
             routes();
         }
-        kernels::residual_norm<G>(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, 1, stream);
-        mixer(l, Parts(&part, 1), x, y, tmp, 1, at, limit);
-        kernels::residual_norm<G>(sum, y, nullptr, l.ffn.norm, sum, x, 1, stream);
+        kernels::residual_norm<G>(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, n, stream);
+        mixer(l, parts, x, y, tmp, n, at, limit);
+        kernels::residual_norm<G>(sum, y, nullptr, l.ffn.norm, sum, x, n, stream);
         if constexpr (!G::mtp_shortcut) {
-            CUDA_CHECK(cudaMemcpyAsync(routed, x, hidden * sizeof(B), cudaMemcpyDeviceToDevice,
+            CUDA_CHECK(cudaMemcpyAsync(routed, x, n * hidden * sizeof(B), cudaMemcpyDeviceToDevice,
                                        stream));
             routes();
         }
-        feed_forward(l, x, y, tmp, 1);
+        feed_forward(l, x, y, tmp, n);
         if (forked) {
             join_experts();
         } else {
-            routed_experts(l, down, x, routed, tmp, 1);
+            routed_experts(l, down, x, routed, tmp, n);
         }
-        kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, 1, stream);
-        Tensor head(logits.p, DType::BF16, {vocab, 1});
+        kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
+        Tensor head(logits.p, DType::BF16, {vocab, n});
         if (d.head) {
             auto scope = head_space->scope();
-            ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
+            ops::linear(Tensor(state, DType::BF16, {hidden, n}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
         } else {
-            linear(model.head, state, logits.p, vocab, hidden, 1);
+            linear(model.head, state, logits.p, vocab, hidden, n);
         }
-        Tensor token(ids + j + 1, DType::I32, {1}),
-            logprob(static_cast<float*>(draft_probs.p) + j, DType::FP32, {1});
+        Tensor token(ids + n, DType::I32, {n}),
+            logprob(static_cast<float*>(draft_probs.p) + j * n, DType::FP32, {n});
         auto scope = head_space->scope();
         ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
     }
 
-    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
-        auto& seq = sequences.at(slot);
-        back(seq, seq.position + std::uint32_t(steps));
-        std::array<int, kSpanChunks> at{};
-        for (int j = 0; j < steps; ++j) { at[j] = int(seq.position) - 1 + j; }
+    // `steps` drafts of each of up to draft_rows() sequences and their probabilities, a sequence's
+    // side by side.
+    void propose(Indices slots, Tokens anchors, int steps, int* result, float* confidence) {
+        const int n = int(slots.size());
+        std::array<Part, kernels::projection_tokens> parts;
+        std::vector<int> at(std::size_t(steps) * n);
+        int longest = 0;
+        for (int i = 0; i < n; ++i) {
+            auto& seq = sequences.at(slots[i]);
+            back(seq, seq.position + std::uint32_t(steps));
+            parts[i] = {&seq, i, 1, {}};
+            longest  = std::max(longest, int(seq.position));
+            for (int j = 0; j < steps; ++j) { at[j * n + i] = int(seq.position) - 1 + j; }
+        }
         auto* ids = static_cast<int*>(draft_ids.p);
-        CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(
-            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+            cudaMemcpyAsync(ids, anchors.data(), n * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), at.size() * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream));
         for (int j = 0; j < steps; ++j) {
-            if (slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
-                graphs[slot].draft[j].launch(stream);
+            if (n == 1 && slots[0] < graphs.size() &&
+                std::size_t(j) < graphs[slots[0]].draft.size()) {
+                graphs[slots[0]].draft[j].launch(stream);
             } else {
-                draft_step(seq, j, at[j] + 1);
+                draft_step(Parts(parts).first(n), j, longest + j);
             }
         }
         // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
         // the expert service, whose copies the graphs wait for, could then create no event.
-        auto* token = static_cast<int*>(drafted->data());
-        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
+        const std::size_t drafts = at.size();
+        auto* token              = static_cast<int*>(drafted->data());
+        auto* log                = static_cast<float*>(drafted->data()) + drafts;
         CUDA_CHECK(
-            cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
+            cudaMemcpyAsync(token, ids + n, sizeof(int) * drafts, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * drafts,
                                    cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        std::copy_n(token, steps, result);
-        std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < steps; ++j) {
+                result[i * steps + j]     = token[j * n + i];
+                confidence[i * steps + j] = std::exp(log[j * n + i]);
+            }
+        }
     }
 
     // The LoRA scales of a call whose rows come in chunks of up to `chunk` (Parts), each site's
@@ -2325,18 +2368,16 @@ struct Core {
             if (pending.connection && outputs < n) { connect(residual, {}, n); }
             connect(residual + std::int64_t(row + m - outputs) * 3 * hidden, {readout}, outputs);
             if (model.mtp) {
-                for (std::size_t i = 0; i < parts.size(); ++i) {
-                    const Part& part = parts[i];
-                    const int from = part.first, count = parts.size() == 1 ? m : part.n;
+                for (const Part& part : parts) {
+                    const int count = parts.size() == 1 ? m : part.n;
                     if (part.trail.p && count > 1) {
                         CUDA_CHECK(cudaMemcpy2DAsync(part.trail.p + model.recurrent * state_stride,
-                                                     part.trail.stride, x + from * hidden,
+                                                     part.trail.stride, x + part.first * hidden,
                                                      hidden * sizeof(B), hidden * sizeof(B),
                                                      count - 1, cudaMemcpyDeviceToDevice, stream));
                     }
-                    advance_draft(*part.sequence, ids + row + from, at + row / chunk + i,
-                                  x + from * hidden, tmp, count, image);
                 }
+                advance_draft(parts, ids + row, at + row / chunk, x, tmp, m, image);
             }
             if (kept) {
                 linear(model.head, x + (outputs - kept) * hidden,
@@ -2461,7 +2502,7 @@ struct Core {
     void together(Indices slots, Tokens input, Indices widths, bool verifies) {
         std::array<Part, kernels::projection_tokens> parts;
         std::array<int, kernels::projection_tokens> at{};
-        static_assert(kernels::projection_tokens <= int(kSpanChunks));
+        static_assert(kernels::projection_tokens >= int(Executor::kMaxSharedRows));
         for (std::size_t i = 0, row = 0; i < slots.size();) {
             int n = 0, count = 0, limit = 0;
             const std::size_t first = i;
@@ -2760,7 +2801,9 @@ void Executor::warm_up() {
                 }
                 seq.steered = false;
                 for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
-                    g.draft.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
+                    const typename Run::Part alone{&seq, 0, 1, {}};
+                    g.draft.push_back(record(
+                        [&] { p.draft_step(typename Run::Parts(&alone, 1), int(j), limit); }));
                 }
                 if (slots < 2) { continue; }
                 auto& peer = p.sequences[i ^ 1U];
@@ -2968,9 +3011,11 @@ Tensor Executor::logits(std::uint32_t rows) const {
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
                      std::span<float> confidence) {
     (*impl_)([&](auto& p) {
-        for (std::size_t i = 0; i < slots.size(); ++i) {
-            p.propose(slots[i], anchors[i], int(steps), drafts.data() + i * steps,
-                      confidence.data() + i * steps);
+        const std::size_t most = p.draft_rows();
+        for (std::size_t i = 0; i < slots.size(); i += most) {
+            const std::size_t n = std::min(most, slots.size() - i);
+            p.propose(slots.subspan(i, n), anchors.subspan(i, n), int(steps),
+                      drafts.data() + i * steps, confidence.data() + i * steps);
         }
     });
 }

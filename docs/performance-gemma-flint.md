@@ -79,14 +79,8 @@ configuration generates the same tokens:
 | MTP 3 (0.62; 0.55 sampled) | 293.7 | 229.2 | 268.0 |
 
 llama.cpp's server with the same GGUF and drafter decodes the greedy requests at 131.4 tok/s, 186.4
-with one draft, 201.6 with two and 195.2 with three. Parallel streams, total tok/s:
-
-| Streams | no drafter | with the assistant |
-|---:|---:|---|
-| 1 | 208.4 | 295.5 with three drafts, 291.8 with two |
-| 2 | 310.1 | 370.0 with one draft each |
-| 3 | 354.7 | 365.7 with one draft each |
-| 4 | 397.2 | 387.6 with one draft each, so four or more decode plainly |
+with one draft, 201.6 with two and 195.2 with three. Several requests at once are measured under
+[Drafts with several slots](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#drafts-with-several-slots).
 
 On the Tesla V100 (window 28,672 tokens), short chat decodes 164.3 tok/s without a drafter and
 226.3 with MTP 2 (acceptance 0.70, 2.40 tokens a round); after 1,024 and 8,192 tokens 155.6 and 149.5, with MTP 2 187.7 and

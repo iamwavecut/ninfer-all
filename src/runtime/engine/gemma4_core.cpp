@@ -274,6 +274,11 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
     executor.draft_min_p   = mtp ? floor : 0.0F;
     executor.lookup_tokens = lookups.rows;
+    // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
+    // many each request's drafts are worth.
+    executor.shared_rows               = executor.sequences > 1 && executor.draft_tokens != 0
+                                             ? models::gemma4::Executor::kMaxSharedRows
+                                             : 0;
     executor.dspine        = block;
     executor.kv_cache      = options.kv_cache;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
@@ -641,6 +646,10 @@ struct Gemma4Core::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative;          // an Engine with the assistant only
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    // How its drafts and its context lookups fare in rounds shared with others
+    // (SharedRoundPlanner), and the drafts of this round expected to survive.
+    runtime::DraftYield draft_yield, lookup_yield;
+    float predicted_drafts = 0.0F;
 };
 
 struct Gemma4Core::Impl {
@@ -691,6 +700,8 @@ struct Gemma4Core::Impl {
     // The most drafts a verification takes per row, the drafter's or a lookup's: the width of the
     // sampling planes and of the per-position statistics.
     const std::uint32_t verify_drafts;
+    // Rows a round of several requests may verify, anchors included, which shared_plan spends.
+    const std::uint32_t shared_rows;
     // --spec dspine, dflash or dspark: a masked block drafter in the assistant's place.
     const bool dspine;
     const SpeculativeBackend backend;
@@ -701,6 +712,8 @@ struct Gemma4Core::Impl {
     // With --adaptive-mtp, the drafts a round proposes and verifies, 1..drafts.
     std::optional<runtime::MtpAdaptiveBatchController> mtp_controller;
     runtime::MtpPackedPlanner packed_planner;
+    // The drafts each request verifies in a round of several.
+    runtime::SharedRoundPlanner shared_plan;
 
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
@@ -786,6 +799,7 @@ struct Gemma4Core::Impl {
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
+          shared_rows(i.executor->options().shared_rows),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine ||
                  options.speculative.backend == SpeculativeBackend::DFlash ||
                  options.speculative.backend == SpeculativeBackend::DSpark),
@@ -800,6 +814,10 @@ struct Gemma4Core::Impl {
             mtp_controller.emplace();
             mtp_controller->reset(drafts);
         }
+        for (const auto& [rows, round_seconds] : i.executor->shared_round_seconds()) {
+            shared_plan.seed(rows, round_seconds);
+        }
+        if (shared_rows != 0) { shared_plan.limit(shared_rows); }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights and the vision tower are loaded
             // when it is automatic, and pinned now in whole pages.
@@ -2845,17 +2863,6 @@ struct Gemma4Core::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes, of a proposer that drafts up to `widest`, while `decoding` requests
-    // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
-    // more as requests join: measured on an RTX 3090 over 384-token chat answers, two requests gain
-    // with one draft each (370.0 tok/s together against 310.1 plain) and lose most of it with
-    // three (330.0), three gain a little with one (365.7 against 354.7) and four lose with one
-    // (387.6 against 397.2).
-    [[nodiscard]] static std::uint32_t round_drafts(std::size_t decoding,
-                                                    std::uint32_t widest) noexcept {
-        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
-    }
-
     // One step of every decoding request. Those that speculate run one round together, the rest one
     // batched decode step.
     void decode_step() {
@@ -2864,8 +2871,16 @@ struct Gemma4Core::Impl {
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        const std::uint32_t steps        = round_drafts(decoding, drafts);
-        const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
+        // The drafter's drafts a round, and a context lookup's, at most; a request that gathers
+        // logprobs keeps its round at one width (speculative_round).
+        const bool uniform = std::any_of(slots.begin(), slots.end(), [](const Slot& slot) {
+            return slot.request && slot.request->decoding &&
+                   slot.request->options.execution.logprobs;
+        });
+        const auto most    = [&](std::uint32_t widest) {
+            return runtime::shared_round_drafts(decoding, widest, shared_rows, {}, uniform);
+        };
+        const std::uint32_t steps = most(drafts), lookup_steps = most(lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2933,7 +2948,9 @@ struct Gemma4Core::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, steps, lookup_steps); }
+        if (!speculative.empty()) {
+            speculative_round(speculative, steps, lookup_steps, decoding > 1);
+        }
         const double step_seconds = seconds(start, Clock::now());
         if (batch_gated) {
             std::size_t tokens = 0;
@@ -3053,13 +3070,44 @@ struct Gemma4Core::Impl {
         }
     }
 
+    // Cuts the extents of the requests that share a round to the drafts worth their rows: a context
+    // lookup's where looked_up, else the drafter's, `asked` a request with their `confidence`.
+    void plan_shared_round(const std::vector<std::shared_ptr<Request>>& batch,
+                           const std::vector<char>& looked_up, std::uint32_t asked,
+                           std::span<const float> confidence, std::vector<std::uint32_t>& extents) {
+        std::vector<runtime::SharedRoundPlanner::Row> rows;
+        for (std::size_t j = 0; j < batch.size(); ++j) {
+            const Request& r = *batch[j];
+            if (looked_up[j]) {
+                rows.push_back({.yield = r.lookup_yield.copy_yield(), .copied = extents[j]});
+                continue;
+            }
+            rows.push_back(
+                {.probabilities = confidence.first(extents[j]), .yield = r.draft_yield.ratio()});
+            confidence = confidence.subspan(asked);
+        }
+        shared_plan.plan(rows, asked, extents);
+        for (std::size_t j = 0; j < batch.size(); ++j) {
+            Request& r = *batch[j];
+            // A request whose drafts no longer pay a row learns nothing about them: every round
+            // that leaves them out brings them nearer to another try.
+            if (extents[j] == 0) {
+                looked_up[j] ? r.lookup_yield.leave_out() : r.draft_yield.skip();
+            }
+            rows[j].yield      = 1.0F;
+            r.predicted_drafts = rows[j].expected(extents[j]);
+        }
+    }
+
     // One round of each request: the assistant drafts after its anchor (or a context lookup
     // proposes), the target verifies the anchor and the drafts at once, the acceptance licenses a
     // run of tokens on the device (the accepted drafts and a correction or bonus, each the target's
     // own keyed draw, so the output is what plain decoding samples), the output policy takes what
-    // it accepts of the run, and the executor commits the tokens fed up to the last of them.
+    // it accepts of the run, and the executor commits the tokens fed up to the last of them. A
+    // round `planned` while several requests decode verifies the drafts worth their rows
+    // (shared_plan).
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
-                           std::uint32_t max_steps, std::uint32_t lookup_steps) {
+                           std::uint32_t max_steps, std::uint32_t lookup_steps, bool planned) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -3071,7 +3119,7 @@ struct Gemma4Core::Impl {
         const auto round_start = Clock::now();
         const std::uint32_t limit = std::min(drafts, max_steps);
         std::uint32_t steps = limit;
-        if (mtp_controller) {
+        if (mtp_controller && !planned) {
             std::vector<const runtime::MtpAdaptiveSignal*> signals;
             std::vector<std::uint32_t> available, room;
             std::uint64_t cohort = 1469598103934665603ULL;
@@ -3092,7 +3140,7 @@ struct Gemma4Core::Impl {
                 mtp_controller->select(signals, available, room, cohort), 1, limit);
         }
         std::vector<TokenId> all_drafts(b * verify_drafts);
-        std::vector<std::uint32_t> draft_extents(b, steps);
+        std::vector<std::uint32_t> draft_extents(b);
         // Context lookup (--lookup-ngram N): a row whose last N tokens, its anchor last, appeared
         // earlier in its sequence proposes what followed then, up to lookup_steps drafts that the
         // context has room for, in place of the assistant's guess, which is weakest where the
@@ -3105,11 +3153,17 @@ struct Gemma4Core::Impl {
                 ledger.push_back(anchors[j]);
                 const std::uint32_t room = std::min<std::uint32_t>(
                     lookup_steps, max_context - batch[j]->position - 1);
-                const std::uint32_t found = runtime::lookup_draft(
+                std::uint32_t found = runtime::lookup_draft(
                     ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
                     slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index,
                     {&instance.frontend.digit_tokens(), room});
                 ledger.pop_back();
+                // In a planned round the drafter takes the rows of a request whose lookups keep
+                // failing or pay no row, for a while (DraftYield::rests).
+                if (planned && found != 0 && batch[j]->lookup_yield.rests()) {
+                    batch[j]->lookup_yield.rest();
+                    found = 0;
+                }
                 if (found != 0) {
                     looked_up[j]     = 1;
                     draft_extents[j] = found;
@@ -3117,7 +3171,11 @@ struct Gemma4Core::Impl {
                 }
             }
         }
+        if (planned) { steps = shared_plan.ask(b, b - lookups, limit); }
+        std::vector<float> confidence;
+        double draft_seconds = 0.0;
         if (lookups < b) {
+            const auto draft_start = Clock::now();
             std::vector<std::uint32_t> mtp_sequences;
             std::vector<TokenId> mtp_anchors;
             // Each row's assistant draws its drafts with the keys its verification columns draw
@@ -3134,8 +3192,8 @@ struct Gemma4Core::Impl {
             std::vector<TokenId> mtp_drafts(mtp_sequences.size() * steps);
             // Verify each row through its first proposal at or below the probability floor.
             std::vector<std::uint32_t> lengths(mtp_sequences.size(), steps);
+            if (dspine || planned) { confidence.resize(mtp_drafts.size()); }
             if (dspine) {
-                std::vector<float> confidence(mtp_drafts.size());
                 // A DSpark drafter draws a Gumbel row's drafts under the same keys; without one
                 // every row drafts greedily.
                 const bool gumbel = std::any_of(
@@ -3158,9 +3216,10 @@ struct Gemma4Core::Impl {
                 }
             } else {
                 executor.draft(mtp_sequences, mtp_anchors, mtp_drafts, steps, mtp_configs,
-                               mtp_lengths, lengths);
+                               mtp_lengths, lengths, confidence);
                 NINFER_CUDA_STAGE("draft");
             }
+            draft_seconds = seconds(draft_start, Clock::now());
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
                 std::copy_n(mtp_drafts.begin() + std::ptrdiff_t(m * steps), steps,
@@ -3170,20 +3229,36 @@ struct Gemma4Core::Impl {
             }
         }
         // Each row verifies the drafts its output budget leaves room for (the correction takes one
-        // more token); with --adaptive-mtp the plan keeps the extents worth their rows.
+        // more token); a shared round's plan, or that of --adaptive-mtp, keeps the extents worth
+        // their rows.
         for (std::size_t j = 0; j < b; ++j) {
             const auto remaining = batch[j]->output.model_token_budget_remaining(
                 batch[j]->budget->remaining());
             draft_extents[j] =
                 static_cast<std::uint32_t>(std::min<std::size_t>(draft_extents[j], remaining - 1));
         }
-        if (mtp_controller) {
+        if (planned) {
+            plan_shared_round(batch, looked_up, steps, confidence, draft_extents);
+        } else if (mtp_controller) {
             std::vector<const runtime::MtpAdaptiveSignal*> signals;
             for (std::size_t j = 0; j < b; ++j) {
                 signals.push_back(looked_up[j] ? nullptr : &batch[j]->mtp_signal);
             }
             const std::vector<std::uint32_t> limits = draft_extents;
             packed_planner.plan(signals, limits, draft_extents);
+        }
+        // The rows are packed at their own widths, no row verifying columns it cannot take; a row
+        // that gathers logprobs keeps every row at the round's width, the layout their gather
+        // reads, and the round to the width that every row's context has room for.
+        const bool packed = std::none_of(batch.begin(), batch.end(), [](const auto& request) {
+            return request->options.execution.logprobs;
+        });
+        if (!packed) {
+            std::uint32_t room = max_context;
+            for (const auto& request : batch) {
+                room = std::min(room, max_context - request->position - 1);
+            }
+            for (std::uint32_t& extent : draft_extents) { extent = std::min(extent, room); }
         }
         const std::size_t k = std::max<std::size_t>(
             1, *std::max_element(draft_extents.begin(), draft_extents.end()));
@@ -3195,11 +3270,6 @@ struct Gemma4Core::Impl {
             proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * verify_drafts),
                             all_drafts.begin() + std::ptrdiff_t(j * verify_drafts + k));
         }
-        // The rows are packed at their own widths, no row verifying columns it cannot take; a row
-        // that gathers logprobs keeps every row at the round's width, the layout their gather reads.
-        const bool packed = std::none_of(batch.begin(), batch.end(), [](const auto& request) {
-            return request->options.execution.logprobs;
-        });
         std::vector<std::uint32_t> widths(b);
         std::vector<std::int32_t> starts(b);
         std::vector<TokenId> tokens;
@@ -3399,12 +3469,19 @@ struct Gemma4Core::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
+            if (const float predicted = std::exchange(r.predicted_drafts, 0.0F); predicted > 0.0F) {
+                if (looked_up[j]) {
+                    r.lookup_yield.observe_copy(predicted, std::uint32_t(drafts_n));
+                } else {
+                    r.draft_yield.observe(predicted, std::uint32_t(drafts_n));
+                }
+            }
             if (looked_up[j]) {
                 // Reported with the n-gram proposals: what the context, not the model, proposed.
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
-            } else if (mtp_controller) {
+            } else if (mtp_controller && !planned) {
                 r.mtp_signal.observe(draft_extents[j], std::uint32_t(drafts_n));
                 ++r.speculative.rounds_per_window[steps - 1];
                 if (mtp_controller->transitioned()) { ++r.speculative.window_transitions; }
@@ -3452,8 +3529,12 @@ struct Gemma4Core::Impl {
         executor.commit(sequences, kept);
         NINFER_CUDA_STAGE("commit");
         // The controller measures rounds of the assistant's drafts only: a lookup changes the
-        // round's width. The plan prices the rows verified, whatever proposed them.
-        if (mtp_controller) {
+        // round's width. The plans price the rows verified, whatever proposed them.
+        if (planned) {
+            shared_plan.observe(b, b - lookups, steps, draft_seconds,
+                                static_cast<std::uint32_t>(verified_columns),
+                                seconds(round_start, Clock::now()) - draft_seconds);
+        } else if (mtp_controller) {
             const double round_seconds = seconds(round_start, Clock::now());
             if (lookups == 0) {
                 mtp_controller->observe_execution(static_cast<std::uint32_t>(b), steps,

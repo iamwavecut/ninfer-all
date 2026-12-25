@@ -395,7 +395,9 @@ public:
                         const auto& uses = model_.weight(id).uses;
                         if (uses.size() != 1 || uses[0].policy != ops::LinearPolicy::AllowA4 ||
                             !uses[0].activation_input_divisor) {
-                            throw std::invalid_argument("streamed NVFP4 experts require AllowA4");
+                            throw std::invalid_argument(
+                                "SparseMoe: NVFP4 experts need an sm_120a GPU (RTX 50 series or "
+                                "RTX PRO Blackwell) and AllowA4 on every expert input");
                         }
                         if (id == e.down) {
                             if (!down_divisor) { down_divisor = uses[0].activation_input_divisor; }

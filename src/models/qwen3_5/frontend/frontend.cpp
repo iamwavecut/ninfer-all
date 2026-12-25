@@ -1404,8 +1404,9 @@ public:
         if (options.architecture == Architecture::Inkling2) {
             // Inkling opens its own <|content_thinking|> block and closes it with <|end_message|>.
             // Early-close control (for --reasoning-loop conclude and --default-thinking-budget)
-            // injects concise conclusion guidance followed by <|end_message|> so Inkling exits
-            // reasoning cleanly and immediately emits either a text answer or a tool call.
+            // injects concise conclusion guidance and <|end_message|>, then opens the next
+            // message, <|message_model|>, whose text or call the model writes. Left to choose
+            // after <|end_message|>, it ended some turns there, without an answer.
             inkling = std::make_shared<const fi::InklingMarkers>(fi::InklingMarkers::from(*tokenizer));
             if (!inkling->complete()) {
                 throw std::invalid_argument("Inkling's tokenizer lacks its block markers");
@@ -1428,6 +1429,7 @@ public:
                                                 "terminal token");
                 }
             }
+            encoded.push_back(inkling->header);
             thinking_control_tokens =
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
             return;
