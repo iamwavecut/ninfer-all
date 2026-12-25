@@ -4565,7 +4565,7 @@
         "nvfp4_general_prefill/7168x5120": [[4096, ""]],
         "nvfp4_general_prefill/8704x6656": [[4096, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-4060-ti-sm89", "multiprocessors": 34, "origin": "built in: RTX 4060 Ti at 160 W, 2026-11-23; ternary small-T 33-64 columns at 160 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head, t2_i8_small keys at 165 W, 2026-12-15; gguf_grouped_columns keys at 165 W, 2026-12-15; two full calibrations with CUDA 13.4 at 160 W, 2026-12-24",
+    {"hardware_class": "nvidia-geforce-rtx-4060-ti-sm89", "multiprocessors": 34, "origin": "built in: RTX 4060 Ti at 160 W, 2026-11-23; ternary small-T 33-64 columns at 160 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head, t2_i8_small keys at 165 W, 2026-12-15; gguf_grouped_columns keys at 165 W, 2026-12-15; two full calibrations with CUDA 13.4 at 160 W, 2026-12-24; nvfp4_cublas_int8 keys at 165 W, 2026-12-25",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, "16x1x32"], [1048576, ""]],
@@ -4905,7 +4905,11 @@
         "nvfp4_general_prefill/6656x19968": [[4096, ""]],
         "nvfp4_general_prefill/6656x4096": [[256, ""], [4096, "packed"]],
         "nvfp4_general_prefill/7168x5120": [[256, ""], [4096, "packed"]],
-        "nvfp4_general_prefill/8704x6656": [[256, ""], [4096, "packed"]]
+        "nvfp4_general_prefill/8704x6656": [[256, ""], [4096, "packed"]],
+        "nvfp4_cublas_int8/39936x6656": [[4096, ""]],
+        "nvfp4_cublas_int8/6656x19968": [[4096, ""]],
+        "nvfp4_cublas_int8/6656x4096": [[4096, ""]],
+        "nvfp4_cublas_int8/8704x6656": [[4096, ""]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-4070-sm89", "multiprocessors": 46, "origin": "built in: RTX 4070 at 200 W, 2026-11-24; ternary small-T 33-64 columns at 200 W, 2026-11-28; two full calibrations with CUDA 13.4 at 200 W, 2026-12-24",
      "routes": {
