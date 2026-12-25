@@ -153,6 +153,10 @@ so all four texts differ from theirs. Drafted speed follows the text: with autom
 drafts of two tokens the four requests decoded at 324.2, 264.9, 322.7 and 334.9 tok/s in BF16 and
 at 341.5, 256.3, 269.2 and 316.0 in 12 bits, each with its own text.
 
+The speeds of this section predate the kernels of 2026-12-25, which read the 12-bit words of
+several columns up to 1.8 times as fast on an RTX 3090
+([below](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#hyper-connections-of-several-columns)).
+
 The gain does not hold on a card with more memory bandwidth. NVIDIA's NVFP4 with the tuned MTP head on an RTX 5090 D (575 W),
 the 17 prompts and settings of [NVIDIA's NVFP4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#nvidias-nvfp4), harmonic mean of decode tok/s, greedy / sampled; the
 perplexity over 65,304 targets is 6.629401 in both forms:
@@ -191,6 +195,42 @@ each, decode tok/s; every text is the same before and after:
 | 8 stories at once | 496-507 | 495-507 |
 | 4 stories at once | 396-400 | 392-396 |
 | One story, default drafts | 215 | 215 |
+
+### Hyper-connections of several columns
+
+A pass of 9 to 64 columns that keeps a decode step's bits reads and writes the hyper-connections of
+all its columns in one call: each launch loads and decodes its matrix rows once and multiplies them
+by the columns in groups of up to eight. The narrow kernels of the three matrix formats share this
+form, so a column has the same bits at every width. One write and read, in µs, on an RTX 3090
+(370 W, 2026-12-25), before and after; the 32 and 64 columns were calls of eight before:
+
+| Columns | Q8_0, hidden 2048 | Q8_0, 2560 | BF16, 2048 | 12 bits, 2048 | 12 bits, 2560 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 15.0 → 13.7 | 17.4 → 17.3 | 17.1 → 17.1 | 18.3 → 17.4 | 23.6 → 22.2 |
+| 8 | 28.6 → 25.3 | 36.9 → 33.5 | 33.0 → 29.7 | 45.2 → 29.0 | 67.1 → 38.2 |
+| 32 | 101.6 → 67.9 | 149.4 → 96.8 | 131.5 → 73.4 | 181.7 → 72.2 | 270 → 113.5 |
+
+The 12-bit kernels lost their time to shared-memory bank conflicts and to activation loads that
+touched many cache lines a warp. At dense Qwen4's hidden size of 5120 the 12-bit reads take 175 µs
+instead of 373 at eight columns; BF16 and Q8_0 calls of seven columns take longer there (90.9 → 107
+and 137.5 → 152.3), and the other widths measured stay within 5%.
+
+Qwen4-35B-A3B GSQ-RCO IQ3_XXS (Q8_0 matrices) on the same card, INT8 KV, greedy, two runs each,
+decode tok/s, with the experts of up to 32 columns in one call on both sides:
+
+| Workload | Before | One call |
+|---|---:|---:|
+| 1,024 tokens of a Python file, a variable renamed, default drafts | 754-758 | 794-795 |
+| The same with `--lookup-ngram 3 --lookup-draft-tokens 63` | 714-715 | 758-759 |
+| 32 stories at once | 593-604 | 623 |
+| 16 stories at once | 550-562 | 564-577 |
+| 8 stories at once | 496-506 | 506-516 |
+| One story without drafts | 173.7-173.9 | 174.3 |
+
+The sums of narrow calls add in another order than before, so a story or a summary takes another
+course at its first near tie, the same one with and without drafts. Rounds of two, four and six
+columns take the same time as before (7.31-7.33, 9.71-9.74 and 12.48 ms against 7.33-7.34,
+9.76-9.77 and 12.54-12.56).
 
 ### Expert kernels by width
 
