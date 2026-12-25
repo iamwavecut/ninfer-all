@@ -248,7 +248,9 @@ private:
 
 std::string normalize_json_schema(std::string_view schema) {
     try {
-        return Normalizer(rewrite_schema_forms(Json::parse(schema))).normalize().dump();
+        Json parsed = Json::parse(schema);
+        refuse_deep_schema(parsed);
+        return Normalizer(rewrite_schema_forms(std::move(parsed))).normalize().dump();
     } catch (const Json::exception& error) {
         throw std::invalid_argument(std::string("invalid JSON schema for normalization: ") + error.what());
     }

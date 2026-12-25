@@ -114,6 +114,8 @@ Other keywords are rejected with HTTP 400: this includes `multipleOf`, `minPrope
 `patternProperties`, `allOf` of several schemas, a `oneOf` whose branches may hold together, and
 conditionals.
 Unsupported `uniqueItems` item domains and intersections are also rejected.
+A schema may nest 256 levels, those behind its references included (a recursive definition counts
+once), and a `pattern` 256 groups; a deeper one is rejected.
 Object required lists contain unique string names. A required name forbidden by
 additionalProperties is rejected; required additional names in open objects inherit the
 additional-property value schema. Schema cache identities preserve complete serialized

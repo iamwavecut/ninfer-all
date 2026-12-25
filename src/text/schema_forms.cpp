@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -755,6 +756,68 @@ SchemaFit fits_schema(const Json& value, const Json& schema, const Json& root, i
         }
     }
     return fit;
+}
+
+void refuse_deep_schema(const Json& root) {
+    const auto refuse = [](const std::string& what) {
+        throw std::invalid_argument(what + " more than " + std::to_string(kMaxSchemaNesting) +
+                                    " levels deep");
+    };
+    const auto check_groups = [&](std::string_view pattern) {
+        int depth     = 0;
+        bool in_class = false;
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            const char c = pattern[i];
+            if (c == '\\') {
+                ++i;
+            } else if (in_class || c == '[') {
+                in_class = c != ']';
+            } else if (c == '(' && ++depth > kMaxSchemaNesting) {
+                refuse("a pattern nests its groups");
+            } else if (c == ')') {
+                --depth;
+            }
+        }
+    };
+    // The levels from `at`, itself one, down to its deepest schema, in the order of their use:
+    // definitions count where something refers to them.
+    std::unordered_map<const Json*, int> heights; // of the schemas behind references, 0 while open
+    const auto height = [&](const Json& at, int depth, const auto& self) -> int {
+        const auto check = [&](int levels) {
+            if (levels > kMaxSchemaNesting) {
+                refuse("the schema, its references followed, nests");
+            }
+        };
+        check(depth);
+        if (!at.is_object()) { return 1; }
+        int most = 0;
+        if (const auto ref = at.find("$ref"); ref != at.end()) {
+            if (const Json* target = Rewriter::resolve(root, *ref); target != nullptr) {
+                if (heights.try_emplace(target, 0).second) {
+                    const int levels = self(*target, depth + 1, self);
+                    heights[target]  = levels;
+                }
+                most = heights[target];
+                check(depth + most);
+            }
+        }
+        if (const auto pattern = at.find("pattern"); pattern != at.end() && pattern->is_string()) {
+            check_groups(pattern->get_ref<const std::string&>());
+        }
+        const auto visit = [&](const Json& child) {
+            most = std::max(most, self(child, depth + 1, self));
+        };
+        if (at.contains("$defs") || at.contains("definitions")) {
+            Json used = at;
+            used.erase("$defs");
+            used.erase("definitions");
+            each_child(used, visit);
+        } else {
+            each_child(at, visit);
+        }
+        return most + 1;
+    };
+    height(root, 1, height);
 }
 
 Json rewrite_schema_forms(Json schema) { return Rewriter(std::move(schema)).rewrite(); }
