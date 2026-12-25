@@ -296,7 +296,7 @@ struct Executor::Impl {
     std::vector<DeviceBuffer> rank_ids, rank_wt, rank_x, rank_guard;
     std::vector<DeviceBuffer> rank_act, rank_route, rank_gu, rank_mid, rank_dn, rank_fixed;
     std::vector<DeviceBuffer> rank_fixed_recv;
-    DeviceBuffer d_ep_parts_ptrs;
+    std::vector<const unsigned long long*> ep_parts; // rank_fixed_recv of the ranks past 0
     // Output logits
     static constexpr int kLogitTmpChunk = 32;
     DeviceBuffer d_head_in;     // [kMaxLogitRows][H] BF16
@@ -680,10 +680,9 @@ struct Executor::Impl {
             rank_fixed.resize(nr);
             rank_fixed_recv.resize(nr);
             rank_ids[0] = alloc(std::size_t(max_pairs) * 4);
-            std::vector<const unsigned long long*> part_ptrs;
             for (std::size_t r = 1; r < nr; ++r) {
                 rank_fixed_recv[r] = alloc(std::size_t(max_t) * cfg.expert_latent_size * 8);
-                part_ptrs.push_back(static_cast<const unsigned long long*>(rank_fixed_recv[r].p));
+                ep_parts.push_back(static_cast<const unsigned long long*>(rank_fixed_recv[r].p));
                 device.activate_rank(r);
                 rank_ids[r]   = DeviceBuffer(std::size_t(max_pairs) * 4);
                 rank_wt[r]    = DeviceBuffer(std::size_t(max_pairs) * 4);
@@ -697,8 +696,6 @@ struct Executor::Impl {
                 rank_fixed[r] = DeviceBuffer(std::size_t(max_t) * cfg.expert_latent_size * 8);
             }
             device.activate_rank(0);
-            d_ep_parts_ptrs = DeviceBuffer(part_ptrs.size() * sizeof(void*));
-            d_ep_parts_ptrs.copy_from_host(part_ptrs.data(), part_ptrs.size() * sizeof(void*));
         }
 
         // Host / Disk ExpertDelivery + CPU experts
@@ -1271,10 +1268,8 @@ struct Executor::Impl {
                     for (std::size_t r = 1; r < nr; ++r) {
                         check_cuda(cudaStreamSynchronize(device.rank(r).stream), "ep peer sync");
                     }
-                    gguf::add_fixed_parts(
-                        fixed_sums,
-                        static_cast<const unsigned long long* const*>(d_ep_parts_ptrs.p),
-                        int(nr - 1), std::int64_t(T) * lat, stream);
+                    gguf::add_fixed_parts(fixed_sums, ep_parts.data(), int(ep_parts.size()),
+                                          std::int64_t(T) * lat, stream);
                 } else {
                     run_experts_gpu(pl, static_cast<const void* const*>(pl.exp_tables.p),
                                     static_cast<const std::int32_t*>(d_exp_ids.p),
