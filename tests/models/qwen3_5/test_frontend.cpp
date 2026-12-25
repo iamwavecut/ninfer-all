@@ -231,9 +231,8 @@ FrontendResources resources(const std::string& chat_template = thinking_toggle_t
     FrontendResources result;
     result.chat_template_jinja  = chat_template;
     const nlohmann::json tokens = nlohmann::json::array(
-        {added(1, "helloST"), added(2, "OPtail"), added(5, "}STOPgarbage"),
-         added(3, "thought</thi"),
-         added(4, "nk>\n\nanswer"), added(6, "<eos>", true), added(7, "<0.0 seconds>"),
+        {added(1, "helloST"), added(2, "OPtail"), added(5, "}STOPgarbage"), added(3, "thought"),
+         added(4, "</think>\n\nanswer"), added(6, "<eos>", true), added(7, "<0.0 seconds>"),
          added(8, std::string(kThinkingControlGuidance)), added(30, "user\n"),
          added(31, "assistant\n"), added(32, "\n"), added(248045, "<|im_start|>", true),
          added(248046, "<|im_end|>", true), added(248053, "<|vision_start|>", true),
@@ -3713,6 +3712,45 @@ int test_reasoning_close_requires_boundary(const Frontend& frontend,
     return failures;
 }
 
+// The model closes its reasoning with the `</think>` token. The same marker spelled by several
+// tokens is text it writes about the marker, also where a line break follows it: in the answer to
+// a question about chat templates, for one.
+int test_spelled_close_is_reasoning(const Frontend& frontend) {
+    int failures              = 0;
+    const std::string mention = "The template writes\n</think>\n\nbehind it.\n";
+    std::vector<ninfer::TokenId> tokens;
+    for (const char byte : mention) {
+        const auto one = fixture_tokens(std::string(1, byte));
+        tokens.insert(tokens.end(), one.begin(), one.end());
+    }
+    failures +=
+        check(std::find(tokens.begin(), tokens.end(), kFixtureThinkCloseToken) == tokens.end(),
+              "the spelled marker holds the close token");
+    const std::size_t thinking = tokens.size() + 1U;
+    tokens.push_back(kFixtureThinkCloseToken);
+    const auto answer = fixture_tokens("\n\nIt closes with </think>.");
+    tokens.insert(tokens.end(), answer.begin(), answer.end());
+    for (const std::size_t round : {tokens.size(), std::size_t{1}, std::size_t{5}}) {
+        auto session = frontend.make_output_session(thinking_prompt(frontend), {});
+        std::string reasoning;
+        std::string content;
+        for (std::size_t at = 0; at < tokens.size(); at += round) {
+            const std::span<const ninfer::TokenId> part =
+                std::span(tokens).subspan(at, std::min(round, tokens.size() - at));
+            (void)session.preview_model(part, 1'000, ninfer::FinishReason::OutputLimit);
+            const auto output = session.commit_preview();
+            reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+            content += channel_text(output, ninfer::OutputChannel::Content);
+        }
+        failures += check(reasoning == mention && content.starts_with("It closes with "),
+                          "a spelled close marker before a line break ended the reasoning");
+        failures += check(session.reasoning_tokens() == thinking &&
+                              session.thinking_stats().model_thinking_tokens == thinking,
+                          "a spelled close marker ended the count of the thinking tokens");
+    }
+    return failures;
+}
+
 int test_reasoning_close_resolves_at_terminal(const Frontend& frontend) {
     auto prompt  = thinking_prompt(frontend);
     auto session = frontend.make_output_session(prompt, {});
@@ -6509,6 +6547,7 @@ int main() {
     failures += test_reasoning_close_requires_boundary(frontend);
     failures += test_reasoning_close_requires_boundary(
         frontend, std::vector<std::string>{"<message", "<daily_persona"});
+    failures += test_spelled_close_is_reasoning(frontend);
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);
     failures += test_thinking_budget_control(frontend);

@@ -308,14 +308,14 @@ instead of 56; none that it had solved without the reserve was lost.
 Generated reasoning closes at a `</think>` followed by a line break (the model writes
 `\n</think>\n\n`) or by the end of the turn. A `</think>` the model quotes while reasoning,
 followed by a space, punctuation or other text on the same line, stays reasoning, so the rest of
-the thinking is not published as the answer. A marker at the end of a decode round waits for the
-next byte; the token that confirms it is not counted as thinking, and a stop token right after it
-ends the thinking there. Under a grammar (`response_format`, strict tools) the reasoning cannot
+the thinking is not published as the answer. Where the vocabulary has `</think>` as one token, only
+that token closes: a marker spelled by several tokens is text, also before a line break. A marker at
+the end of a decode round waits for the next byte; the token that confirms it is not counted as
+thinking, and a stop token right after it ends the thinking there. Under a grammar (`response_format`, strict tools) the reasoning cannot
 contain the marker, so its first `</think>` is the close whatever follows it, and beside tools the
 opener of a call closes it too. A chat template that
 writes the answer right after `</think>` ([Qwen4-35B-A3B's](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#chat-template))
-makes the model's `</think>` token the close whatever follows it, as DeepSeek-V4.1's is; the same
-text spelled by other tokens stays reasoning.
+makes the model's `</think>` token the close whatever follows it, as DeepSeek-V4.1's is.
 
 Outside the reasoning, a marker of the model's reasoning is text where the answer shows it: in the
 arguments of a call, in a constrained answer (`response_format`), in Markdown code, and as a word of
