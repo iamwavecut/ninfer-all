@@ -17,6 +17,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -480,6 +481,10 @@ struct Hy4FlashCore::Request {
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
     runtime::LookupIndex lookup_index;
+    // How well its copies survive in the rounds it shares, and how many of the last round's were
+    // expected to.
+    runtime::DraftYield lookup_yield;
+    float predicted_drafts     = 0.0F;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -565,6 +570,10 @@ struct Hy4FlashCore::Impl {
 
     // Whether a step of that many requests, all drafting, runs a round or a plain step.
     runtime::BatchSpeculationGate batch_gate;
+    // The copies each of several requests verifies in a round they share, of kSharedRows rows in
+    // all at most: more route to too many experts.
+    static constexpr std::uint32_t kSharedRows = 8;
+    runtime::SharedRoundPlanner shared_plan;
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
 
@@ -644,6 +653,7 @@ struct Hy4FlashCore::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+        shared_plan.limit(kSharedRows);
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
@@ -2496,12 +2506,27 @@ struct Hy4FlashCore::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes while `decoding` requests decode at once. Each verified row routes to
-    // its own experts, so the rows a round adds cost more as requests join; Gemma 4's measurement of
-    // this on an RTX 3090 (two requests gain with one draft each and lose with three, four lose with
-    // one) sets the same bounds here.
-    [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
-        return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
+    // Cuts the copies of the requests that share a round to those worth their rows.
+    void plan_shared_round(const std::vector<std::shared_ptr<Request>>& batch,
+                           std::vector<std::vector<TokenId>>& proposals) {
+        std::vector<runtime::SharedRoundPlanner::Row> rows;
+        for (std::size_t j = 0; j < batch.size(); ++j) {
+            const Request& r = *batch[j];
+            // The correction takes a token of the output budget as well.
+            rows.push_back(
+                {.yield  = r.lookup_yield.copy_yield(),
+                 .copied = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                     proposals[j].size(),
+                     r.output.model_token_budget_remaining(r.budget->remaining()) - 1))});
+        }
+        std::vector<std::uint32_t> extents(rows.size());
+        shared_plan.plan(rows, 0, extents);
+        for (std::size_t j = 0; j < rows.size(); ++j) {
+            if (extents[j] == 0 && rows[j].copied != 0) { batch[j]->lookup_yield.leave_out(); }
+            proposals[j].resize(extents[j]);
+            rows[j].yield              = 1.0F;
+            batch[j]->predicted_drafts = rows[j].expected(extents[j]);
+        }
     }
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
@@ -2528,7 +2553,17 @@ struct Hy4FlashCore::Impl {
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        const std::uint32_t steps = round_drafts(decoding);
+        // Several requests share the rows of a round as its plan divides them.
+        const bool planned = decoding > 1 && drafts > 0;
+        // A request that gathers logprobs keeps its round at one width (speculative_round).
+        const bool uniform = std::any_of(slots.begin(), slots.end(), [](const Slot& slot) {
+            return slot.request && slot.request->decoding &&
+                   slot.request->options.execution.logprobs;
+        });
+        const std::uint32_t steps =
+            runtime::shared_round_drafts(decoding, drafts, kSharedRows, {}, uniform);
+        // The requests of a planned round whose lookup found nothing.
+        std::vector<std::shared_ptr<Request>> unmatched;
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2558,8 +2593,23 @@ struct Hy4FlashCore::Impl {
                     looked_up.push_back(1);
                     continue;
                 }
+                if (planned) {
+                    unmatched.push_back(request);
+                    continue;
+                }
             }
             batch.push_back(request);
+        }
+        // They verify their next token alone in the others' round, one pass for all of them, or
+        // decode plainly where no lookup found anything.
+        for (const auto& request : unmatched) {
+            if (speculative.empty()) {
+                batch.push_back(request);
+            } else {
+                proposals.emplace_back();
+                speculative.push_back(request);
+                looked_up.push_back(0);
+            }
         }
         if (alone.empty() && batch.empty() && speculative.empty() && deferred.empty()) {
             return;
@@ -2584,6 +2634,7 @@ struct Hy4FlashCore::Impl {
             }
         }
         const auto start = Clock::now();
+        if (planned && !speculative.empty()) { plan_shared_round(speculative, proposals); }
         if (!deferred.empty()) { sample_deferred(deferred); }
         for (const auto& request : alone) {
             // The control span that closes the reasoning, after the token before it: one forward
@@ -2612,8 +2663,14 @@ struct Hy4FlashCore::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
+        std::uint32_t verified = 0;
+        if (!speculative.empty()) {
+            verified = speculative_round(speculative, proposals, looked_up);
+        }
         const double step_seconds = seconds(start, Clock::now());
+        if (planned && !speculative.empty() && alone.empty() && batch.empty() && deferred.empty()) {
+            shared_plan.observe(proposals.size(), 0, 0, 0.0, verified, step_seconds);
+        }
         if (batch_gated) {
             std::size_t tokens = 0;
             for (const auto& [request, before] : gated_from) {
@@ -2733,13 +2790,13 @@ struct Hy4FlashCore::Impl {
     }
 
     // One round of each request: the target verifies the anchor and its context's proposal at once,
-    // the acceptance licenses a run of tokens on the device (the accepted drafts and a correction or
-    // bonus, each the target's own keyed draw, so the output is what plain decoding samples), the
-    // output policy takes what it accepts of the run, and the executor commits the tokens fed up to
-    // the last of them.
-    void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
-                           const std::vector<std::vector<TokenId>>& proposals,
-                           const std::vector<char>& looked_up) {
+    // the acceptance licenses a run of tokens on the device (the accepted drafts and a correction
+    // or bonus, each the target's own keyed draw, so the output is what plain decoding samples),
+    // the output policy takes what it accepts of the run, and the executor commits the tokens fed
+    // up to the last of them. Returns the rows verified.
+    std::uint32_t speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
+                                    const std::vector<std::vector<TokenId>>& proposals,
+                                    const std::vector<char>& looked_up) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -2977,6 +3034,9 @@ struct Hy4FlashCore::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
+            if (const float predicted = std::exchange(r.predicted_drafts, 0.0F); predicted > 0.0F) {
+                r.lookup_yield.observe_copy(predicted, std::uint32_t(drafts_n));
+            }
             if (looked_up[j] != 0) {
                 // Reported with the n-gram proposals as well: the context, not a model, proposed
                 // them.
@@ -3048,6 +3108,7 @@ struct Hy4FlashCore::Impl {
             }
             if (r.constrained) { next_mask(batch[j]); }
         }
+        return static_cast<std::uint32_t>(verified_columns);
     }
 
     std::vector<float> score(const std::vector<TokenId>& window, std::uint32_t window_target) {

@@ -149,18 +149,19 @@ struct SpeculativeOptions {
     // kAutomaticLongDraftMinP, with its MTP block also where the artifact carries a DFlash2
     // drafter, its MTP rounds at max_concurrency 1 on one device, device or host experts, with a
     // context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint
-    // at max_concurrency 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram
-    // is set; the Gemma 4 26B-A4B with its assistant, kAutomaticLongDraftTokens and
-    // kAutomaticLongDraftMinP, with host or disk experts and, beside the context lookup, with
-    // device experts on one device at max_concurrency up to kMaximumSpeculativeRows; the dense
-    // Gemma 4 31B at max_concurrency 1 on one device with its assistant, or with its DSpark drafter
-    // without one, kAutomaticDenseGemmaDraftTokens and kAutomaticDenseGemmaDraftMinP, or
-    // kAutomaticDraftTokens without a floor on Volta and Turing; Inkling 2 at max_concurrency 1,
-    // also over tensor parallelism, and with device experts on one device up to
-    // kMaximumSpeculativeRows, with its DSpark drafter, kAutomaticDSparkTokens a round adapting
-    // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup of
-    // kAutomaticLookupNgram tokens beside it for the rows of tables alone (lookup_rows_only) unless
-    // lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
+    // at max_concurrency up to kMaximumSpeculativeRows by a context lookup of kAutomaticLookupNgram
+    // tokens unless lookup_ngram is set, and Hy4-Flash the same with device or host experts; the
+    // Gemma 4 26B-A4B with its assistant,
+    // kAutomaticLongDraftTokens and kAutomaticLongDraftMinP, with host or disk experts and, beside
+    // the context lookup, with device experts on one device at max_concurrency up to
+    // kMaximumSpeculativeRows; the dense Gemma 4 31B at max_concurrency 1 on one device with its
+    // assistant, or with its DSpark drafter without one, kAutomaticDenseGemmaDraftTokens and
+    // kAutomaticDenseGemmaDraftMinP, or kAutomaticDraftTokens without a floor on Volta and Turing;
+    // Inkling 2 at max_concurrency 1, also over tensor parallelism, and with device experts on one
+    // device up to kMaximumSpeculativeRows, with its DSpark drafter, kAutomaticDSparkTokens a round
+    // adapting (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup
+    // of kAutomaticLookupNgram tokens beside it for the rows of tables alone (lookup_rows_only)
+    // unless lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
     // kAutomaticNanoDraftTokens a round, with device experts (also at max_concurrency up to
     // kAutomaticNanoDraftConcurrency), with host experts on Volta and newer (also at
     // max_concurrency up to kAutomaticHostDraftConcurrency) and with disk experts on those with at

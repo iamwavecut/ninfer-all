@@ -447,9 +447,30 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_flint_artifact(options.artifact_path)) {
-        // Flint has no drafter: serving one request at a time it drafts by context lookup, which
-        // proposes only where the sequence repeats itself.
-        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+        // Flint has no drafter: it drafts by context lookup, which proposes only where the
+        // sequence repeats itself. Requests that decode together divide a round of eight rows
+        // (SharedRoundPlanner). With device experts on two RTX 3090 a server of eight slots, greedy
+        // answers of up to 300 tokens, decoded file edits at 531 tok/s for one client against 147
+        // without drafts, 596 against 268 for two, 633 against 370 for three, 652 against 465 for
+        // four and as fast for eight; chat and code stayed within 0.8%. With host experts on an RTX
+        // PRO 4000 Blackwell edits decoded at 470, 514, 529 and 542 tok/s against 165, 272, 371 and
+        // 439, chat and code within 0.9%; with disk experts there at 444, 481, 465 and 506 against
+        // 157, 252, 334 and 385, chat 0.8% slower to 5.7% faster.
+        if (options.max_concurrency <= kMaximumSpeculativeRows && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        return options;
+    }
+    if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
+        // Hy4-Flash's DFly2 drafter is not read, so it drafts by context lookup as Flint does. A
+        // server of eight slots, greedy answers of up to 300 tokens, with device experts on four
+        // RTX 3090 decoded file edits at 98.7 tok/s for one client against 45.1 without drafts, 152
+        // against 82 for two and 224 against 221 for eight, chat and code as fast to 4% faster.
+        // With host experts on one RTX 3090 edits decoded at 40.7 against 22.9 for one client, 51.1
+        // against 37.6 for two and 57.1 against 53.4 for four, chat 4% faster for one and 3% slower
+        // for two and four. Disk experts are not measured.
+        if (options.max_concurrency <= kMaximumSpeculativeRows && speculative.lookup_ngram == 0 &&
+            options.expert_residency != ExpertResidency::Disk) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
         return options;
