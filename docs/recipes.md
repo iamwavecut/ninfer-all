@@ -520,10 +520,25 @@ ninfer-serve --config configs/muse-glimmer-iq2_xs.ini
 
 ### Loyal Puli 1.5
 
-Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). This text-only NInfer v4 conversion adds Meta's DFlash2 drafter.
+Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). Both text-only NInfer v4 conversions include Meta's DFlash2 drafter.
 Read the [license and attribution requirements](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15) first.
 The server does not add the required credit. Include it in your API documentation and
 in each inference response, once per stream, before you offer access.
+
+The [ternary file](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-TQ1_G-NInfer-all) takes 8.81 GiB with the drafter.
+Add `--spec none` to leave the drafter unloaded. Keep the prompt and reply within 131,072 tokens.
+
+```bash
+hf download WaveCut/Loyal-Puli-1.5-30B-TQ1_G-NInfer-all Loyal-Puli-1.5-30B-TQ1_G-ninferall-v4.ninfer --local-dir models
+echo 'Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai) — NInfer-all TQ1_G with Meta DFlash2'
+ninfer models/Loyal-Puli-1.5-30B-TQ1_G-ninferall-v4.ninfer --max-context 8192 --max-new 128 --no-thinking --prompt 'What is the capital of Poland?'
+```
+
+For the server, supply the credit in your API layer and run
+`ninfer-serve --config configs/loyal-puli-tq1-g.ini --max-context 8192`.
+Use `--spec none` with either command to disable drafting.
+
+The [Q4_K_M file](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all) takes 17.53 GiB with the drafter.
 
 ```bash
 hf download WaveCut/Loyal-Puli-1.5-30B-NInfer-all Loyal-Puli-1.5-30B-Q4_K_M-ninferall-v4.ninfer --local-dir models
@@ -531,7 +546,7 @@ echo 'Based on Loyal Puli 1.5 by Loyal (https://loyal.ai) — NInfer-all Q4_K_M 
 ninfer models/Loyal-Puli-1.5-30B-Q4_K_M-ninferall-v4.ninfer --max-context 8192 --max-new 128 --no-thinking --prompt 'What is the capital of Poland?'
 ```
 
-For a server behind a layer that adds the credit, use `ninfer-serve --config configs/loyal-puli.ini`.
+For a server behind a layer that adds the credit, use `ninfer-serve --config configs/loyal-puli.ini --max-context 131072`.
 The configuration caps the context at 131,072 tokens. Add `--spec none` to turn drafting off.
 
 ## Flint

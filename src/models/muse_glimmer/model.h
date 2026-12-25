@@ -5,7 +5,8 @@
 // their calibrated activation divisors); the vision tower's attention and fc2 matrices keep their
 // MXFP8 codes and exponents, its fc1 NVFP4, the rest BF16; norms, biases and the ablation vectors
 // are FP32. An artifact of a GGUF keeps each text matrix in its own ggml blocks and the token table
-// in BF16. The frontend resources are the release's tokenizer and chat template, which the shared
+// in BF16 or GGUF blocks. Scaled Hadamard matrices bind their own FP32 channel factors.
+// The frontend resources are the release's tokenizer and chat template, which the shared
 // frontend serves in its Muse Glimmer dialect.
 
 #include "artifact/materializer.h"
@@ -24,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -69,6 +71,13 @@ struct TensorShare {
 // norms and the ablation's directions, the token table it gathers from (rank 0's when mapped host
 // memory holds it), and its rows of the head (TensorShare::head_begin; none: no weight).
 struct RankWeights {
+    struct Scales {
+        WeightId input;
+        std::optional<WeightId> output;
+    };
+
+    // Index in the bound weights of this rank's matrix -> the matching channel vectors.
+    std::unordered_map<std::size_t, Scales> scales;
     WeightId token_embedding, final_norm, output_head;
     std::vector<LayerWeights> layers;
     std::optional<std::vector<WeightId>> attention_ablation, mlp_ablation;
@@ -134,6 +143,7 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] ScaledHadamard scaled_basis(WeightId id, std::size_t rank) const;
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {

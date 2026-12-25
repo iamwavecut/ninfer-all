@@ -55,7 +55,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
 from .rotated_gguf import (TERNARY_TYPES, Rotation, is_rotated, read_rotation, ternary_rows)
-from .sources.gguf import (TYPE_BF16, TYPE_F8_E4M3, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, GGUFFile,
+from .sources.gguf import (TYPE_BF16, TYPE_F8_E4M3, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, TYPE_TQ1_G, GGUFFile,
                            decode_ptq1_0)
 from .sources.logical import EncodedRows, LogicalSource, array_source, select_rows
 from .ternary import (
@@ -673,16 +673,35 @@ GGML_Q4_0 = 2
 GGML_MXFP4 = 39
 GGML_NVFP4 = 40
 GGML_Q1_0 = 41
+
+
+def dequantize_tq1_g(blocks: np.ndarray) -> np.ndarray:
+    """TQ1_0 trits, sixteen two-bit gains and two logarithmic scales per 256 weights."""
+    raw = blocks.reshape(-1, 58)
+    digits = np.empty((len(raw), 16, 16), dtype=np.float32)
+    for begin, end, offset, count in ((0, 32, 0, 5), (32, 48, 10, 5), (48, 52, 15, 4)):
+        words = raw[:, begin:end].astype(np.uint16)
+        chunk = digits[:, offset:offset + (end - begin) * count // 16]
+        for j in range(count):
+            value = (((words * 3**j) & 255) * 3 >> 8).astype(np.float32) - 1
+            chunk.reshape(len(raw), count, -1)[:, j] = value
+    index = (raw[:, 52:56, None] >> np.arange(0, 8, 2)) & 3
+    gain = np.array([0.62, 0.86, 1.12, 1.48], dtype=np.float32)[index].reshape(-1, 2, 8)
+    scale = np.exp2((raw[:, 56:].astype(np.float64) - 128) / 24).astype(np.float32)
+    digits *= (gain * scale[:, :, None]).reshape(-1, 16, 1)
+    return digits.reshape(len(blocks), -1)
+
+
 _LOCAL_DECODERS = {GGML_Q2_0: dequantize_q2_0, GGML_Q4_0: dequantize_q4_0,
                    GGML_Q8_0: dequantize_q8_0, GGML_MXFP4: dequantize_mxfp4,
                    GGML_NVFP4: dequantize_nvfp4, GGML_Q1_0: dequantize_q1_0,
-                   TYPE_PTQ1_0: dequantize_ptq1_0}
+                   TYPE_PTQ1_0: dequantize_ptq1_0, TYPE_TQ1_G: dequantize_tq1_g}
 
 
 def dequantize_blocks(type_id: int, blocks: np.ndarray) -> torch.Tensor:
     """FP32 values ``[rows, columns]`` of encoded ggml rows ``blocks`` (``uint8 [rows, row
-    bytes]``) of block type `type_id`: local decoders for Q1_0, Q2_0, Q4_0, Q8_0, MXFP4, NVFP4
-    and PTQ1_0, gguf-py's for the others."""
+    bytes]``) of block type `type_id`: local decoders for Q1_0, Q2_0, Q4_0, Q8_0, MXFP4, NVFP4,
+    PTQ1_0 and TQ1_G, gguf-py's for the others."""
 
     rows = blocks.shape[0]
     local = _LOCAL_DECODERS.get(type_id)

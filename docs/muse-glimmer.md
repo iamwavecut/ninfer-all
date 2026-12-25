@@ -1251,7 +1251,13 @@ from it. IQ3_XXS came within 0.0003 on another passage.
 
 ## Loyal Puli 1.5
 
-Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). The [NInfer v4 conversion](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all)
+Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). WaveCut makes two text-only NInfer v4 conversions.
+The [TQ1_G file](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-TQ1_G-NInfer-all) (8.81 GiB)
+keeps the ternary blocks and FP32 channel scales of the 7,603,581,504-byte source and adds
+Meta's DFlash2 drafter. For [conversion from GGUF](#gguf-blocks), use
+`Loyal-Puli-1.5-30B-TQ1_G.gguf`, `--components text,dflash2` and `--name Loyal-Puli-1.5-30B-TQ1_G`.
+
+The [Q4_K_M file](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all)
 (17.53 GiB) keeps the text matrix blocks of
 [Loyal's Q4_K_M GGUF](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF)
 and adds Meta's DFlash2 drafter. Meta trained it on Muse Glimmer weights. It has had no
@@ -1266,10 +1272,13 @@ See the [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.htm
 Meta's base model is under Apache-2.0. Loyal's changes are under the
 [No Anthropic License v1.0](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all/blob/main/LICENSE-NAL.txt).
 Read sections 10 and 11, including the restrictions on integration with Anthropic products.
-Use “Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai) — NInfer-all Q4_K_M with Meta DFlash2” at CLI startup or with
+Use “Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai) — NInfer-all TQ1_G with Meta DFlash2”
+for the ternary file. For the other file, replace `TQ1_G` with `Q4_K_M`. Show the credit at CLI startup or with
 each result, beside the selector or output in a UI, and in each unattended run's log or metadata.
 Include it in API documentation and each inference response header or metadata, once per stream.
-`ninfer-serve` does not add it. Link Loyal where supported. Loyal does not endorse this conversion.
+`ninfer-serve` does not add it. Link Loyal where supported. Loyal does not endorse either conversion.
+
+### Q4_K_M on the RTX 4090
 
 One RTX 4090 (24 GB), Linux, [NInfer-all 2026-12-25.4](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-25.4),
 CUDA 13.4, one request at a time, the built-in device profile, F16 KV and `--max-context 131072`.
@@ -1378,6 +1387,27 @@ the INT8 kernels within 3.5 × 10⁻⁷ of exact sums over the quantized activat
 
 On the A100 and the RTX 5090 the narrower MLP output matrix (6,656 × 19,968) is slower with INT8
 activations at 2 to 8 tokens: 112 against 143 µs on the A100 and 65 against 70 µs on the RTX 5090 at 8.
+
+### Scaled Hadamard projections
+
+A Muse Glimmer GGUF can store a normalized Sylvester matrix for each layer and for the
+embedding and head. The converter checks every coefficient and records the common block
+width (512, 1,024 or 4,096) in `scaled_hadamard_block`. Only whole blocks can cross a
+tensor-parallel split. Each text projection has its own FP32 input factors. Ternary
+projections have FP32 output factors too. The query factors follow the query row permutation.
+
+The executor multiplies the BF16 input by the input factors in FP32, applies the normalized
+Walsh–Hadamard transform within each block, multiplies by the stored matrix and applies any
+output factors. A gathered embedding row takes the transform first and the input factors
+last. DFlash2 uses that same table and output head. Through 32 columns the GPU reads the
+blocks directly. For wider prompts it decodes up to 32 MiB of matrix rows at a time for
+FP32 cuBLAS products. The transformed activations stay in FP32 on both paths.
+
+The [TQ1_G format](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#36-gguf-block-formats)
+has a different gain for each group of 16 trits. PTQ1_0 and PQ2_0 have only one scale per 128.
+The [Loyal Puli file](#loyal-puli-15) keeps Q8_0 blocks for keys and values and Q4_1 blocks
+for the embedding and output head. Loyal describes the precision of the key and value weights
+as four bits. The GGUF uses eight-bit storage for them.
 
 ### GGUF blocks
 

@@ -1,6 +1,7 @@
 #pragma once
 
-// Products of GGUF block matrices (QType::GGUF_*, QuantLayout::GgufBlocks). Every product quantizes
+// Ordinary GGUF products. Scaled Hadamard projections (required for TQ1_G) have their own
+// FP32 path in scaled_hadamard.h. Every product below quantizes
 // its activation to ggml's q8_1 exactly as llama.cpp does -- that is the format's arithmetic, so it
 // happens whatever the Use's policy says -- and accumulates in FP32: ggml's vector kernel through
 // eight columns (PTQ1_0's own kernels through gguf::vector_columns), its integer tensor-core kernel

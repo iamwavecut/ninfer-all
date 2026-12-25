@@ -25,7 +25,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from tools.artifact.file_io import discard_cached_pages, pread_into
-from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
+from tools.artifact.formats import GGUF_FORMATS_BY_TYPE, GGUF_TQ1_G, GGUF_TQ2_T
 
 
 GGUF_MAGIC = b"GGUF"
@@ -44,6 +44,7 @@ TYPE_I32 = 26
 TYPE_I64 = 27
 TYPE_PQ2_0 = 142
 TYPE_PTQ1_0 = 143
+TYPE_TQ1_G = GGUF_TQ1_G.ggml_type
 # llama.cpp weight types that every recipe reads as another type with the same values
 # (STORED_AS): the ternary types with 256-value blocks and one binary16 scale, and one E4M3 byte a
 # value.
@@ -211,6 +212,14 @@ class _Cursor:
         return self.unpack(_SCALAR_FORMATS[type_id])[0]
 
 
+def _block_type(kv: dict[str, Any], wire: int) -> int:
+    # Loyal's Muse Glimmer dialect assigns 144 to TQ1_G. Agention uses that
+    # number for TQ2_T expert banks, with a different block length.
+    if wire == GGUF_TQ2_T.ggml_type and kv.get("general.architecture") == "muse-glimmer":
+        return TYPE_TQ1_G
+    return wire
+
+
 class GGUFFile:
     """Parse the header of a GGUF v3 file and read its tensor bytes on request.
 
@@ -257,6 +266,7 @@ class GGUFFile:
             if len(shape) > 2:
                 outer = next((i for i, d in enumerate(shape[:-1]) if d != 1), len(shape) - 1)
                 shape = shape[outer:]
+            type_id = _block_type(kv, type_id)
             tensors[name] = TensorInfo(name, shape, type_id, offset)
         self.kv = kv
         self.stored = tensors
@@ -793,7 +803,7 @@ def write_gguf(
     offset = 0
     payloads: list[bytes] = []
     for name, shape, type_id, raw in tensors:
-        info = TensorInfo(name, tuple(shape), type_id, offset)
+        info = TensorInfo(name, tuple(shape), _block_type(kv, type_id), offset)
         if len(raw) != info.nbytes:
             raise ValueError(f"{name}: {len(raw)} bytes, expected {info.nbytes}")
         name_bytes = name.encode("utf-8")
@@ -833,6 +843,7 @@ __all__ = [
     "TYPE_NAMES",
     "TYPE_PQ2_0",
     "TYPE_PTQ1_0",
+    "TYPE_TQ1_G",
     "TYPE_TQ1_0",
     "TYPE_TQ2_0",
     "TensorInfo",

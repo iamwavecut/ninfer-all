@@ -97,6 +97,7 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 | `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
 | `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
 | `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
+| `gguf_tq1_g` | 144 (Muse Glimmer) | 256 | 58 | 1.8125 |
 | `gguf_tq2_t` | 144 | 128 | 34 | 2.125 |
 | `gguf_tqk6` | 145 | 128 | 26 | 1.625 |
 | `gguf_tqk7` | 146 | 128 | 30 | 1.875 |
@@ -445,7 +446,15 @@ the grids of the i-quants (`iq2xxs_grid`, `iq3s_grid`, ...), their sign encoding
 `IQ1S_DELTA`/`IQ1M_DELTA` offsets are ggml's, unchanged. A row gather or a consecutive row slice
 copies whole rows; nothing in a block is renormalized.
 
-The format fixes the stored weight, not the arithmetic of a product. NInfer's products quantize the
+For `gguf_tq1_g`, type 144 in a `muse-glimmer` GGUF, the first 52 bytes use the TQ1_0 trit
+order. Bytes 52–55 pack sixteen 2-bit gain indices, low pair first. Bytes 56 and 57 are
+the log scales of the two halves. For trit `t` at index `i`, the value is
+`(t - 1) × gain[i / 16] × 2^((scale[i / 128] - 128) / 24)` with integer array indices.
+The gain table is 0.62, 0.86, 1.12, 1.48. The artifact records the format by name.
+Trellis expert banks use a different block with the same GGUF number.
+
+[Scaled Hadamard projections](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#scaled-hadamard-projections)
+use FP32 for the transformed activation and the product. Ordinary GGUF products quantize the
 activation to ggml's `q8_1` numbers (one binary16 scale and one sum per 32 values) as llama.cpp
 does, and accumulate in FP32 (see `src/ops/linear/gguf/`).
 

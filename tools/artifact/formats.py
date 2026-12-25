@@ -163,6 +163,9 @@ GGUF_NVFP4 = GgufFormat("gguf_nvfp4", 40, 64, 36)
 # byte i, 80 + 8 t + i digit t of byte 16 + i, 120 + 2 t + h digit t of byte 24 + h; digit t of byte
 # q is ((q * 3^t) mod 256) * 3 >> 8.
 GGUF_PTQ1_0 = GgufFormat("gguf_ptq1_0", 143, 128, 28)
+# Two forks use GGUF id 144. The reader maps the dense TQ1_G dialect to a distinct
+# internal key. Only the format name, never this key, appears in a NInfer object.
+GGUF_TQ1_G = GgufFormat("gguf_tq1_g", -144, 256, 58)
 # One bit over {-1, +1} * d, 128 per block: the binary16 d, then value j at bit j % 8 of byte j / 8.
 GGUF_Q1_0 = GgufFormat("gguf_q1_0", 41, 128, 18)
 # Unsigned codes c standing for c * d + m, 32 per block: the binary16 d and m, (Q5_1: the word of fifth
@@ -230,6 +233,7 @@ GGUF_FORMATS = MappingProxyType(
             GGUF_MXFP4,
             GGUF_NVFP4,
             GGUF_PTQ1_0,
+            GGUF_TQ1_G,
             GGUF_Q1_0,
             GGUF_Q4_1,
             GGUF_Q5_1,
