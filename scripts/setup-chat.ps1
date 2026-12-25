@@ -40,7 +40,8 @@
 param(
     [string]$Model,
     [string]$LaunchProfile,
-    [double]$GpuMemoryGiB,
+    [ValidatePattern('^\d+([.,]\d+)?$')]
+    [string]$GpuMemoryGiB,
     [switch]$Yes,
     [switch]$NoShortcut,
     [switch]$NoStart,
@@ -101,11 +102,13 @@ Read-Table (Join-Path $root 'model-catalog.txt') @('key', 'kind', 'repo', 'rev',
     ForEach-Object { $catalog[$_.key] = $_ }
 $offers = @(Read-Table (Join-Path $root 'chat-models.txt') @('gib', 'key', 'profile', 'ram'))
 
-if ($GpuMemoryGiB -le 0) {
+# A cast alone would take 15,9, as many locales write it, for 159.
+$memoryGiB = if ($GpuMemoryGiB) { [double]($GpuMemoryGiB -replace ',', '.') } else { 0 }
+if ($memoryGiB -le 0) {
     $gpu = Get-LargestGpu
     if ($gpu) {
         Write-Host ('GPU: {0}, {1:N0} GiB' -f $gpu.Name, $gpu.GiB)
-        $GpuMemoryGiB = $gpu.GiB
+        $memoryGiB = $gpu.GiB
     } elseif (-not $Model) {
         throw 'nvidia-smi reports no NVIDIA GPU. Give its memory (-GpuMemoryGiB 12) or a model (-Model KEY).'
     }
@@ -113,7 +116,7 @@ if ($GpuMemoryGiB -le 0) {
 # A "24 GB" card reports a few MiB less than 24 GiB. The largest configuration of a model wins.
 $fits = @()
 foreach ($offer in $offers) {
-    if ([double]$offer.gib -gt [math]::Round($GpuMemoryGiB)) { continue }
+    if ([double]$offer.gib -gt [math]::Round($memoryGiB)) { continue }
     if (@($fits | Where-Object { $_.key -eq $offer.key }).Count) { continue }
     $fits += $offer
 }
