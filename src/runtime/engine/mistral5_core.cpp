@@ -109,9 +109,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
          spec.ngram_draft_tokens != 0 || spec.lookup_ngram != 0 ||
          spec.lookup_draft_tokens != 0 || spec.automatic || options.kv_page_budget_mib != 0 ||
          form == models::mistral5::KvForm::Index || options.structured_output ||
-         !options.lora_adapters.empty() || options.fast_prefill)) {
+         !options.lora_adapters.empty())) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 requires unpaged non-sealed KV without lookup, adapter or fast-prefill "
+            "Mistral 5 PP2 requires unpaged non-sealed KV without lookup, adapter or structured-output "
             "options");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||

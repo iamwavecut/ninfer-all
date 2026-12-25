@@ -7,6 +7,25 @@
 
 namespace ninfer::models::mistral5 {
 
+// Prompt mode is host-side, rank-local state.  A pipeline pass sets it on both ranks, and the
+// scope restores the previous value on every exit so a failed prompt cannot leave a later decode
+// on the fast-prefill route.
+class ScopedPipelinePrompt {
+public:
+    ScopedPipelinePrompt(bool& slot, bool value) noexcept : slot_(slot), previous_(slot) {
+        slot_ = value;
+    }
+
+    ScopedPipelinePrompt(const ScopedPipelinePrompt&)            = delete;
+    ScopedPipelinePrompt& operator=(const ScopedPipelinePrompt&) = delete;
+
+    ~ScopedPipelinePrompt() { slot_ = previous_; }
+
+private:
+    bool& slot_;
+    bool previous_;
+};
+
 // Launch the three graphs of one PP2 pass. Payload copies are already nodes of those graphs;
 // StageLink events are deliberately recorded and waited here, between launches, never in capture.
 // Each callback binds the rank that owns its graph and stream before launching it.
