@@ -15,8 +15,10 @@
 // which every other rank reaches after its wait on the earlier record.
 
 #include "core/device.h"
+#include "core/stage_link.h"
 #include "core/tensor_parallel.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -27,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -34,7 +37,9 @@ namespace ninfer::models::muse_glimmer {
 
 class RankTeam {
 public:
-    RankTeam(const DeviceContext& context, const TensorParallelExchangeOptions& exchange);
+    // `gather_bytes`: the most bytes one rank brings to a gather() (0: none is called).
+    RankTeam(const DeviceContext& context, const TensorParallelExchangeOptions& exchange,
+             std::size_t gather_bytes = 0);
     ~RankTeam();
     RankTeam(const RankTeam&)            = delete;
     RankTeam& operator=(const RankTeam&) = delete;
@@ -45,6 +50,10 @@ public:
     // Runs work(rank) for every rank at once, each with its device current, and returns once all
     // have returned; rethrows the first failure.
     void run(const std::function<void(std::size_t)>& work);
+    // Runs `work` inside run() while no other rank is in a record() of its own, except where `work`
+    // waits at a meeting: the ranks' streams record into one graph, which CUDA lets one thread at a
+    // time change.
+    void record(std::size_t rank, const std::function<void()>& work);
 
     // The meetings, which every rank calls in the same order inside run().
     // Waits for every rank; `once` runs on one thread before any rank goes on.
@@ -58,6 +67,9 @@ public:
     // FP32 cross rounded, which every rank asks alike and the team's exchange must hold copies for.
     void exchange(std::size_t rank, float* out, std::int64_t count, std::size_t contributors,
                   TensorParallelPartials partials = TensorParallelPartials::Fp32);
+    // The same sum of FP32 partials, rounded once to BF16 (TensorParallelSum::StoreBf16).
+    void exchange(std::size_t rank, __nv_bfloat16* out, std::int64_t count,
+                  std::size_t contributors);
     // The same for one run of an exchange's values, `count` from `piece.offset`, which crosses on
     // the ranks' side streams while their own streams go on (Pieces in core/tensor_parallel.h).
     // `out` is the run's own; what reads it follows take_back(). Runs come in order, and the
@@ -70,6 +82,11 @@ public:
     // Rank 0's `bytes` at its `buffer`, written on its stream, into every other rank's `buffer`;
     // rank 0's stream goes on once every copy has read them.
     void broadcast(std::size_t rank, void* buffer, std::size_t bytes);
+    // Every other rank's `bytes` (its own count) at `part` into rank 0's `into[rank]`; rank 0
+    // brings `into`, one place a rank with its own unused. Legal inside a capture over every
+    // rank's stream.
+    void gather(std::size_t rank, const void* part, std::size_t bytes,
+                std::span<void* const> into);
     // Every other rank's stream waits for what rank 0's stream holds so far.
     void fork(std::size_t rank);
     // Rank 0's stream waits for what every other rank's stream holds so far.
@@ -81,6 +98,8 @@ private:
     struct Aborted {};
 
     [[nodiscard]] cudaStream_t stream(std::size_t rank) const { return streams_[rank]; }
+    void sum(std::size_t rank, void* out, std::int64_t count, std::size_t contributors,
+             TensorParallelSum kind, TensorParallelPartials partials);
     void work_loop(std::size_t rank);
     void finish(std::exception_ptr error);
 
@@ -92,10 +111,16 @@ private:
     // source) and each other rank's that rank 0 waits for (a join, a broadcast's copy).
     enum Kind : std::size_t { kFork, kJoin, kBroadcast, kSerial, kKinds };
     std::array<std::vector<std::array<cudaEvent_t, 2>>, kKinds> marks_;
-    std::size_t forks_ = 0, joins_ = 0, broadcasts_ = 0, serials_ = 0;
+    std::size_t forks_ = 0, joins_ = 0, broadcasts_ = 0, serials_ = 0, gathers_ = 0;
+    // From each other rank to rank 0, and the bytes each brings to the gather in progress.
+    std::vector<StageLink> gather_links_;
+    std::vector<std::size_t> gather_bytes_;
     // What each rank brings to the meeting in progress.
     std::vector<void*> pending_;
     std::vector<char> votes_;
+
+    std::mutex recording_;       // held by the rank whose turn it is in record()
+    std::vector<char> recorders_; // the ranks inside record()
 
     std::mutex mutex_;
     std::condition_variable meeting_, jobs_, finished_;

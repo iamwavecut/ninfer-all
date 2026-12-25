@@ -200,11 +200,13 @@ measured on the affected families, card classes and KV formats.
   [docs/cli.md](https://iamwavecut.github.io/ninfer-all/docs/cli.html) and [docs/serving.md](https://iamwavecut.github.io/ninfer-all/docs/serving.html) where they apply, the
   executable's `--help`, the [model catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html) for a new artifact, and the news for a novelty.
 - Keep the full history of novelties in [CHANGELOG](./CHANGELOG), newest first. Add one line
-  per date. Link each new capability or measured speedup to its guide. Group speedups for the day.
+  per date, at most 50 words. An item is a linked name of two to five words; numbers, conditions,
+  cards and explanations stay in its guide. Group the day's speedups in one "faster" item.
   Skip fixes, recovery of lost speed, diagnostics, internal work, CI, tests, tooling and docs.
-- After the README introduction, keep one short, linked highlight for each of the ten latest
-  dates with news. Follow these lines with `[Full changelog](./CHANGELOG)`. Keep the sponsorship
-  appeal visible before Quick start. Keep procedures and measurements in the linked guides.
+- After the README introduction, keep one line of at most 25 words with the highlights of each of
+  the ten latest dates with news. Follow these lines with `[Full changelog](./CHANGELOG)`. The
+  site build checks both limits. Keep the sponsorship appeal visible before Quick start. Keep
+  procedures and measurements in the linked guides.
 - Use **NInfer-all** on every slide. Use a white background, direct labels and descriptive alt text.
   Explain units, colors and dashes in the diagram. In the README, put diagrams and detailed tables
   in closed `<details>` sections.

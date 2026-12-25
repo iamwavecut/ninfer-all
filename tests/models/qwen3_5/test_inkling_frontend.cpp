@@ -739,6 +739,27 @@ void test_prompt_and_output() {
                                         std::string(fi::kInklingEnd) + "\n```" &&
                        shown.calls.empty(),
                    "a call that the answer only shows: [" + shown.content + "]");
+            // A call without its block's end, or the last bracket of its JSON too, ends with its
+            // message: the next one keeps its own text and call.
+            for (const std::string& body : {call, call.substr(0, call.size() - 1)}) {
+                const Turn unclosed = generate(frontend, tools,
+                                               joined({{kModelId},
+                                                       bytes("get_weather"),
+                                                       {kCallId},
+                                                       bytes(body),
+                                                       {kModelId, kTextId},
+                                                       bytes("And"),
+                                                       {kEndId, kModelId},
+                                                       bytes("get_weather"),
+                                                       {kCallId},
+                                                       bytes(call),
+                                                       {kEndId}}),
+                                               streamed);
+                expect(unclosed.content == "And" && unclosed.calls.size() == 2 &&
+                           unclosed.calls[0].arguments_json == unclosed.calls[1].arguments_json,
+                       "a call that ends with its message: [" + unclosed.content + "] " +
+                           std::to_string(unclosed.calls.size()));
+            }
             // The output limit right behind the call, or in the next header: a call.
             for (const std::vector<ninfer::TokenId>& rest :
                  {std::vector<ninfer::TokenId>{}, std::vector<ninfer::TokenId>{kModelId}}) {
@@ -903,11 +924,12 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_v
     return fi::build_tool_call_output_contract(tools, true, forced);
 }
 
+// `ended`: the model ended the turn, not the output limit.
 fi::InklingToolCallDecoder::Terminal run(const std::string& text, std::string& streamed,
-                                         std::string_view forced = {}) {
+                                         std::string_view forced = {}, bool ended = true) {
     fi::InklingToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish(true);
+    auto terminal = decoder.finish(ended);
     streamed += terminal.content;
     return terminal;
 }
@@ -980,11 +1002,11 @@ void test_tool_calls() {
         streamed.clear();
         expect(run(other, streamed).tool_calls.empty() && streamed == other,
                "an undeclared name stays as written: " + streamed);
-        // The same JSON cut off before the model closed the call stays content: generation
-        // stopped, so its arguments may be incomplete.
+        // The same JSON cut off at the output limit stays content: its arguments may be
+        // incomplete.
         streamed.clear();
         const std::string cut = body.substr(0, body.size() - 1);
-        const auto terminal   = run(open + cut, streamed);
+        const auto terminal   = run(open + cut, streamed, {}, false);
         expect(terminal.tool_calls.empty() && streamed == open + cut,
                "a call cut off before its close is not repaired: " + streamed);
         // A complete call reads strictly, with no recovery recorded.
