@@ -2977,11 +2977,13 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         calibrate_gguf_moe_up(profile, timer, options);
         // Inkling 2's widths (2304 hidden; 1280 per expert, whole K-quant blocks) leave a remainder
         // of 32-value slices past whole warps (`spread`), 2048 and 1024 do not (`whole`). T3_2's
-        // blocks of 512 values never leave one.
+        // blocks hold 512 values, so its rows with a remainder are those of 2560 and 512.
         for (const MoeFormat& format : kMoeFormats) {
             const std::string base = std::string("gguf_moe_columns/") + format.name;
-            if (format.qtype != QType::GGUF_Q2_K && format.qtype != QType::GGUF_IQ2_XS &&
-                format.qtype != QType::GGUF_T3_2) {
+            if (format.qtype == QType::GGUF_T3_2) {
+                calibrate_gguf_moe_products(profile, timer, options, base + "/spread", format,
+                                            {2560, 512, 1024, 2048, 512}, {2, 4, 8});
+            } else if (format.qtype != QType::GGUF_Q2_K && format.qtype != QType::GGUF_IQ2_XS) {
                 calibrate_gguf_moe_products(profile, timer, options, base + "/spread", format,
                                             {2304, 1280, 2560, 2304, 1280}, {2, 4, 8});
             }
