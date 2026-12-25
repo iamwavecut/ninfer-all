@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/weight.h"
+#include "core/stage_plan.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
 #include "models/expert_parallel.h"
@@ -65,6 +66,9 @@ struct Model {
 
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
+    // Contiguous text-layer ranges, one per pipeline rank. The loaded model is initially
+    // single-stage; the planner below can describe a future PP2 partition without executing it.
+    StagePlan stages{1};
     std::vector<ExpertBanks> banks;
     bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
     int recurrent = 0, attention = 0, routed = 0;
@@ -95,6 +99,11 @@ struct Model {
 };
 
 bool is_mistral5(const artifact::Reader& reader);
+
+// The two-rank PP2 partition. One rank is the existing identity plan; two ranks use explicit
+// per-stage counts or an even contiguous split. This does not execute any model feature.
+[[nodiscard]] StagePlan plan_stages(std::uint32_t layer_count, std::size_t pipeline_ranks,
+                                    std::span<const std::uint32_t> stage_layers = {});
 std::unique_ptr<Model>
 load(const artifact::Reader& reader, const std::filesystem::path& path, ExpertResidency placement,
      const artifact::MaterializeOptions& materialize, const ExpertPinning& pinning, bool mtp,

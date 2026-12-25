@@ -400,10 +400,29 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
     }
+    out.stages = StagePlan(static_cast<std::uint32_t>(out.layers.size()));
     return model;
 }
 
 } // namespace
+
+StagePlan plan_stages(std::uint32_t layer_count, std::size_t pipeline_ranks,
+                      std::span<const std::uint32_t> stage_layers) {
+    if (pipeline_ranks == 0 || pipeline_ranks > 2) {
+        throw std::invalid_argument("Mistral 5 PP2 supports exactly one or two pipeline ranks");
+    }
+    if (pipeline_ranks == 1) {
+        if (!stage_layers.empty()) {
+            throw std::invalid_argument("--stage-layers needs two Mistral 5 pipeline devices");
+        }
+        return StagePlan(layer_count);
+    }
+    if (!stage_layers.empty() && stage_layers.size() != pipeline_ranks) {
+        throw std::invalid_argument("--stage-layers must list one count per Mistral 5 pipeline device");
+    }
+    return stage_layers.empty() ? StagePlan::even(layer_count, pipeline_ranks)
+                                : StagePlan::from_layer_counts(layer_count, stage_layers);
+}
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement,
