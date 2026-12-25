@@ -288,6 +288,10 @@ int main() {
         failures += check(fixed.draft_min_joint_p == 0.2F, "server lost joint floor");
         failures += check(!fixed.draft_probes, "server lost --no-draft-probes");
         failures += check(fixed.draft_gemv_order, "server lost --draft-gemv-order");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                 "--batch-draft-tokens", "4,3,0"}).speculative.batch_draft_tokens ==
+                              std::vector<std::uint32_t>{4, 3, 0},
+                          "server lost --batch-draft-tokens");
         // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
         const auto lookup = parse({"ninfer-serve", "model.ninfer", "--lookup-ngram", "4",
                                    "--lookup-draft-tokens", "127"}).speculative;
@@ -303,6 +307,10 @@ int main() {
               std::vector<std::string>{"--spec", "mtp", "--draft-gemv-order"},
               std::vector<std::string>{"--spec", "dflash2", "--adaptive-mtp", "--draft-gemv-order"},
               std::vector<std::string>{"--spec", "mtp", "--draft-tree", "15"},
+              std::vector<std::string>{"--spec", "mtp", "--batch-draft-tokens", "3"},
+              std::vector<std::string>{"--spec", "dflash2", "--batch-draft-tokens", "16"},
+              std::vector<std::string>{"--spec", "dflash2", "--batch-draft-tokens", "3,"},
+              std::vector<std::string>{"--spec", "dflash2", "--batch-draft-tokens", "-1"},
               std::vector<std::string>{"--spec", "dflash2", "--draft-tree", "15", "--draft-min-p", "0.5"},
               std::vector<std::string>{"--spec", "dflash2", "--draft-min-p", "0.4",
                                        "--draft-min-joint-p", "0.2"},

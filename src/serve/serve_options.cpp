@@ -618,6 +618,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --batch-draft-tokens A,B,...  Muse DFlash2: the most drafts a request in a round of\n"
+           "                                two requests, of three and so on, the last for more\n"
+           "                                (0..15; --draft-tokens by default)\n"
            "  --draft-tree N                Muse DFlash2: 1..31 nodes (one slot, F16 KV, greedy)\n"
            "  --draft-gemv-order            Muse DFlash2: keep single-token NVFP4 sums during\n"
            "                                verification (one GPU and slot, F16 KV, slower)\n"
@@ -1634,6 +1637,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             draft_width_explicit = true;
             options.speculative.draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
+            continue;
+        }
+        if (arg == "--batch-draft-tokens") {
+            options.speculative.batch_draft_tokens =
+                product::parse_batch_draft_tokens(require_value("--batch-draft-tokens"));
             continue;
         }
         if (arg == "--draft-tree") {

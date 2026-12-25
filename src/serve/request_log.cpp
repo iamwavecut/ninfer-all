@@ -873,6 +873,7 @@ std::string format_server_start_json(
                                      : Json("auto")},
         {"lookup_ngram", engine_options.speculative.lookup_ngram},
         {"lookup_draft_window", engine_options.speculative.lookup_draft_tokens},
+        {"batch_draft_windows", engine_options.speculative.batch_draft_tokens},
         {"draft_probes", engine_options.speculative.draft_probes},
         {"draft_min_joint_p", engine_options.speculative.draft_min_joint_p.value_or(0.0F)},
         {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
