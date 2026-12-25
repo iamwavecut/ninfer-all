@@ -919,9 +919,11 @@ struct EngineOptions {
     // runs about twice as fast (ops/linear_swiglu/q4cublas/w4_cublas_prefill.h) and is a further
     // quality trade on top of prefill_a8 -- hence off by default. Its dequantise pass is
     // weight-sized, so it wants a large prefill_chunk to amortise; the two belong together.
+    // The Qwen3.5 core's Q4 and Q5 weights and Muse Glimmer's NVFP4 blocks have this route.
     bool prefill_cublas                    = false;
     // Lossy prompt routes a family offers past its defaults, off by default (--fast-prefill).
-    // Qwen3.5 core: prefill_cublas. Mistral 5: a prompt's dense products of its text layers (not
+    // Qwen3.5 core and Muse Glimmer: prefill_cublas (Muse on Turing and Ampere; on Ada its int8
+    // tensor cores, which cost less). Mistral 5: a prompt's dense products of its text layers (not
     // the router's) run on the MMQ integer kernels, the weights rounded to Q8_0 and the inputs to
     // Q8_1, on every card but Volta. Decode and the other families are unchanged.
     // docs/maintainer/quality-trade-experiments.md has the costs.

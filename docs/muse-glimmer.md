@@ -66,8 +66,8 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   and the head gain 64 zero rows to a whole number of 128-row tiles. `--nvfp4-w4a16` keeps every
   activation BF16 on any card; `--nvfp4-w4a8-int` runs the blocks' and the vision tower's NVFP4
   matrices on the int8 tensor cores with int8 activations (W4A8), the head W4A16
-  ([measurements](#measurements)); `--fast-prefill` does so in prompt passes on Ada cards
-  ([fast prefill](#fast-prefill)).
+  ([measurements](#measurements)); `--fast-prefill` runs the wide prompt passes of cards from Turing
+  to Ada, Volta apart, in int8 ([fast prefill](#fast-prefill)).
 - **GGUF blocks.** In a GSQ-RCO artifact every text matrix keeps the ggml block format its GGUF
   gives it, a format of its own for each of a block's eight matrices. Most products quantize their
   activation to ggml's int8 `q8_1` numbers; the IQ1_M matrices, 13 of the 417, dequantize for more than 64 columns ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)):
@@ -872,10 +872,13 @@ builds of 2026-12-19, the Quadro's of 2026-12-22 and the rows of 4,080 and 63,80
 | | | 64,000 | 17.7 s | 3,620 | 103.9 |
 | RTX 4090, 450 W | W4A16 (default) | 4,080 | 1.6 s | 2,500 | 68.3 |
 | | | 63,807 | 26.6 s | 2,400 | 65.1 |
-| | `--fast-prefill` | 4,080 | 1.4 s | 3,000 | 68.3 |
-| | | 63,807 | 23.0 s | 2,780 | 65.0 |
+| | `--prefill-cublas` | 4,080 | 0.83 s | 4,890 | 68.4 |
+| | | 63,807 | 13.9 s | 4,580 | 65.0 |
+| | `--nvfp4-w4a8-int` | 4,080 | 1.4 s | 3,010 | — |
 | RTX 3090, 350 W | W4A16 (default) | 4,080 | 3.3 s | 1,220 | 56.8 |
 | | | 63,807 | 55.9 s | 1,140 | 51.5 |
+| | `--prefill-cublas` | 4,080 | 1.6 s | 2,570 | 56.8 |
+| | | 63,807 | 28.5 s | 2,240 | 51.4 |
 | | `--nvfp4-w4a8-int` | 4,080 | 3.0 s | 1,350 | 60.2 |
 | | | 63,807 | 52.2 s | 1,220 | 54.4 |
 | Tesla V100-SXM2 32 GB, 300 W | W4A16 (default) | 4,097 | 3.8 s | 1,080 | 20.7 |
@@ -985,14 +988,49 @@ between 32 and 33 active slots.
 
 ### Fast prefill
 
-`--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8
-tensor cores, as `--nvfp4-w4a8-int` runs every pass, and leaves decode, verification and the head
-on their routes: an RTX 4090 reached the first token of the 63,807-token document in 23.0 s
-instead of 26.6 s (table above). A pass of 64 rows or fewer, such as
-the span that closes the reasoning or a short turn, keeps the default routes, which are faster
-there. Over 63,260 tokens of WikiText the
-mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes. Blackwell's W4A4
-MLPs are faster than these products, and an RTX 3090 runs them under `--nvfp4-w4a8-int` ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
+`--fast-prefill` (or `--prefill-cublas`) on RTX 20 and 30 series cards, the RTX A5000 and A100-class
+cards runs the wide passes of a prompt in int8 through cuBLAS. On RTX 40 series cards `--prefill-cublas`
+does, and `--fast-prefill` alone takes the int8 tensor cores: slower, and closer to the default
+([below](#fast-prefill-tensor-cores)). Such a pass writes each NVFP4 matrix of
+a block as int8 with one scale per row, and its inputs as int8 with one scale per token; decode,
+verification, the head, the drafter and the vision tower keep their routes. The matrices are written
+once a pass, so passes of up to 128 rows keep the default products. The option is lossy and off by default.
+
+Prompt tok/s without drafts, F16 KV, stock power limits, Linux, CUDA 13.4, default → `--prefill-cublas`:
+
+| Card | 195 tokens | 278 | 646 | 4,080 | 15,995 | 63,807 |
+|---|---:|---:|---:|---:|---:|---:|
+| RTX 4090, 450 W | 1,490 → 1,700 | 1,480 → 2,190 | 2,000 → 3,470 | 2,500 → 4,890 | 2,540 → 5,080 | 2,400 → 4,580 |
+| RTX 3090, 350 W | 730 → 1,040 | 776 → 1,290 | 950 → 1,900 | 1,220 → 2,570 | 1,240 → 2,570 | 1,140 → 2,240 |
+| RTX A5000, 230 W | 646 → 759 | 694 → 916 | 1,060 → 1,410 | 1,360 → 1,870 | 1,360 → 1,890 | 1,250 → 1,680 |
+| Quadro RTX 6000, 250 W | 362 → 571 | 443 → 733 | 645 → 1,060 | 764 → 1,290 | 689 → 1,100 | 540 → 794 |
+
+The means of two runs, 24 December 2026. The Quadro stood at 81 to 84 °C, where its driver lowers
+the clocks: its second runs read up to 14% slower than the first. Decode keeps its speed, and
+0.17 GiB less is free after startup.
+
+Perplexity over 95,557 tokens rises by 0.12% ([5.8764 → 5.8835](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
+`--no-prefill-cublas-projections` keeps the attention's inputs on the default products: +0.04%
+(+0.07% on the Quadro), and 4,420, 2,260, 1,790 and 1,210 tok/s at 4,080 tokens on the four cards. The
+replies to the prompts of the table changed on most of them, and a reply can also depend on which
+other prompts share its pass, whose rows set the scales of a matrix's columns.
+
+<a id="fast-prefill-tensor-cores"></a>The int8 tensor cores hold a scale per 16 weights and per 32 inputs and cost +0.03%. `--fast-prefill`
+takes them for prompt passes of more than 64 rows on RTX 40 series cards: 3,020 tok/s at 4,080 tokens on
+the RTX 4090, and 2,780 instead of 2,400 at 63,807. `--nvfp4-w4a8-int` takes them on any card, in decode
+too: 1,350 tok/s at 4,080 tokens on the RTX 3090; on the RTX A5000 and the Quadro it reads prompts
+slower than the default. With `--prefill-cublas` beside it the wide prompt passes go through cuBLAS all
+the same.
+
+Over two RTX 3090 (370 and 350 W, PCIe 4.0 x8, `--tensor-parallel`) prompts of 4,080 and 15,995 tokens
+read at 3,030 and 3,390 tok/s instead of 1,740 and 1,850, and at 3,760 and 3,880 with
+`--tensor-parallel-prompt-partials int8`. Perplexity rises by 0.25% there, and by 0.14% with
+`--no-prefill-cublas-projections`.
+
+A100-class cards take the route as well, unmeasured. Pascal, Volta and Blackwell cards keep their
+routes, and so do GGUF and packed INT4 text blocks. `--nvfp4-w4a16`, which keeps every activation BF16,
+leaves `--fast-prefill` without effect. `ninfer-calibrate` times the route from 136 to 4,096 rows
+and can turn it off for a range of widths ([`nvfp4_cublas_int8`](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
 ### GSQ-RCO IQ3_XXS
 

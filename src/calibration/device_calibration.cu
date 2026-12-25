@@ -2284,6 +2284,50 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+// Which prompt passes the int8 forms of Muse Glimmer's NVFP4 matrices shorten (--fast-prefill): a
+// form written for the pass and one product, against the exact product that the card's profile
+// chooses by now.
+void calibrate_nvfp4_cublas_int8(ops::DeviceRouteProfile& profile, Timer& timer,
+                                 const CalibrationOptions& options) {
+    const std::vector<std::int32_t> widths = {136, 200, 264, 328,  400,  464,
+                                              511, 600, 776, 1024, 2048, 4096};
+    for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
+        if (shape.int8.empty() || !shape.int8.starts_with(options.only)) { continue; }
+        SyntheticWeight weight   = block_scale_nvfp4_weight(shape.rows, shape.k);
+        const DeviceBuffer input = bf16_buffer(std::size_t(shape.k) * widths.back());
+        const DeviceBuffer output(std::size_t(shape.rows) * widths.back() * sizeof(float));
+        WorkspaceArena workspace(
+            std::max(ops::detail::nvfp4_cublas_exact_bytes(shape.rows, shape.k),
+                     ops::detail::nvfp4_cublas_matrix_bytes(shape.rows, shape.k) +
+                         ops::detail::nvfp4_cublas_multiply_bytes(shape.k, widths.back())));
+        const Family family{
+            std::string(shape.int8), widths,
+            [&](std::int32_t cols, cudaStream_t stream) {
+                const Tensor x(input.p, DType::BF16, {shape.k, cols});
+                Tensor out(output.p, DType::FP32, {shape.rows, cols});
+                if (ops::detail::nvfp4_cublas_int8_takes(shape.rows, shape.k, cols, cols)) {
+                    const auto scope = workspace.scope();
+                    auto form        = ops::detail::nvfp4_cublas_matrix(weight.weight, workspace);
+                    ops::detail::nvfp4_cublas_write(form, x, stream);
+                    ops::detail::nvfp4_cublas_multiply(form, x, static_cast<float*>(output.p),
+                                                       workspace, stream);
+                    return;
+                }
+                ops::detail::nvfp4_dispatch(x, weight.weight, out, ops::LinearPolicy::A16Only,
+                                            &workspace, stream);
+            },
+            [&](std::int32_t cols) {
+                return std::pair<const void*, std::size_t>{output.p,
+                                                           std::size_t(shape.rows) * cols};
+            },
+            {}, false, false, true};
+        auto bands = sweep(family, timer, options);
+        if (bands.empty()) { continue; }
+        profile.routes[family.key] = std::move(bands);
+        ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+    }
+}
+
 // The packed INT4 products (ops/linear/q4/fractional.h) at the gate/up projection of Muse Glimmer.
 // A candidate must give the compiled route's bits.
 void calibrate_fractional_q4(ops::DeviceRouteProfile& profile, Timer& timer,
@@ -2967,6 +3011,9 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     if (projections && options.nvfp4 && !gguf_only) {
         calibrate_nvfp4_fused(profile, timer, options);
         if (!ops::turing_shapes_here()) { calibrate_nvfp4_general(profile, timer, options); }
+        if (ops::current_device_compute_capability() < 90) {
+            calibrate_nvfp4_cublas_int8(profile, timer, options);
+        }
     }
     if (projections && !gguf_only) { calibrate_fractional_q4(profile, timer, options); }
     if (options.linear_attention && !gguf_only && !ops::current_device_pascal()) {
