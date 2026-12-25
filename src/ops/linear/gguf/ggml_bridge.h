@@ -331,9 +331,16 @@ void moe_vector_swiglu_pair(GgmlType gate_type, GgmlType up_type, const MoeTable
 // the down kernel (and list the second stage's slots, whose ids are final only then). The down
 // kernel of a prepared call runs one block a multiprocessor, whose warps share the experts' rows
 // evenly. Their arguments are in ggml_bridge_args.h.
+//
+// A prepared call of 9 to kMoeDecodeWideTokens tokens is wide: moe_decode_prep groups its pairs by
+// expert (MoeDecodePlace), and one up and one down launch serve them all, the up launch quantizing
+// the middles by place.
 void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t stream);
 // Whether `type`'s decode kernels read transposed activations (MoeDecodeUpArgs::middle_transposed).
 [[nodiscard]] bool moe_decode_transposed(GgmlType type);
+// Whether a block of this device holds what a wide call's down launches of `down_type` rows over
+// middles of `width` values load.
+[[nodiscard]] bool moe_decode_wide(GgmlType down_type, int width);
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream);
 void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream);

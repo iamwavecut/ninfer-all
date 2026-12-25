@@ -227,6 +227,11 @@ struct PickPrep {
     static constexpr auto launch = &moe_decode_prep_launch<type>;
 };
 
+template <ggml_type type>
+struct PickWide {
+    static constexpr auto launch = &moe_decode_wide_fits<type>;
+};
+
 // One block: the pairs of each expert counted, scanned into bounds, then placed. The experts with
 // pairs are listed in ascending order, and so are the column tiles of each tile width that hold
 // any pair (MoeRouting::tiles). With `small_active` (moe_sort_routes_split), the experts with 1 to
@@ -1258,6 +1263,10 @@ void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t 
     }
     detail::decode_launcher<void (*)(const MoeDecodePrepArgs&, cudaStream_t), detail::PickPrep>(
         type)(args, stream);
+}
+
+bool moe_decode_wide(GgmlType down_type, int width) {
+    return detail::decode_launcher<bool (*)(int), detail::PickWide>(down_type)(width);
 }
 
 void moe_vector_swiglu_pair(GgmlType gate_type, GgmlType up_type, const MoeTable& gate,

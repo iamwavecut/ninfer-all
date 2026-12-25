@@ -255,6 +255,28 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
                                     cudaStream_t stream);
 
 /**
+ * The decode form's sum for a call of 9 to kGgufMoeWideTokens tokens: y holds the bits that calls
+ * of up to eight tokens store. The pairs of the whole call are grouped by expert first, so an
+ * expert's rows are read once for each eight of its pairs; calls of eight tokens read them once a
+ * call. Pairs with a negative `ids` entry add nothing. It takes device-resident banks of at most
+ * 512 experts that the decode form supports in its integer form, without rotated experts, at most
+ * ten experts a token, and a device whose blocks hold the middles of at least 16 pairs
+ * (moe_experts_gguf_wide_supported). A side stream runs the shared expert as the decode form's
+ * does, a null `shared` runs none.
+ * moe_experts_gguf_workspace_bytes covers the form for calls of as many tokens.
+ */
+inline constexpr std::int32_t kGgufMoeWideTokens = 32;
+[[nodiscard]] bool moe_experts_gguf_wide_supported(const GgufMoeWeights& banks,
+                                                   std::int32_t tokens);
+[[nodiscard]] std::size_t moe_experts_gguf_wide_workspace_bytes(std::int32_t hidden,
+                                                                std::int32_t tokens,
+                                                                std::int32_t top = 0);
+void moe_experts_gguf_wide(const Tensor& m, const Tensor& ids, const Tensor& weights,
+                           const Tensor* shared, const GgufMoeWeights& banks,
+                           WorkspaceArena& workspace, Tensor& y, cudaStream_t stream,
+                           const GgufMoeSide* side = nullptr);
+
+/**
  * Expert parallelism over GGUF banks: one device's part of moe_experts_gguf's sum. The part runs
  * the routed pairs whose `ids` entry lies in [expert_begin, expert_end), through `banks`, whose
  * other routed entries are never read, and the shared expert when `shared` is given; `fixed` I64
