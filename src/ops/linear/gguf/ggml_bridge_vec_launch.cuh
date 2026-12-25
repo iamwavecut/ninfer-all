@@ -107,6 +107,8 @@ template <ggml_type type>
 void moe_decode_down_launch(const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream);
 template <ggml_type type>
 void moe_decode_prep_launch(const MoeDecodePrepArgs& args, cudaStream_t stream);
+template <ggml_type type>
+bool moe_decode_wide_fits(int width);
 
 // Whether slice_dequantize serves the type (every type but IQ1_M and PTQ1_0).
 template <ggml_type type>
