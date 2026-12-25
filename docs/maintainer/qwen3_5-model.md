@@ -76,6 +76,19 @@ Both use `rms_norm_eps=1e-6`, `rope_theta=1e7`, `partial_rotary_factor=0.25` and
 stored in config. Both have untied embedding and output matrices. Qwen3.6-27B and Qwen3.8-27B share
 this Dense geometry, while training results, representations and frontend semantics can differ.
 
+The smaller dense Qwen3.5 releases share every row that this table leaves out, run from
+[GGUF blocks](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen35-9b-4b-2b-and-08b) and tie their
+output head to the embedding, except 9B:
+
+| Quantity | 9B | 4B | 2B | 0.8B |
+|---|---:|---:|---:|---:|
+| Hidden width H | 4096 | 2560 | 2048 | 1024 |
+| Text layers | 32 | 32 | 24 | 24 |
+| Q heads / KV heads | 16 / 4 | 16 / 4 | 8 / 2 | 8 / 2 |
+| GDN key heads / value heads | 16 / 32 | 16 / 32 | 16 / 16 | 16 / 16 |
+| Dense intermediate width | 12288 | 9216 | 6144 | 3584 |
+| Vision depth / width / heads | 27 / 1152 / 16 | 24 / 1024 / 16 | 24 / 1024 / 16 | 12 / 768 / 12 |
+
 Config parsing accepts structural variation. Actual execution remains bounded by implemented
 Ops: the current fused input projections have explicit Dense/MoE shapes, GDN uses the implemented
 128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing by default.
@@ -357,7 +370,7 @@ memory summary reports the cache, the banks and table storage.
 ## Hadamard-rotated checkpoints
 
 Some checkpoints, such as the ternary Bonsai releases, store a projection as `W * diag(s) * H`
-per 1024-column block, where `H` is the normalized Sylvester Walsh-Hadamard matrix and `s` a
+per block of columns (1,024 in the 27B, 512 or 4,096 in the smaller Bonsai 2 models), where `H` is the normalized Sylvester Walsh-Hadamard matrix and `s` a
 fixed sign vector per input width. The rotation spreads outliers so the rotated matrix quantizes
 well; the product is unchanged when the activation is rotated the same way:
 
@@ -388,6 +401,13 @@ An artifact converted with `qwen3_8_27b_orbitquant` stores its text projections 
 auxiliaries reach the Op as `Weight::rpbh`, and `src/ops/linear/stq/orbit_linear.cpp` calls
 OrbitQuant's `orbitquant_stq` library to rotate and quantize the input and to multiply. The execution
 layer sees primal inputs and outputs only.
+
+A matrix takes its input in one basis at most: `MatrixBasis` (`src/core/matrix_basis.h`), the
+`basis` of a `WeightInput`, holds `HadamardSigns`, `RpbhInput` or neither. The loader refuses a Use
+with the auxiliaries of both, and signs other than 1 and -1. Both follow one rule for the rotation:
+an RPBH round with the identity permutation writes the bits of `hadamard_transform` with the same
+signs and block (`ninfer_hadamard_rpbh_test`). They differ in what follows. `hadamard_transform`
+rounds to BF16, and RPBH quantizes the FP32 values, so neither replaces the other.
 
 The parts of a GDN or attention input projection may differ in bit width but share one basis: the
 input is quantized once for all of them, and contiguous rows of one parent run as one product. FFN
@@ -568,7 +588,7 @@ frame to supply the temporal pair. Each merged image token covers a 32×32 cell.
 `--vision-max-merged 64`, a 4096×32 image resizes to 2048×32, one row of 64 cells.
 
 The official Vision towers have depth 27, hidden width 1152, intermediate width 4304 and 16 heads
-of dimension 72. The learned position table is a 48×48 grid. Patch projection and interpolated
+of dimension 72; those of Qwen3.5 4B, 2B and 0.8B have heads of dimension 64. The learned position table is a 48×48 grid. Patch projection and interpolated
 position addition precede the transformer stack. Each block performs:
 
 ```text

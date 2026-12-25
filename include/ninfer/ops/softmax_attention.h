@@ -81,9 +81,9 @@ namespace ninfer::ops {
 /**
  * Dense, non-causal single-segment attention.
  *
- * The registered profiles are D=64, D=72, D=96 and D=128, Hq=Hkv=16, scale=1/sqrt(D). q/k/v are
- * BF16 [D,16,T] with contiguous feature and head dimensions; their token stride may be padded.
- * out is contiguous BF16 [D,16,T]. Every query attends all T keys. q/k/v/out are mutually
+ * The registered profiles are D=64, D=72, D=96 and D=128, H=Hq=Hkv of 12 or 16, scale=1/sqrt(D).
+ * q/k/v are BF16 [D,H,T] with contiguous feature and head dimensions; their token stride may be
+ * padded. out is contiguous BF16 [D,H,T]. Every query attends all T keys. q/k/v/out are mutually
  * non-overlapping, inputs are unchanged, out is completely overwritten, and the Op has no
  * persistent state side effect.
  * The single segment needs no transient workspace.

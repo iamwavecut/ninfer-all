@@ -13,7 +13,6 @@
 
 namespace ninfer::ops {
 
-inline constexpr int kPackedAttentionHeads   = 16;
 inline constexpr int kPackedAttentionBr      = 64;
 inline constexpr int kPackedAttentionBc      = 64;
 inline constexpr int kPackedAttentionPaddedD = 128;
@@ -143,10 +142,11 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
         tile = {static_cast<std::int32_t>(blockIdx.x) * Br, 0, tokens, 0};
     }
     if (tile.q0 < 0) { return; }
-    const int head = static_cast<int>(blockIdx.y);
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
+    const int head  = static_cast<int>(blockIdx.y);
+    const int heads = static_cast<int>(gridDim.y);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
 
     extern __shared__ __align__(16) __nv_bfloat16 shared[];
     __nv_bfloat16* q_s = shared;
@@ -370,13 +370,11 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
         const int query0 = tile.q0 + warp_row0 + gid;
         const int query1 = query0 + 8;
         if (query0 < tile.end) {
-            const std::int64_t offset =
-                (static_cast<std::int64_t>(query0) * kPackedAttentionHeads + head) * D + d0;
+            const std::int64_t offset = (static_cast<std::int64_t>(query0) * heads + head) * D + d0;
             store_vec(&out[offset], pack_bf16x2(acc[n][0] * inv_l0, acc[n][1] * inv_l0));
         }
         if (query1 < tile.end) {
-            const std::int64_t offset =
-                (static_cast<std::int64_t>(query1) * kPackedAttentionHeads + head) * D + d0;
+            const std::int64_t offset = (static_cast<std::int64_t>(query1) * heads + head) * D + d0;
             store_vec(&out[offset], pack_bf16x2(acc[n][2] * inv_l1, acc[n][3] * inv_l1));
         }
     }

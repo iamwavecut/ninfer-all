@@ -27,6 +27,7 @@ struct PromptLaunch {
     void* out                     = nullptr; // BF16 [D, q_heads, tokens]
     std::int32_t tokens           = 0;
     std::int32_t q_heads          = 0;
+    std::int32_t kv_heads         = 0;
     const void* cache_k           = nullptr;
     const void* cache_v           = nullptr;
     const void* cache_k_scale     = nullptr; // scales, or a bf16p cache's side records

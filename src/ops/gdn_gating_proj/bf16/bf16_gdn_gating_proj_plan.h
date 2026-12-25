@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/hadamard_signs.h"
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/device_launch.h"
@@ -41,10 +42,12 @@ struct Bf16GdnGatingPlan {
 enum class Bf16GdnNormGatingScheduleId {
     FusedSimt27,
     FusedSimt35,
+    FusedSimtRuntime,
     Composed,
 };
 
-// The widest call of the 35B-A3B (2048 rows, 32 heads) that takes FusedSimt35.
+// The widest call of the 35B-A3B (2048 rows, 32 heads) that takes FusedSimt35, and of the shapes
+// that take FusedSimtRuntime.
 inline constexpr std::int32_t kFusedSimt35Columns = 16;
 
 struct Bf16GdnNormGatingPlan {
@@ -95,7 +98,7 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
                                    const Weight& a_weight, const Weight& b_weight,
                                    const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws,
                                    Tensor& g, Tensor& beta, DeviceExecutionView execution,
-                                   const Tensor* signs = nullptr, void* vector_input = nullptr,
-                                   bool transposed = false);
+                                   const HadamardSigns* signs = nullptr,
+                                   void* vector_input = nullptr, bool transposed = false);
 
 } // namespace ninfer::ops::detail

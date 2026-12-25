@@ -2638,7 +2638,7 @@ struct Executor::Impl {
         expert_part(p, 0, static_cast<const void* const*>(p.tables.p), act, x,
                     ids, weights, pair_scale, t, fixed, *workspace, stream);
         std::vector<const unsigned long long*> parts;
-        for (void* received : expert_exchange->collect(part, slot, stream)) {
+        for (void* received : expert_exchange->collect(stream)) {
             parts.push_back(static_cast<const unsigned long long*>(received));
         }
         gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), std::int64_t(t) * hidden,
@@ -4587,11 +4587,17 @@ struct Executor::Impl {
                 throw std::invalid_argument("inkling2 commit: invalid row");
             }
         }
-        for (std::size_t j = 0, column = 0; j < sequences.size(); column += verify_widths[j++]) {
-            const std::uint32_t s = sequences[j];
-            if (spine) {
-                spine->commit(spine->lane(s), positions[s], std::uint32_t(column), kept[j], stream);
+        if (spine) {
+            std::vector<dspine::Runtime::Kept> rows;
+            for (std::size_t j = 0, column = 0; j < sequences.size();
+                 column += verify_widths[j++]) {
+                rows.push_back({spine->lane(sequences[j]), positions[sequences[j]],
+                                std::uint32_t(column), kept[j]});
             }
+            spine->commit_round(rows, stream);
+        }
+        for (std::size_t j = 0; j < sequences.size(); ++j) {
+            const std::uint32_t s = sequences[j];
             seal_rows(s, positions[s], positions[s] + kept[j]);
             positions[s] += kept[j];
         }

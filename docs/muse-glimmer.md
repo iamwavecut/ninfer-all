@@ -1249,6 +1249,45 @@ read 1–4% slower.
 1.9446 for IQ2_S. The engine gave 2.1163 and 1.9457 on the RTX 4090, and 2.1120 and 1.9506 on the RTX 3060: up to 0.006
 from it. IQ3_XXS came within 0.0003 on another passage.
 
+## Loyal Puli 1.5
+
+Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). The [NInfer v4 conversion](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all)
+(17.53 GiB) keeps the text matrix blocks of
+[Loyal's Q4_K_M GGUF](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF)
+and adds Meta's DFlash2 drafter. Meta trained it on Muse Glimmer weights. It has had no
+training on Puli. The file contains `text` and `dflash2` only. It accepts no images or video.
+For [conversion from GGUF](#gguf-blocks), use Loyal's `Loyal-Puli-1.5-30B-Q4_K_M.gguf`,
+`--components text,dflash2` and `--name Loyal-Puli-1.5-30B-Q4_K_M`.
+
+Set `--max-context` to at most 131,072 tokens, including the reply, as specified by
+[Loyal](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B). Meta's configuration lists 1,048,576.
+See the [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#loyal-puli-15).
+
+Meta's base model is under Apache-2.0. Loyal's changes are under the
+[No Anthropic License v1.0](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all/blob/main/LICENSE-NAL.txt).
+Read sections 10 and 11, including the restrictions on integration with Anthropic products.
+Use “Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai) — NInfer-all Q4_K_M with Meta DFlash2” at CLI startup or with
+each result, beside the selector or output in a UI, and in each unattended run's log or metadata.
+Include it in API documentation and each inference response header or metadata, once per stream.
+`ninfer-serve` does not add it. Link Loyal where supported. Loyal does not endorse this conversion.
+
+One RTX 4090 (24 GB), Linux, [NInfer-all 2026-12-25.4](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-25.4),
+CUDA 13.4, one request at a time, the built-in device profile, F16 KV and `--max-context 131072`.
+The model answered “Warsaw” both with `--spec none` and with default drafting. It also
+generated a `get_weather` call with `city` set to `Oslo`. A separate repeated-word prompt of 131,071 tokens
+plus one generated token filled Puli's 131,072-token limit. The server reported 2.55 GiB free
+at startup. The single token produced no visible text. This last request tests capacity only.
+
+Each row is one summary of a prefix of the NInfer-all documentation, with default DFlash2 and context lookup,
+no prefix reuse, temperature 0, reasoning off and up to 128 new tokens. Input includes the chat
+template. Time to first token runs from admission to the first generated token. Decode speed
+counts subsequent tokens. These checks do not measure answer quality.
+
+| Input tokens | Output tokens | First token, s | Prompt tok/s | Decode tok/s | Drafts accepted/proposed |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | 128 | 1.087 | 3,768.3 | 117.9 | 84/159 |
+| 64,000 | 128 | 18.604 | 3,440.2 | 102.5 | 83/152 |
+
 ## Convert
 
 Download Meta's NVFP4 release and its DFlash2 assistant; for the Uncensored artifact also

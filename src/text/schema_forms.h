@@ -4,6 +4,15 @@
 
 namespace ninfer::text {
 
+// The levels a schema may nest, those behind its references included, and the groups of a pattern.
+// The compiler walks both by recursion on the stack of the request's thread, 1 MiB on Windows,
+// where chains of 1,200 levels and of 5,000 groups ended the process.
+inline constexpr int kMaxSchemaNesting = 256;
+
+// Throws std::invalid_argument for a schema that nests more. A schema that several references name,
+// a recursive one among them, counts once on a path.
+void refuse_deep_schema(const nlohmann::ordered_json& schema);
+
 // `schema` in the forms that the grammar compiler enforces. Generators of schemas (Pydantic, zod,
 // schemars, OpenAPI tools) write the same constraints in others:
 //

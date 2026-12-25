@@ -307,7 +307,7 @@ Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bo
     };
     require(role(640, 2560) || role(512, 2048),
             "expert role must be [640,2560], [2560,640], [512,2048] or [2048,512]");
-    require(valid_linear_policy(input.policy) && !input.hadamard_signs.data &&
+    require(valid_linear_policy(input.policy) && std::holds_alternative<std::monostate>(input.basis) &&
                 !input.input_columns.data, "native expert requires a valid, unrotated input use");
     require(input.weight.shape == std::vector<std::uint64_t>{std::uint64_t(rows), std::uint64_t(columns)},
             "expert projection shape differs from its registered role");

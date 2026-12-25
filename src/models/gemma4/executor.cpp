@@ -1894,7 +1894,7 @@ struct Executor::Impl {
                     ids, weights, t, fixed, grouped.p, *workspace, stream);
         mlp();
         std::vector<const unsigned long long*> parts;
-        for (void* received : expert_exchange->collect(part, slot, stream)) {
+        for (void* received : expert_exchange->collect(stream)) {
             parts.push_back(static_cast<const unsigned long long*>(received));
         }
         gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), std::int64_t(t) * hidden,
@@ -3533,6 +3533,7 @@ struct Executor::Impl {
         if (kept.size() != sequences.size() || verify_widths.size() != sequences.size()) {
             throw std::invalid_argument("gemma4 commit: invalid call");
         }
+        std::vector<dspine::Runtime::Kept> kept_rows;
         for (std::size_t j = 0; j < sequences.size(); ++j) {
             const std::uint32_t s = sequences[j];
             if (s >= options.sequences || kept[j] < 1 || kept[j] > verify_widths[j]) {
@@ -3541,8 +3542,8 @@ struct Executor::Impl {
             positions[s] += kept[j];
             if (spine) {
                 // The kept rows' taps (the sequence's from its first row) into its lane.
-                spine->commit(spine->lane(s), positions[s] - kept[j],
-                              std::uint32_t(verify_starts[j]), kept[j], stream);
+                kept_rows.push_back({spine->lane(s), positions[s] - kept[j],
+                                     std::uint32_t(verify_starts[j]), kept[j]});
                 continue;
             }
             // The anchor's hidden state: the row of the last token kept.
@@ -3553,6 +3554,7 @@ struct Executor::Impl {
                 std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice, stream));
             anchored[s] = 1;
         }
+        if (spine) { spine->commit_round(kept_rows, stream); }
         verify_widths.clear();
     }
 

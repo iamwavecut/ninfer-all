@@ -217,7 +217,6 @@ struct Core {
     std::unique_ptr<ExpertParallelExchange> exchange;
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
-    std::size_t slot = 0;     // the exchange's, of the call that runs
     // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
     // of the request limit. The two orders bind different KV and recurrence pointers.
@@ -1936,7 +1935,7 @@ struct Core {
         CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int), cudaMemcpyDeviceToDevice,
                                    stream));
         const std::size_t bytes = input_bytes(n);
-        slot                    = exchange->send(pack.p, bytes, stream);
+        const std::size_t slot  = exchange->send(pack.p, bytes, stream);
         for (std::size_t r = 1; r < peers.size(); ++r) {
             RankBinding bind(device, r);
             Peer& peer  = peers[r];
@@ -2007,8 +2006,7 @@ struct Core {
                                       call.cpu, n, routes, stream);
             }
             if (!ranges.empty()) {
-                const auto parts =
-                    exchange->collect(std::size_t(n) * routes * latent * sizeof(B), slot, stream);
+                const auto parts = exchange->collect(stream);
                 for (std::size_t r = 1; r < peers.size(); ++r) {
                     kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,
                                             int(ranges[r].first), int(ranges[r].second), n, routes,

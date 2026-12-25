@@ -130,6 +130,35 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini --max-context 32768 --kv-cap
   the RTX 5090 and the PRO 6000 the 1,048,576-token maximum with `rk4v4` and either artifact, MTP
   included.
 
+## Loyal 6GB
+
+[Loyal 6GB](https://huggingface.co/WaveCut/Loyal-6GB-NInfer-all) is Loyal AI's ternary Qwen3.8-27B for assistants and tool
+calls, with the base model's MTP head and vision tower and a DFlash2 drafter in one file.
+
+```bash
+# 12 GB (RTX 3060): 131,072 tokens of rk4v4 with seven DFlash2 drafts.
+ninfer-serve --config configs/loyal-6gb.ini
+
+# 262,144 tokens on the same card with three MTP drafts.
+ninfer-serve --config configs/loyal-6gb.ini --spec mtp --draft-tokens 3 \
+  --max-context 262144 --kv-capacity 262144
+```
+
+One greedy request of 256 new tokens on an RTX 3060 at 170 W (`rk8v4`, `--max-context 70000`):
+
+| Drafts | Decode after 4,082 tokens | After 63,822 | Prompt of 4,082 tokens | Of 63,822 |
+|---|---:|---:|---:|---:|
+| `--spec none` | 50.4 tok/s | 40.5 | 817 tok/s | 663 |
+| `--spec mtp --draft-tokens 3` | 127.2 | 102.3 | 790 | 642 |
+| `--spec dflash2 --draft-tokens 7` | 143.7 | 118.1 | 794 | 660 |
+
+- **Presence penalty.** The configuration sets 1.5, Loyal AI's value for conversations with tool calls. Without
+  `--presence-penalty` the server samples requests with tools without one.
+- **Memory.** The 131,072 tokens leave 1.09 GiB of the 12 GB card free, the 262,144 tokens 184 MiB. With `rk8v4` the
+  131,072 tokens and DFlash2 do not fit.
+- **Quality.** On the quick set of `ninfer-perplexity` it scores 6.144 against Ternary Bonsai 2's 5.631 (lower is better):
+  Bonsai 2 predicts plain text and code better at nearly the same size.
+
 ## Qwen3.8-27B
 
 The official `groupwise-int` artifact and the GSQ-RCO IQ3_S release.
@@ -489,6 +518,22 @@ hf download WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all Muse-Glimmer-
 ninfer-serve --config configs/muse-glimmer-iq2_xs.ini
 ```
 
+### Loyal Puli 1.5
+
+Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). This text-only NInfer v4 conversion adds Meta's DFlash2 drafter.
+Read the [license and attribution requirements](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15) first.
+The server does not add the required credit. Include it in your API documentation and
+in each inference response, once per stream, before you offer access.
+
+```bash
+hf download WaveCut/Loyal-Puli-1.5-30B-NInfer-all Loyal-Puli-1.5-30B-Q4_K_M-ninferall-v4.ninfer --local-dir models
+echo 'Based on Loyal Puli 1.5 by Loyal (https://loyal.ai) — NInfer-all Q4_K_M with Meta DFlash2'
+ninfer models/Loyal-Puli-1.5-30B-Q4_K_M-ninferall-v4.ninfer --max-context 8192 --max-new 128 --no-thinking --prompt 'What is the capital of Poland?'
+```
+
+For a server behind a layer that adds the credit, use `ninfer-serve --config configs/loyal-puli.ini`.
+The configuration caps the context at 131,072 tokens. Add `--spec none` to turn drafting off.
+
 ## Flint
 
 Unsloth's UD-Q4_K_XL GGUF as one artifact ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html)); 23.4 GiB of weights fit a 32 GB card.
@@ -663,6 +708,9 @@ ninfer-serve --config configs/bonsai2-27b-11gb.ini
 
 # 12 GB (RTX 3060): 266,240 tokens of rk4v4.
 ninfer-serve --config configs/bonsai2-27b-12gb.ini
+
+# 12 GB: Loyal 6GB with 131,072 tokens of rk4v4 and DFlash2.
+ninfer-serve --config configs/loyal-6gb.ini
 
 # 12 GB: the GSQ-RCO IQ3_S release with 8,192 tokens of rk4v4 and no drafter.
 ninfer-serve --config configs/qwen3.8-27b-iq3s-12gb.ini

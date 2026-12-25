@@ -47,10 +47,11 @@ bool stq_parts(const PartProjectionWeights& weights) {
 
 bool gguf_parts(const PartProjectionWeights& weights) {
     if (weights.parts.empty()) { throw std::invalid_argument("a part projection needs parts"); }
-    const bool gguf = is_gguf(weights.parts.front().weight.qtype);
+    const bool gguf = std::any_of(weights.parts.begin(), weights.parts.end(),
+                                  [](const auto& part) { return is_gguf(part.weight.qtype); });
     for (const auto& part : weights.parts) {
-        if (is_gguf(part.weight.qtype) != gguf || (!gguf && !linear_part(part.weight.qtype))) {
-            throw std::invalid_argument("a part projection takes all GGUF parts, or all BF16, "
+        if (gguf ? !gguf_or_bf16(part.weight.qtype) : !linear_part(part.weight.qtype)) {
+            throw std::invalid_argument("a part projection takes GGUF and BF16 parts, or BF16, "
                                         "row-split, FP8, NVFP4 and STQ parts");
         }
     }

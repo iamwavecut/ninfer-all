@@ -163,9 +163,9 @@ std::size_t linear_add_route_workspace_bytes(QType qtype, std::int32_t output_ro
                         detail::t2_a8_workspace_bytes(output_rows, input_rows, policy, max_tokens));
     }
     if (qtype == QType::BF16) {
-        (void)detail::bf16_linear_add_select(output_rows, input_rows, min_tokens);
-        (void)detail::bf16_linear_add_select(output_rows, input_rows, max_tokens);
-        return 0;
+        if (detail::bf16_linear_add_admits(output_rows, input_rows, min_tokens)) { return 0; }
+        const detail::GgufShape shape{qtype, output_rows, input_rows};
+        return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
     }
     if (qtype == QType::Q4_G64_FP16) {
         (void)detail::select_q4_linear_add(output_rows, input_rows, min_tokens);
@@ -292,7 +292,8 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     if (w.qtype == QType::BF16) {
         require_bf16(w);
         if (!detail::bf16_linear_add_admits(w.n, w.k, t)) {
-            throw std::invalid_argument("linear_add: unsupported BF16 shape");
+            detail::gguf_linear_add(x, w, residual_out, ws, stream);
+            return;
         }
         if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||
             !aligned_to(w.qdata, 16)) {

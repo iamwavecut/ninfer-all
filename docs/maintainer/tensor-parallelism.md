@@ -67,7 +67,8 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   a contiguous or row-scaled matrix, the group for ggml blocks, 128 for row-split groups, 64 for
   NVFP4; rows: NVFP4's 128-row scale tiles and its divisor rows), on whole tiles of the share's
   Linear route (`ops::linear_share_units`: T2 32 rows and 512 columns, FP8 64 and 512, NVFP4 128 and
-  256) and, for a Hadamard-rotated input, on whole 1024-column blocks of the rotation, and a
+  256) and, for a Hadamard-rotated input, on whole blocks of the rotation (1,024 columns in the
+  27B), and a
   projection whose stored columns are gathered (GSQ-RCO) must not cut a block the gather reads.
   `Bindings::column_ends` and
   `Bindings::row_ends` list those positions per tensor; the head ends every layer's GDN projections
@@ -297,7 +298,7 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   as one card's projections do): the GDN input projection as parts,
   one Linear per piece into the q/k/v and z planes; gate and up as two FP32 products that SwiGLU
   rounds once; the output and down projections as FP32 partials. A rotated share turns its whole
-  input, or its own 1024-column blocks of it, with its slice of the sign vector
+  input, or its own transform blocks of it, with its slice of the sign vector
   (`WeightUse::hadamard_begin`) in its own device's copy (`AuxiliaryReplicas`), so a rank reads no
   other card's memory. The native MoE models take expert parallelism (above). Refused:
   `--stage-layers` and `--vision-residency overlay` (as for pipeline stages). Ranks may share a
@@ -306,12 +307,12 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   record and fold keep the whole-layer geometries as template constants and take any other share's
   rows and heads at run time (`CausalConvSplitGeometry`, `ProjectedConvRows`, `FoldGeometryDynamic`);
   the op tests qualify halves, quarters and uneven shares (three key heads with nine value heads,
-  five with ten). Causal attention keeps the query heads per KV head of its two model geometries
-  (24 query heads over 4 KV heads, 16 over 2) as template constants and reads how many KV heads a
-  call holds from its launch grid, so a share (18/3, 12/2 and 6/1; 8/1) runs the model's kernels
+  five with ten). Causal attention keeps the query heads per KV head of its three model geometries
+  (24 query heads over 4 KV heads, 16 over 2, 16 over 4) as template constants and reads how many KV
+  heads a call holds from its launch grid, so a share (18/3, 12/2 and 6/1; 8/1; 12/3, 8/2 and 4/1) runs the model's kernels
   without instantiations of its own and takes the routes of its model's device-profile entry
   (`ModelQHeads`, `geometry.cuh`); KV append takes one to four heads. The op tests
-  (`--tensor-shares-only`) qualify the four shares against the oracle at decode, verification and
+  (`--tensor-shares-only`) qualify every share against the oracle at decode, verification and
   prompt widths, single and batched, over every storage.
 
 Measured on Qwen3.8-27B GSQ-RCO IQ3_S (2026-10-25, `scripts/pods/serve_ab.py`, greedy, four short
@@ -739,14 +740,15 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
 
 - **A MoE call** (`ExpertParallelExchange`, `core/expert_parallel.h`). Rank 0 routes the call, then
   sends what the experts read (the q8_1 activation of a call of up to eight tokens, or the BF16 rows
-  of a wider one; DeepSeek also the guard's factors)
+  of a wider one; Hy4-Flash the BF16 rows of every call; DeepSeek and Hy4-Flash also the guard's factors)
   with the ids and weights to every other rank over a stage link. Each rank keeps the pairs routed to
   its own experts (`moe_keep_experts` over the rank's flags of the experts it holds; ids of other
   ranks' experts become -1, which `moe_sort_routes` leaves out), runs them on its own stream and workspace, and sends back their
   weighted sum as a 2^-32 fixed-point part (I64 [T][H]). Rank 0 runs its own part meanwhile, then
   the block's work that reads only the block's input (Gemma 4's dense MLP, Flint's and DeepSeek's
   shared expert), adds the parts as integers and hands the sum to the block's combine: the
-  exchange's round trip to the other ranks and their experts take place behind that work. The
+  exchange's round trip to the other ranks and their experts take place behind that work, the
+  replies' copies to rank 0 included, which run on a stream of the exchange's own. The
   exchange is a pair of StageLinks
   per peer (pinned host memory between cards, a copy inside the card between two ranks of one),
   legal eagerly and inside the decode graphs, whose capture the peers' streams join. Two or more

@@ -28,7 +28,7 @@ Use the [conversion guide](https://iamwavecut.github.io/ninfer-all/docs/weight-c
 
 | Family | Start here | Further reading |
 |---|---|---|
-| Ternary Bonsai | [2.5](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#ternary-bonsai-25-27b) · [2](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#ternary-bonsai-2-27b) | [Long contexts](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) |
+| Ternary models | [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#ternary-bonsai-25-27b) · [2](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#ternary-bonsai-2-27b) · [Loyal 6GB](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#loyal-6gb) | [Long contexts](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) |
 | Qwen3.6 and Qwen3.8 | [Qwen3.6 MoE](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#qwen36-35b-a3b-nvfp4) · [Qwen3.8 dense](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#qwen38-27b) | [Loop adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html) |
 | Qwen4 | [35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html) · [Dense architecture](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html) | [Drafting](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html) · [Validation](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html) |
 | Flash-Next and Edge0 | [Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html) · [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) | [Tables](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html) · [Expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) |

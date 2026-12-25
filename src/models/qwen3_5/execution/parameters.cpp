@@ -899,7 +899,7 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (text.token_embedding.qtype == QType::T2_G128_FP16 ||
         text.token_embedding.qtype == QType::GGUF_PTQ1_0) {
         // A ternary checkpoint (PrismML's T2 or PTQ1_0 rows) stores its token table rotated by the
-        // same hidden-width signs as every 5120-wide input, the output head's among them; the
+        // same hidden-width signs as every hidden-wide input, the output head's among them; the
         // table has no Use of its own.
         if (!rotated(text.output_head.hadamard_signs) ||
             text.output_head.hadamard_signs.ne[0] != text.token_embedding.k) {

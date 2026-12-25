@@ -160,7 +160,7 @@ int linear_case(const std::string& label, std::mt19937& rng, const Basis& b, std
     const DeviceMatrix device(m);
     const WeightView view = device.rows(0, n);
     ops::WeightInput input{view, ops::LinearPolicy::AllowA8};
-    input.rpbh          = basis.input;
+    input.basis         = basis.input;
     const auto prepared = ops::prepare_linear_weight(input);
     int failures        = 0;
     std::vector<std::uint16_t> widest;
@@ -214,7 +214,7 @@ int add_case(const std::string& label, std::mt19937& rng, const Basis& b, std::i
     const DeviceMatrix device(m);
     const WeightView view = device.rows(0, n);
     ops::WeightInput input{view, ops::LinearPolicy::AllowA8};
-    input.rpbh          = basis.input;
+    input.basis         = basis.input;
     const auto prepared = ops::prepare_linear_weight(input);
     std::vector<float> residual(std::size_t(n) * kColumns);
     fill_uniform(residual, rng(), -2.0F, 2.0F);
@@ -273,7 +273,7 @@ int swiglu_case(const std::string& label, std::mt19937& rng, const Basis& b, std
     const WeightView gate_view = device.rows(0, n), up_view = device.rows(n, n);
     ops::WeightInput gate{gate_view, ops::LinearPolicy::AllowA8};
     ops::WeightInput up{up_view, ops::LinearPolicy::AllowA8};
-    gate.rpbh = up.rpbh = basis.input;
+    gate.basis = up.basis = basis.input;
     const auto prepared = ops::prepare_linear_swiglu_weight(gate, up);
     int failures        = 0;
     for (const std::int32_t t : kWidths) {
@@ -331,7 +331,7 @@ int projection_case(const std::string& label, std::mt19937& rng, const Basis& b,
     std::vector<ops::WeightInput> inputs;
     for (const WeightView& view : views) {
         inputs.push_back({view, ops::LinearPolicy::AllowA8});
-        inputs.back().rpbh = basis.input;
+        inputs.back().basis = basis.input;
     }
     const auto prepared =
         attention ? ops::prepare_attn_input_proj_weights(inputs[0], inputs[1], inputs[2], inputs[3])

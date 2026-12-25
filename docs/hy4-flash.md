@@ -22,6 +22,9 @@ its first prefill step a request can reuse a longer prefix that another request 
     (`index_heads = 16`, `index_dim = 128`, `index_kpool = 4`, `index_topk = 2048`). Completed
     4-token pooled keys are cached once in F16 (`[max_ctx / 4][128]`), avoiding full-history
     recomputation on each decode step.
+  - A prompt's attention runs in groups of 64 tokens whose scores and sums are matrix products over
+    the keys and values that any token of the group reads. The indexer scores a group's tokens
+    against all pooled keys in one product.
 - **Latent MoE:** Layer 0 is a dense SwiGLU FFN (`intermediate_size = 13824`). Layers 1..41 are
   latent MoE blocks (`512` routed experts, `top_k = 16`, sigmoid routing with learned bias and
   renormalization × `3.998`) projecting `[3072 -> 1536]`, running `[1536, 1536]` experts with
@@ -180,9 +183,9 @@ To change the number of routed experts per token, see
   --tensor-parallel --devices 0,1 --max-context 32768
 ```
 
-The full Q2_K_M model with the Q4_0 table ran on one RTX 3090 (24 GB, 350 W). With a 512 MiB
-expert cache, host and disk residency produced the same total negative log-likelihood,
-393.45104455431647, across 135 targets in the first 560 bytes of the repository's
+The full Q2_K_M model with the Q4_0 table produced the same total negative log-likelihood,
+379.2275899511633, on one RTX 3090 with host experts and on four that divide the experts, across 135
+targets in the first 560 bytes of the repository's
 [WikiText sample](../eval/corpora/perplexity-1m/data/wikitext/00.txt). The scoring context was
 256 tokens and the stride was 128. With host or disk experts, a prompt can use both experts already on
 the GPU and experts copied for this call. The engine includes both sets in each token’s weighted
@@ -194,10 +197,21 @@ sequence in one pool of N MiB instead of one `--max-context` cache each ([Shared
 
 ## Measurements
 
+The Q2_K_M model with its Q4_0 table on RTX 3090 cards at 400 W (PCIe 4.0, CUDA 12.9) with 503 GB of
+RAM, December 25, 2026: `--max-context 70000 --spec none`, one greedy request through `ninfer`, 256
+tokens after a prompt of 4,066 or 64,068 tokens. One card keeps the routed experts in host memory
+(`--expert-residency host`), four divide them (`--tensor-parallel`).
+
+| Cards | Prefill, 4K | Decode, 4K | Prefill, 64K | Decode, 64K |
+|---:|---:|---:|---:|---:|
+| 1 | 899 tok/s | 27.3 tok/s | 1,020 tok/s | 23.8 tok/s |
+| 4 | 1,500 tok/s | 47.6 tok/s | 1,530 tok/s | 45.1 tok/s |
+
 AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25` (384 of 512 experts a block, 139,749,200,640 bytes with its FP8
 Engram table) on an RTX 4090 (450 W, driver 620.73, CUDA 13.4) with 385 GB of RAM, December 23, 2026:
 `--expert-residency host --max-context 66000`, one greedy request through `ninfer`, 256 tokens after a
 prompt of Wikipedia text, one run a cell, no drafts; the first token is the prompt over its rate.
+Prompt attention and the ranking of the experts have become faster since this run.
 
 | Prompt | First token | Prefill | Decode |
 |---:|---:|---:|---:|

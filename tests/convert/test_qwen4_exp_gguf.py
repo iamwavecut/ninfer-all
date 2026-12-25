@@ -367,7 +367,7 @@ def test_hyper_connection_matrices_become_ggml_q8_0_rows(tmp_path):
 def test_bf16_ssm_out_rows_take_the_grouped_column_order(tmp_path):
     # BF16 rows are re-stored as BF16 from their values, so they carry no gather: each stored
     # column moves to the grouped element it multiplies, its word unchanged.
-    k = gguf_blocks.GDN_VALUE_DIM
+    k = gguf_blocks.QWEN3_8_27B.gdn_value_dim
     words = np.random.default_rng(11).integers(0, 0x7F80, size=(3, k), dtype=np.uint16)
     path = tmp_path / "ssm_out.gguf"
     write_gguf(path, {"general.architecture": "qwen4exp"},

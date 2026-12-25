@@ -683,10 +683,12 @@ namespace {
 
 void require_part_attention(const PartProjectionWeights& weights, std::int32_t hidden,
                             std::int32_t query_rows, std::int32_t kv_rows) {
-    const bool gguf = detail::gguf_parts(weights);
+    (void)detail::gguf_parts(weights); // refuses a mix no route takes
     std::array<std::int64_t, 4> covered{};
     for (const auto& part : weights.parts) {
-        if (gguf) { detail::require_gguf(part.weight, "attn_input_proj GGUF part"); }
+        if (is_gguf(part.weight.qtype)) {
+            detail::require_gguf(part.weight, "attn_input_proj GGUF part");
+        }
         const std::int32_t limit = part.output < 2 ? query_rows : kv_rows;
         if (part.weight.k != hidden || part.output < 0 || part.output > 3 || part.row < 0 ||
             part.row + part.weight.n > limit) {

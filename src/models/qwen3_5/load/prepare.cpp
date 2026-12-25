@@ -307,7 +307,7 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
                          std::move(binding), artifact::Residency::Device};
     add_uses(pending, name, inputs, piece.cut == ParameterPiece::Cut::Rows, false);
     for (WeightUse& use : pending.uses) {
-        // A rotated input turns in blocks of 1024 columns: a row piece reads the whole input and a
+        // A rotated input turns in blocks of columns: a row piece reads the whole input and a
         // column piece whole blocks of it, each with its own slice of the whole sign vector, which
         // the model copies to every rank that reads it (AuxiliaryReplicas).
         for (const auto& [role, signs] : binder.use(name, use.input).auxiliaries) {
@@ -315,9 +315,11 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
             const auto [begin, end] = piece.cut == ParameterPiece::Cut::Rows
                                           ? std::pair<std::uint64_t, std::uint64_t>{0, columns}
                                           : piece.ranges.front();
-            if (!matrix || piece.ranges.size() != 1 || begin % 1024 != 0 || end % 1024 != 0) {
+            const std::uint64_t block = signs_block(signs);
+            if (!matrix || piece.ranges.size() != 1 || begin % block != 0 || end % block != 0) {
                 throw std::invalid_argument(name + "@" + use.input +
-                                            ": a rotated input splits at whole 1024-column blocks");
+                                            ": a rotated input splits at whole blocks of " +
+                                            std::to_string(block) + " columns");
             }
             use.hadamard_signs = hadamard_signs(signs, columns, name + "@" + use.input);
             use.hadamard_begin = begin;
@@ -542,7 +544,7 @@ std::vector<bool> Bindings::column_ends(const std::string& name, const artifact:
                 require_gguf_gather(binder, name, input);
                 gather = binding;
             }
-            if (role == "hadamard_signs") { unit = std::lcm<std::uint64_t>(unit, 1024); }
+            if (role == "hadamard_signs") { unit = std::lcm(unit, signs_block(binding)); }
             if (role == kRpbhPermutation) { refuse_rpbh_columns(name, input); }
         }
     }
@@ -697,6 +699,11 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
             }
             result.activation_input_divisor = value;
         }
+        if (use.auxiliaries.contains("hadamard_signs") && result.rpbh) {
+            throw artifact::ArtifactError(name + "@" + input +
+                                          ": a matrix takes its input in one basis, Hadamard signs "
+                                          "or RPBH tables");
+        }
         if (stq != result.rpbh.has_value()) {
             throw artifact::ArtifactError(name + "@" + input +
                                           ": an STQ matrix requires an RPBH input basis, and no "
@@ -706,10 +713,17 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
     }
 }
 
+std::uint64_t Bindings::signs_block(const artifact::Binding& signs) const {
+    return hadamard_block(binder.reader().geometry(signs.parts.front().object).shape);
+}
+
 WeightId Bindings::hadamard_signs(const artifact::Binding& binding, std::uint64_t width,
                                   const std::string& use) {
-    if (width == 0 || width % 1024 != 0) {
-        throw artifact::ArtifactError(use + ": Hadamard rotation needs a multiple of 1024 columns");
+    const std::uint64_t block = signs_block(binding);
+    if ((block != 512 && block != 1024 && block != 4096) || width == 0 || width % block != 0) {
+        throw artifact::ArtifactError(use + ": Hadamard blocks of " + std::to_string(block) +
+                                      " values do not divide " + std::to_string(width) +
+                                      " columns");
     }
     std::string key = std::to_string(width);
     for (const auto& part : binding.parts) {
@@ -719,8 +733,18 @@ WeightId Bindings::hadamard_signs(const artifact::Binding& binding, std::uint64_
     }
     if (const auto found = signs_.find(key); found != signs_.end()) { return found->second; }
     PendingWeight pending;
-    pending.reference = binder.binding("hadamard_signs/" + std::to_string(signs_.size()), binding,
-                                       {width}, artifact::Residency::Device, QType::BF16);
+    const bool blocks = binder.reader().geometry(binding.parts.front().object).shape.size() == 2;
+    pending.reference =
+        binder.binding("hadamard_signs/" + std::to_string(signs_.size()), binding,
+                       blocks ? artifact::Shape{width / block, block} : artifact::Shape{width},
+                       artifact::Residency::Device, QType::BF16);
+    // BF16 1 and -1 are the little-endian words 0x3F80 and 0xBF80.
+    const auto values = binder.values(pending.reference.binding, QType::BF16).data;
+    for (std::size_t i = 0; i + 1 < values.size(); i += 2) {
+        if (values[i] != std::byte{0x80} || (values[i + 1] & std::byte{0x7F}) != std::byte{0x3F}) {
+            throw artifact::ArtifactError(use + ": Hadamard signs must be 1 or -1");
+        }
+    }
     for (const auto& part : pending.reference.binding.parts) {
         pending.source_objects.push_back(
             artifact::object_id(binder.reader().directory().object(part.object)));

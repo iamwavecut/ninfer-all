@@ -2253,7 +2253,7 @@ struct Executor::Impl {
                     if (mapped) {
                         fast_exchange->collect_fixed(dst, count, peers, stream);
                     } else {
-                        (void)expert_exchange->collect(count * 8, slot, stream);
+                        (void)expert_exchange->collect(stream);
                     }
                 }
                 if (mapped) { fast_exchange->end_pass(stream, streams, peers); }
@@ -4102,7 +4102,7 @@ struct Executor::Impl {
             }
             fast_exchange->collect_fixed(dst, std::size_t(t) * hidden, fast_peer_mask, stream);
         } else {
-            for (void* received : expert_exchange->collect(part, slot, stream)) {
+            for (void* received : expert_exchange->collect(stream)) {
                 append(static_cast<unsigned long long*>(received));
             }
         }
@@ -5498,11 +5498,13 @@ struct Executor::Impl {
         }
         if (spine) {
             // The kept rows' taps (each sequence's from its first row) into its lane.
+            std::vector<dspine::Runtime::Kept> rows;
             for (std::size_t j = 0; j < sequences.size(); ++j) {
                 const std::uint32_t s = sequences[j];
-                spine->commit(spine->lane(s), positions[s] - kept[j],
-                              std::uint32_t(verify_starts[j]), kept[j], stream);
+                rows.push_back({spine->lane(s), positions[s] - kept[j],
+                                std::uint32_t(verify_starts[j]), kept[j]});
             }
+            spine->commit_round(rows, stream);
         }
         if (drafter) {
             // The kept rows' taps into the drafter's rings, at the positions and sequences the

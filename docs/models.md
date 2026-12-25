@@ -44,6 +44,12 @@ the smaller ones are for machines short of disk space.
 | [PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-all) | 6.17 | ternary PTQ1_0, 1.75 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head; the longest windows |
 | [PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all) | 7.37 | ternary, 2.125 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head, [faster prefill in the two-format test](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#prompt-time-by-depth-1) |
 
+## Loyal 6GB
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [Loyal 6GB](https://huggingface.co/WaveCut/Loyal-6GB-NInfer-all) | 8.95 | ternary PTQ1_0, 1.75 bits | ✓ | MTP<br>DFlash2<br>Proposal head | Loyal AI's ternary Qwen3.8-27B for assistants and tool calls, with Qwen3.8-27B's MTP head and vision tower and z-lab's DFlash2 drafter ([recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#loyal-6gb)) |
+
 ## Qwen3.8-27B
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
@@ -212,6 +218,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all) | 15.13 | mixed GGUF blocks, 3.00 bits a weight on average, BF16 token table, MXFP8, NVFP4 and BF16 vision tower | ✓ | DFlash2 | ISTA-DASLab's [IQ3_XXS GGUF](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs) with Meta's vision tower and DFlash2 drafter. 12.4 GiB of the GPU with the tower and drafter, and 2.5 GiB of host memory; 131,072 tokens with images fit a 16 GB card under Linux. |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-NInfer-all) | 14.37 | mixed GGUF blocks, 2.75 bits a weight on average, BF16 token table, MXFP8, NVFP4 and BF16 vision tower | ✓ | DFlash2 | ISTA-DASLab's [IQ2_S GGUF](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq2_xs-and-iq2_s) with Meta's vision tower and DFlash2 drafter. 8.5 GiB of text weights on the GPU and 2.5 GiB of host memory; 32,768 tokens with drafts fit a 12 GB card under Linux. |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all) | 13.61 | mixed GGUF blocks, 2.50 bits a weight on average, BF16 token table, MXFP8, NVFP4 and BF16 vision tower | ✓ | DFlash2 | ISTA-DASLab's [IQ2_XS GGUF](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq2_xs-and-iq2_s) with Meta's vision tower and DFlash2 drafter. 7.7 GiB of text weights on the GPU and 2.5 GiB of host memory; 65,536 tokens with drafts fit a 12 GB card under Linux. |
+| [Loyal Puli 1.5 30B Q4_K_M](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all) | 17.53 | Q4_K_M GGUF blocks | — | DFlash2 | Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). NInfer v4 conversion with Meta's drafter. [Attribution, use restrictions and context limit](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15) |
 
 For a switchable edit, use the [OpenUncensored LoRA](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all) (7.79 MB)
 with the base model or a compatible fine-tune. The [adapter guide](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer)

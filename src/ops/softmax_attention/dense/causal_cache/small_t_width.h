@@ -9,9 +9,9 @@
 
 namespace ninfer::ops::detail {
 
-// The widest query width a geometry's small-T kernels take: 48 query rows of 16-row Q tiles.
+// The widest query width a geometry's small-T kernels take.
 template <typename Geometry>
-inline constexpr int kSmallTWidest = Geometry::GroupSize == 6 ? 8 : 6;
+inline constexpr int kSmallTWidest = Geometry::SmallTWidest;
 
 // Calls `f.template operator()<Width>()` with `width` as a compile-time value. Throws for a width
 // outside [1, kSmallTWidest<Geometry>].

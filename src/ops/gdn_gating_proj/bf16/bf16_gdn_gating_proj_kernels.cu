@@ -304,12 +304,14 @@ bool launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                              cudaStream_t stream, std::int32_t multiprocessor_count = 0) {
     constexpr int kBlockN    = Geometry::kBlockN;
     constexpr int kSmemBytes = kBf16GdnSmemBytes<kBlockN>;
+    const std::int32_t heads  = a_weight.n;
+    const std::int32_t hidden = a_weight.k;
     const dim3 block(Warps * 32);
     auto launch_problem = [&](Bf16GdnGatingTokenVariant launch_variant, const Tensor& launch_x,
                               Tensor& launch_g, Tensor& launch_beta) {
         const std::int32_t launch_t = launch_x.ne[1];
         const dim3 grid(static_cast<unsigned>(div_up(launch_t, kBlockN)),
-                        static_cast<unsigned>(Geometry::kHeads / kBf16GdnBlockM),
+                        static_cast<unsigned>(heads / kBf16GdnBlockM),
                         static_cast<unsigned>(SplitK));
         auto launch = [&](auto full_tokens) {
             constexpr bool FullTokens     = decltype(full_tokens)::value;
@@ -335,7 +337,7 @@ bool launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                     static_cast<const __nv_bfloat16*>(b_weight.qdata),
                     static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),
                     static_cast<float*>(workspace), static_cast<float*>(launch_g.data),
-                    static_cast<float*>(launch_beta.data), launch_t));
+                    static_cast<float*>(launch_beta.data), launch_t, heads, hidden));
             } else {
                 bf16_gdn_gating_proj_gemm_mma_kernel<Geometry, SplitK, FullTokens, Warps>
                     <<<grid, block, kSmemBytes, stream>>>(
@@ -345,7 +347,7 @@ bool launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                         static_cast<const float*>(A_log.data),
                         static_cast<const float*>(dt_bias.data), static_cast<float*>(workspace),
                         static_cast<float*>(launch_g.data), static_cast<float*>(launch_beta.data),
-                        launch_t);
+                        launch_t, heads, hidden);
             }
         };
         if (launch_variant == Bf16GdnGatingTokenVariant::Full) {
@@ -361,8 +363,8 @@ bool launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
     if constexpr (SplitK == 1) {
         launch_problem(variant, x, g, beta);
     } else {
-        constexpr std::int64_t kCtasPerTokenTile =
-            static_cast<std::int64_t>(Geometry::kHeads / kBf16GdnBlockM) * SplitK;
+        const std::int64_t kCtasPerTokenTile =
+            static_cast<std::int64_t>(heads / kBf16GdnBlockM) * SplitK;
         const std::int64_t resident_ctas =
             static_cast<std::int64_t>(multiprocessor_count) *
             cooperative_resident_ctas_per_sm<Geometry, SplitK, Warps>();
@@ -599,9 +601,52 @@ void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant varian
                                                            dt_bias, nullptr, g, beta, stream);
 }
 
-std::int32_t bf16_gdn_gating_proj_mma_resident_ctas_per_sm(bool geometry35,
+bool bf16_gdn_gating_proj_runtime_mma_launch(std::int32_t split_k,
+                                             Bf16GdnGatingTokenVariant variant, const Tensor& x,
+                                             const Weight& a_weight, const Weight& b_weight,
+                                             const Tensor& A_log, const Tensor& dt_bias,
+                                             void* workspace, Tensor& g, Tensor& beta,
+                                             std::int32_t multiprocessor_count,
+                                             cudaStream_t stream) {
+    if (a_weight.n % kBf16GdnBlockM != 0 || a_weight.k % (2 * kBf16GdnBlockK) != 0 ||
+        b_weight.n != a_weight.n || b_weight.k != a_weight.k) {
+        throw std::invalid_argument("gdn_gating_proj: weights require contiguous BF16 [H,D] with "
+                                    "H a multiple of 16 and D of 128");
+    }
+    const auto launch = [&]<int SplitK>() {
+        return launch_bf16_prefill_mma<Bf16GdnRuntimeGeometry, SplitK, 8>(
+            variant, x, a_weight, b_weight, A_log, dt_bias, workspace, g, beta, stream,
+            multiprocessor_count);
+    };
+    switch (split_k) {
+    case 8:
+        return launch.template operator()<8>();
+    case 4:
+        return launch.template operator()<4>();
+    case 2:
+        return launch.template operator()<2>();
+    case 1:
+        return launch.template operator()<1>();
+    default:
+        throw std::invalid_argument("gdn_gating_proj: no kernel splits K this way");
+    }
+}
+
+std::int32_t bf16_gdn_gating_proj_mma_resident_ctas_per_sm(Bf16GdnGatingGeometry geometry,
                                                            std::int32_t split_k) noexcept {
-    if (geometry35) {
+    if (geometry == Bf16GdnGatingGeometry::Runtime) {
+        switch (split_k) {
+        case 8:
+            return cooperative_resident_ctas_per_sm<Bf16GdnRuntimeGeometry, 8, 8>();
+        case 4:
+            return cooperative_resident_ctas_per_sm<Bf16GdnRuntimeGeometry, 4, 8>();
+        case 2:
+            return cooperative_resident_ctas_per_sm<Bf16GdnRuntimeGeometry, 2, 8>();
+        default:
+            return 0;
+        }
+    }
+    if (geometry == Bf16GdnGatingGeometry::Moe35) {
         switch (split_k) {
         case 32:
             return cooperative_resident_ctas_per_sm<Bf16Gdn35Geometry, 32, 8>();

@@ -79,12 +79,27 @@ LinearPolicy common_policy(std::span<const WeightInput> inputs) {
 }
 
 // Rows fused into one native operand read one activation, so they must agree on its rotation.
-Tensor common_signs(std::span<const WeightInput> inputs) {
-    const Tensor signs = inputs.front().hadamard_signs;
+const MatrixBasis& common_basis(std::span<const WeightInput> inputs) {
+    const MatrixBasis& basis = inputs.front().basis;
     for (const auto& input : inputs) {
-        require(input.hadamard_signs.data == signs.data &&
-                    input.hadamard_signs.ne[0] == signs.ne[0],
-                "fused projection rows must share one Hadamard rotation");
+        require(input.basis == basis, "fused projection rows must share one input basis");
+    }
+    return basis;
+}
+
+// The signs with which the caller rotates the input; empty for every other basis.
+HadamardSigns caller_signs(const MatrixBasis& basis) {
+    const auto* signs = std::get_if<HadamardSigns>(&basis);
+    return signs != nullptr ? *signs : HadamardSigns{};
+}
+
+// The parts of a projection read one activation from the caller, rotated once. Each STQ part names
+// its own RPBH basis, and the Op rotates for it.
+HadamardSigns common_signs(std::span<const WeightInput> inputs) {
+    const HadamardSigns signs = caller_signs(inputs.front().basis);
+    for (const auto& input : inputs) {
+        require(caller_signs(input.basis) == signs,
+                "the parts of a projection must share one Hadamard rotation");
     }
     return signs;
 }
@@ -121,7 +136,8 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
         // Keep that ABI detail out of the artifact's optional Use auxiliaries.
         if (divisor == 0) { divisor = 1.0F; }
     }
-    SingleProjectionWeight result{native_weight(view, divisor), policy, common_signs(inputs)};
+    const MatrixBasis& basis = common_basis(inputs);
+    SingleProjectionWeight result{native_weight(view, divisor), policy, caller_signs(basis)};
     const Tensor& columns = inputs.front().input_columns;
     for (const auto& input : inputs) {
         require(input.input_columns.data == columns.data,
@@ -135,13 +151,10 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
                 "an input gather must be INT32 [K]");
         result.weight.input_columns = static_cast<const std::int32_t*>(columns.data);
     }
-    const RpbhInput& basis = inputs.front().rpbh;
-    for (const auto& input : inputs) {
-        require(input.rpbh == basis, "fused projection rows must share one RPBH input basis");
-    }
-    require(is_stq(result.weight.qtype) == (basis.permutation != nullptr),
+    const auto* rpbh = std::get_if<RpbhInput>(&basis);
+    require(is_stq(result.weight.qtype) == (rpbh != nullptr),
             "an STQ matrix requires an RPBH input basis, and no other matrix takes one");
-    result.weight.rpbh = basis;
+    if (rpbh != nullptr) { result.weight.rpbh = *rpbh; }
     return result;
 }
 
@@ -155,25 +168,36 @@ bool stq_parent(const WeightInput& input) {
            is_stq(input.weight.parts.front().parent->geometry.format);
 }
 
-// The parts of an input projection, one per logical input: GGUF or STQ parts, merged where
+bool bf16_parent(const WeightInput& input) {
+    return !input.weight.parts.empty() && input.weight.parts.front().parent != nullptr &&
+           input.weight.parts.front().parent->geometry.format == QType::BF16;
+}
+
+// The parts of an input projection, one per logical input: GGUF, BF16 or STQ parts, merged where
 // consecutive logical inputs continue one parent's rows into one output's rows, or a
-// tensor-parallel rank's pieces of another format, each its own device object.
+// tensor-parallel rank's pieces of another format, each its own device object. GGUF parts may
+// stand beside BF16 ones, as mixed-format files store them.
 PartProjectionWeights part_projection(std::span<const WeightInput> inputs,
                                       std::span<const std::int32_t> outputs,
                                       std::span<const std::int32_t> rows) {
     PartProjectionWeights result;
-    const bool gguf = gguf_parent(inputs.front());
+    const bool blocks = std::any_of(inputs.begin(), inputs.end(), gguf_parent);
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-        require(gguf_parent(inputs[i]) == gguf, "input projection: parts cannot mix formats");
+        const bool gguf = gguf_parent(inputs[i]);
+        const bool bf16 = bf16_parent(inputs[i]);
+        require(!blocks || gguf || bf16,
+                "input projection: GGUF parts stand beside BF16 ones only");
         auto part = single(inputs.subspan(i, 1));
         if (!gguf) { result.policy = part.policy; }
-        if (gguf && !result.parts.empty()) {
+        if ((gguf || bf16) && !result.parts.empty() &&
+            result.parts.back().weight.qtype == part.weight.qtype) {
             auto& last = result.parts.back();
-            const auto block = gguf_block_shape(last.weight.qtype);
+            const auto block             = gguf ? gguf_block_shape(last.weight.qtype)
+                                                : GgufBlockShape{1, sizeof(std::uint16_t)};
             const std::int64_t row_bytes = std::int64_t(last.weight.k / block.elements) * block.bytes;
             const auto* end = static_cast<const std::byte*>(last.weight.qdata) + last.weight.n * row_bytes;
-            if (part.weight.qtype == last.weight.qtype && part.weight.qdata == end &&
-                outputs[i] == last.output && rows[i] == last.row + last.weight.n) {
+            if (part.weight.qdata == end && outputs[i] == last.output &&
+                rows[i] == last.row + last.weight.n) {
                 last.weight.n += part.weight.n;
                 last.weight.shape[0] = last.weight.padded_shape[0] = last.weight.n;
                 continue;
@@ -233,8 +257,11 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                               !joins(inputs.last<2>());
     const bool share = dense_share || attention_share || whole_pieces;
     require(dense || moe || share, "input projection: unsupported logical projection geometry");
+    // BF16 rows of a GGUF, which only the attention projection has a one-parent route for.
+    const bool loose_bf16 = dense && std::all_of(inputs.begin(), inputs.end(), bf16_parent) &&
+                            !(attention && contiguous(concatenate_rows(inputs)));
     if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) ||
-        std::any_of(inputs.begin(), inputs.end(), stq_parent) || share) {
+        std::any_of(inputs.begin(), inputs.end(), stq_parent) || loose_bf16 || share) {
         require(dense || share, "input projection: GGUF and STQ parts need the dense geometry");
         const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
         const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);
@@ -313,8 +340,9 @@ ProjectionWeights prepare_gdn_input_proj_weights(const WeightInput& query, const
 
 ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const WeightInput& b) {
     const auto& shape = matrix(a);
-    require(shape == matrix(b) && (shape == std::vector<std::uint64_t>{48, 5120} ||
-                                   shape == std::vector<std::uint64_t>{32, 2048}),
+    // The shapes gdn_gating_proj takes: whole groups of 16 heads over whole 128-value blocks.
+    require(shape == matrix(b) && shape.size() == 2 && shape[0] > 0 && shape[0] % 16 == 0 &&
+                shape[1] > 0 && shape[1] % 128 == 0,
             "GDN control: unsupported A/B geometry");
     const std::array inputs{a, b};
     if (contiguous(concatenate_rows(inputs))) {
@@ -322,7 +350,6 @@ ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const We
         require(result.weight.qtype == QType::BF16, "GDN control requires BF16 weights");
         return result;
     }
-    require(shape[0] == 48, "GDN control: this geometry requires a combined parent");
     const auto first  = prepare_linear_weight(a);
     const auto second = prepare_linear_weight(b);
     require(first.weight.qtype == QType::BF16 && second.weight.qtype == QType::BF16,

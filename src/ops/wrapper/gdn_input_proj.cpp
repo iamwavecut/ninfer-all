@@ -1551,12 +1551,14 @@ struct PartGdnGeometry {
 
 // Checks that the parts tile q/k/v and z without gaps or overlaps and returns their geometry.
 PartGdnGeometry require_part_gdn(const PartProjectionWeights& weights) {
-    const bool gguf = detail::gguf_parts(weights);
+    (void)detail::gguf_parts(weights); // refuses a mix no route takes
     PartGdnGeometry geometry;
     geometry.hidden = weights.parts.front().weight.k;
     std::int64_t covered[2] = {0, 0};
     for (const auto& part : weights.parts) {
-        if (gguf) { detail::require_gguf(part.weight, "gdn_input_proj GGUF part"); }
+        if (is_gguf(part.weight.qtype)) {
+            detail::require_gguf(part.weight, "gdn_input_proj GGUF part");
+        }
         if (part.weight.k != geometry.hidden || part.output < 0 || part.output > 1 ||
             part.row != covered[part.output]) {
             throw std::invalid_argument("gdn_input_proj: parts do not tile q/k/v and z");
