@@ -72,12 +72,16 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
   -v "$PWD/models:/models" -v ninfer-cache:/cache "$image" run bonsai2.5-27b-pq2_0
 ```
 
-When the server is ready, send a chat request from a second terminal.
+When the server is ready, open its [chat page](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#webui) at `http://localhost:8080/`
+or send a request from a second terminal.
 
 ```bash
 curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"bonsai2.5-27b","messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+Without Docker, `setup-chat` of the Linux or Windows package picks a model for your GPU, downloads it
+and opens the chat.
 
 [Linux package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-linux.html) · [Windows package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html) · [Launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html)
 
