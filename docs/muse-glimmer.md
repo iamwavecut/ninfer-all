@@ -78,7 +78,10 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   `--draft-gemv-order` do not apply to these matrices.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
-  its own with the gate in its merge. With `int8` KV on one GPU, long verifications of one sequence
+  its own with the gate in its merge. When a prompt pass spans more than 4,096 live key slots,
+  the tensor-core kernel accumulates the attention numerator across key tiles in FP32.
+  This keeps a long run of similar values from overflowing a half sum before normalization.
+  With `int8` KV on one GPU, long verifications of one sequence
   [share a key split across two query rows](#paired-int8-verification).
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format

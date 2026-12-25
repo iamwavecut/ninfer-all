@@ -141,7 +141,7 @@ struct Launch {
     int blocks_per_sm     = 0;
 };
 
-template <int D, DeviceTier Tier>
+template <int D, DeviceTier Tier, bool Wide = false>
 const Launch& launch_for() {
     constexpr int ncols1 = Shape<D, Tier>::ncols1;
     constexpr int ncols2 = Shape<D, Tier>::ncols2;
@@ -158,7 +158,7 @@ const Launch& launch_for() {
         const int nthreads  = config.nthreads;
         const int nbatch_fa = config.nbatch_fa;
         Launch& out = launches[device & 15];
-        out.kernel  = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false>;
+        out.kernel  = flash_attn_ext_f16<D, D, ncols1, ncols2, false, false, false, Wide>;
         out.threads = nthreads;
         out.shared  = shared;
         out.nbatch_fa = nbatch_fa;
@@ -214,10 +214,10 @@ std::size_t workspace_for(int query_heads, int kv_heads, int max_tokens) {
         return 0;
     } else {
         constexpr int ncols = Shape<D, Tier>::ncols1 * Shape<D, Tier>::ncols2;
-        // Stream-k never launches more than a wave of blocks; each keeps its partial rows and their
-        // (max, sum) pairs.
-        const Launch& launch     = launch_for<D, Tier>();
-        const std::size_t blocks = std::size_t(launch.blocks_per_sm) * device_facts().sm_count;
+        // A stream-k wave of either accumulator width can own partial rows.
+        const int active = std::max(launch_for<D, Tier>().blocks_per_sm,
+                                    launch_for<D, Tier, true>().blocks_per_sm);
+        const std::size_t blocks = std::size_t(active) * device_facts().sm_count;
         return blocks * ncols * (2 + D / 2) * sizeof(float2) + 256;
     }
 }
@@ -247,7 +247,9 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     }
     // Query heads per key/value head come in groups of ncols2, one tile column each.
     const int z_gqa      = a.query_heads / (a.kv_heads * ncols2);
-    const Launch& launch = launch_for<D, Tier>();
+    // A long prefix with similar scores can saturate or overflow an FP16
+    // numerator. Keep FP32 across key tiles, retaining the short-window kernel.
+    const Launch& launch = count > 4096 ? launch_for<D, Tier, true>() : launch_for<D, Tier>();
     const Grid g         = grid_for<D, Tier>(launch, a.tokens, a.kv_heads, z_gqa, a.slots);
     float2* meta         = nullptr;
     if (g.fixup) {
