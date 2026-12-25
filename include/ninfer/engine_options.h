@@ -831,6 +831,10 @@ struct EngineOptions {
     // activations; their sums differ in rounding. Gemma 4 and Flint run every call wider than
     // eight tokens on the matrix kernel.
     bool iq1m_expert_matrix = true;
+    // DeepSeek-V4.1-Flash-1214 (lossy): 22 routed experts of blocks 15 to 37 amplify the first
+    // token of a text, and in short prompts the model also routes other tokens to them, which
+    // breaks its answer. On, only the first token may select them. Another checkpoint is refused.
+    bool first_token_expert_guard = false;
     // Decode rounds that run before a prefill chunk while other requests generate, proportionally
     // fewer (at least one) before a shorter prefill unit and more before a longer one. A decode
     // round takes tens of milliseconds and a chunk hundreds, so strict alternation (1) leaves

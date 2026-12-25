@@ -379,6 +379,33 @@ so they rank 1214's experts less well until they are counted for it. The
 [loop adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41) trained on 1214 are not those of 1017: each
 belongs with the release it was trained on.
 
+### Short prompts of 1214
+
+The release's weights break some answers within about the first 130 tokens of a text: `Hello! How can`
+goes on with a line break, a `#` or a stray word, then the answer usually recovers. Reports cover the
+[hosted endpoints](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/discussions/27),
+[SGLang](https://github.com/sgl-project/sglang/issues/58440) and vLLM. In blocks 15 to 37 a chain of 22 routed
+experts amplifies the first token, which later tokens attend to. In a short text the model also
+routes other tokens to them, and the next token's distribution becomes the one of an empty text.
+
+The published artifacts carry the release's routers bit for bit, so they have the same 22 experts. In a
+run of the IQ1_M artifact with a short prompt every one of them was used, 13 of them more than twice.
+
+`--bos-expert-guard` lets only the first token select these experts. The method and the list of
+experts are [SGLang's](https://github.com/sgl-project/sglang/pull/58929), which measured on the release's weights
+no broken answer in 1,200 greetings and repetitive prompts, against about half without it, and
+0.0001 more negative log-likelihood a token over 163,878 tokens. The engine recognizes 1214 by its
+routers, also in edited and quantized files, and refuses the option for another model. It is lossy
+and off by default. Without the option, users of SGLang saw no break after system prompts of 149
+tokens and more.
+
+The IQ2_XXS artifact on an RTX 4090 with experts in host memory, reasoning effort `none`, no drafts,
+December 25, 2026: 36 of 40 sampled answers to `hi` and `Hello` were broken without the option and
+none with it, and so were both greedy ones. The perplexity of 3,547 tokens of Wikipedia text is 1.8496
+without it and 1.8498 with it. After a prompt of 4,069 tokens it decoded 37.7 tok/s without it and
+36.1 with it, one run each with different texts; prompts read at 889 and 890 tok/s. Raw completions
+such as `{"ok":` stay unreliable with it.
+
 ### GSQ-RCO IQ1_M
 
 ISTA-DASLab's [DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)

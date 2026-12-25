@@ -278,6 +278,10 @@ EngineOptions with_family_attention(EngineOptions options) {
                                     "DeepseekV41ForCausalLM artifacts with a loop adapter, the "
                                     "LoopCD flags also to Inkling2ForCausalLM");
     }
+    if (options.first_token_expert_guard &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--bos-expert-guard is for DeepSeek-V4.1-Flash-1214");
+    }
     // Only DeepSeek-V4.1's adapters have a halting head.
     if (options.loop_depth.halt_threshold &&
         !runtime::is_deepseek_v41_artifact(options.artifact_path)) {

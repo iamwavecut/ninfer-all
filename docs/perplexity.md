@@ -73,7 +73,7 @@ scored chunk, where the CLI and server bias only decode and verification calls:
 too), `--kv-resident` (streamed sparse-attention KV), the [Qwen4 and Flash-Next
 pooled key format](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) (`--qsa-indexer-dtype`), and its
 precision options (`--prefill-cublas`, `--lm-head-q4/q6`, `--embedding-q4/q6`, `--gdn-state-fp16`,
-`--mlp-a8-decode`, `--no-prefill-a8`, `--ada-fp8`, `--iq1m-experts`), and the
+`--mlp-a8-decode`, `--no-prefill-a8`, `--ada-fp8`, `--iq1m-experts`), `--bos-expert-guard`, and the
 [adapter and control vector options](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) of a Qwen3.5-core
 model (`--lora`, `--lora-scaled`, `--lora-init-without-apply`, `--control-vector`,
 `--control-vector-scaled`, `--control-vector-layer-range`), scoring with every adapter at its startup
