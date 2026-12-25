@@ -208,6 +208,7 @@ struct ExpertStream::Impl {
         ExpertStreamLayer spec;
         std::size_t pool = 0;
         std::vector<std::int32_t> slot_of;
+        std::size_t fixed_count = 0; // ExpertStreamLayer::fixed
         // Each expert's share of the layer's routes, averaged over its calls: a route weighs
         // kRouteWeight and a call half at most, so that a prompt's end counts more than its start.
         // The share over the calls since the layer last routed to the expert, plus one, is the
@@ -240,6 +241,45 @@ struct ExpertStream::Impl {
         bool stale           = false;
         // ExpertStream::prefetched().
         bool whole = false;
+
+        [[nodiscard]] bool fixed(std::size_t expert) const {
+            return fixed_count != 0 && spec.fixed[0][expert] != nullptr;
+        }
+
+        // The experts that slots can hold.
+        [[nodiscard]] std::size_t movable() const { return slot_of.size() - fixed_count; }
+
+        // The addresses of the fixed experts' gate entries.
+        [[nodiscard]] std::pair<std::uintptr_t, std::uintptr_t> fixed_gates() const {
+            std::pair<std::uintptr_t, std::uintptr_t> out{};
+            for (const void* const entry : spec.fixed[0]) {
+                const auto at = reinterpret_cast<std::uintptr_t>(entry);
+                if (at == 0) { continue; }
+                out = out.second == 0
+                          ? std::pair{at, at + 1}
+                          : std::pair{std::min(out.first, at), std::max(out.second, at + 1)};
+            }
+            return out;
+        }
+
+        // The mirror of a layer whose slots hold no expert.
+        void clear_mirror() {
+            for (std::size_t k = 0; k < mirror.size(); ++k) {
+                std::fill(mirror[k].begin(), mirror[k].end(), std::byte{0});
+                if (fixed_count != 0) {
+                    std::memcpy(mirror[k].data(), spec.fixed[k].data(), mirror[k].size());
+                }
+            }
+        }
+
+        // The table entry of `expert`'s projection `k` at `at`: that of a P5_1 matrix in a T3_2
+        // bank carries its mark.
+        [[nodiscard]] const void* entry(int k, std::size_t expert, const std::byte* at) const {
+            const auto mark = spec.experts[std::size_t(k)][expert].format == QType::GGUF_P5_1
+                                  ? ops::kGgufP51Expert
+                                  : std::uintptr_t{0};
+            return reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(at) | mark);
+        }
     };
 
     DeviceContext& device;
@@ -318,12 +358,19 @@ struct ExpertStream::Impl {
                     layer.cost[e] = std::max(layer.cost[e], bank[e].miss_cost());
                 }
             }
-            for (auto& mirror : layer.mirror) {
-                mirror.assign(experts * layer.entry_size, std::byte{0});
+            for (std::size_t k = 0; k < 3; ++k) {
+                layer.mirror[k].resize(experts * layer.entry_size);
+                if (!spec.fixed[k].empty() && (layer.fp8 || spec.fixed[k].size() != experts)) {
+                    throw std::invalid_argument("expert stream: a fixed expert without its entry");
+                }
             }
             layer.table_staging =
                 std::make_unique<PinnedHostBuffer>(3 * experts * layer.entry_size);
             layer.spec          = std::move(spec);
+            const auto& gates   = layer.spec.fixed[0];
+            layer.fixed_count =
+                gates.size() - std::size_t(std::count(gates.begin(), gates.end(), nullptr));
+            layer.clear_mirror();
             layers.push_back(std::move(layer));
         }
         std::map<std::size_t, std::vector<std::size_t>> on_rank;
@@ -420,7 +467,7 @@ struct ExpertStream::Impl {
 
     // The most experts one call of layer `i` routes to.
     [[nodiscard]] std::uint64_t call_slots(std::size_t i) const {
-        const std::size_t experts = layers[i].slot_of.size();
+        const std::size_t experts = layers[i].movable();
         const std::size_t widest  = layers[i].spec.widest_call;
         return widest == 0 ? experts : std::min(widest, experts);
     }
@@ -432,7 +479,9 @@ struct ExpertStream::Impl {
         std::array<std::uint64_t, 3> sizes{};
         for (const std::size_t i : members) {
             for (int k = 0; k < 3; ++k) {
-                for (const auto& location : layers[i].spec.experts[k]) {
+                for (std::size_t e = 0; e < layers[i].slot_of.size(); ++e) {
+                    if (layers[i].fixed(e)) { continue; }
+                    const ExpertLocation& location = layers[i].spec.experts[k][e];
                     // Row-scaled FP8 keeps the BF16 scales immediately after the codes.
                     sizes[k] = std::max(sizes[k], location.bytes + location.scale_bytes);
                 }
@@ -491,7 +540,7 @@ struct ExpertStream::Impl {
             if (pool.own || pool.slots.empty()) { continue; }
             std::size_t experts = 0;
             for (const Layer& layer : layers) {
-                if (layer.pool == p) { experts += layer.slot_of.size(); }
+                if (layer.pool == p) { experts += layer.movable(); }
             }
             const std::size_t fixed = pool.slots.size() - pool.lent_count;
             if (experts <= fixed) { continue; }
@@ -507,7 +556,7 @@ struct ExpertStream::Impl {
         const std::size_t fixed = pool.storage.bytes / pool.slot_bytes;
         std::size_t experts     = 0;
         for (const Layer& layer : layers) {
-            if (&pools[layer.pool] == &pool) { experts += layer.slot_of.size(); }
+            if (&pools[layer.pool] == &pool) { experts += layer.movable(); }
         }
         const std::size_t before = pool.slots.size();
         const std::size_t count =
@@ -711,7 +760,7 @@ struct ExpertStream::Impl {
         }
         for (Layer& layer : layers) {
             std::fill(layer.slot_of.begin(), layer.slot_of.end(), -1);
-            for (auto& mirror : layer.mirror) { std::fill(mirror.begin(), mirror.end(), std::byte{0}); }
+            layer.clear_mirror();
             layer.stale = true;
             layer.whole = false;
         }
@@ -945,6 +994,12 @@ struct ExpertStream::Impl {
             std::sort(needed.begin(), needed.end());
             needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
         }
+        if (layer.fixed_count != 0) {
+            const auto held =
+                std::erase_if(needed, [&](std::int32_t e) { return layer.fixed(std::size_t(e)); });
+            stats.routes += held;
+            stats.hits += held;
+        }
         if (needed.size() > pool.live()) {
             throw std::runtime_error("expert stream: one layer routes to " +
                                      std::to_string(needed.size()) +
@@ -973,7 +1028,7 @@ struct ExpertStream::Impl {
         Pool& pool   = pools.at(layer.pool);
         Layer& kept            = layers.at(keep);
         const bool keeps       = keep != index && kept.pool == layer.pool;
-        const std::size_t need = layer.slot_of.size() + (keeps ? kept.slot_of.size() : 0);
+        const std::size_t need = layer.movable() + (keeps ? kept.movable() : 0);
         if (layer.fp8 || pool.live() < need) { return false; }
         ++call;
         if (keeps) {
@@ -986,6 +1041,10 @@ struct ExpertStream::Impl {
         missing.clear();
         for (std::size_t e = 0; e < layer.slot_of.size(); ++e) {
             ++stats.routes;
+            if (layer.fixed(e)) {
+                ++stats.hits;
+                continue;
+            }
             const std::int32_t slot = layer.slot_of[e];
             if (slot >= 0) {
                 ++stats.hits;
@@ -1132,7 +1191,7 @@ struct ExpertStream::Impl {
                     std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(Weight),
                                 &operand, sizeof(Weight));
                 } else {
-                    const void* entry = target;
+                    const void* entry = layer.entry(k, std::size_t(expert), target);
                     std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(void*),
                                 &entry, sizeof(void*));
                 }
@@ -1158,8 +1217,8 @@ struct ExpertStream::Impl {
         Pool& pool   = pools.at(layer.pool);
         const std::size_t experts = layer.slot_of.size();
         if (layer.fp8 || expert < 0 || std::size_t(expert) >= experts ||
-            layer.slot_of[std::size_t(expert)] >= 0 || in_use.size() < experts ||
-            pool.live() == 0) {
+            layer.slot_of[std::size_t(expert)] >= 0 || layer.fixed(std::size_t(expert)) ||
+            in_use.size() < experts || pool.live() == 0) {
             return false;
         }
         // The call's resident experts are protected as prepare() protects a call's; its routes
@@ -1185,7 +1244,7 @@ struct ExpertStream::Impl {
         for (int k = 0; k < 3; ++k) {
             std::byte* target = base + pool.offset[k];
             out.slot[std::size_t(k)] = target;
-            const void* entry = target;
+            const void* entry        = layer.entry(k, std::size_t(expert), target);
             std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(void*), &entry,
                         sizeof(void*));
         }
@@ -1340,7 +1399,7 @@ ExpertStream::Ranges ExpertStream::storage(std::size_t layer) const {
         const auto begin = reinterpret_cast<std::uintptr_t>(pool.elastic.data());
         further          = {begin, begin + pool.elastic.bytes()};
     }
-    return {range(pool.storage), further, lent(0), lent(1)};
+    return {range(pool.storage), further, lent(0), lent(1), impl_->layers.at(layer).fixed_gates()};
 }
 
 std::vector<std::uint64_t> ExpertStream::grow(std::span<const std::uint64_t> bytes_by_rank) {

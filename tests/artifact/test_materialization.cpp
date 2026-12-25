@@ -914,6 +914,23 @@ void pipeline_rank_placement() {
     require(plan.device_rank_count() == 2 && plan.device_capacity(0) == 528 &&
                 plan.device_capacity(1) == 8,
             "per-rank device capacities were not planned independently");
+    {
+        // A selected piece without a rank takes the one it is given later, or the first.
+        for (const bool placed : {false, true}) {
+            Binder late(reader);
+            const ObjectHandle piece =
+                late.select_device(matrix, {.rows = {{0, 2}}, .columns = {{0, 130}}}, std::nullopt);
+            if (placed) {
+                late.device_rank(piece, 1);
+                rejects([&] { late.device_rank(piece, 0); },
+                        "one piece was accepted on two different devices");
+            }
+            const auto pieces = std::move(late).finish();
+            require(pieces.device_rank_count() == (placed ? 2 : 1) &&
+                        pieces.device_capacity(placed ? 1 : 0) > 0,
+                    "a selected piece did not follow its rank");
+        }
+    }
     for (const auto& placement : plan.device_objects) {
         require((placement.object.index == divisors.index) == (placement.rank == 1) &&
                     placement.offset == 0,

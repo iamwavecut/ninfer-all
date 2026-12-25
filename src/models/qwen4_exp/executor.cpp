@@ -562,16 +562,44 @@ struct ExpertTable {
     std::int64_t row_bytes = 0;
     std::int32_t rows      = 0;
     std::vector<const void*> pointers; // each expert's rows where the artifact put them
-    std::vector<const void*> device_pointers; // device aliases for pinned host experts, if any
+    // Device aliases for pinned host experts, if any; the entry of an expert that lives in device
+    // memory beside them (MoeWeights::fixed), whose `pointers` entry is null.
+    std::vector<const void*> device_pointers;
     // The device table, which every visit of the layer (a loop adapter's passes) reads, and which
     // the expert cache and stream rewrite as experts move.
     std::shared_ptr<DeviceBuffer> table;
     bool aligned16 = false;
+    // The P5_1 matrices of a T3_2 bank whose experts move between host and device memory:
+    // `pointers` holds plain host addresses, `device_pointers` marked entries.
+    P51Experts p51;
+    // Where each expert's rows begin in a bank that holds all of them side by side, and its end.
+    std::vector<std::uint64_t> offsets;
+
+    [[nodiscard]] std::uint64_t expert_bytes() const {
+        return std::uint64_t(rows) * std::uint64_t(row_bytes);
+    }
+
+    [[nodiscard]] std::uint64_t bytes_of(std::size_t expert) const {
+        return offsets[expert + 1] - offsets[expert];
+    }
+
+    [[nodiscard]] std::uint64_t bank_bytes() const { return offsets.empty() ? 0 : offsets.back(); }
 
     [[nodiscard]] void* table_p() const { return table ? table->p : nullptr; }
 
+    // Whether a host bank's expert lives in device memory.
+    [[nodiscard]] bool fixed(std::size_t expert) const {
+        return pointers[expert] == nullptr && !device_pointers.empty() &&
+               device_pointers[expert] != nullptr;
+    }
+
     // A null entry (another rank's expert, or one in the artifact's files) is never read.
     void seal() {
+        offsets.assign(1, 0);
+        for (std::size_t e = 0; e < pointers.size(); ++e) {
+            const auto own = std::int64_t(expert_bytes());
+            offsets.push_back(offsets.back() + std::uint64_t(p51.bytes_of(e, own)));
+        }
         const auto& entries = device_pointers.empty() ? pointers : device_pointers;
         aligned16 = std::any_of(entries.begin(), entries.end(),
                                 [](const void* pointer) { return pointer != nullptr; }) &&
@@ -593,19 +621,22 @@ struct ExpertEntry {
     const void* pointer    = nullptr;
 };
 
+std::int64_t gguf_row_bytes(QType type, std::int64_t k) {
+    const auto block = gguf_block_shape(type);
+    return k / block.elements * block.bytes;
+}
+
 ExpertEntry expert_entry(const Weight& w) {
-    const auto row_bytes = [&](QType type) {
-        const auto block = gguf_block_shape(type);
-        return std::int64_t(w.k / block.elements) * block.bytes;
-    };
-    if (w.qtype != QType::GGUF_P5_1) { return {w.qtype, row_bytes(w.qtype), w.qdata}; }
-    return {QType::GGUF_T3_2, row_bytes(QType::GGUF_T3_2),
+    if (w.qtype != QType::GGUF_P5_1) { return {w.qtype, gguf_row_bytes(w.qtype, w.k), w.qdata}; }
+    return {QType::GGUF_T3_2, gguf_row_bytes(QType::GGUF_T3_2, w.k),
             reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(w.qdata) |
                                           ops::kGgufP51Expert)};
 }
 
+// `fixed`: the experts of a host bank that live in device memory, by index.
 ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
-                       bool pinned_experts = false) {
+                       bool pinned_experts = false,
+                       std::span<const MoeWeights::Fixed> fixed = {}) {
     ExpertTable out;
     std::vector<const void*> pointers;
     std::vector<const void*> device_pointers;
@@ -624,13 +655,27 @@ ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
             throw std::invalid_argument(model.weight(id).name +
                                         ": every expert of a bank must share its block type");
         }
-        pointers.push_back(entry.pointer);
-        if (pinned_experts) {
-            const auto* alias = model.pinned_device_alias(w.qdata, std::size_t(row) * std::size_t(w.n));
-            if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
-            device_pointers.push_back(alias);
+        if (std::any_of(fixed.begin(), fixed.end(),
+                        [&](const auto& expert) { return expert.expert == pointers.size(); })) {
+            pointers.push_back(nullptr);
+            device_pointers.push_back(entry.pointer);
+            continue;
         }
         out.rows = w.n;
+        if (!pinned_experts) {
+            pointers.push_back(entry.pointer);
+            continue;
+        }
+        const std::int64_t bytes = gguf_row_bytes(w.qtype, w.k) * w.n;
+        const auto* alias        = model.pinned_device_alias(w.qdata, std::size_t(bytes));
+        if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
+        if (w.qtype == QType::GGUF_P5_1) {
+            out.p51.mask.resize(ids.size());
+            out.p51.mask[pointers.size()] = 1;
+            out.p51.bytes                 = bytes;
+        }
+        device_pointers.push_back(out.p51.entry(alias, pointers.size()));
+        pointers.push_back(w.qdata);
     }
     out.table = std::make_shared<DeviceBuffer>(pointers.size() * sizeof(void*));
     const auto& device_entries = pinned_experts ? device_pointers : pointers;
@@ -673,23 +718,47 @@ ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, s
 
 // A layer's table for experts that stay in the artifact's files: every entry null until the
 // expert stream makes the expert resident. Host experts that the pinned block holds in part have
-// entries for its experts; the expert cache makes the others resident.
-ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
+// entries for its experts; the expert cache makes the others resident. `fixed`: the experts that
+// live in device memory, whose projection is `part`.
+ExpertTable make_located_table(const Model& model, std::span<const ExpertLocation> locations,
+                               std::span<const MoeWeights::Fixed> fixed,
+                               WeightId MoeWeights::Fixed::* part) {
     ExpertTable out;
-    for (const auto& location : locations) {
+    const auto entry_of = [&](std::size_t expert) -> const void* {
+        const auto found = std::find_if(fixed.begin(), fixed.end(),
+                                        [&](const auto& f) { return f.expert == expert; });
+        return found == fixed.end()
+                   ? nullptr
+                   : expert_entry(native_weight(model.weight((*found).*part).view)).pointer;
+    };
+    for (std::size_t expert = 0; expert < locations.size(); ++expert) {
+        const auto& location = locations[expert];
+        if (entry_of(expert) != nullptr) { continue; }
+        QType format           = location.format;
+        std::int64_t row_bytes = location.row_bytes;
+        if (format == QType::GGUF_P5_1) {
+            const auto block = gguf_block_shape(format);
+            format           = QType::GGUF_T3_2;
+            row_bytes        = gguf_row_bytes(format, row_bytes / block.bytes * block.elements);
+            out.p51.mask.resize(locations.size());
+            out.p51.mask[expert] = 1;
+            out.p51.bytes        = std::int64_t(location.bytes);
+        }
         if (out.row_bytes == 0) {
-            out.format    = location.format;
-            out.row_bytes = location.row_bytes;
+            out.format    = format;
+            out.row_bytes = row_bytes;
             out.rows      = location.rows;
-        } else if (location.format != out.format || location.row_bytes != out.row_bytes ||
+        } else if (format != out.format || row_bytes != out.row_bytes ||
                    location.rows != out.rows) {
             throw std::invalid_argument("every expert of a bank must share its block type");
         }
     }
-    for (const auto& location : locations) {
+    for (std::size_t expert = 0; expert < locations.size(); ++expert) {
+        const auto& location = locations[expert];
         out.pointers.push_back(location.pinned);
-        out.device_pointers.push_back(location.pinned_device != nullptr ? location.pinned_device
-                                                                        : location.pinned);
+        out.device_pointers.push_back(out.p51.entry(
+            location.pinned_device != nullptr ? location.pinned_device : location.pinned, expert));
+        if (const void* entry = entry_of(expert)) { out.device_pointers.back() = entry; }
     }
     out.table = std::make_shared<DeviceBuffer>(out.device_pointers.size() * sizeof(void*));
     out.table->copy_from_host(out.device_pointers.data(),
@@ -3210,14 +3279,15 @@ struct Executor::Impl {
                 make_latent_plan(*lw.moe.latent, experts, 0, config.latent_moe->groups);
         }
         if (lw.moe.gate.empty()) {
-            plan.moe.gate = make_located_table(lw.moe.located_gate);
-            plan.moe.up   = make_located_table(lw.moe.located_up);
-            plan.moe.down = make_located_table(lw.moe.located_down);
+            using Fixed   = MoeWeights::Fixed;
+            plan.moe.gate = make_located_table(model, lw.moe.located_gate, lw.moe.fixed, &Fixed::gate);
+            plan.moe.up   = make_located_table(model, lw.moe.located_up, lw.moe.fixed, &Fixed::up);
+            plan.moe.down = make_located_table(model, lw.moe.located_down, lw.moe.fixed, &Fixed::down);
         } else {
             const bool pinned_experts = model.options().experts == ExpertResidency::Host;
-            plan.moe.gate = make_table(model, lw.moe.gate, pinned_experts);
-            plan.moe.up   = make_table(model, lw.moe.up, pinned_experts);
-            plan.moe.down = make_table(model, lw.moe.down, pinned_experts);
+            plan.moe.gate = make_table(model, lw.moe.gate, pinned_experts, lw.moe.fixed);
+            plan.moe.up   = make_table(model, lw.moe.up, pinned_experts, lw.moe.fixed);
+            plan.moe.down = make_table(model, lw.moe.down, pinned_experts, lw.moe.fixed);
         }
         plan.moe.device_resident   = model.options().experts != ExpertResidency::Host;
         plan.moe.nvfp4_tc =
@@ -5778,12 +5848,20 @@ struct Executor::Impl {
             std::vector<ExpertStreamLayer> stream_layers;
             for (std::size_t i = 0; i < expert.size(); ++i) {
                 const auto& [plan, moe] = expert[i];
+                const auto fixed        = [&moe](const ExpertTable& table) {
+                    std::vector<const void*> entries;
+                    for (std::size_t e = 0; e < table.pointers.size() && !moe->fixed.empty(); ++e) {
+                        entries.push_back(table.fixed(e) ? table.device_pointers[e] : nullptr);
+                    }
+                    return entries;
+                };
                 stream_layers.push_back(ExpertStreamLayer{
-                    .rank        = plan->rank,
-                    .stream      = ranks[plan->rank].stream,
-                    .experts     = {moe->located_gate, moe->located_up, moe->located_down},
-                    .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
-                                    plan->moe.down.table_p()},
+                    .rank    = plan->rank,
+                    .stream  = ranks[plan->rank].stream,
+                    .experts = {moe->located_gate, moe->located_up, moe->located_down},
+                    .tables  = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
+                                plan->moe.down.table_p()},
+                    .fixed   = {fixed(plan->moe.gate), fixed(plan->moe.up), fixed(plan->moe.down)},
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
                     .own_pool    = i >= text_experts()});
             }
@@ -5801,11 +5879,12 @@ struct Executor::Impl {
         for (const auto& [plan, moe] : expert) {
             const auto bank = [](const ExpertTable& table,
                                  const std::vector<ExpertLocation>& located) {
-                return ExpertBank{.expert_bytes = std::int64_t(table.rows) * table.row_bytes,
+                return ExpertBank{.expert_bytes = std::int64_t(table.expert_bytes()),
                                   .host         = table.pointers,
                                   .table        = table.table_p(),
                                   .device       = table.device_pointers,
-                                  .located      = located};
+                                  .located      = located,
+                                  .p51          = table.p51};
             };
             cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
                                                     .stream = ranks[plan->rank].stream,
@@ -5892,9 +5971,13 @@ struct Executor::Impl {
                                                                  : config.hidden_size);
                 p.expert_bytes = std::int64_t(p.rows) * p.row_bytes;
                 p.located      = located[k];
+                p.p51          = tables[k]->p51;
                 if (!stream) {
                     p.host   = tables[k]->pointers;
                     p.device = tables[k]->device_pointers;
+                    for (std::size_t e = 0; e < p.device.size(); ++e) {
+                        if (p.p51.has(e)) { p.device[e] = P51Experts::address(p.device[e]); }
+                    }
                 }
             }
             if (const auto& latent = plan->moe.latent) {
@@ -5984,7 +6067,7 @@ struct Executor::Impl {
         for (auto& rank : memory.ranks) { rank.workspace_bytes += staging_bytes(); }
     }
 
-    // One slot per expert on every rank, sized for its layers' widest projections, when half the
+    // One slot per expert on every rank, sized for its layers' widest banks, when half the
     // free memory holds them, and a second such buffer when half holds both and two are wanted:
     // --expert-prefill-buffers 2, or by default with the automatic expert cache, which holds both
     // between prompts. The expert cache takes what is left.
@@ -6001,19 +6084,17 @@ struct Executor::Impl {
                 if (plan.rank != r) { continue; }
                 const ExpertTable* tables[3] = {&plan.moe.gate, &plan.moe.up, &plan.moe.down};
                 for (int k = 0; k < 3; ++k) {
-                    widest[k] = std::max<std::uint64_t>(widest[k], std::uint64_t(tables[k]->rows) *
-                                                                       tables[k]->row_bytes);
+                    widest[k] = std::max(widest[k], tables[k]->bank_bytes());
                 }
             }
             if (widest[0] == 0) { continue; }
             SlotPool& pool = slot_pools[r];
-            pool.offset    = {0, round_up(experts * widest[0]),
-                              round_up(experts * widest[0]) + round_up(experts * widest[1])};
+            pool.offset    = {0, round_up(widest[0]), round_up(widest[0]) + round_up(widest[1])};
             RankBinding bind(device, r);
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             // Zeros follow the last down in its bank: the matrix kernel reads past a down.
-            const std::uint64_t bytes = pool.offset[2] + round_up(experts * widest[2] + kSlotTail);
+            const std::uint64_t bytes = pool.offset[2] + round_up(widest[2] + kSlotTail);
             if (bytes > free_bytes / 2) { continue; }
             pool.slots = static_cast<std::uint32_t>(experts);
             pool.buffers.resize(wanted == 2 && 2 * bytes <= free_bytes / 2 ? 2 : 1);
@@ -6048,11 +6129,11 @@ struct Executor::Impl {
     }
 
     // Copies the experts of text call `index` (a visit) that `wanted` selects and the cache lacks
-    // into the pool's banks, each at its own index, and points `entries` (the gate, up and down tables) at
-    // the cache or the copies; unselected experts get none. While the layer's cache slots are not
-    // all taken (a handed-over layer, ExpertCache::admit_free), such an expert goes into a free
-    // slot instead and the cache's tables point at it behind the copy, so later calls find it
-    // cached, as the staged misses leave theirs. A run of pool copies goes in one copy per
+    // into the pool's banks, each at its own place, and points `entries` (the gate, up and down
+    // tables) at the cache or the copies; unselected experts get none. While the layer's cache
+    // slots are not all taken (a handed-over layer, ExpertCache::admit_free), such an expert goes
+    // into a free slot instead and the cache's tables point at it behind the copy, so later calls
+    // find it cached, as the staged misses leave theirs. A run of pool copies goes in one copy per
     // projection wherever the host's are adjacent, and zeros follow the run's last down, which the
     // matrix kernel reads past: inside a run the bytes after a down are the next expert's down, as
     // in a host bank.
@@ -6063,13 +6144,10 @@ struct Executor::Impl {
         const std::size_t layer      = expert_of(index); // the cache's
         const std::size_t experts    = m.gate.pointers.size();
         const ExpertTable* tables[3] = {&m.gate, &m.up, &m.down};
-        std::array<std::uint64_t, 3> bytes{};
-        for (int k = 0; k < 3; ++k) {
-            bytes[k] = std::uint64_t(tables[k]->rows) * tables[k]->row_bytes;
-        }
         auto* storage     = static_cast<std::byte*>(buffer.storage.p);
         const auto cached = [&](std::size_t e) {
-            return cache && cache->cached(layer, 0, std::int32_t(e)) != nullptr;
+            return m.gate.fixed(e) ||
+                   (cache && cache->cached(layer, 0, std::int32_t(e)) != nullptr);
         };
         const std::array<void*, 3> cache_tables =
             cache ? cache->tables(layer) : std::array<void*, 3>{};
@@ -6087,15 +6165,15 @@ struct Executor::Impl {
             for (int k = 0; k < 3; ++k) {
                 if (tables[k]->pointers[e] != nullptr) {
                     CUDA_CHECK(cudaMemcpyAsync(slot.slot[k], tables[k]->pointers[e],
-                                               std::size_t(bytes[k]), cudaMemcpyHostToDevice,
-                                               stream));
+                                               std::size_t(tables[k]->bytes_of(e)),
+                                               cudaMemcpyHostToDevice, stream));
                 } else {
                     items[k].push_back({&files[k]->at(e), static_cast<std::byte*>(slot.slot[k])});
                     if (read_admissions.empty() || read_admissions.back() != std::int32_t(e)) {
                         read_admissions.push_back(std::int32_t(e));
                     }
                 }
-                entries[k * experts + e] = slot.slot[k];
+                entries[k * experts + e] = tables[k]->p51.entry(slot.slot[k], e);
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<const void**>(cache_tables[k]) + e,
                                            entries + k * experts + e, sizeof(void*),
                                            cudaMemcpyHostToDevice, stream));
@@ -6107,30 +6185,31 @@ struct Executor::Impl {
             if (run == experts) { return; }
             for (int k = 0; k < 3; ++k) {
                 std::byte* bank = storage + pool.offset[k];
+                const auto& at  = tables[k]->offsets;
                 for (std::size_t a = run; a < end;) {
                     std::size_t b = a + 1;
                     if (tables[k]->pointers[a] == nullptr) {
-                        items[k].push_back({&files[k]->at(a), bank + a * bytes[k]});
+                        items[k].push_back({&files[k]->at(a), bank + at[a]});
                         a = b;
                         continue;
                     }
                     const auto& pointers = tables[k]->pointers;
                     while (b < end &&
-                           static_cast<const std::byte*>(pointers[b - 1]) + bytes[k] ==
+                           static_cast<const std::byte*>(pointers[b - 1]) + (at[b] - at[b - 1]) ==
                                pointers[b] &&
                            model.same_pinned_registration(pointers[a], pointers[b])) {
                         ++b;
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(bank + a * bytes[k], tables[k]->pointers[a],
-                                               std::size_t((b - a) * bytes[k]),
-                                               cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(bank + at[a], tables[k]->pointers[a],
+                                               std::size_t(at[b] - at[a]), cudaMemcpyHostToDevice,
+                                               stream));
                     a = b;
                 }
                 for (std::size_t x = run; x < end; ++x) {
-                    entries[k * experts + x] = bank + x * bytes[k];
+                    entries[k * experts + x] = tables[k]->p51.entry(bank + at[x], x);
                 }
             }
-            CUDA_CHECK(cudaMemsetAsync(storage + pool.offset[2] + end * bytes[2], 0, kSlotTail,
+            CUDA_CHECK(cudaMemsetAsync(storage + pool.offset[2] + m.down.offsets[end], 0, kSlotTail,
                                        stream));
             run = experts;
         };
@@ -6138,8 +6217,9 @@ struct Executor::Impl {
             if (!wanted(e) || cached(e)) {
                 flush(e);
                 for (int k = 0; k < 3; ++k) {
-                    entries[k * experts + e] =
-                        wanted(e) ? cache->cached(layer, k, std::int32_t(e)) : nullptr;
+                    entries[k * experts + e] = !wanted(e)        ? nullptr
+                                               : m.gate.fixed(e) ? tables[k]->device_pointers[e]
+                                                                 : cache->cached(layer, k, std::int32_t(e));
                 }
                 continue;
             }

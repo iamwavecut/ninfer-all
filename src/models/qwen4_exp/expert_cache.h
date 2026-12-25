@@ -27,6 +27,10 @@
 // them. Such an expert has no host bytes and a null table entry while no slot holds it, which no
 // kernel may read.
 //
+// An expert may live in device memory for good (ExpertBank::fixed: TernaryNet's experts whose gate
+// and up are P5_1, beside a layer's T3_2 ones). It counts as cached and takes no slot. The other
+// experts' down matrices may still be of both formats (ExpertBank::p51).
+//
 // An elastic cache (make_elastic) takes its further slots from a growable region: the device memory
 // that the sequences' context has not reached holds experts (expand) and goes back to the context
 // as it grows (shrink).
@@ -52,12 +56,23 @@
 namespace ninfer::models::qwen4_exp {
 
 struct ExpertBank {
-    std::int64_t expert_bytes = 0; // one expert's rows
+    std::int64_t expert_bytes = 0; // one expert's rows in the bank's format
     std::vector<const void*> host; // each expert's rows in the pinned host block, else null
     void* table = nullptr;         // the device table the kernels read
     std::vector<const void*> device; // device aliases for host entries, if distinct
     // Where the experts with a null `host` lie in the files; empty when the block holds them all.
     std::span<const ExpertLocation> located;
+    P51Experts p51; // the experts with longer rows; `device` holds their marked entries
+
+    [[nodiscard]] std::int64_t bytes_of(std::size_t expert) const {
+        return p51.bytes_of(expert, expert_bytes);
+    }
+
+    [[nodiscard]] std::int64_t slot_bytes() const { return p51.widest(expert_bytes); }
+    // Whether the expert lives in device memory: a device entry without host bytes.
+    [[nodiscard]] bool fixed(std::size_t expert) const {
+        return host[expert] == nullptr && !device.empty() && device[expert] != nullptr;
+    }
 };
 
 struct ExpertCacheLayer {
@@ -122,8 +137,9 @@ public:
     // Every route each layer's experts took since startup.
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
     // The device memory of `layer`'s slots: its own block, grow's and its share of up to four
-    // lent buffers (empty until then). A table entry inside any of them is a cached expert.
-    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 6>;
+    // lent buffers (empty until then), and the gate entries of its fixed experts. A gate entry
+    // inside any of them is a cached expert.
+    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 7>;
     [[nodiscard]] Ranges storage(std::size_t layer) const;
     // Once startup's allocations are done: more slots for every layer that is not full, from
     // `bytes_by_rank`, as free slots, shared as at construction (a profile's ranking continues

@@ -115,8 +115,12 @@ with `--source ngram=` that shard writes it, 21.8 GB in Q8_0.
 - The other rotated matrices (attention, Gated DeltaNet and the shared expert) keep their basis. The
   engine rotates their inputs, 1,024 values together for the mixers and 512 for the shared expert.
 
-These files run on one GPU, or in pipeline stages over several (`--devices`). The engine refuses them
-with `--tensor-parallel`, `--expert-residency host` or `disk`, or a loop adapter.
+These files run on one GPU, or in pipeline stages over several (`--devices`). With
+`--expert-residency host` the experts go to pinned host memory (6.7 GB of the 8.9 GB file), and with
+`disk` they stay in the artifact's file. Those whose gate and up matrices are in blocks of five
+levels, 753 of 10,240, live in device memory in both cases (0.7 GB): a slot of the device cache holds
+a ternary gate and up beside a down matrix of either kind. The engine refuses the files with
+`--tensor-parallel` or a loop adapter.
 
 One request, greedy, 256 tokens after prompts of 4,068 and 64,019 tokens, `--max-context 70000`, the
 IQ4_NL n-gram table (2026-12-25); beside it TernaryNet's llama.cpp (tag `t-qwen4-v1.1-7e92780`,
@@ -130,13 +134,16 @@ IQ4_NL n-gram table (2026-12-25); beside it TernaryNet's llama.cpp (tag `t-qwen4
 | RTX 5070 Ti, 300 W | NInfer, the default drafts | 8,660 / 8,050 | 280.6 / 272.2 |
 | | NInfer, `--spec none` | 8,690 / 8,610 | 208.0 / 213.0 |
 | RTX 3060, 170 W | NInfer | 2,410 / 2,150 | 88.8 / 91.4 |
+| | NInfer, `--expert-residency host` | 2,220 / 2,050 | 115.2 / 112.5 |
+| | NInfer, `--expert-residency disk` | 2,280 / 2,420 | 77.2 / 76.3 |
 | | TernaryNet's llama.cpp | 1,727 / 1,474 | 106.1 / 93.3 |
 
 Without drafts NInfer decodes this file slower than TernaryNet's program after 4,068 tokens, by 10%
 on the RTX 3090 and by 16% on the RTX 3060. After 64,019 tokens it is 7% faster on the first and 2%
 slower on the second. NInfer's own UD-IQ1_S artifact, which has no rotations, decodes 202.4 tok/s
-without drafts on the RTX 3090. On the RTX 3060 this context leaves no room for the drafting state,
-so the default runs without drafts there.
+without drafts on the RTX 3090. On the RTX 3060 this context leaves no room for the drafting state
+beside the experts, so the default runs without drafts there. With the experts in host memory it
+drafts (80.6 and 82.4 tok/s with `--spec none`).
 
 Perplexity over the first 40 KB of WikiText in windows of 4,096 tokens agrees with that program: a mean
 window NLL of 1.9011 against its 1.8987. Two RTX 3060 as pipeline stages gave the same text as one.

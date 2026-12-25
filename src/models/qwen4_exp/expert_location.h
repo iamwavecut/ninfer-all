@@ -6,12 +6,49 @@
 #include "core/expert_tier.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "ninfer/ops/moe_experts.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace ninfer::models::qwen4_exp {
+
+// The P5_1 matrices of a T3_2 bank whose experts move: TernaryNet keeps the down matrices of many
+// experts in P5_1. They are half again as long, and their table entries carry ops::kGgufP51Expert.
+// Slots and staging have room for the longer matrix. Behind a shorter one its slot may keep bytes
+// of another expert: T3_2 rows are whole blocks of 512 values, past which no kernel reads.
+struct P51Experts {
+    std::int64_t bytes = 0;          // one such matrix
+    std::vector<unsigned char> mask; // by expert; empty: the bank has none
+
+    [[nodiscard]] bool has(std::size_t expert) const { return !mask.empty() && mask[expert] != 0; }
+
+    // The bytes of `expert`'s matrix, `own` those of one in the bank's format.
+    [[nodiscard]] std::int64_t bytes_of(std::size_t expert, std::int64_t own) const {
+        return has(expert) ? bytes : own;
+    }
+
+    [[nodiscard]] std::int64_t widest(std::int64_t own) const {
+        return mask.empty() ? own : std::max(own, bytes);
+    }
+
+    // The table entry of `expert`'s matrix at `at`.
+    [[nodiscard]] const void* entry(const void* at, std::size_t expert) const {
+        return has(expert) && at != nullptr
+                   ? reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(at) |
+                                                   ops::kGgufP51Expert)
+                   : at;
+    }
+
+    // The address in such an entry.
+    [[nodiscard]] static const void* address(const void* entry) {
+        return reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(entry) &
+                                             ~ops::kGgufP51Expert);
+    }
+};
 
 // Where one expert's rows of one projection sit in the artifact's files (disk-resident experts):
 // one run of one file, or two when the rows straddle the boundary between two files.

@@ -13,7 +13,9 @@
 // zeroed, refilled with the most routed experts outside the cache and free for admissions past
 // those. A round's swaps start over the passes until the next round, a share of them a pass.
 // Experts in the artifact's files enter by rounds, a profile and a refill as pinned ones do; while
-// no slot holds one its entry is null, and one whose read fails stays out and frees its slot. With
+// no slot holds one its entry is null, and one whose read fails stays out and frees its slot.
+// Experts that live in device memory for good count as cached, take no slot and never leave. A down
+// bank may mix two sizes, the longer matrices' entries marked: the slots have room for either. With
 // two devices, rounds that copy into one rank's slots, then the other's, then both, reuse each
 // copy's event on the device it was made on.
 #include "core/device.h"
@@ -58,6 +60,11 @@ struct Bank {
     // The entries of uncached experts: the bytes above, or null for one in a file (spill).
     std::vector<const void*> homes;
     std::vector<ExpertLocation> located;
+    // The rows of the experts that live in device memory (settle), longer than the others'.
+    DeviceBuffer settled;
+    // Longer rows of experts that move (lengthen).
+    std::unique_ptr<PinnedHostBuffer> longer;
+    P51Experts p51;
 
     Bank(std::int64_t expert_bytes, std::mt19937& random)
         : bytes(expert_bytes), host(std::make_unique<PinnedHostBuffer>(expert_bytes * kExperts)),
@@ -89,7 +96,47 @@ struct Bank {
         table.copy_from_host(homes.data(), homes.size() * sizeof(void*));
     }
 
+    // Every eighth expert lives in device memory from now on, its entry marked in the lowest bit as
+    // a P5_1 expert's is.
+    static bool settles(int e) { return e % 8 == 3; }
+    void settle() {
+        const std::int64_t rows = bytes / 2 * 3;
+        settled                 = DeviceBuffer(std::size_t(rows) * kExperts / 8);
+        for (int e = 3; e < kExperts; e += 8) {
+            pointers[e] = nullptr;
+            homes[e]    = static_cast<const std::byte*>(settled.p) + e / 8 * rows + 1;
+        }
+        table.copy_from_host(homes.data(), homes.size() * sizeof(void*));
+    }
+
+    // Two of four experts that move have rows half again as long from now on, their entries marked.
+    static bool longer_rows(int e) { return e % 4 < 2; }
+
+    void lengthen(std::mt19937& random) {
+        p51.bytes = bytes / 2 * 3;
+        p51.mask.assign(kExperts, 0);
+        longer     = std::make_unique<PinnedHostBuffer>(std::size_t(p51.bytes) * kExperts);
+        auto* data = static_cast<std::uint8_t*>(longer->data());
+        for (std::int64_t i = 0; i < p51.bytes * kExperts; ++i) {
+            data[i] = std::uint8_t(random());
+        }
+        for (int e = 0; e < kExperts; ++e) {
+            if (!longer_rows(e)) { continue; }
+            p51.mask[e] = 1;
+            pointers[e] = data + e * p51.bytes;
+            homes[e]    = data + e * p51.bytes + 1;
+        }
+        table.copy_from_host(homes.data(), homes.size() * sizeof(void*));
+    }
+
     [[nodiscard]] ExpertBank view() const {
+        if (settled.p != nullptr) {
+            return {.expert_bytes = bytes,
+                    .host         = pointers,
+                    .table        = table.p,
+                    .device       = homes,
+                    .p51          = p51};
+        }
         return {.expert_bytes = bytes, .host = homes, .table = table.p, .located = located};
     }
 
@@ -100,16 +147,22 @@ struct Bank {
         std::vector<const void*> entries(kExperts);
         table.copy_to_host(entries.data(), entries.size() * sizeof(void*));
         std::vector<int> cached;
-        std::vector<std::uint8_t> bytes_read(static_cast<std::size_t>(bytes) + tail);
+        const std::int64_t widest = p51.widest(bytes);
+        std::vector<std::uint8_t> bytes_read(static_cast<std::size_t>(widest) + tail);
         for (int e = 0; e < kExperts; ++e) {
             if (entries[e] == homes[e]) { continue; }
             cached.push_back(e);
-            require(cudaMemcpy(bytes_read.data(), entries[e], bytes_read.size(),
-                               cudaMemcpyDeviceToHost) == cudaSuccess,
+            const void* at = P51Experts::address(entries[e]);
+            require((at != entries[e]) == p51.has(std::size_t(e)),
+                    label + ": a slot's entry carries its expert's mark");
+            require(cudaMemcpy(bytes_read.data(), at, bytes_read.size(), cudaMemcpyDeviceToHost) ==
+                        cudaSuccess,
                     label + ": a cached entry is not readable");
-            require(std::memcmp(bytes_read.data(), pointers[e], std::size_t(bytes)) == 0,
+            const std::int64_t own = p51.bytes_of(std::size_t(e), bytes);
+            require(std::memcmp(bytes_read.data(), pointers[e], std::size_t(own)) == 0,
                     label + ": a slot differs from its expert's bytes");
-            require(std::all_of(bytes_read.begin() + bytes, bytes_read.end(),
+            // Past a shorter matrix in a slot for the longer ones lie another expert's bytes.
+            require(std::all_of(bytes_read.begin() + widest, bytes_read.end(),
                                 [](std::uint8_t b) { return b == 0; }),
                     label + ": a cached down matrix is not followed by zeros");
         }
@@ -810,6 +863,79 @@ void profile(DeviceContext& device) {
             "growth continues a profile's ranking: " + std::to_string(halves.stats().slots));
 }
 
+// Experts of layer 0 that live in device memory: hits that no slot serves, never victims, never
+// candidates, and no share of the slots counts them. The others' downs have two sizes, the slots
+// 1,024 bytes more for the longer ones: 11,520 bytes, 17,408 a slot pair.
+void settled_experts(DeviceContext& device) {
+    Model model;
+    for (Bank* bank : {&model.g0, &model.u0, &model.d0}) { bank->settle(); }
+    model.d0.lengthen(model.random);
+    // Room for every expert, with a profile that routes the settled ones most.
+    std::vector<std::vector<std::uint64_t>> counts(2, std::vector<std::uint64_t>(kExperts, 1));
+    for (int e = 0; e < kExperts; ++e) { counts[0][e] = Bank::settles(e) ? 1000 : e + 1; }
+    {
+        ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{64 * 16384}, &counts);
+        require(cache.stats().slots == 56 + 64,
+                "slots for the experts that move: " + std::to_string(cache.stats().slots));
+        cache.seed(counts);
+        const auto cached = model.cached(0, "seeded");
+        require(cached.size() == 56 && std::none_of(cached.begin(), cached.end(), Bank::settles),
+                "a profile fills the slots with the experts that move");
+        require(model.cached(1, "seeded").size() == 64, "the other layer holds every expert");
+    }
+    const std::uint64_t granule = vmm::granularity(device.rank(0).device);
+    if (granule != 0) {
+        ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{12 * 17408});
+        cache.make_elastic();
+        const auto range = cache.storage(0)[1];
+        require(range.second - range.first == 44 * 11520,
+                "an elastic region for the experts that move");
+    }
+    ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{12 * 17408}, nullptr,
+                      false, ExpertTierOptions{.every = 4, .swaps = 256});
+    cache.hand_over(0);
+    std::vector<std::int32_t> ids;
+    for (int t = 0; t < 40; ++t) {
+        for (const int e : {3, 11, 5, 7}) { ids.push_back(e); }
+        ids.push_back(t);
+    }
+    for (int pass = 0; pass < 12; ++pass) {
+        cache.observe(0, ids, true);
+        cache.adapt();
+        require(cudaDeviceSynchronize() == cudaSuccess, "the round's copies");
+    }
+    const auto held = model.cached(0, "rounds");
+    require(held.size() == 12 && holds(held, 5) && holds(held, 7) &&
+                std::none_of(held.begin(), held.end(), Bank::settles),
+            "rounds fill the slots with the experts that move");
+    const auto before = cache.stats();
+    cache.observe(0, std::vector<std::int32_t>{3, 11, 3}, true);
+    require(cache.stats().hits == before.hits + 3, "a settled expert's routes are hits");
+    const auto ranges = cache.storage(0);
+    for (int e = 0; e < kExperts; ++e) {
+        const void* const entry = cache.cached(0, 0, e);
+        require((entry != nullptr) == (Bank::settles(e) || holds(held, e)), "the cached experts");
+        const auto at = reinterpret_cast<std::uintptr_t>(entry);
+        require(entry == nullptr || std::any_of(ranges.begin(), ranges.end(),
+                                                [&](const auto& range) {
+                                                    return at >= range.first && at < range.second;
+                                                }),
+                "a cached expert's gate entry lies in the layer's ranges");
+    }
+    // Misses take the slots of every other expert in turn, never a settled one's place.
+    std::vector<unsigned char> in_use(kExperts, 0);
+    for (const std::int32_t e : {40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 52, 53}) {
+        ExpertCache::Admitted out;
+        require(cache.admit(0, e, in_use, out) && out.victim >= 0 && !Bank::settles(out.victim),
+                "a miss takes the slot of an expert that moves");
+        require(out.victim_entry[2] == model.d0.homes[std::size_t(out.victim)],
+                "the victim's down entry returns with its mark");
+        in_use[std::size_t(e)] = 1;
+    }
+    ExpertCache::Admitted none;
+    require(!cache.admit(0, 3, in_use, none), "a settled expert is no miss");
+}
+
 // A layer on each of two devices: a round copies only into the second rank's slots, the next only
 // into the first's (with the second rank's landed event spare), the third into both.
 void two_ranks(int devices) {
@@ -911,6 +1037,7 @@ int main() {
         loans(device);
         three_loans(device);
         elastic(device);
+        settled_experts(device);
         two_ranks(devices);
         std::cout << "PASS qwen4_exp expert cache\n";
         return 0;

@@ -17,15 +17,22 @@ void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& de
     std::uint64_t bytes = 0, count = 0;
     for (const auto& layer : experts) {
         widths.push_back(layer.size());
-        count += layer.size();
         for (const ExpertPieces& expert : layer) {
+            count += expert.empty() ? 0 : 1;
             for (const auto& piece : expert) { bytes += piece.bytes; }
         }
     }
     if (bytes == 0) { return; }
-    const auto profile = expert_profile(options.profile, reader.base_artifact_id(), family, widths,
-                                        reader.directory().expert_counts);
+    auto profile = expert_profile(options.profile, reader.base_artifact_id(), family, widths,
+                                  reader.directory().expert_counts);
     if (!profile) { return; }
+    // An expert without pieces lives in device memory, outside the cache: it takes no place among
+    // the most routed ones, which the cache will hold.
+    for (std::size_t layer = 0; layer < experts.size(); ++layer) {
+        for (std::size_t expert = 0; expert < experts[layer].size(); ++expert) {
+            if (experts[layer][expert].empty()) { profile->at(layer).at(expert) = 0; }
+        }
+    }
     // The cache is sized once the context has its memory. Half of what each device has free beside
     // its weights is an estimate it reaches, so no expert is pinned too late.
     std::uint64_t cache = 0;

@@ -480,12 +480,10 @@ float butterfly(float* lanes) noexcept {
 void rows_scalar(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                  float* y, std::size_t y_stride) {
     slice_rows(w, x, row_begin, row_end, y, y_stride,
-               [](const std::int8_t* weights, const std::int8_t* a, bool q2, int s) {
+               [](const std::int8_t* weights, const std::int8_t* a, CodeOrder order, int s) {
                    std::array<std::int32_t, 2> dot{};
-                   for (int j = 0; j < 32; ++j) {
-                       const int k = q2 ? q2_lane_position(32 * (s % 2) + j) : j;
-                       dot[j / 16] += weights[j] * a[k];
-                   }
+                   const int from = 32 * s % code_order_values(order);
+                   for (int j = 0; j < 32; ++j) { dot[j / 16] += weights[j] * a[code_position(order, from + j)]; }
                    return dot;
                });
 }
@@ -721,7 +719,8 @@ GgufCpuBackend gguf_cpu_rows_backend(QType format, GgufCpuBackend backend) noexc
 }
 
 GgufCpuActivation::GgufCpuActivation(int token_capacity, int k)
-    : capacity_(token_capacity), k_(k), groups_(k / 32), codes_(std::size_t(token_capacity) * k),
+    : capacity_(token_capacity), k_(k), groups_(k / 32), stride_((k + 255) / 256 * 256),
+      codes_(std::size_t(token_capacity) * stride_),
       scales_(std::size_t(token_capacity) * (k / 32)),
       value_sums_(std::size_t(token_capacity) * (k / 32)),
       sums_(std::size_t(token_capacity) * (k / 32)),
@@ -740,8 +739,8 @@ void GgufCpuActivation::fit(int tokens, int k) {
 // values d = amax / 127 and codes round(v / d), halves away from zero; the scale used is d in
 // binary16, and s the values' warp sum in binary16.
 void GgufCpuActivation::quantize_group(int token, int g, const float* v) {
-    std::int8_t* codes = codes_.data() + std::size_t(token) * k_;
-    const bool lanes   = format_ == QType::GGUF_Q2_0;
+    std::int8_t* codes = codes_.data() + std::size_t(token) * stride_;
+    const auto order   = gguf_cpu_detail::code_order(format_);
     float warp[32];
     float amax = 0;
     for (int i = 0; i < 32; ++i) {
@@ -760,9 +759,7 @@ void GgufCpuActivation::quantize_group(int token, int g, const float* v) {
             amax == 0 ? std::int8_t(0) : static_cast<std::int8_t>(std::round(v[i] / d));
         sum += code;
         if (i < 16) { first += code; }
-        const int j  = 32 * g + i;
-        const int to = lanes ? j / 64 * 64 + gguf_cpu_detail::q2_lane_position(j % 64) : j;
-        codes[to]    = code;
+        codes[gguf_cpu_detail::code_position(order, 32 * g + i)] = code;
     }
     scales_[at] = gguf_cpu_detail::round_to_half(d);
     sums_[at]   = sum;
@@ -778,6 +775,12 @@ void GgufCpuActivation::reset(QType format, int tokens) {
     }
     format_ = format;
     tokens_ = tokens;
+    const auto order = gguf_cpu_detail::code_order(format);
+    if (order == gguf_cpu_detail::CodeOrder::SliceDwords && k_ % 256 != 0) {
+        for (int t = 0; t < tokens; ++t) {
+            std::fill_n(codes_.data() + std::size_t(t) * stride_ + k_ / 256 * 256, 256, std::int8_t(0));
+        }
+    }
 }
 
 void GgufCpuActivation::quantize_bf16(int token, const std::uint16_t* column, int group_begin,
@@ -799,7 +802,7 @@ void GgufCpuActivation::copy_token(int token, const GgufCpuActivation& from, int
         from.k_ != k_ || from.format_ != format_) {
         throw std::invalid_argument("GGUF CPU activation: copied token outside the activations");
     }
-    std::memcpy(codes_.data() + std::size_t(token) * k_, from.codes(from_token), std::size_t(k_));
+    std::memcpy(codes_.data() + std::size_t(token) * stride_, from.codes(from_token), std::size_t(stride_));
     const std::size_t to = std::size_t(token) * groups_, at = std::size_t(from_token) * groups_;
     std::copy_n(from.scales_.data() + at, groups_, scales_.data() + to);
     std::copy_n(from.value_sums_.data() + at, groups_, value_sums_.data() + to);
@@ -818,26 +821,19 @@ void GgufCpuActivation::prepare_bf16(QType format, const std::uint16_t* values, 
 void GgufCpuActivation::load_q8_1(QType format, const std::int8_t* codes, const std::uint16_t* ds,
                                    std::span<const int> columns) {
     const int tokens = int(columns.size());
-    if (tokens <= 0 || tokens > capacity_) {
-        throw std::invalid_argument("GGUF CPU activation: token count exceeds capacity");
-    }
-    if (format == QType::GGUF_Q2_0 && k_ % 64 != 0) {
-        throw std::invalid_argument("GGUF CPU activation: Q2_0 needs whole 64-value blocks");
-    }
-    format_ = format;
-    tokens_ = tokens;
-    const bool lanes = format == QType::GGUF_Q2_0;
+    reset(format, tokens);
+    const auto order = gguf_cpu_detail::code_order(format);
     for (int t = 0; t < tokens; ++t) {
         const std::int8_t* from = codes + std::size_t(columns[std::size_t(t)]) * k_;
         const std::uint16_t* pair = ds + std::size_t(columns[std::size_t(t)]) * groups_ * 2;
-        std::int8_t* to = codes_.data() + std::size_t(t) * k_;
+        std::int8_t* to = codes_.data() + std::size_t(t) * stride_;
         for (int g = 0; g < groups_; ++g) {
             std::int32_t sum = 0, first = 0;
             for (int i = 0; i < 32; ++i) {
                 const int j = 32 * g + i;
                 sum += from[j];
                 if (i < 16) { first += from[j]; }
-                to[lanes ? j / 64 * 64 + gguf_cpu_detail::q2_lane_position(j % 64) : j] = from[j];
+                to[gguf_cpu_detail::code_position(order, j)] = from[j];
             }
             scales_[std::size_t(t) * groups_ + g]     = gguf_cpu_detail::half_to_float(pair[2 * g]);
             value_sums_[std::size_t(t) * groups_ + g] = gguf_cpu_detail::half_to_float(pair[2 * g + 1]);
