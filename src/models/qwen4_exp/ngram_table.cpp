@@ -25,10 +25,7 @@
 #    ifndef _WIN32_WINNT
 #        define _WIN32_WINNT 0x0602
 #    endif
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
+#    include "core/windows_read.h"
 #else
 #    include <cerrno>
 #    include <fcntl.h>
@@ -158,7 +155,7 @@ struct NgramTableReader::File {
     File(std::filesystem::path file, NgramIo mode) : io(mode), path(std::move(file)) {
 #ifdef _WIN32
         // Random access: the cache manager does not read ahead past each row.
-        DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS;
+        DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
         if (io == NgramIo::Direct) { flags |= FILE_FLAG_NO_BUFFERING; }
         handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                              flags, nullptr);
@@ -253,15 +250,9 @@ struct NgramTableReader::File {
         bytes = std::min<std::size_t>(bytes, 1U << 30U);
         for (;;) {
 #ifdef _WIN32
-            OVERLAPPED position{};
-            position.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-            position.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-            DWORD done          = 0;
-            if (!ReadFile(handle, destination, static_cast<DWORD>(bytes), &done, &position)) {
-                if (GetLastError() == ERROR_HANDLE_EOF) { return 0; }
-                fail_read();
-            }
-            return done;
+            const auto done = read_overlapped(handle, offset, destination, bytes);
+            if (!done) { fail_read(); }
+            return *done;
 #else
             const ssize_t done =
                 ::pread(descriptor, destination, bytes, static_cast<off_t>(offset));
