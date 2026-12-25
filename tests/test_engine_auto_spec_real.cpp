@@ -12,10 +12,10 @@
 // Without --spec an Engine that serves one request drafts with what its artifact carries, on a real
 // model through the public Engine: a Qwen3.5-core model with its DFlash2 drafter or MTP block,
 // DeepSeek-V4.1 with its DSpark drafter. The drafts run, the configuration options() reports writes
-// the same greedy tokens when a command line names it, and an Engine of two requests runs without
-// drafts, but DeepSeek-V4.1's with host or disk experts, whose drafted rounds write the tokens of
-// decoding without drafts. Where the drafts leave a window too little memory, the Engine loads
-// again with a smaller drafter or without drafts.
+// the same greedy tokens when a command line names it. An Engine of two to eight requests drafts with a
+// Qwen3.5-core model's MTP block, and one of two with DeepSeek-V4.1's drafter and host or disk experts,
+// whose drafted rounds write the tokens of decoding without drafts; others run without drafts. Where the
+// drafts leave a window too little memory, the Engine loads again with a smaller drafter or without drafts.
 //   NINFER_AUTO_SPEC_ARTIFACT     the artifact (skipped without one)
 //   NINFER_AUTO_SPEC_NGRAM_TABLE  off: DeepSeek-V4.1 without its Engram table
 //   NINFER_AUTO_SPEC_EXPERTS      host or disk: the routed experts' residency (device by default)
@@ -137,6 +137,8 @@ int run() {
         check(result.generated_token_ids == automatic_tokens,
               "the reported configuration, named, writes the automatic Engine's greedy tokens");
     }
+    const bool core = chosen.backend == ninfer::SpeculativeBackend::DFlash2 ||
+                      chosen.backend == ninfer::SpeculativeBackend::Mtp;
     {
         auto options                  = engine_options(artifact, 2);
         options.speculative.automatic = true;
@@ -144,8 +146,21 @@ int run() {
                             options.expert_residency != ninfer::ExpertResidency::Device;
         {
             ninfer::Engine engine(options);
-            check((engine.options().speculative.backend != ninfer::SpeculativeBackend::None) == drafts,
-                  "two requests without --spec draft with DeepSeek-V4.1's host or disk experts alone");
+            const ninfer::SpeculativeOptions& several = engine.options().speculative;
+            if (core) {
+                check(several.backend == ninfer::SpeculativeBackend::Mtp &&
+                          several.draft_tokens == ninfer::SpeculativeOptions::kAutomaticDraftTokens &&
+                          several.mtp_policy == ninfer::MtpDraftPolicy::Adaptive,
+                      "two requests without --spec draft with the MTP block, one to three tokens");
+                const auto result = engine.generate(
+                    engine.prepare_tokens(engine.tokenize_text(kPrompt)), greedy(kOutputs));
+                check(result.speculative.rounds != 0 && result.speculative.accepted_tokens != 0,
+                      "a lone request of a server with two slots keeps drafts");
+            } else {
+                check((several.backend != ninfer::SpeculativeBackend::None) == drafts,
+                      "two requests without --spec draft with DeepSeek-V4.1's host or disk experts "
+                      "alone");
+            }
         }
         if (drafts) {
             const auto drafted            = pair_of_answers(options, kOutputs);
@@ -160,6 +175,13 @@ int run() {
                       "the rounds of two requests write the tokens of decoding without drafts");
             }
         }
+    }
+    {
+        auto options                  = engine_options(artifact, 9);
+        options.speculative.automatic = true;
+        ninfer::Engine engine(options);
+        check(engine.options().speculative.backend == ninfer::SpeculativeBackend::None,
+              "nine requests without --spec run without drafts");
     }
     if (const std::string_view fit = variable("NINFER_AUTO_SPEC_MTP_CONTEXT"); !fit.empty()) {
         auto options                  = engine_options(artifact, 1);

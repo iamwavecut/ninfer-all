@@ -165,13 +165,14 @@ struct SpeculativeOptions {
     // experts on those with at least kAutomaticDiskDraftMemory bytes,
     // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
     // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
-    // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact at max_concurrency 1
-    // on one Volta or newer device, the dense model with its DFlash2 drafter where the
+    // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact on one Volta or
+    // newer device, with copy proposals of kDefaultNgramDraftTokens tokens beside its drafts: at
+    // max_concurrency 1 the dense model with its DFlash2 drafter where the
     // artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round on Ampere and
     // newer, kAutomaticVoltaDenseDFlash2Tokens on Volta except for a GGUF's blocks; not on
-    // Turing),
-    // else with its MTP block (kAutomaticDraftTokens a round), with copy proposals of
-    // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 on Volta and newer with its DSpark
+    // Turing), else with its MTP block (kAutomaticDraftTokens a round); at max_concurrency 2 to
+    // kMaximumSpeculativeRows with its MTP block, up to kAutomaticDraftTokens a round adapting
+    // (Adaptive), unless the drafts leave the KV pool too small (runtime::drafts_leave_kv); DeepSeek-V4.1 on Volta and newer with its DSpark
     // drafter, at max_concurrency 1 with device experts and up to kAutomaticHostDraftConcurrency
     // with host experts that the CPU shares (dma_share below 1) or, on a head device with at least
     // kAutomaticDiskDraftMemory bytes, with disk experts; Muse Glimmer with its DFlash2 drafter at

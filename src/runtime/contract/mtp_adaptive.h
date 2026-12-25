@@ -117,11 +117,19 @@ private:
 };
 
 // Round cost by batch size and verification width, in seconds once measured. A width without
-// enough rounds is priced from the relative shape below, scaled by the most-run width of its batch
-// size; with nothing measured every width is priced in the shape's own units. A width's first
-// kWarmRounds rounds are left out of its cost: they run without a CUDA Graph or capture one.
+// enough rounds is priced from the times startup measured (seed), or else from the relative shape
+// below, scaled by the most-run width of its batch size; with nothing measured every width is
+// priced in the units of its startup time or of the shape. A width's first kWarmRounds rounds are
+// left out of its cost: they run without a CUDA Graph or capture one.
 class MtpRoundCostModel final {
 public:
+    // A round of `window` drafts a request, timed at startup.
+    void seed(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
+        if (valid(batch_size, window) && seconds > 0.0) {
+            seeds_[batch_size - 1U][window - 1U] = static_cast<float>(seconds);
+        }
+    }
+
     void observe(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
         if (!valid(batch_size, window) || !(seconds > 0.0)) { return; }
         const std::size_t batch = batch_size - 1U;
@@ -169,9 +177,13 @@ public:
                 reference = index;
             }
         }
-        const float shape = kRelativeCost[window - 1U];
-        if (reference == kAdaptiveMtpMaximumDrafts) { return shape; }
-        return shape * seconds[reference] / kRelativeCost[reference];
+        const auto& seeds = seeds_[batch_size - 1U];
+        if (reference == kAdaptiveMtpMaximumDrafts) {
+            return seeds[window - 1U] > 0.0F ? seeds[window - 1U] : kRelativeCost[window - 1U];
+        }
+        const bool seeded = seeds[window - 1U] > 0.0F && seeds[reference] > 0.0F;
+        const auto& shape = seeded ? seeds : kRelativeCost;
+        return shape[window - 1U] * seconds[reference] / shape[reference];
     }
 
 private:
@@ -190,6 +202,7 @@ private:
         1.388F, 1.442F, 1.496F, 1.550F, 1.604F, 1.658F, 1.712F};
 
     std::array<std::array<float, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> seconds_{};
+    std::array<std::array<float, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> seeds_{};
     std::array<std::array<std::uint16_t, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch>
         samples_{};
     std::array<std::array<float, kDriftRounds>, kAdaptiveMtpMaximumBatch> drift_{};
@@ -200,12 +213,8 @@ private:
 
 class MtpAdaptiveBatchController final {
 public:
-    // `floor_window` is the narrowest width the controller settles on while every row has that
-    // many drafts ready: 3 where narrower widths cost about as much (the Qwen3.5 Programs, whose
-    // drafts are ready before the round), 1 where each draft is a step of its own.
-    void reset(std::uint32_t maximum_window, std::uint32_t floor_window = 3) noexcept {
+    void reset(std::uint32_t maximum_window) noexcept {
         maximum_window_             = std::clamp(maximum_window, 1U, kAdaptiveMtpMaximumDrafts);
-        floor_window_               = std::clamp(floor_window, 1U, maximum_window_);
         selected_window_            = default_startup_window();
         candidate_window_           = selected_window_;
         rounds_at_window_           = 0;
@@ -216,6 +225,11 @@ public:
         selection_cohort_key_       = 0;
         last_transition_from_       = selected_window_;
         last_transition_to_         = selected_window_;
+    }
+
+    // A round of `batch_size` requests at `window`, timed at startup. Kept across reset().
+    void seed(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
+        costs_.seed(batch_size, window, seconds);
     }
 
     // Widths first..last are never chosen: a range whose rounds cost more than the width after it
@@ -239,8 +253,8 @@ public:
         last_width_execution_round_[batch][width] = execution_round_;
     }
 
-    // `available` counts each row's ready drafts, `room` its remaining tokens; a new cohort key (a
-    // different set of requests) restarts the selection from a short probe.
+    // `available` counts the drafts each row may have in the round, `room` its remaining tokens; a
+    // new cohort key (a different set of requests) restarts the selection from a short probe.
     [[nodiscard]] std::uint32_t select(std::span<const MtpAdaptiveSignal* const> signals,
                                        std::span<const std::uint32_t> available,
                                        std::span<const std::uint32_t> room,
@@ -264,19 +278,11 @@ public:
         }
         const std::uint32_t round_window = selected_window_;
 
-        const std::uint32_t minimum_window = minimum_selectable_window(available);
-        if (selected_window_ < minimum_window) {
-            selected_window_  = minimum_window;
-            candidate_window_ = minimum_window;
-            rounds_at_window_ = 0;
-            candidate_rounds_ = 0;
-        }
-
         std::uint32_t best_window = selected_window_;
         float best_score          = score(selected_window_, signals, available, room);
         const std::uint32_t upward_limit =
             selected_window_ == 1 && maximum_window_ >= 3 ? 3U : wider(selected_window_);
-        for (std::uint32_t window = minimum_window; window <= maximum_window_; ++window) {
+        for (std::uint32_t window = 1; window <= maximum_window_; ++window) {
             if (window > upward_limit || avoided(window)) { continue; }
             const float candidate = score(window, signals, available, room);
             if (candidate > best_score) {
@@ -367,6 +373,57 @@ public:
         return selected_window_;
     }
 
+    // A round of `batch_size` requests at the width of their lookups' copies, past the widths that
+    // select() chooses among.
+    void observe_copies(std::uint32_t batch_size, std::uint32_t window, double seconds) noexcept {
+        costs_.observe(batch_size, window, seconds);
+    }
+
+    // The tokens a context lookup found for a request, 0 where it found none, and the share of them
+    // expected to survive.
+    struct Copy {
+        std::uint32_t tokens = 0;
+        float survival       = 0.0F;
+    };
+
+    // The width of a round of several requests in which lookups found copies: `copy_window`, at which
+    // every request verifies as many columns as the longest copy takes, or one of select()'s widths
+    // with the copies cut to it, whichever is expected to commit the most tokens a second. A copy of
+    // one request among many rarely repays the columns of the others. `available` counts each row's
+    // drafts of its own.
+    [[nodiscard]] std::uint32_t
+    select_with_copies(std::span<const MtpAdaptiveSignal* const> signals,
+                       std::span<const std::uint32_t> available, std::span<const Copy> copies,
+                       std::uint32_t copy_window) const noexcept {
+        if (signals.empty() || signals.size() > kAdaptiveMtpMaximumBatch ||
+            signals.size() != available.size() || signals.size() != copies.size() ||
+            copy_window <= maximum_window_ || copy_window > kAdaptiveMtpMaximumDrafts) {
+            return copy_window;
+        }
+        const auto rate = [&](std::uint32_t window) {
+            float tokens = 0.0F;
+            for (std::size_t row = 0; row < signals.size(); ++row) {
+                tokens += copies[row].tokens != 0
+                              ? 1.0F + copies[row].survival *
+                                           float(std::min(copies[row].tokens, window))
+                              : signals[row]->expected_tokens(std::min(window, maximum_window_),
+                                                              available[row]);
+            }
+            return tokens / std::max(costs_.cost(signals.size(), window), 1e-6F);
+        };
+        std::uint32_t best = copy_window;
+        float best_rate    = rate(copy_window);
+        for (std::uint32_t window = 1; window <= maximum_window_; ++window) {
+            if (avoided(window)) { continue; }
+            const float candidate = rate(window);
+            if (candidate > best_rate) {
+                best_rate = candidate;
+                best      = window;
+            }
+        }
+        return best;
+    }
+
     [[nodiscard]] std::uint32_t selected_window() const noexcept { return selected_window_; }
 
     [[nodiscard]] bool transitioned() const noexcept {
@@ -387,22 +444,14 @@ private:
         return std::min(3U, maximum_window_);
     }
 
-    [[nodiscard]] std::uint32_t
-    minimum_selectable_window(std::span<const std::uint32_t> available) const noexcept {
-        if (maximum_window_ < floor_window_) { return 1; }
-        for (const std::uint32_t row_available : available) {
-            if (row_available < floor_window_) { return 1; }
-        }
-        return floor_window_;
-    }
-
     [[nodiscard]] std::uint32_t startup_window(std::span<const MtpAdaptiveSignal* const> signals,
                                                std::span<const std::uint32_t> available,
                                                std::span<const std::uint32_t> room) const noexcept {
         const std::uint32_t startup = default_startup_window();
-        std::uint32_t best_window   = minimum_selectable_window(available);
+        std::uint32_t best_window   = 1;
         float best_score            = score(best_window, signals, available, room);
         for (std::uint32_t window = best_window + 1U; window <= startup; ++window) {
+            if (avoided(window)) { continue; }
             const float candidate = score(window, signals, available, room);
             if (candidate > best_score) {
                 best_score  = candidate;
@@ -444,6 +493,8 @@ private:
                                             std::size_t batch_size) const noexcept {
         const float candidate_cost = costs_.cost(batch_size, window);
         for (std::uint32_t narrower = 1; narrower < window; ++narrower) {
+            // A width that never runs has no time of its own to compare with.
+            if (avoided(narrower)) { continue; }
             const float narrower_cost = costs_.cost(batch_size, narrower);
             const float maximum_yield_ratio =
                 static_cast<float>(window + 1U) / static_cast<float>(narrower + 1U);
@@ -463,7 +514,6 @@ private:
 
     MtpRoundCostModel costs_;
     std::uint32_t maximum_window_   = 1;
-    std::uint32_t floor_window_     = 3;
     std::uint32_t selected_window_  = 1;
     std::uint32_t candidate_window_ = 1;
     std::uint32_t avoid_first_      = 1; // an empty range
@@ -1074,6 +1124,18 @@ public:
 
     [[nodiscard]] float ratio() const noexcept {
         return std::clamp(accepted_ / std::max(predicted_, 0.05F), 0.25F, 2.0F);
+    }
+
+    // A context lookup's drafts carry no probabilities: half of them are predicted to survive.
+    void observe_lookup(std::uint32_t drafted, std::uint32_t accepted) noexcept {
+        if (drafted != 0) {
+            observe(MtpPackedPlanner::kLookupSurvival * static_cast<float>(drafted), accepted);
+        }
+    }
+
+    // The share of a lookup's next drafts expected to survive.
+    [[nodiscard]] float lookup_survival() const noexcept {
+        return std::min(1.0F, MtpPackedPlanner::kLookupSurvival * ratio());
     }
 
 private:

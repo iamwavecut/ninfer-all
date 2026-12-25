@@ -422,7 +422,7 @@ struct SequenceCore<Instance>::Impl {
         if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
-            mtp_controller->reset(model_drafts, 1);
+            mtp_controller->reset(model_drafts);
             if constexpr (requires { i.costly_drafts; }) {
                 mtp_controller->avoid(i.costly_drafts.first, i.costly_drafts.second);
             }
