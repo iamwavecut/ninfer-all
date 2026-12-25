@@ -29,6 +29,65 @@ void check_throws(Fn&& fn, const char* label) {
     ++failures;
 }
 
+void check_stage_views() {
+    using namespace ninfer;
+    using namespace ninfer::models::mistral5;
+    Model model;
+    model.placement = ExpertResidency::Device;
+    const std::array<std::uint32_t, 2> counts{2, 4};
+    model.stages = plan_stages(6, 2, std::span<const std::uint32_t>(counts));
+    model.coded = true;
+    model.coded_values = 999;
+    model.embedding = reinterpret_cast<const void*>(0x1);
+    model.readout = reinterpret_cast<const void*>(0x2);
+    model.norm = reinterpret_cast<const void*>(0x3);
+    model.head.data = reinterpret_cast<const void*>(0x999);
+    model.head.coded = true;
+    model.head.values = 999;
+    model.recurrent = 3;
+    model.attention = 2;
+    model.routed = 4;
+    const std::array<int, 6> banks{0, 1, -1, 2, -1, 3};
+    for (std::size_t i = 0; i < 6; ++i) {
+        Layer layer;
+        layer.kind = i == 0 || i == 3 || i == 5 ? 'M' : (i == 2 ? '-' : '*');
+        layer.state = layer.kind == '-' ? -1
+                        : layer.kind == 'M' ? (i == 0 ? 0 : (i == 3 ? 1 : 2))
+                                            : (i == 1 ? 0 : 1);
+        layer.bank = banks[i];
+        layer.q.data = reinterpret_cast<const void*>(0x1000 + i);
+        layer.q.coded = i == 0;
+        layer.q.values = 100 + static_cast<std::int64_t>(i);
+        model.layers.push_back(layer);
+    }
+
+    auto first = model.stage_view(0);
+    auto second = model.stage_view(1);
+    check(first.layers.size() == 2 && second.layers.size() == 4,
+          "rank-local views contain only their assigned layers");
+    check(first.recurrent == 1 && first.attention == 1 && first.routed == 2 &&
+              second.recurrent == 2 && second.attention == 1 && second.routed == 2,
+          "rank-local recurrent, attention and routed counts are rebased");
+    check(first.layers[0].state == 0 && first.layers[0].bank == 0 &&
+              first.layers[1].state == 0 && first.layers[1].bank == 1 &&
+              second.layers[0].state == -1 && second.layers[0].bank == -1 &&
+              second.layers[1].state == 0 && second.layers[1].bank == 0 &&
+              second.layers[2].state == 0 && second.layers[2].bank == -1 &&
+              second.layers[3].state == 1 && second.layers[3].bank == 1,
+          "rank-local state and bank indices are contiguous");
+    check(first.embedding == model.embedding && first.head.data == model.head.data &&
+              second.embedding == nullptr && second.head.data == nullptr,
+          "embedding and head remain only on rank zero");
+    check(first.layers[1].q.data == model.layers[1].q.data &&
+              second.layers[3].q.data == model.layers[5].q.data,
+          "rank-local views preserve immutable weight pointers");
+    check(first.coded && first.coded_values == 100 && !second.coded && second.coded_values == 0,
+          "coded workspace metadata is rank-local and excludes the remote head");
+    check(first.stages == model.stages && second.stages == model.stages,
+          "rank-local views retain the global stage plan");
+    check_throws([&] { (void)model.stage_view(2); }, "a rank past the plan is rejected");
+}
+
 } // namespace
 
 int main() {
@@ -90,7 +149,8 @@ int main() {
               "geometry stage ranges cover every stored layer exactly once");
     }
 
+    check_stage_views();
     if (failures) { return 1; }
-    std::cout << "Mistral 5 PP2 stage-plan checks passed\n";
+    std::cout << "Mistral 5 PP2 stage-plan and rank-view checks passed\n";
     return 0;
 }

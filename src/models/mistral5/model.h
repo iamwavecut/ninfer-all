@@ -66,8 +66,7 @@ struct Model {
 
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
-    // Contiguous text-layer ranges, one per pipeline rank. The loaded model is initially
-    // single-stage; the planner below can describe a future PP2 partition without executing it.
+    // Contiguous text-layer ranges, one per pipeline rank.
     StagePlan stages{1};
     std::vector<ExpertBanks> banks;
     bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
@@ -96,6 +95,10 @@ struct Model {
     const auto& storage_stats() const { return backing.stats(); }
 
     ExpertResidency expert_residency() const { return placement; }
+
+    // Rank-local immutable weights and rebased state indices for the text/device-expert pipeline.
+    // The global model keeps the artifact backing; the view borrows its weight pointers and frontend.
+    [[nodiscard]] Model stage_view(std::size_t rank) const;
 };
 
 bool is_mistral5(const artifact::Reader& reader);

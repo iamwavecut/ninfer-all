@@ -95,7 +95,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         (pipeline_ranks != device.size() || placement != ExpertResidency::Device ||
          !expert_split.empty() || mtp || vision || host_embedding)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 phase 2 requires two devices, device experts, text embeddings and no MTP or Vision");
+            "Mistral 5 PP2 text/device-expert loading requires two devices, text embeddings and no MTP or Vision");
     }
     out.stages = plan_stages(static_cast<std::uint32_t>(stored_layers), pipeline_ranks, stage_layers);
     out.identity.name = reader.directory().metadata.value("name", std::string(G::name));
@@ -438,6 +438,52 @@ StagePlan plan_stages(std::uint32_t layer_count, std::size_t pipeline_ranks,
     }
     return stage_layers.empty() ? StagePlan::even(layer_count, pipeline_ranks)
                                 : StagePlan::from_layer_counts(layer_count, stage_layers);
+}
+
+Model Model::stage_view(std::size_t rank) const {
+    if (rank >= stages.stages()) { throw std::out_of_range("Mistral 5 stage rank out of range"); }
+    if (placement != ExpertResidency::Device || mtp || vision || !banks.empty()) {
+        throw std::invalid_argument("Mistral 5 rank-local views currently require text device experts");
+    }
+    Model out;
+    out.frontend  = frontend;
+    out.identity  = identity;
+    out.placement = placement;
+    out.flash     = flash;
+    out.stages    = stages;
+    out.tiled     = tiled;
+    out.layers.reserve(stages.stage_layers(rank));
+    if (rank == 0) {
+        out.embedding = embedding;
+        out.readout   = readout;
+        out.norm      = norm;
+        out.head      = head;
+    }
+    const auto account = [&](const Matrix& matrix) {
+        if (!matrix.encoded()) { return; }
+        out.coded = true;
+        out.coded_values = std::max(out.coded_values, matrix.values);
+    };
+    if (rank == 0 && head.encoded()) {
+        // As in the global model, the head is sized by Core's separate wide-call band.
+        out.coded = true;
+    }
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (stages.placement(static_cast<std::uint32_t>(i)).stage != rank) { continue; }
+        Layer layer = layers[i];
+        if (layer.state >= 0) {
+            layer.state = layer.kind == 'M' ? out.recurrent++ : out.attention++;
+        }
+        if (layer.bank >= 0) { layer.bank = out.routed++; }
+        for (const Matrix* matrix : {&layer.q, &layer.k, &layer.v, &layer.out, &layer.decay,
+                                     &layer.beta, &layer.gate, &layer.idx_q, &layer.idx_k,
+                                     &layer.idx_w, &layer.up, &layer.down, &layer.router,
+                                     &layer.compress, &layer.expand}) {
+            account(*matrix);
+        }
+        out.layers.push_back(std::move(layer));
+    }
+    return out;
 }
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,

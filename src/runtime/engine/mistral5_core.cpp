@@ -69,7 +69,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "over several with --tensor-parallel, or uses two PP2 ranks");
     }
     if (pipeline && device.size() != 2) {
-        throw std::invalid_argument("Mistral 5 PP2 phase 2 requires exactly two pipeline devices");
+        throw std::invalid_argument("Mistral 5 PP2 requires exactly two pipeline devices");
     }
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (hot && (!options.tensor_parallel || options.expert_residency != ExpertResidency::Device)) {
@@ -113,7 +113,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
          options.context_cache.enabled || options.structured_output || !options.lora_adapters.empty() ||
          options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 phase 2 requires text-only device experts, no MTP or Vision, unpaged "
+            "Mistral 5 PP2 currently requires text-only device experts, no MTP or Vision, unpaged "
             "non-sealed KV, no CUDA graphs or context cache, and no speculative or adapter options");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||

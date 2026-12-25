@@ -118,13 +118,14 @@ struct Core {
                          gdp_beta = 3 * heads, gdp_out = heads * value,
                          attention_width = G::query_heads * 256, index_q = G::index_heads * 128;
     static constexpr std::size_t state_stride = stride_of<G>;
+    std::unique_ptr<Model> local_model;
     const Model& model;
     DeviceContext& device;
     Options options;
     std::size_t rank = 0, stage_begin = 0, stage_end = 0;
     bool pipeline = false;
-    // Phase 2 keeps the existing full-model sequence allocation on each rank. Phase 3 compacts
-    // these allocations to the layers and state owned by the rank.
+    // Pipeline ranks borrow a rank-local model view, so sequence and workspace allocations contain
+    // only the layers and state owned by that rank.
     std::unique_ptr<Core> next;
     std::unique_ptr<StageLink> forward_link, backward_link;
     DeviceBuffer stage_input;
@@ -450,9 +451,9 @@ struct Core {
 
     Core(const Model& m, DeviceContext& context, Options opt, std::size_t rank = 0,
          bool pipeline = false)
-        : model(m), device(context), options(std::move(opt)), rank(rank),
-          stage_begin(pipeline ? m.stages.stage_begin(rank) : 0),
-          stage_end(pipeline ? m.stages.stage_end(rank) : m.layers.size()), pipeline(pipeline),
+        : local_model(pipeline ? std::make_unique<Model>(m.stage_view(rank)) : nullptr),
+          model(local_model ? *local_model : m), device(context), options(std::move(opt)), rank(rank),
+          stage_begin(0), stage_end(model.layers.size()), pipeline(pipeline),
           stream(context.rank(rank).stream),
           tensor_cores(context.rank(rank).compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()),
@@ -574,7 +575,9 @@ struct Core {
             reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
         }
         reserve(branch, recurrent_bytes());
-        reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
+        if (rank == 0) {
+            reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
+        }
         reserve(position, kSpanChunks * sizeof(int));
         reserve(router, n * experts * sizeof(float));
         reserve(indices, n * routes * sizeof(int));
@@ -688,7 +691,7 @@ struct Core {
         span_tokens = pipeline ? n : plan_span();
         borrows     = !pipeline && growing && (span_tokens > n || kept_tokens < n);
         if (pipeline) {
-            // Phase 2 exchanges one prompt chunk at a time. Span borrowing and graph capture are
+            // The text pipeline exchanges one prompt chunk at a time. Span borrowing and graph capture are
             // later phases; keeping the chunk fixed also bounds every StageLink slot.
             reserve(stage_input, span_tokens * span_row);
         }
@@ -2217,7 +2220,7 @@ struct Core {
 
     // Run the two rank-local layer ranges and return the residual to rank zero for the head.
     // The caller has already backed and uploaded the rank-zero parts. Rank one gets the same
-    // positions, but no token ids: phase 2 has neither Vision nor MTP, so its input is the residual.
+    // positions, but no token ids: this pipeline has neither Vision nor MTP, so its input is the residual.
     void run_pipeline(Parts parts, int n, int limit, int rows, int first) {
         if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
         RankBinding bind(device, rank);
@@ -2542,7 +2545,7 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
          options.mtp_tokens || options.trail_rows || options.image_cells || options.image_blocks ||
          options.share_context || options.expert_cache_bytes || options.lora || options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 phase 2 supports only text, device experts, unpaged KV and eager execution");
+            "Mistral 5 PP2 currently supports only text, device experts, unpaged KV and eager execution");
     }
     if (m.flash) {
         impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
