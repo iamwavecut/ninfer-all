@@ -21,11 +21,10 @@ namespace ninfer::calibration {
 namespace {
 
 // Every block type of the MoE vector products (ggml_bridge.cu's moe_launcher).
-constexpr std::array<std::string_view, 29> kMoeColumnsFormats = {
-    "q1_0",    "q4_1",   "q5_1",
-    "q8_0",    "q4_0",   "q5_0",  "q2_0",    "q2_k",  "q3_k",  "q4_k",   "q5_k",   "q6_k",  "iq2_xxs",
-    "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4",
-    "tq2_t",  "tqk6",  "tqk7", "tqp5",   "tqp6",   "tqp7"};
+constexpr std::array<std::string_view, 30> kMoeColumnsFormats = {
+    "q1_0",   "q4_1",  "q5_1",    "q8_0",   "q4_0",  "q5_0",    "q2_0",  "q2_k",  "q3_k",  "q4_k",
+    "q5_k",   "q6_k",  "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl",
+    "iq4_xs", "mxfp4", "nvfp4",   "tq2_t",  "tqk6",  "tqk7",    "tqp5",  "tqp6",  "tqp7",  "t3_2"};
 
 // The products over routed experts, each launched, and so measured, by itself (vec::MoeProduct of
 // ggml_bridge_vec.cuh).
@@ -64,12 +63,14 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     add("gguf_moe_up/q6_k", {"scalar", "cooperative"});
     add(ops::gguf::kGroupedQ5Key, {"four", "eight"});
     // The MoE vector products' columns a pass per block type, row form and product: one against the
-    // requested chunk. Q2_K and IQ2_XS rows have no spread form.
+    // requested chunk. Q2_K, IQ2_XS and T3_2 rows have no spread form.
     for (const std::string_view format : kMoeColumnsFormats) {
         const std::string base = "gguf_moe_columns/" + std::string(format);
         for (const std::string_view product : kMoeProducts) {
             const std::string name = "/" + std::string(product);
-            if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread" + name, {"one"}); }
+            if (format != "q2_k" && format != "iq2_xs" && format != "t3_2") {
+                add(base + "/spread" + name, {"one"});
+            }
             add(base + "/whole" + name, {"one"});
         }
     }

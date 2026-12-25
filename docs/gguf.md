@@ -44,12 +44,20 @@ The converter reads these types as another one that holds the same values, bit f
 | `TQ1_0`, `TQ2_0` (256 ternary values, one binary16 scale) | `Q2_0` | the codes -1, 0 and 1 exist in Q2_0, and each of its four 64-value blocks repeats the scale |
 | The same in a Hadamard-rotated text tower | `PTQ1_0` | two blocks of 128 values repeat the scale ([rotated ternary releases](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-rotated-ternary-gguf)) |
 | `PTQ1_0` in routed-expert banks | `Q2_0` | the same, two blocks for 128 values; dense PTQ1_0 matrices keep their blocks |
+| `U27_1` (TernaryNet: 128 values of 27 levels, -13 to 13, one binary16 scale) | `Q5_0` | its codes hold -16 to 15, and each of the four 32-value blocks repeats the scale |
+| `U81_1` (TernaryNet: 81 levels, -40 to 40) | `Q8_0` | the same, codes of eight bits |
 | `F8_E4M3` | BF16; an n-gram or Engram table as `fp8_e4m3fn_row_fp16` rows | BF16 holds every finite E4M3 value; a table row keeps its codes with a scale of one, about half of BF16's bytes |
 
 Agention's six trellis types, `TQ2_T`, `TQK6`, `TQK7`, `TQP5`, `TQP6` and `TQP7` (1.625 to 3.625 bits a
 value), hold the routed experts of its Gyro releases of Qwen3.8-Flash-Next ([Gyro
 GGUFs](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs)). They are stored as they are and run in routed experts
 only, on the vector and the matrix kernels and the CPU.
+
+TernaryNet's `T3_2` (512 ternary values in four groups of 128, each group times an entry of a fixed grid
+of scales; 1.6875 bits a value) and `P5_1` (128 values from -2 to 2 and a binary16 scale; 2.5 bits)
+hold the routed experts of its `T-*` releases ([T-Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-ternarynets-ggufs)). They
+run in routed experts only. One bank mixes the two: an expert's pointer tells which type its blocks have,
+and one kernel launch computes both.
 
 An NVFP4 matrix may have a factor of its own beside it (`<name>.scale`; one an expert for a routed
 bank), as in the NVFP4 GGUFs of [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#converting), Inkling 2 Mini and Muse Glimmer.

@@ -43,6 +43,7 @@
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
+#include "ops/ternary_blocks.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -145,8 +146,11 @@ std::vector<int> half_fields(QType q) {
         return {0, 2};
     case QType::GGUF_Q6_K:
         return {208};
+    case QType::GGUF_P5_1:
+        return {38};
     case QType::GGUF_IQ1_M:
     case QType::GGUF_MXFP4:
+    case QType::GGUF_T3_2:
     case QType::GGUF_NVFP4:
         return {};
     default:
@@ -182,6 +186,7 @@ std::vector<std::uint8_t> random_blocks(QType q, std::int32_t rows, std::int32_t
                     static_cast<std::uint16_t>((sc[j] & 0x0fff) | (((d >> (4 * j)) & 0xf) << 12));
             }
         }
+        if (q == QType::GGUF_T3_2) { test::random_t3_2_scales(base, t3_2_grid, least, rng); }
         // MXFP4's exponent byte: scales 2^-12 .. 2^-7.
         if (q == QType::GGUF_MXFP4) { base[0] = static_cast<std::uint8_t>(115 + byte(rng) % 6); }
         // NVFP4's four UE4M3 scale bytes: halved scales 2^-10 .. 2^-5 (subnormals included).
@@ -207,12 +212,19 @@ struct Bank {
     std::vector<const void*> pointers;           // the table's entries
     int distinct = 1;
 
-    Bank(QType q, int rows, int k, int count, int experts, std::mt19937& rng)
-        : format(q), table(std::size_t(experts) * sizeof(void*)), distinct(count) {
-        const auto block = gguf_block_shape(q);
-        row_bytes        = std::int64_t(k / block.elements) * block.bytes;
+    // The format of `expert`: every other matrix of a GGUF_T3_2 bank is P5_1 (ops::kGgufP51Expert).
+    [[nodiscard]] QType stored(int expert) const {
+        return format == QType::GGUF_T3_2 && expert % distinct % 2 != 0 ? QType::GGUF_P5_1 : format;
+    }
+
+    Bank(QType bank_format, int rows, int k, int count, int experts, std::mt19937& rng)
+        : format(bank_format), table(std::size_t(experts) * sizeof(void*)), distinct(count) {
+        const auto bank_block = gguf_block_shape(format);
+        row_bytes             = std::int64_t(k / bank_block.elements) * bank_block.bytes;
         pointers.assign(experts, nullptr);
         for (int i = 0; i < count; ++i) {
+            const QType q    = stored(i);
+            const auto block = gguf_block_shape(q);
             const auto bytes = random_blocks(q, rows, k, rng);
             matrices.emplace_back(bytes.size() + kTail);
             check(cudaMemset(matrices.back().p, 0, bytes.size() + kTail), "zero a bank");
@@ -235,6 +247,19 @@ struct Bank {
                                                 ? exact_q2_0(packed, int(element % 64))
                                                 : exact_nvfp4(packed, int(element % 64));
                 }
+            } else if (q == QType::GGUF_T3_2 || q == QType::GGUF_P5_1) {
+                std::vector<double> values(block.elements);
+                for (std::size_t block_at = 0; block_at * values.size() < exact.back().size();
+                     ++block_at) {
+                    const auto* packed = bytes.data() + block_at * block.bytes;
+                    if (q == QType::GGUF_T3_2) {
+                        test::t3_2_values(packed, t3_2_grid, values.data());
+                    } else {
+                        test::p5_1_values(packed, values.data());
+                    }
+                    std::copy(values.begin(), values.end(),
+                              exact.back().begin() + std::ptrdiff_t(block_at * values.size()));
+                }
             } else if (is_gguf_trellis(q)) {
                 for (std::size_t block_at = 0; block_at * 128 < exact.back().size(); ++block_at) {
                     const auto* packed = bytes.data() + block_at * block.bytes;
@@ -254,7 +279,11 @@ struct Bank {
                 values.copy_to_host(exact.back().data(), exact.back().size() * sizeof(float));
             }
         }
-        for (int e = 0; e < experts; ++e) { pointers[e] = matrices[e % count].p; }
+        for (int e = 0; e < experts; ++e) {
+            const auto at = reinterpret_cast<std::uintptr_t>(matrices[e % count].p);
+            pointers[e]   = reinterpret_cast<const void*>(
+                stored(e) == QType::GGUF_P5_1 ? at | ops::kGgufP51Expert : at);
+        }
         table.copy_from_host(pointers.data(), pointers.size() * sizeof(void*));
     }
 
@@ -276,18 +305,22 @@ struct Bank {
 
 double silu(double x) { return x / (1.0 + std::exp(-x)); }
 
-// H(signs * v) / sqrt(128) of every 128 values, from the matrix's definition in FP64.
+// The values of a rotation block (GgufMoeWeights::rotation_block) of the current case.
+int g_rotation_block = 128;
+
+// H(signs * v) / sqrt(B) of every B values, from the matrix's definition in FP64.
 template <class T>
 std::vector<T> rotation(const std::vector<T>& v, const std::vector<float>& signs) {
     std::vector<T> out(v.size());
+    const auto size = std::size_t(g_rotation_block);
     for (std::size_t i = 0; i < v.size(); ++i) {
         double sum = 0;
-        const std::size_t block = i / 128 * 128;
-        for (std::size_t j = 0; j < 128; ++j) {
+        const std::size_t block = i / size * size;
+        for (std::size_t j = 0; j < size; ++j) {
             const double term = double(v[block + j]) * signs[block + j];
-            sum += std::popcount((i % 128) & j) % 2 != 0 ? -term : term;
+            sum += std::popcount((i % size) & j) % 2 != 0 ? -term : term;
         }
-        out[i] = T(sum / std::sqrt(128.0));
+        out[i] = T(sum / std::sqrt(double(size)));
     }
     return out;
 }
@@ -299,18 +332,19 @@ std::vector<float> g_input_signs, g_middle_signs;
 std::vector<float> cpu_expert(const Bank& gate, const Bank& up, const Bank& down, int expert,
                               const std::uint16_t* x, const float* scales = nullptr) {
     const auto matrix = [&](const Bank& bank, int rows, int k) {
-        return ops::GgufCpuMatrix{bank.format, bank.host[expert % bank.distinct].data(),
-                                  bank.row_bytes, rows, k};
+        const auto block = gguf_block_shape(bank.stored(expert));
+        return ops::GgufCpuMatrix{bank.stored(expert), bank.host[expert % bank.distinct].data(),
+                                  std::int64_t(k / block.elements) * block.bytes, rows, k};
     };
     constexpr auto backend = ops::GgufCpuBackend::Automatic;
     ops::GgufCpuActivation in(1, kHidden), in_up(1, kHidden), middle(1, kWidth);
     std::vector<std::uint16_t> turned(x, x + kHidden);
     if (!g_input_signs.empty()) {
-        ops::gguf_cpu_rotate_bf16(turned.data(), g_input_signs.data(), kHidden);
+        ops::gguf_cpu_rotate_bf16(turned.data(), g_input_signs.data(), kHidden, g_rotation_block);
         x = turned.data();
     }
-    in.prepare_bf16(gate.format, x, kHidden, 1);
-    in_up.prepare_bf16(up.format, x, kHidden, 1);
+    in.prepare_bf16(gate.stored(expert), x, kHidden, 1);
+    in_up.prepare_bf16(up.stored(expert), x, kHidden, 1);
     std::vector<float> g(kWidth), u(kWidth), y(kHidden);
     ops::gguf_cpu_rows(matrix(gate, kWidth, kHidden), in, 0, kWidth, g.data(), kWidth, backend);
     ops::gguf_cpu_rows(matrix(up, kWidth, kHidden), in_up, 0, kWidth, u.data(), kWidth, backend);
@@ -323,9 +357,9 @@ std::vector<float> cpu_expert(const Bank& gate, const Bank& up, const Bank& down
     std::vector<std::uint16_t> m(kWidth);
     ops::gguf_cpu_swiglu_bf16(g.data(), u.data(), kWidth, m.data(), backend);
     if (!g_middle_signs.empty()) {
-        ops::gguf_cpu_rotate_bf16(m.data(), g_middle_signs.data(), kWidth);
+        ops::gguf_cpu_rotate_bf16(m.data(), g_middle_signs.data(), kWidth, g_rotation_block);
     }
-    middle.prepare_bf16(down.format, m.data(), kWidth, 1);
+    middle.prepare_bf16(down.stored(expert), m.data(), kWidth, 1);
     ops::gguf_cpu_rows(matrix(down, kHidden, kWidth), middle, 0, kHidden, y.data(), kHidden,
                        backend);
     if (scales != nullptr) {
@@ -370,26 +404,33 @@ struct Case {
     // For the Q8_0 width comparison, route one slot to expert 0 then expert 1.
     int first_routes = 0;
     bool rotated     = false; // GgufMoeWeights::input_signs and middle_signs
+    // middle_signs alone, in blocks of 512: m is every expert's rotated input already, and the
+    // shared expert's middle is rotated too.
+    bool all_rotated = false;
+    int block        = 0; // the rotation's block, 0: 512 with all_rotated, else 128
 };
 
 int run_case(const Case& c, std::uint32_t seed) {
     std::mt19937 rng(seed);
-    const auto draw_signs = [&](int count) {
-        std::vector<float> signs(c.rotated ? count : 0);
+    g_rotation_block      = c.block != 0 ? c.block : c.all_rotated ? 512 : 128;
+    const auto draw_signs = [&](int count, bool used) {
+        std::vector<float> signs(used ? count : 0);
         for (float& s : signs) { s = rng() % 2 != 0 ? -1.0F : 1.0F; }
         return signs;
     };
-    g_input_signs  = draw_signs(kHidden);
-    g_middle_signs = draw_signs(kWidth);
+    const bool rotated_middle = c.rotated || c.all_rotated;
+    g_input_signs             = draw_signs(kHidden, c.rotated);
+    g_middle_signs            = draw_signs(kWidth, rotated_middle);
     DeviceBuffer d_input_signs(g_input_signs.size() * 4), d_middle_signs(g_middle_signs.size() * 4);
-    if (c.rotated) {
-        d_input_signs.copy_from_host(g_input_signs.data(), g_input_signs.size() * 4);
+    if (c.rotated) { d_input_signs.copy_from_host(g_input_signs.data(), g_input_signs.size() * 4); }
+    if (rotated_middle) {
         d_middle_signs.copy_from_host(g_middle_signs.data(), g_middle_signs.size() * 4);
     }
     const auto rotate = [&](ops::GgufMoeWeights banks) {
-        if (c.rotated) {
-            banks.input_signs  = static_cast<const float*>(d_input_signs.p);
-            banks.middle_signs = static_cast<const float*>(d_middle_signs.p);
+        if (c.rotated) { banks.input_signs = static_cast<const float*>(d_input_signs.p); }
+        if (rotated_middle) {
+            banks.middle_signs   = static_cast<const float*>(d_middle_signs.p);
+            banks.rotation_block = g_rotation_block;
         }
         return banks;
     };
@@ -516,12 +557,13 @@ int run_case(const Case& c, std::uint32_t seed) {
                 if (o.empty()) {
                     o = expert_output(gate.rows_of(e), up.rows_of(e), down.rows_of(e),
                                       c.rotated ? rotation(x, g_input_signs) : x,
-                                      c.scaled ? scales.data() + 3 * e : nullptr, c.rotated);
+                                      c.scaled ? scales.data() + 3 * e : nullptr, rotated_middle);
                 }
                 for (int r = 0; r < kHidden; ++r) { want[r] += weights[t * kTopK + j] * o[r]; }
             }
             std::copy(want, want + kHidden, routed_oracle.begin() + std::ptrdiff_t(t) * kHidden);
-            const auto s = expert_output(sgate.rows_of(0), sup.rows_of(0), sdown.rows_of(0), x);
+            const auto s = expert_output(sgate.rows_of(0), sup.rows_of(0), sdown.rows_of(0), x,
+                                         nullptr, c.all_rotated);
             for (int r = 0; r < kHidden; ++r) { want[r] += shared[t] * s[r]; }
         }
         const auto against_oracle = [&](const std::vector<float>& y, const std::string& what) {
@@ -681,7 +723,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 failures += same ? 0 : 1;
             }
         }
-        {
+        if (!c.all_rotated) { // a run of a rotated middle is not the middle's rotation
             // Tensor parallelism: parts that each hold a run of the shared expert's width as banks
             // of their own (those gate and up rows, those values of every down row, zeros after
             // the down piece) combine close to the whole call, each part rounding its run's down
@@ -809,8 +851,9 @@ int run_case(const Case& c, std::uint32_t seed) {
             };
             {
                 auto scope       = workspace.scope();
-                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK,
-                                                                banks.input_signs);
+                const auto stage =
+                    ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK, banks.input_signs,
+                                                nullptr, banks.rotation_block);
                 ops::moe_experts_gguf_add(stage, t_m, t_ids, t_w, &t_s, banks, workspace, nullptr);
                 ops::moe_experts_gguf_finish(stage, t_y, nullptr);
             }
@@ -857,8 +900,9 @@ int run_case(const Case& c, std::uint32_t seed) {
             }
             {
                 auto scope       = workspace.scope();
-                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK,
-                                                                banks.input_signs);
+                const auto stage =
+                    ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK, banks.input_signs,
+                                                nullptr, banks.rotation_block);
                 ops::moe_experts_gguf_add(stage, t_m, t_first, t_w, &t_s, banks, workspace, nullptr);
                 ops::moe_experts_gguf_add(stage, t_m, t_second, t_w, nullptr, banks, workspace,
                                           nullptr);
@@ -1056,7 +1100,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                     Tensor read;
                     if (c.rotated) {
                         read = workspace.alloc(DType::BF16, {kHidden, tokens});
-                        ops::moe_experts_rotate(t_m, banks.input_signs, read, nullptr);
+                        ops::moe_experts_rotate(t_m, banks.input_signs, banks.rotation_block, read,
+                                                nullptr);
                     }
                     const auto stage = ops::moe_experts_gguf_begin(
                         t_m, workspace, nullptr, kTopK, banks.input_signs, c.rotated ? &read : nullptr);
@@ -1721,6 +1766,82 @@ int main() {
              2,
              {3, 160, 260},
              12},
+            // Rotated experts in blocks of 512 beside a shared expert that reads m as it is.
+            {"a3b iq2_s/q2_0 rotated in 512s",
+             Q::GGUF_IQ2_S,
+             Q::GGUF_IQ2_S,
+             Q::GGUF_Q2_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 2, 8, 9, 24, 160},
+             kExperts,
+             false,
+             0,
+             true,
+             false,
+             512},
+            // TernaryNet's layers: T3_2 experts beside P5_1 ones in each projection, every expert's
+            // input rotated in blocks of 512, the shared expert in 27 levels (Q5_0) and in Q8_0.
+            {"a3b t3_2/p5_1",
+             Q::GGUF_T3_2,
+             Q::GGUF_T3_2,
+             Q::GGUF_T3_2,
+             Q::GGUF_Q5_0,
+             Q::GGUF_Q5_0,
+             Q::GGUF_Q5_0,
+             4,
+             {1, 2, 3, 8, 9, 24, 64, 260},
+             kExperts,
+             false,
+             0,
+             false,
+             true},
+            {"a3b t3_2/p5_1 mixed routing",
+             Q::GGUF_T3_2,
+             Q::GGUF_T3_2,
+             Q::GGUF_T3_2,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             7,
+             {1, 8, 24, 64, 160},
+             30,
+             false,
+             0,
+             false,
+             true},
+            {"a3b t3_2 alone",
+             Q::GGUF_T3_2,
+             Q::GGUF_T3_2,
+             Q::GGUF_T3_2,
+             Q::GGUF_Q5_0,
+             Q::GGUF_Q5_0,
+             Q::GGUF_Q5_0,
+             1,
+             {1, 24, 160},
+             kExperts,
+             false,
+             0,
+             false,
+             true},
+            // The generic vector path of a rotated shared expert, whose gate and up differ in
+            // format.
+            {"a3b q2_0 rotated in blocks of 512",
+             Q::GGUF_Q2_0,
+             Q::GGUF_Q2_0,
+             Q::GGUF_IQ4_NL,
+             Q::GGUF_IQ4_XS,
+             Q::GGUF_Q5_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 3, 8, 9, 64},
+             30,
+             false,
+             0,
+             false,
+             true},
             {"a3b nvfp4 scaled bank",
              Q::GGUF_NVFP4,
              Q::GGUF_NVFP4,

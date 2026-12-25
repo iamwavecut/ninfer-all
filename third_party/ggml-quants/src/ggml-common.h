@@ -195,6 +195,31 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
+// NInfer: TernaryNet's routed-expert types, after its llama.cpp fork (branch qwen4, MIT).
+// T3_2: 512 values {-1, 0, 1} in four groups of 128, group s times t3_2_grid[k[s]]. A group's digits lie in
+// 24 bytes of five base-3 digits and two of four, a byte of n digits holding ceil(256 q / 3^n), the
+// first digit the most significant. Each 32 values, chunk c, take bytes qs[4c .. 4c + 3] (value 4i + k digit i of
+// byte k), qs[16 + 2c] and qs[17 + 2c] (values 20 + k and 24 + k their digits k, values 28 and 29 their digit 4) and
+// digits 2 (c % 2) and 2 (c % 2) + 1 of qh[c / 2] (values 30 and 31).
+#define QK_T3_2 512
+typedef struct {
+    uint8_t   k[4];
+    uint8_t   qh[4][2];
+    uint8_t   qs[4][24];
+} block_t3_2;
+static_assert(sizeof(block_t3_2) == QK_T3_2/128*27, "wrong t3_2 block size/padding");
+
+// P5_1: 128 values {-2 .. 2} times d. Chunk c (32 values) takes bytes a_j = qs[8c + j] and b_j = qs[8c + 4 + j]
+// (j < 4) and four times three bits of the 48-bit little-endian word qs[32 .. 37], from bit 12c: the upper seven
+// bits of a_j hold values j, 4 + j and 8 + j in base 5 as a fraction of 128, those of b_j values 12 + j, 16 + j
+// and 20 + j, and the two lowest bits with the three of the word values 24 + j and 28 + j as a fraction of 32.
+#define QK_P5_1 128
+typedef struct {
+    uint8_t   qs[38];
+    ggml_half d;
+} block_p5_1;
+static_assert(sizeof(block_p5_1) == 38 + sizeof(ggml_half), "wrong p5_1 block size/padding");
+
 // NInfer: from https://gitlab.com/agentionai-group/llama.cpp (MIT), as are the TQ_STATE definitions and
 // the codebook tq_lut_i8 below.
 // TQ2_T: trellis-coded 2.125 bpw (QTIP-style bitshift trellis, L=16 K=8 V=4, group 128).
@@ -814,6 +839,42 @@ GGML_TABLE_BEGIN(uint16_t, tq_lut_i8, 2048)
     0xf4ec, 0xefe3, 0xfceb, 0x342a, 0xf0fa, 0x0cce, 0x1607, 0xf603, 0x1ae0, 0xdaf9, 0xf807, 0x00e1,
     0x37de, 0xfe1f, 0xf9d1, 0x3cdb, 0xba00, 0xef0b, 0xe13b, 0x1df9, 0x00f3, 0xdb34, 0xe7ed, 0xd863,
     0x3d00, 0x16fd, 0xe907, 0x1014, 0xde24, 0xf1de, 0x17ff, 0x20f2,
+GGML_TABLE_END()
+
+// T3_2's scales: code k stands for 2^((k - 328)/32) rounded to FP32, code 0 for zero.
+GGML_TABLE_BEGIN(float, t3_2_grid, 256)
+    0.0f, 8.391696e-04f, 8.57545e-04f, 8.763228e-04f, 8.9551177e-04f, 9.1512094e-04f, 9.3515945e-04f, 9.556368e-04f,
+    9.765625e-04f, 9.979465e-04f, 1.0197986e-03f, 1.0421294e-03f, 1.064949e-03f, 1.0882684e-03f, 1.1120982e-03f, 1.1364501e-03f,
+    1.161335e-03f, 1.186765e-03f, 1.2127517e-03f, 1.2393076e-03f, 1.2664449e-03f, 1.2941764e-03f, 1.3225152e-03f, 1.3514746e-03f,
+    1.3810679e-03f, 1.4113093e-03f, 1.4422131e-03f, 1.4737934e-03f, 1.5060653e-03f, 1.5390438e-03f, 1.5727445e-03f, 1.6071831e-03f,
+    1.6423758e-03f, 1.6783392e-03f, 1.71509e-03f, 1.7526456e-03f, 1.7910235e-03f, 1.8302419e-03f, 1.8703189e-03f, 1.9112736e-03f,
+    1.953125e-03f, 1.995893e-03f, 2.0395971e-03f, 2.0842587e-03f, 2.129898e-03f, 2.1765367e-03f, 2.2241964e-03f, 2.2729002e-03f,
+    2.32267e-03f, 2.37353e-03f, 2.4255035e-03f, 2.4786151e-03f, 2.5328898e-03f, 2.588353e-03f, 2.6450304e-03f, 2.702949e-03f,
+    2.7621358e-03f, 2.8226187e-03f, 2.8844262e-03f, 2.9475868e-03f, 3.0121305e-03f, 3.0780877e-03f, 3.145489e-03f, 3.2143663e-03f,
+    3.2847517e-03f, 3.3566784e-03f, 3.43018e-03f, 3.5052912e-03f, 3.582047e-03f, 3.6604838e-03f, 3.7406378e-03f, 3.8225472e-03f,
+    3.90625e-03f, 3.991786e-03f, 4.0791943e-03f, 4.1685174e-03f, 4.259796e-03f, 4.3530734e-03f, 4.448393e-03f, 4.5458004e-03f,
+    4.64534e-03f, 4.74706e-03f, 4.851007e-03f, 4.9572303e-03f, 5.0657797e-03f, 5.176706e-03f, 5.290061e-03f, 5.405898e-03f,
+    5.5242716e-03f, 5.6452374e-03f, 5.7688523e-03f, 5.8951736e-03f, 6.024261e-03f, 6.1561754e-03f, 6.290978e-03f, 6.4287325e-03f,
+    6.5695033e-03f, 6.713357e-03f, 6.86036e-03f, 7.0105824e-03f, 7.164094e-03f, 7.3209675e-03f, 7.4812756e-03f, 7.6450943e-03f,
+    7.8125e-03f, 7.983572e-03f, 8.158389e-03f, 8.337035e-03f, 8.519592e-03f, 8.706147e-03f, 8.896786e-03f, 9.091601e-03f,
+    9.29068e-03f, 9.49412e-03f, 9.702014e-03f, 9.914461e-03f, 1.0131559e-02f, 1.0353412e-02f, 1.0580122e-02f, 1.0811796e-02f,
+    1.1048543e-02f, 1.1290475e-02f, 1.1537705e-02f, 1.1790347e-02f, 1.2048522e-02f, 1.2312351e-02f, 1.2581956e-02f, 1.2857465e-02f,
+    1.3139007e-02f, 1.3426714e-02f, 1.372072e-02f, 1.4021165e-02f, 1.4328188e-02f, 1.4641935e-02f, 1.4962551e-02f, 1.5290189e-02f,
+    1.5625e-02f, 1.5967144e-02f, 1.6316777e-02f, 1.667407e-02f, 1.7039184e-02f, 1.7412294e-02f, 1.7793572e-02f, 1.8183202e-02f,
+    1.858136e-02f, 1.898824e-02f, 1.9404028e-02f, 1.9828921e-02f, 2.0263119e-02f, 2.0706823e-02f, 2.1160243e-02f, 2.1623593e-02f,
+    2.2097087e-02f, 2.258095e-02f, 2.307541e-02f, 2.3580695e-02f, 2.4097044e-02f, 2.4624702e-02f, 2.5163911e-02f, 2.571493e-02f,
+    2.6278013e-02f, 2.6853427e-02f, 2.744144e-02f, 2.804233e-02f, 2.8656377e-02f, 2.928387e-02f, 2.9925102e-02f, 3.0580377e-02f,
+    3.125e-02f, 3.1934287e-02f, 3.2633554e-02f, 3.334814e-02f, 3.4078367e-02f, 3.4824587e-02f, 3.5587143e-02f, 3.6366403e-02f,
+    3.716272e-02f, 3.797648e-02f, 3.8808055e-02f, 3.9657842e-02f, 4.0526237e-02f, 4.1413646e-02f, 4.2320486e-02f, 4.3247186e-02f,
+    4.4194173e-02f, 4.51619e-02f, 4.615082e-02f, 4.716139e-02f, 4.8194088e-02f, 4.9249403e-02f, 5.0327823e-02f, 5.142986e-02f,
+    5.2556027e-02f, 5.3706855e-02f, 5.488288e-02f, 5.608466e-02f, 5.7312753e-02f, 5.856774e-02f, 5.9850205e-02f, 6.1160754e-02f,
+    6.25e-02f, 6.3868575e-02f, 6.526711e-02f, 6.669628e-02f, 6.8156734e-02f, 6.9649175e-02f, 7.117429e-02f, 7.2732806e-02f,
+    7.432544e-02f, 7.595296e-02f, 7.761611e-02f, 7.9315685e-02f, 8.1052475e-02f, 8.282729e-02f, 8.464097e-02f, 8.649437e-02f,
+    8.8388346e-02f, 9.03238e-02f, 9.230164e-02f, 9.432278e-02f, 9.6388176e-02f, 9.849881e-02f, 1.00655645e-01f, 1.0285972e-01f,
+    1.0511205e-01f, 1.0741371e-01f, 1.0976576e-01f, 1.1216932e-01f, 1.14625506e-01f, 1.1713548e-01f, 1.1970041e-01f, 1.2232151e-01f,
+    1.25e-01f, 1.2773715e-01f, 1.3053422e-01f, 1.3339256e-01f, 1.3631347e-01f, 1.3929835e-01f, 1.4234857e-01f, 1.4546561e-01f,
+    1.4865088e-01f, 1.5190592e-01f, 1.5523222e-01f, 1.5863137e-01f, 1.6210495e-01f, 1.6565458e-01f, 1.6928194e-01f, 1.7298874e-01f,
+    1.7677669e-01f, 1.806476e-01f, 1.8460327e-01f, 1.8864556e-01f, 1.9277635e-01f, 1.9699761e-01f, 2.0131129e-01f, 2.0571944e-01f,
 GGML_TABLE_END()
 
 GGML_TABLE_BEGIN(uint64_t, iq2xxs_grid, 256)

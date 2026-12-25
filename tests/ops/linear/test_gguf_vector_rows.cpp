@@ -29,6 +29,12 @@
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "ninfer/ops/moe_experts.h"
+#include "ops/ternary_blocks.h"
+
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -80,8 +86,11 @@ std::vector<int> half_fields(QType q) {
     case QType::GGUF_Q4_K:
     case QType::GGUF_Q5_K: return {0, 2};
     case QType::GGUF_Q6_K: return {208};
+    case QType::GGUF_P5_1:
+        return {38};
     case QType::GGUF_IQ1_M:
     case QType::GGUF_MXFP4:
+    case QType::GGUF_T3_2:
     case QType::GGUF_NVFP4: return {};
     default: return {0};
     }
@@ -116,6 +125,9 @@ std::vector<std::uint8_t> random_blocks(QType q, int rows, int k, std::mt19937& 
         if (q == QType::GGUF_NVFP4) {
             for (int s = 0; s < 4; ++s) { base[s] = static_cast<std::uint8_t>(1 + byte(rng) % 31); }
         }
+        if (q == QType::GGUF_T3_2) {
+            ninfer::test::random_t3_2_scales(base, t3_2_grid, least, rng);
+        }
         if (q == QType::GGUF_MXFP4) { base[0] = static_cast<std::uint8_t>(115 + byte(rng) % 6); }
     }
     return bytes;
@@ -135,26 +147,40 @@ std::shared_ptr<const ops::DeviceRouteProfile> every_product(const std::string& 
     return profile;
 }
 
+// The stored format of distinct matrix i of a bank: a GGUF_T3_2 bank also holds P5_1 experts, which
+// its table marks (ops::kGgufP51Expert).
+QType matrix_format(QType format, int i) {
+    return format == QType::GGUF_T3_2 && i % 2 != 0 ? QType::GGUF_P5_1 : format;
+}
+
+const void* marked(const void* base, QType stored) {
+    const auto at = reinterpret_cast<std::uintptr_t>(base);
+    return reinterpret_cast<const void*>(stored == QType::GGUF_P5_1 ? at | ops::kGgufP51Expert
+                                                                    : at);
+}
+
 // The CPU's rows of every pair from the GPU's own quantized activation of `columns` columns: pair p
 // takes its expert's matrix and column p / column_group.
 std::vector<float> pair_rows(QType format, const std::vector<std::vector<std::uint8_t>>& banks,
-                             std::int64_t row_bytes, int rows, int k,
-                             const std::vector<std::int32_t>& ids, const DeviceBuffer& activation,
-                             int columns, int column_group) {
+                             int rows, int k, const std::vector<std::int32_t>& ids,
+                             const DeviceBuffer& activation, int columns, int column_group) {
     std::vector<std::uint8_t> q(gguf::vector_activation_bytes(k, columns));
     activation.copy_to_host(q.data(), q.size());
     ops::GgufCpuActivation in(1, k);
     std::vector<float> out(ids.size() * std::size_t(rows));
     for (std::size_t p = 0; p < ids.size(); ++p) {
         const std::vector<int> column{static_cast<int>(p) / column_group};
-        in.load_q8_1(format, reinterpret_cast<const std::int8_t*>(q.data()),
+        const int matrix   = ids[p] % kDistinct;
+        const QType stored = matrix_format(format, matrix);
+        const auto block   = gguf_block_shape(stored);
+        in.load_q8_1(stored, reinterpret_cast<const std::int8_t*>(q.data()),
                      reinterpret_cast<const std::uint16_t*>(
                          q.data() + gguf::vector_activation_scales_offset(k, columns)),
                      column);
-        ops::gguf_cpu_rows(
-            {format, banks[std::size_t(ids[p] % kDistinct)].data(), row_bytes, rows, k}, in, 0,
-            rows, out.data() + p * std::size_t(rows), std::size_t(rows),
-            ops::GgufCpuBackend::Scalar);
+        ops::gguf_cpu_rows({stored, banks[std::size_t(matrix)].data(),
+                            std::int64_t(k / block.elements) * block.bytes, rows, k},
+                           in, 0, rows, out.data() + p * std::size_t(rows), std::size_t(rows),
+                           ops::GgufCpuBackend::Scalar);
     }
     return out;
 }
@@ -180,7 +206,7 @@ void run_case(const char* name, QType format, int k, int tokens, std::mt19937& r
     std::vector<DeviceBuffer> banks;
     for (int i = 0; i < kDistinct; ++i) {
         for (auto* set : {&gate, &up}) {
-            set->push_back(random_blocks(format, rows, k, rng));
+            set->push_back(random_blocks(matrix_format(format, i), rows, k, rng));
             banks.emplace_back(set->back().size() + 256);
             check(cudaMemset(banks.back().p, 0, set->back().size() + 256), "zero a bank");
             banks.back().copy_from_host(set->back().data(), set->back().size());
@@ -188,8 +214,10 @@ void run_case(const char* name, QType format, int k, int tokens, std::mt19937& r
     }
     std::vector<const void*> table(2 * std::size_t(kExperts));
     for (int e = 0; e < kExperts; ++e) {
-        table[std::size_t(e)]            = banks[2 * std::size_t(e % kDistinct)].p;
-        table[std::size_t(kExperts + e)] = banks[2 * std::size_t(e % kDistinct) + 1].p;
+        const QType stored    = matrix_format(format, e % kDistinct);
+        table[std::size_t(e)] = marked(banks[2 * std::size_t(e % kDistinct)].p, stored);
+        table[std::size_t(kExperts + e)] =
+            marked(banks[2 * std::size_t(e % kDistinct) + 1].p, stored);
     }
     DeviceBuffer d_table(table.size() * sizeof(void*));
     d_table.copy_from_host(table.data(), table.size() * sizeof(void*));
@@ -261,11 +289,11 @@ void run_case(const char* name, QType format, int k, int tokens, std::mt19937& r
 
     MoeRows want = asked;
     if (ops::gguf_cpu_supported(format)) {
-        want.gate    = pair_rows(format, gate, row_bytes, rows, k, ids, token_x, tokens, kTopK);
-        const auto u = pair_rows(format, up, row_bytes, rows, k, ids, token_x, tokens, kTopK);
+        want.gate    = pair_rows(format, gate, rows, k, ids, token_x, tokens, kTopK);
+        const auto u = pair_rows(format, up, rows, k, ids, token_x, tokens, kTopK);
         ops::gguf_cpu_swiglu_bf16(want.gate.data(), u.data(), plane, want.fused.data(),
                                   ops::GgufCpuBackend::Scalar);
-        const auto v = pair_rows(format, up, row_bytes, rows, k, ids, pair_x, pairs, 1);
+        const auto v = pair_rows(format, up, rows, k, ids, pair_x, pairs, 1);
         std::fill(want.summed.begin(), want.summed.end(), 0ULL);
         for (std::size_t at = 0; at < plane; ++at) {
             const std::size_t p = at / rows;
@@ -571,7 +599,7 @@ int main() {
         } routed[] = {{"MXFP4", QType::GGUF_MXFP4}, {"TQ2_T", QType::GGUF_TQ2_T},
                       {"TQK6", QType::GGUF_TQK6},   {"TQK7", QType::GGUF_TQK7},
                       {"TQP5", QType::GGUF_TQP5},   {"TQP6", QType::GGUF_TQP6},
-                      {"TQP7", QType::GGUF_TQP7}};
+                      {"TQP7", QType::GGUF_TQP7},   {"T3_2 beside P5_1", QType::GGUF_T3_2}};
 
         for (const auto& [name, format] : routed) {
             for (const int k : ks) {

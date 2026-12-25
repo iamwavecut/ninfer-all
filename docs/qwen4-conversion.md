@@ -81,6 +81,63 @@ for UD-IQ4_XS with the BF16 table: 6.273 against 5.735 on the Chinese reference,
 1.656 on code. The weights' formats differ (Q3_K_XL against IQ4_XS), so these numbers mix the
 fine-tune with its quantization.
 
+### From TernaryNet's GGUFs
+
+[TernaryNet/T-Qwen4-35B-A3B-GGUF](https://huggingface.co/TernaryNet/T-Qwen4-35B-A3B-GGUF) stores the routed experts
+in ternary blocks, and its more frequent ones in blocks of five levels
+([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)), of matrices rotated on their input side as
+[Gyro's](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs) are, here each 512 consecutive values
+together. The same recipe converts them:
+
+```bash
+hf download TernaryNet/T-Qwen4-35B-A3B-GGUF --local-dir models/T-Qwen4-35B-A3B-GGUF \
+  --include 'T-Qwen4-35B-A3B-8.9GB-*' --include mmproj-T-Qwen4-35B-A3B-BF16.gguf
+
+python3 -m tools.convert --model models/Qwen4-35B-A3B \
+  --recipe qwen3_8_flash_next_gguf --components text,vision,mtp \
+  --source gguf=models/T-Qwen4-35B-A3B-GGUF/T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf \
+  --source ngram=models/T-Qwen4-35B-A3B-GGUF/T-Qwen4-35B-A3B-8.9GB-00002-of-00002.gguf \
+  --source vision=models/T-Qwen4-35B-A3B-GGUF/mmproj-T-Qwen4-35B-A3B-BF16.gguf \
+  --device cpu --rows-per-chunk 65536 \
+  --name t-qwen4-35b-a3b --proposal --out models/T-Qwen4-35B-A3B-8.9GB-ninfer-v3.ninfer
+```
+
+That artifact is 11.8 GB. Its n-gram table is the repository's second shard: the table command above
+with `--source ngram=` that shard writes it, 21.8 GB in Q8_0.
+
+- The routed experts keep their blocks. A layer's two stacks (`_exps` and `_exps_hi`, which its maps
+  place) become one bank of `gguf_t3_2` and `gguf_p5_1` matrices in the order of the expert numbers.
+- The matrices of 27 and 81 levels become Q5_0 and Q8_0 with the same values: a block repeats its one
+  scale for each 32 values. The output head's two tiers become one Q8_0 matrix in the order of the
+  tokens.
+- The rotated hyper-connection matrices return to the plain basis and are quantized to Q8_0 by
+  ggml's reference rounding.
+- The other rotated matrices (attention, Gated DeltaNet and the shared expert) keep their basis. The
+  engine rotates their inputs, 1,024 values together for the mixers and 512 for the shared expert.
+
+These files run on one GPU, or in pipeline stages over several (`--devices`). The engine refuses them
+with `--tensor-parallel`, `--expert-residency host` or `disk`, or a loop adapter.
+
+One request, greedy, 256 tokens after prompts of 4,068 and 64,019 tokens, `--max-context 70000`, the
+IQ4_NL n-gram table (2026-12-25); beside it TernaryNet's llama.cpp (tag `t-qwen4-v1.1-7e92780`,
+`llama-bench` with flash attention, prompts of 4,096 and 64,000 tokens) on the same cards and file:
+
+| Card | Program | Prompt, tok/s | Decode, tok/s |
+|---|---|---:|---:|
+| RTX 3090, 350 W | NInfer, the default drafts | 6,560 / 6,190 | 245.6 / 252.5 |
+| | NInfer, `--spec none` | 6,660 / 6,400 | 155.2 / 162.9 |
+| | TernaryNet's llama.cpp | 3,725 / 3,439 | 188.3 / 166.4 |
+| RTX 3060, 170 W | NInfer | 2,370 / 2,190 | 83.8 / 86.7 |
+| | TernaryNet's llama.cpp | 1,727 / 1,474 | 106.1 / 93.3 |
+
+Without drafts NInfer decodes this file slower than TernaryNet's program, by 18% after 4,068 tokens on
+the RTX 3090 and by 21% on the RTX 3060, and slower than its own UD-IQ1_S artifact (199.4 tok/s on the
+RTX 3090): the rotations take about 0.9 ms of a token there. On the RTX 3060 this context leaves no
+room for the drafting state, so the default runs without drafts there.
+
+Perplexity over the first 40 KB of WikiText in windows of 4,096 tokens agrees with that program: a mean
+window NLL of 1.9011 against its 1.8987. Two RTX 3060 as pipeline stages gave the same text as one.
+
 ### From the safetensors checkpoint
 
 Two recipes read the release's safetensors. Both write the attention, Gated DeltaNet and embedding

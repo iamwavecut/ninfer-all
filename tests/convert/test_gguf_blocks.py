@@ -44,6 +44,8 @@ GGML_BLOCKS = {
     147: (128, 42),
     148: (128, 50),
     149: (128, 58),
+    64: (128, 40),
+    67: (512, 108),
 }
 
 
@@ -946,3 +948,90 @@ def test_muse_trits_preserve_two_log_scales_and_all_subgroup_gains(tmp_path):
     write_gguf(path, {"general.architecture": "qwen35moe"}, [("w", (3, 512), 144, bytes(408))])
     with GGUFFile(path) as gguf:
         assert gguf.info("w").type_name == "TQ2_T"
+
+
+def _digit(byte: int, base: int, place: int, fraction: int = 0) -> int:
+    """Digit `place` of a byte that holds a fraction of 256 in base `base`."""
+
+    return (byte * base**place % 256) * base // 256
+
+
+def _trit(part_qs, part_qh, value: int) -> int:
+    """Digit 0 .. 2 of one value of a 128-value group, as the fork's ggml-common.h describes it."""
+
+    c, i, k = value // 32, value % 32 // 4, value % 4
+    if i <= 4:
+        return _digit(int(part_qs[4 * c + k]), 3, i)
+    if i <= 6:
+        return _digit(int(part_qs[16 + 2 * c + i - 5]), 3, k)
+    if k < 2:
+        return _digit(int(part_qs[16 + 2 * c + k]), 3, 4)
+    return _digit(int(part_qh[c // 2]), 3, 2 * (c % 2) + k - 2)
+
+
+def _trit_bytes(rng, shape: tuple[int, ...], digits: int) -> np.ndarray:
+    """Bytes a writer makes of `digits` base-3 digits: ceil(256 q / 3^digits)."""
+
+    q = rng.integers(0, 3**digits, size=shape)
+    return ((q * 256 + 3**digits - 1) // 3**digits).astype(np.uint8)
+
+
+def test_t3_2_and_p5_1_values_follow_the_fork_s_layout():
+    rng = np.random.default_rng(41)
+    t3 = np.concatenate([rng.integers(0, 256, size=(3, 4), dtype=np.uint8),
+                         _trit_bytes(rng, (3, 8), 4), _trit_bytes(rng, (3, 96), 5)], axis=1)
+    t3[0, 1] = 0
+    values = gguf_blocks.dequantize_t3_2(t3.reshape(1, -1)).reshape(3, 512)
+    for block in range(3):
+        for value in range(512):
+            s = value // 128
+            trit = _trit(t3[block, 12 + 24 * s:], t3[block, 4 + 2 * s:], value % 128)
+            code = int(t3[block, s])
+            scale = np.float32(2.0 ** ((code - 328) / 32)) if code else np.float32(0)
+            assert values[block, value] == np.float32(trit - 1) * scale
+
+    p5 = np.empty((3, 40), dtype=np.uint8)
+    codes = rng.integers(0, 5, size=(3, 4, 8, 4))  # chunk, digit row, lane
+    for block in range(3):
+        word = 0
+        for c in range(4):
+            for j in range(4):
+                u = [int(x) for x in codes[block, c, :, j]]
+                a, b = (-(-(25 * x + 5 * y + z) * 128 // 125) for x, y, z in (u[:3], u[3:6]))
+                pair = -(-(5 * u[6] + u[7]) * 32 // 25)
+                p5[block, 8 * c + j] = a << 1 | pair & 1
+                p5[block, 8 * c + 4 + j] = b << 1 | pair >> 1 & 1
+                word |= (pair >> 2) << (12 * c + 3 * j)
+        p5[block, 32:38] = np.frombuffer(word.to_bytes(6, "little"), dtype=np.uint8)
+    scales = np.array([0.5, -0.0123, 3.0], dtype="<f2")
+    p5[:, 38:] = scales.view(np.uint8).reshape(3, 2)
+    values = gguf_blocks.dequantize_p5_1(p5.reshape(1, -1)).reshape(3, 128)
+    want = (codes.reshape(3, 128) - 2).astype(np.float32) * scales.astype(np.float32)[:, None]
+    assert np.array_equal(values, want)
+
+
+@pytest.mark.parametrize("type_id,parts,size,presented", [(66, 3, 80, 6), (68, 4, 108, 8)])
+def test_types_of_27_and_81_levels_keep_their_values(tmp_path, type_id, parts, size, presented):
+    rng = np.random.default_rng(43)
+    rows, columns = 4, 256
+    blocks = np.zeros((rows * columns // 128, size), dtype=np.uint8)
+    scales = rng.uniform(-0.1, 0.1, size=len(blocks)).astype("<f2")
+    blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
+    # (five-digit bytes, four-digit bytes) of each part, the most significant first.
+    layout = [(4, 2), (28, 52), (56, 54), (80, 104)][:parts]
+    want = np.zeros((len(blocks), 128), dtype=np.int64)
+    for qs, qh in layout:
+        blocks[:, qs:qs + 24] = _trit_bytes(rng, (len(blocks), 24), 5)
+        blocks[:, qh:qh + 2] = _trit_bytes(rng, (len(blocks), 2), 4)
+        want = want * 3 + np.array([[_trit(block[qs:], block[qh:], value) - 1 for value in range(128)]
+                                    for block in blocks])
+    path = tmp_path / "levels.gguf"
+    write_gguf(path, {"general.architecture": "qwen4moe"},
+               [("w", (rows, columns), type_id, blocks.tobytes())])
+    with GGUFFile(path) as gguf:
+        assert gguf.info("w").type_id == presented and gguf.stored_type("w") == type_id
+        stored = gguf.read_blocks("w")
+        values = gguf_blocks.dequantize_blocks(presented, stored).numpy().reshape(-1, 128)
+        assert np.array_equal(values, want.astype(np.float32) * scales.astype(np.float32)[:, None])
+        # A range inside a stored block reads as the same bytes of the whole.
+        assert np.array_equal(gguf.read_blocks("w", 1, 3), stored[1:3])
