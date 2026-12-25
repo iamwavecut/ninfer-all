@@ -317,7 +317,10 @@ A Tesla V100 32 GB with four slots, bursts of equal requests, chat / code: one c
 What it costs with eight slots: the CUDA graphs are ready 1.0 s later on the RTX 5090, 1.2 s on the
 RTX 4090, 2.2 s on the RTX 3090, 2.3 s on the A5000 and 7.6 s on the Quadro, and the automatic KV pool
 holds 171,328 tokens instead of 201,856, 50,496 instead of 76,224, 53,120 instead of 79,040, 52,608
-instead of 78,464 and 27,712 instead of 52,928. `--spec none` gives both back.
+instead of 78,464 and 27,712 instead of 52,928. Those builds kept 10 MiB for a class of graphs on
+Ampere and Ada. The 16 MiB that newer drivers need take about 2,600 tokens more: Qwen3.8-27B
+GSQ-RCO IQ3_S on an RTX 3090 holds 118,400 tokens with drafts and 144,128 without. `--spec none`
+gives both back.
 
 ### Up to 64 requests at once
 

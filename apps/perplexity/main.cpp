@@ -100,7 +100,8 @@ struct Options {
     ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Device;
     // LoRA adapters (at their scales) and control vectors the scored model runs with.
     ninfer::product::SteeringFlags steering;
-    // --iq1m-experts (scoring computes every row, so the prefill tail does not apply).
+    // --iq1m-experts and --bos-expert-guard (scoring computes every row, so the prefill tail does
+    // not apply).
     ninfer::product::PromptRouteFlags prompt_routes;
     bool mtp_experts_q4                 = false;
     bool gdn_state_fp16                 = false;
@@ -147,12 +148,13 @@ std::string usage_text() {
            "       [--ngram-table PATH] [--ngram-residency disk|ram|ram-hot] [--ngram-lock]\n"
            "       [--ngram-io buffered|direct|mmap] [--ngram-io-depth N] [--ngram-ram-mib N]\n"
            "       [--ngram-hot-profile PATH] [--no-ngram-table] [--ngram-dedupe on|off]\n"
-           "       [--iq1m-experts matrix|vector]\n"
+           "       [--iq1m-experts matrix|vector] [--bos-expert-guard] (DeepSeek-V4.1-Flash-1214)\n"
            "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
-           "       [--loop-halt-threshold X|auto]   (LoopCD and the halting head score every token;\n"
+           "       [--loop-halt-threshold X|auto]   (LoopCD and the halting head score every "
+           "token;\n"
            "       --loop-early-exit and --loop-scope change decode steps only and do not apply)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
            "sk4v4|sk4v2|sk2v2|mxfp8]\n"
