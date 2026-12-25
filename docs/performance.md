@@ -19,7 +19,7 @@ The [measurement reports](#measurement-pages) cover other builds, power limits, 
 | Reference | Use this page to |
 |---|---|
 | [Qwen4 results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html) | Compare expert placement, context length and drafting. See also the [release checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html). |
-| [Ternary Bonsai results](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) | Compare generations 2 and 2.5 by card, context and drafter. |
+| [Ternary Bonsai results](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) | Compare generations 2 and 2.5, and the smaller sizes, by card, context and drafter. |
 | [Qwen results](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html) | Compare Qwen3.8 dense weights, loop adapters and Qwen3.6 MoE. |
 | [Flash-Next and Edge0 results](https://iamwavecut.github.io/ninfer-all/docs/performance-flash.html) | Compare expert placements and prompt lengths. |
 | [Muse Glimmer results](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#measurements) | Choose a draft width for one request or compare 1 to 64 clients on eight GPUs. |

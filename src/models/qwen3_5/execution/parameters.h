@@ -196,7 +196,7 @@ struct TextParameters {
     Weight token_embedding;
     // A token table stored in the rotated basis (T2) is restored after the gather with the
     // hidden-width sign vector; empty for an ordinary table.
-    Tensor token_embedding_signs;
+    HadamardSigns token_embedding_signs;
     LinearParameters output_head;
     // Tensor parallelism: every rank's rows of the output head, for decode and verification.
     HeadShares output_head_shares;

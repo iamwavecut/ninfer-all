@@ -41,6 +41,8 @@ constexpr Geometry kQwen35{"qwen3_6_35b_a3b", 2048, 32, true};
 // The shapes of Qwen3.5's smaller releases, on the kernels that read their geometry at run time.
 constexpr Geometry kQwen9{"qwen3_5_9b", 4096, 32, false};
 constexpr Geometry kQwen4Parent{"qwen3_5_4b_parent", 2560, 32, true};
+// The 4B with its A and B weights apart, as Ternary Bonsai 2 stores them.
+constexpr Geometry kQwen4{"qwen3_5_4b", 2560, 32, false};
 constexpr Geometry kQwen2{"qwen3_5_2b", 2048, 16, false};
 constexpr Geometry kQwen08Parent{"qwen3_5_0_8b_parent", 1024, 16, true};
 constexpr std::array kRuntimeGeometries{&kQwen9, &kQwen4Parent, &kQwen2, &kQwen08Parent};
@@ -716,9 +718,9 @@ int verify_plan_across_sm_counts() {
 
 // gdn_norm_gating_proj_rotated must write g and beta word for word as gdn_norm_gating_proj does,
 // and h as gdn_norm_gating_proj followed by hadamard_transform, on every norm/control route.
-int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecutionView execution) {
+int run_rotated_norm_case(const Geometry& geometry, int block, std::int32_t tokens,
+                          std::uint32_t seed, DeviceExecutionView execution) {
     constexpr float kEps               = 1.0e-6f;
-    const Geometry& geometry           = kQwen27;
     const std::size_t h_elements       = std::size_t(geometry.hidden) * tokens;
     const std::size_t control_elements = std::size_t(geometry.heads) * tokens;
     std::vector<float> x(h_elements), norm_weight(geometry.hidden), signs(geometry.hidden);
@@ -750,9 +752,9 @@ int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
     h_rotated.fill(0xff);
     g_rotated.fill(0xff);
     beta_rotated.fill(0xff);
+    const HadamardSigns ts{Tensor(device_signs.p, DType::BF16, {geometry.hidden}), block};
     Tensor tx(device_x.p, DType::BF16, {geometry.hidden, tokens}),
         tn(device_norm.p, DType::BF16, {geometry.hidden}),
-        ts(device_signs.p, DType::BF16, {geometry.hidden}),
         ta(device_a_log.p, DType::FP32, {geometry.heads}),
         td(device_dt_bias.p, DType::FP32, {geometry.heads});
     Tensor thp(h_primal.p, DType::BF16, {geometry.hidden, tokens}),
@@ -775,7 +777,8 @@ int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
     ops::gdn_norm_gating_proj_rotated(tx, tn, kEps, wa, wb, ta, td, ts, workspace, thr, tgr, tbr,
                                       execution);
     cuda_synchronize(execution.stream);
-    const std::string label = "gdn_norm_gating_proj_rotated T=" + std::to_string(tokens);
+    const std::string label = "gdn_norm_gating_proj_rotated D=" + std::to_string(geometry.hidden) +
+                              " block=" + std::to_string(block) + " T=" + std::to_string(tokens);
     int failures            = verify_exact((label + " h").c_str(),
                                            from_device<std::uint16_t>(h_rotated.data(), h_elements),
                                            from_device<std::uint16_t>(h_composed, h_elements));
@@ -792,10 +795,11 @@ int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
 // A non-null vector_input leaves h, g and beta word for word as they are without it, and holds
 // exactly the q8_1 vector activation gguf::quantize_vector_activation makes of that h, in the
 // planar or the transposed form, on the fused route and on the routes that quantize the h they
-// wrote; `rotated` runs gdn_norm_gating_proj_rotated, whose h is in the rotated basis. A parent
+// wrote; a `block` runs gdn_norm_gating_proj_rotated, whose h is in the rotated basis. A parent
 // geometry runs the overload of one [a; b] parent weight (the 35B's storage), never rotated.
 int run_vector_input_case(const Geometry& geometry, std::int32_t tokens, std::uint32_t seed,
-                          DeviceExecutionView execution, bool rotated, bool transposed) {
+                          DeviceExecutionView execution, int block, bool transposed) {
+    const bool rotated                 = block != 0;
     constexpr float kEps               = 1.0e-6f;
     const std::size_t h_elements       = std::size_t(geometry.hidden) * tokens;
     const std::size_t control_elements = std::size_t(geometry.heads) * tokens;
@@ -852,7 +856,7 @@ int run_vector_input_case(const Geometry& geometry, std::int32_t tokens, std::ui
                               256);
     DeviceBuffer scratch(capacity);
     WorkspaceArena workspace(DeviceSpan{scratch.p, capacity});
-    const Tensor ts(device_signs.p, DType::BF16, {geometry.hidden});
+    const HadamardSigns ts{Tensor(device_signs.p, DType::BF16, {geometry.hidden}), block};
     const auto run = [&](Tensor& h, Tensor& g, Tensor& beta, void* vector_input) {
         if (geometry.parent_weight) {
             ops::gdn_norm_gating_proj(tx, tn, kEps, wab, ta, td, workspace, h, g, beta, execution,
@@ -967,19 +971,39 @@ int main() {
                                              tokens == 15);
 
     for (int tokens : {1, 2, 3, 8, 14, 15, 28, 29, 64, 200, 1024})
-        failures += run_rotated_norm_case(tokens, 0x9000u + tokens, norm_execution);
+        failures += run_rotated_norm_case(kQwen27, 1024, tokens, 0x9000u + tokens, norm_execution);
+
+    // The rotations of the 9B, 4B and 2B follow the norm and control kernels.
+    struct Rotated {
+        const Geometry* geometry;
+        int block;
+    };
+
+    for (const auto& [geometry, block] :
+         {Rotated{&kQwen9, 4096}, Rotated{&kQwen4, 512}, Rotated{&kQwen2, 512}}) {
+        for (int tokens : {1, 2, 3, 8, 29, 200}) {
+            failures +=
+                run_rotated_norm_case(*geometry, block, tokens, 0x9200u + tokens, norm_execution);
+        }
+    }
     // T 1 and 2 take the fused routes' one- and two-token tiles, 3 and 8 their two-token tile with
-    // a partial last one, 64 a route that quantizes the h it wrote; only the 27B has a rotated
-    // form.
+    // a partial last one, 64 a route that quantizes the h it wrote.
     for (const Geometry* geometry :
          {&kQwen27, &kQwen35, &kQwen9, &kQwen4Parent, &kQwen2, &kQwen08Parent}) {
         for (int tokens : {1, 2, 3, 8, 64}) {
-            for (const bool rotated : {false, true}) {
-                if (rotated && geometry != &kQwen27) continue;
-                for (const bool transposed : {false, true}) {
-                    failures += run_vector_input_case(*geometry, tokens, 0x9400u + tokens,
-                                                      norm_execution, rotated, transposed);
-                }
+            for (const bool transposed : {false, true}) {
+                failures += run_vector_input_case(*geometry, tokens, 0x9400u + tokens,
+                                                  norm_execution, 0, transposed);
+            }
+        }
+    }
+
+    for (const auto& [geometry, block] : {Rotated{&kQwen27, 1024}, Rotated{&kQwen9, 4096},
+                                          Rotated{&kQwen4, 512}, Rotated{&kQwen2, 512}}) {
+        for (int tokens : {1, 2, 3, 8, 64}) {
+            for (const bool transposed : {false, true}) {
+                failures += run_vector_input_case(*geometry, tokens, 0x9600u + tokens,
+                                                  norm_execution, block, transposed);
             }
         }
     }

@@ -667,27 +667,10 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
                                    const Weight& a_weight, const Weight& b_weight,
                                    const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws,
                                    Tensor& g, Tensor& beta, DeviceExecutionView execution,
-                                   const Tensor* signs, void* vector_input, bool transposed) {
+                                   const HadamardSigns* signs, void* vector_input,
+                                   bool transposed) {
     const Bf16GdnGatingProblem problem{g.ne[0], x.ne[0], x.ne[1]};
     const Bf16GdnNormGatingPlan plan = bf16_gdn_norm_gating_resolve_plan(problem);
-    if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt27) {
-        bf16_gdn_norm_gating_proj_27_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
-                                            dt_bias, g, beta, signs, execution.stream,
-                                            vector_input, transposed);
-        return;
-    }
-    if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt35) {
-        bf16_gdn_norm_gating_proj_35_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
-                                            dt_bias, g, beta, signs, execution.stream,
-                                            vector_input, transposed);
-        return;
-    }
-    if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimtRuntime && signs == nullptr) {
-        bf16_gdn_norm_gating_proj_runtime_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
-                                                 dt_bias, g, beta, execution.stream, vector_input,
-                                                 transposed);
-        return;
-    }
     // The other routes quantize the h they wrote, in its final basis.
     const auto quantize = [&] {
         if (vector_input != nullptr) {
@@ -696,10 +679,35 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
                                              transposed);
         }
     };
-    // The other routes finish the control projection from the primal h first.
     const auto rotate = [&] {
         if (signs != nullptr) { hadamard_transform(h, *signs, false, h, execution.stream); }
     };
+    if (plan.schedule != Bf16GdnNormGatingScheduleId::Composed) {
+        const bool runtime = plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimtRuntime;
+        // The 27B's and the 35B-A3B's kernels turn h themselves in blocks of 1,024. Other rotations
+        // follow the kernel, which then writes the primal h alone.
+        const bool turns  = signs != nullptr && signs->block == 1024 && !runtime;
+        const bool behind = signs != nullptr && !turns;
+        const auto* inner = turns ? signs : nullptr;
+        void* const q8    = behind ? nullptr : vector_input;
+        if (runtime) {
+            bf16_gdn_norm_gating_proj_runtime_launch(x, norm_weight, eps, h, a_weight, b_weight,
+                                                     A_log, dt_bias, g, beta, execution.stream, q8,
+                                                     transposed);
+        } else {
+            const auto launch = plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt27
+                                    ? bf16_gdn_norm_gating_proj_27_launch
+                                    : bf16_gdn_norm_gating_proj_35_launch;
+            launch(x, norm_weight, eps, h, a_weight, b_weight, A_log, dt_bias, g, beta, inner,
+                   execution.stream, q8, transposed);
+        }
+        if (behind) {
+            rotate();
+            quantize();
+        }
+        return;
+    }
+    // The composed route finishes the control projection from the primal h first.
     rmsnorm(x, norm_weight, eps, true, h, execution.stream);
     execute_resolved(plan.control, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
                      execution);

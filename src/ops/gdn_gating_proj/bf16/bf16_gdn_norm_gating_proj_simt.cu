@@ -117,10 +117,9 @@ __global__ __launch_bounds__(Threads) void gdn_norm_gating_simt(
                 for (int j = 0; j < 8; ++j) {
                     v[j] = __bfloat162float(__float2bfloat16_rn(xv[j] * inverse[t] * (1 + nv[j])));
                 }
-                hadamard_quarter_forward_store<Quantize>(v, signs + block_base,
-                                                         h + row + block_base, transform[group],
-                                                         quarter, lane, [] { __syncthreads(); },
-                                                         q8, first + t, block_base);
+                hadamard_unit_store<Quantize>(
+                    v, signs + block_base, h + row + block_base, transform[group], quarter, lane,
+                    [] { __syncthreads(); }, q8, first + t, block_base);
             } else {
                 __syncthreads();
                 __syncthreads();
@@ -152,12 +151,14 @@ __global__ __launch_bounds__(Threads) void gdn_norm_gating_simt(
     }
 }
 
-// Rows, Heads: as the kernel's. The launch-time geometry takes no signs.
+// Rows, Heads: as the kernel's. The launch-time geometry takes no signs, and the others only signs
+// of blocks of 1,024.
 template <int Rows, int Heads, int ThreadsPerToken>
 void launch_norm_gating_simt(const Tensor& x, const Tensor& norm_weight, float eps, Tensor& h,
                              const Weight& a_weight, const Weight& b_weight, const Tensor& alog,
-                             const Tensor& bias, Tensor& g, Tensor& beta, const Tensor* signs,
-                             cudaStream_t stream, void* vector_input, bool transposed) {
+                             const Tensor& bias, Tensor& g, Tensor& beta,
+                             const HadamardSigns* signs, cudaStream_t stream, void* vector_input,
+                             bool transposed) {
     const int rows    = a_weight.k;
     const int heads   = a_weight.n;
     const auto q8     = gguf::make_q8_sink(vector_input, rows, x.ne[1], transposed);
@@ -207,8 +208,8 @@ void launch_norm_gating_simt(const Tensor& x, const Tensor& norm_weight, float e
 void bf16_gdn_norm_gating_proj_27_launch(const Tensor& x, const Tensor& norm_weight, float eps,
                                          Tensor& h, const Weight& a_weight, const Weight& b_weight,
                                          const Tensor& alog, const Tensor& bias, Tensor& g,
-                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
-                                         void* vector_input, bool transposed) {
+                                         Tensor& beta, const HadamardSigns* signs,
+                                         cudaStream_t stream, void* vector_input, bool transposed) {
     launch_norm_gating_simt<5120, 48, 512>(x, norm_weight, eps, h, a_weight, b_weight, alog, bias,
                                            g, beta, signs, stream, vector_input, transposed);
 }
@@ -216,8 +217,8 @@ void bf16_gdn_norm_gating_proj_27_launch(const Tensor& x, const Tensor& norm_wei
 void bf16_gdn_norm_gating_proj_35_launch(const Tensor& x, const Tensor& norm_weight, float eps,
                                          Tensor& h, const Weight& a_weight, const Weight& b_weight,
                                          const Tensor& alog, const Tensor& bias, Tensor& g,
-                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
-                                         void* vector_input, bool transposed) {
+                                         Tensor& beta, const HadamardSigns* signs,
+                                         cudaStream_t stream, void* vector_input, bool transposed) {
     launch_norm_gating_simt<2048, 32, 256>(x, norm_weight, eps, h, a_weight, b_weight, alog, bias,
                                            g, beta, signs, stream, vector_input, transposed);
 }

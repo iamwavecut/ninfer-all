@@ -66,14 +66,15 @@ ops::WeightInput Model::rotated_input(WeightUseId id) const {
     ops::WeightInput result{parameter.view, use.policy, use.activation_input_divisor};
     if (use.hadamard_signs) {
         const auto& signs = weight(*use.hadamard_signs).view;
-        if (signs.shape.size() != 1 || parameter.view.shape.size() != 2 ||
-            use.hadamard_begin + parameter.view.shape[1] > signs.shape[0]) {
+        if (parameter.view.shape.size() != 2 ||
+            use.hadamard_begin + parameter.view.shape[1] > weight_element_count(signs.shape)) {
             throw std::invalid_argument(parameter.name + "@" + use.input +
                                         ": Hadamard signs must cover the input width");
         }
-        result.hadamard_signs = replicas_.on_rank(bound_, *use.hadamard_signs, parameter.rank)
-                                    .slice(0, static_cast<std::int32_t>(use.hadamard_begin),
-                                           static_cast<std::int32_t>(parameter.view.shape[1]));
+        result.hadamard_signs = {replicas_.on_rank(bound_, *use.hadamard_signs, parameter.rank)
+                                     .slice(0, static_cast<std::int32_t>(use.hadamard_begin),
+                                            static_cast<std::int32_t>(parameter.view.shape[1])),
+                                 static_cast<std::int32_t>(hadamard_block(signs.shape))};
     }
     if (use.input_columns) {
         result.input_columns = replicas_.on_rank(bound_, *use.input_columns, parameter.rank);

@@ -47,13 +47,19 @@ struct RpbhUse {
     }
 };
 
+// The values of one transform block of a Hadamard sign vector stored with `shape`: [K] for blocks
+// of 1,024, or [K / block, block].
+[[nodiscard]] inline std::uint64_t hadamard_block(std::span<const std::uint64_t> shape) noexcept {
+    return shape.size() == 2 ? shape[1] : 1024;
+}
+
 struct WeightUse {
     std::string input;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     std::optional<float> activation_input_divisor;
-    // BF16 sign vector of a Hadamard-rotated matrix, bound as its own device weight. The Use reads
-    // its K elements from `hadamard_begin`: a tensor-parallel piece of a matrix's columns turns its
-    // own whole 1024-column blocks of the input.
+    // BF16 sign vector of a Hadamard-rotated matrix (hadamard_block), bound as its own device
+    // weight. The Use reads its K elements from `hadamard_begin`: a tensor-parallel piece of a
+    // matrix's columns turns its own whole blocks of the input.
     std::optional<WeightId> hadamard_signs;
     std::uint64_t hadamard_begin = 0;
     // INT32 [K] input gather of a GGUF matrix stored over permuted input columns.

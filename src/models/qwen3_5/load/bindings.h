@@ -156,6 +156,8 @@ private:
                   const std::vector<std::string>& inputs, bool whole_gathers = true,
                   bool whole_signs = true);
     // One device weight per distinct sign binding, however many Uses name it.
+    // The transform block of a stored sign vector (hadamard_block).
+    [[nodiscard]] std::uint64_t signs_block(const artifact::Binding& signs) const;
     WeightId hadamard_signs(const artifact::Binding& binding, std::uint64_t width,
                             const std::string& use);
     // One device weight per distinct input-gather binding, the same way.
