@@ -269,8 +269,9 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
     WorkspaceArena workspace(
         ops::hyper_connection_read_workspace_bytes(kStreams, kHidden, kLowrank, tokens));
 
-    const auto order = decode ? ops::HyperConnectionOrder::Decode
-                              : ops::HyperConnectionOrder::Profiled;
+    const auto order = !decode      ? ops::HyperConnectionOrder::Profiled
+                       : tokens > 8 ? ops::HyperConnectionOrder::DecodeColumns
+                                    : ops::HyperConnectionOrder::Decode;
     const auto run = [&](cudaStream_t stream) {
         if (fused) {
             // Reuse the previous inject plane as the next read's output, as the Engine does.
@@ -597,6 +598,22 @@ int main() {
         }
     }
     ops::install_device_route_profile(saved);
+    // Independent columns past eight in one call, each with the bits of a call of its own: every
+    // group width, the cut last group and the widest call, in each matrix format, with the final
+    // mixer, a BF16 inject beside Q8_0 matrices, values outside the 12-bit codes and graph replays.
+    for (const int hidden : {2048, 2560, 5120}) {
+        use_geometry(hidden, hidden / 8);
+        for (const int tokens : {8, 9, 11, 17, 24, 27, 33, 64}) {
+            if (hidden == 5120 && tokens > 17) { continue; }
+            const std::uint32_t seed = 9100u + hidden + tokens;
+            const bool graph = tokens == 17, fused = tokens % 2 == 1;
+            failures += run_case(tokens, true, graph, seed, fused, true, false, false, false, true);
+            failures += run_case(tokens, true, graph, seed, fused, true, true, false, false, true);
+            failures += run_case(tokens, true, graph, seed, fused, true, false, false, false, true,
+                                 kAll, tokens == 9);
+        }
+        failures += run_case(20, true, false, 9300u + hidden, true, false, true, false, true, true);
+    }
 
     // The narrow launches an sm_90+ card's route profile may name in place of the cluster pair, per
     // matrix format and geometry (an older card runs them above): separate and fused, under graphs
