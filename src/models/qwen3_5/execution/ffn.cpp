@@ -148,7 +148,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
     if (rotated_dense(p) && !partial) {
         return input_q8 + rotated_dense_workspace_bytes(p, first, last, wide_verification);
     }
-    if (is_gguf(gu.qtype) || partial) {
+    if (is_gguf(gu.qtype) || p.up || partial) {
         // A share rotates its input and its SwiGLU output when its parameters are rotated.
         WorkspaceLayoutBuilder layout;
         const std::int32_t rows = p.up ? gu.n : gu.n / 2;
@@ -319,7 +319,7 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
     }
     const auto& gu   = p.gate_up.weight;
     const auto& down = p.down.weight;
-    if (is_gguf(gu.qtype)) {
+    if (is_gguf(gu.qtype) || p.up) {
         Tensor activation = workspace.alloc(DType::BF16, {p.up ? gu.n : gu.n / 2, columns});
         {
             auto call = workspace.scope();

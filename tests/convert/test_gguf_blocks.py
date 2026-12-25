@@ -575,7 +575,7 @@ def test_a_rotated_text_tower_rotates_every_projection():
     from dataclasses import replace
 
     from tools.convert.rotated_gguf import HEADER
-    from tools.convert.sources.gguf import TYPE_TQ1_0
+    from tools.convert.sources.gguf import TYPE_BF16, TYPE_TQ1_0
 
     gguf = _header(TYPE_Q8_0)
     names = [name for name in gguf.tensors if name.startswith("blk.") and name.endswith((
@@ -606,6 +606,14 @@ def test_a_rotated_text_tower_rotates_every_projection():
     gguf.kv |= {"prism.hadamard.weight_names": names + ["output.weight"],
                 "prism.hadamard.sign_mode": "identity"}
     assert "output.weight" in gguf_blocks.text_rotation(gguf).names
+    gate = gguf.tensors["blk.3.ffn_gate.weight"]
+    gguf.tensors["blk.3.ffn_gate.weight"] = replace(gate, type_id=TYPE_BF16)
+    with pytest.raises(ValueError, match="blk.3.ffn_up.weight of one type"):
+        gguf_blocks.text_rotation(gguf)
+    gguf.tensors["blk.3.ffn_gate.weight"] = gate
+    # The rotated kernels take the 27B's sizes.
+    with pytest.raises(ValueError, match="the 27B's sizes"):
+        gguf_blocks.text_rotation(gguf, replace(gguf_blocks.QWEN3_8_27B, hidden=4096))
 
 
 def test_a_block_count_may_include_the_absent_mtp_block():

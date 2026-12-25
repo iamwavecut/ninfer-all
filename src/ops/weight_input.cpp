@@ -155,25 +155,36 @@ bool stq_parent(const WeightInput& input) {
            is_stq(input.weight.parts.front().parent->geometry.format);
 }
 
-// The parts of an input projection, one per logical input: GGUF or STQ parts, merged where
+bool bf16_parent(const WeightInput& input) {
+    return !input.weight.parts.empty() && input.weight.parts.front().parent != nullptr &&
+           input.weight.parts.front().parent->geometry.format == QType::BF16;
+}
+
+// The parts of an input projection, one per logical input: GGUF, BF16 or STQ parts, merged where
 // consecutive logical inputs continue one parent's rows into one output's rows, or a
-// tensor-parallel rank's pieces of another format, each its own device object.
+// tensor-parallel rank's pieces of another format, each its own device object. GGUF parts may
+// stand beside BF16 ones, as mixed-format files store them.
 PartProjectionWeights part_projection(std::span<const WeightInput> inputs,
                                       std::span<const std::int32_t> outputs,
                                       std::span<const std::int32_t> rows) {
     PartProjectionWeights result;
-    const bool gguf = gguf_parent(inputs.front());
+    const bool blocks = std::any_of(inputs.begin(), inputs.end(), gguf_parent);
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-        require(gguf_parent(inputs[i]) == gguf, "input projection: parts cannot mix formats");
+        const bool gguf = gguf_parent(inputs[i]);
+        const bool bf16 = bf16_parent(inputs[i]);
+        require(!blocks || gguf || bf16,
+                "input projection: GGUF parts stand beside BF16 ones only");
         auto part = single(inputs.subspan(i, 1));
         if (!gguf) { result.policy = part.policy; }
-        if (gguf && !result.parts.empty()) {
+        if ((gguf || bf16) && !result.parts.empty() &&
+            result.parts.back().weight.qtype == part.weight.qtype) {
             auto& last = result.parts.back();
-            const auto block = gguf_block_shape(last.weight.qtype);
+            const auto block             = gguf ? gguf_block_shape(last.weight.qtype)
+                                                : GgufBlockShape{1, sizeof(std::uint16_t)};
             const std::int64_t row_bytes = std::int64_t(last.weight.k / block.elements) * block.bytes;
             const auto* end = static_cast<const std::byte*>(last.weight.qdata) + last.weight.n * row_bytes;
-            if (part.weight.qtype == last.weight.qtype && part.weight.qdata == end &&
-                outputs[i] == last.output && rows[i] == last.row + last.weight.n) {
+            if (part.weight.qdata == end && outputs[i] == last.output &&
+                rows[i] == last.row + last.weight.n) {
                 last.weight.n += part.weight.n;
                 last.weight.shape[0] = last.weight.padded_shape[0] = last.weight.n;
                 continue;
@@ -233,8 +244,11 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                               !joins(inputs.last<2>());
     const bool share = dense_share || attention_share || whole_pieces;
     require(dense || moe || share, "input projection: unsupported logical projection geometry");
+    // BF16 rows of a GGUF, which only the attention projection has a one-parent route for.
+    const bool loose_bf16 = dense && std::all_of(inputs.begin(), inputs.end(), bf16_parent) &&
+                            !(attention && contiguous(concatenate_rows(inputs)));
     if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) ||
-        std::any_of(inputs.begin(), inputs.end(), stq_parent) || share) {
+        std::any_of(inputs.begin(), inputs.end(), stq_parent) || loose_bf16 || share) {
         require(dense || share, "input projection: GGUF and STQ parts need the dense geometry");
         const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
         const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);

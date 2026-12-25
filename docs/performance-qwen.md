@@ -528,13 +528,14 @@ tokens after a document of 4,066 or 64,020 tokens, tok/s, December 25, 2026:
 
 | Model | File, GiB | Prompt, 4K / 64K | Decode, 4K / 64K | With three MTP drafts, 4K / 64K | GPU memory left |
 |---|---:|---:|---:|---:|---:|
-| 9B | 5.97 | 2,240 / 1,640 | 55.4 / 41.9 | 112.6 / 72.5 | 3.1 GiB |
-| 4B | 2.98 | 3,810 / 2,340 | 95.0 / 61.0 | 165.3 / 95.4 | 6.1 GiB |
-| 2B | 1.48 | 8,610 / 6,050 | 197.9 / 137.8 | 268.3 / 181.4 | 9.1 GiB |
-| 0.8B | 0.60 | 15,200 / 8,620 | 370.5 / 203.9 | 459.3 / 272.4 | 9.9 GiB |
+| 9B | 5.97 | 2,240 / 1,640 | 55.5 / 41.9 | 109.8 / 73.2 | 3.1 GiB |
+| 4B | 2.98 | 3,820 / 2,340 | 95.1 / 61.0 | 163.4 / 95.4 | 6.1 GiB |
+| 2B | 1.48 | 8,640 / 6,070 | 198.0 / 137.8 | 283.6 / 200.3 | 9.1 GiB |
+| 0.8B | 0.60 | 15,200 / 8,680 | 369.5 / 204.3 | 414.1 / 257.8 | 9.9 GiB |
 
-The last column is what the runs with drafts left free. Without `--spec` these models draft with three
-MTP drafts too.
+The last column is what the runs with drafts left free. Drafting speed depends on the text: another
+build's answers to the same prompts gave 0.8B 459 / 272 tok/s and 2B 268 / 181. Without `--spec` these
+models draft with three MTP drafts too.
 
 Over six windows of 1,023 tokens of an English article, NInfer and llama.cpp b13710 give the same
 GGUFs these nats a token: 1.9471 and 1.9533 (9B), 2.1305 and 2.1261 (4B), 2.2895 and 2.2897 (2B),

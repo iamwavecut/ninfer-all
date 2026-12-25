@@ -404,6 +404,8 @@ def text_rotation(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> Rotation | No
 
     if not is_rotated(gguf):
         return None
+    if size != QWEN3_8_27B:
+        raise ValueError(f"{gguf.path}: a rotated text tower needs the 27B's sizes")
     rotation = read_rotation(gguf)
     projections = {
         name for name, (shape, _) in expected_tensors(False, size=size).items()
@@ -413,6 +415,10 @@ def text_rotation(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> Rotation | No
     if rotation.names - {"output.weight"} != projections:
         raise ValueError(f"{gguf.path}: the rotated matrices must be every text projection, with "
                          "or without the output head")
+    for layer in range(size.layers):
+        gate, up = (f"blk.{layer}.ffn_{half}.weight" for half in ("gate", "up"))
+        if gguf.info(gate).type_id != gguf.info(up).type_id:
+            raise ValueError(f"{gguf.path}: a rotated MLP needs {gate} and {up} of one type")
     if gguf.kv.get("prism.hadamard.gdn_v_grouped") is not True:
         raise ValueError(f"{gguf.path}: a rotated ssm_out needs its value heads in grouped order "
                          "(prism.hadamard.gdn_v_grouped)")
