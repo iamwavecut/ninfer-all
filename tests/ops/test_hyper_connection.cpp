@@ -331,17 +331,20 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
             Tensor one = t_stack.slice(2, c, 1);
             Tensor out = t_mixed.slice(1, c, 1);
             Tensor inj = t_weights.slice(1, c, 1);
+            Tensor* const into = with_inject ? &inj : nullptr;
             if (fused) {
                 ops::hyper_connection_write_read(one, t_y.slice(1, c, 1), inj, weights, kEps,
-                                                 workspace, out, &inj, nullptr);
+                                                 workspace, out, into, nullptr);
             } else {
-                ops::hyper_connection_read(one, weights, kEps, workspace, out, &inj, nullptr);
+                ops::hyper_connection_read(one, weights, kEps, workspace, out, into, nullptr);
             }
         }
         cuda_synchronize();
         if (from_device<float>(d_stack.data(), stack.size()) != batch_stack ||
             from_device<std::uint16_t>(d_mixed.data(), y.size()) != batch_mix ||
-            from_device<float>(d_weights.data(), previous.size()) != batch_inject) {
+            // Without inject rows only a fused call's previous values were set.
+            ((with_inject || fused) &&
+             from_device<float>(d_weights.data(), previous.size()) != batch_inject)) {
             std::cerr << label << " differs from independent decode columns\n";
             ++failures;
         }
@@ -613,6 +616,14 @@ int main() {
                                  kAll, tokens == 9);
         }
         failures += run_case(20, true, false, 9300u + hidden, true, false, true, false, true, true);
+        for (const int tokens : {3, 13, 16}) {
+            const std::uint32_t seed = 9400u + hidden + tokens;
+            const bool fused = tokens == 16;
+            failures += run_case(tokens, false, false, seed, fused, true, false, false, false, true);
+            failures += run_case(tokens, false, false, seed, fused, true, true, false, false, true);
+            failures += run_case(tokens, false, false, seed, fused, true, false, false, false, true,
+                                 kDown | kUp);
+        }
     }
 
     // The narrow launches an sm_90+ card's route profile may name in place of the cluster pair, per
