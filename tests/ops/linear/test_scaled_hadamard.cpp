@@ -174,7 +174,9 @@ int check(QType type, int k, int block, int t, int n = 7) {
 int main() {
     if (cuda_unavailable()) { return 77; }
     int failures = 0;
-    for (int t : {1, 8, 31, 32, 33}) { failures += check(QType::GGUF_TQ1_G, 6656, 512, t); }
+    for (int t : {1, 2, 3, 8, 31, 32, 33}) { failures += check(QType::GGUF_TQ1_G, 6656, 512, t); }
+    failures += check(QType::GGUF_TQ1_G, 512, 512, 3, 4097);
+    failures += check(QType::GGUF_TQ1_G, 512, 512, 7, 4097);
     failures += check(QType::GGUF_TQ1_G, 19968, 512, 1);
     failures += check(QType::GGUF_TQ1_G, 4096, 512, 34, 2049); // partial second slab
     failures += check(QType::GGUF_Q8_0, 6656, 512, 33);

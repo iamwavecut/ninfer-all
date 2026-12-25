@@ -109,6 +109,65 @@ __global__ void transform(const __nv_bfloat16* x, const float* factors, int k, f
 constexpr int kVectorColumns = 32;
 constexpr int kScratchBytes  = 32 << 20;
 
+// One warp decodes 256 trits in the order j, j+32, ... for each lane j.
+// Reuse each weight across the verification columns without changing their reduction.
+template <int Tile>
+__global__ void ternary_product(const Byte* w, int bytes, int n, int k, const float* x,
+                                const float* scale, float* out, int stride, int columns) {
+    const int r = int(blockIdx.x) * 4 + int(threadIdx.x) / 32;
+    if (r >= n) { return; }
+    const int lane = threadIdx.x % 32, half = lane / 16;
+    const int col   = int(blockIdx.y) * Tile;
+    const Byte* row = w + std::int64_t(r) * bytes;
+    x += std::int64_t(col) * k + lane;
+    float sum[Tile]{};
+    for (int i = 0; i < k; i += 256, row += 58) {
+        const int a = row[lane], b = row[32 + lane % 16], c = row[48 + lane % 4];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p     = j < 5 ? j : j == 7 && half ? lane % 16 / 4 : (j - 5) * 2 + half;
+            const int power = p == 0 ? 1 : p == 1 ? 3 : p == 2 ? 9 : p == 3 ? 27 : 81;
+            const float v   = digit(j < 5            ? a
+                                    : j == 7 && half ? c
+                                                     : b,
+                                    power) *
+                              magnitude(row, j * 2 + half);
+#pragma unroll
+            for (int t = 0; t < Tile; ++t) {
+                if (Tile == 1 || col + t < columns) {
+                    sum[t] = fmaf(v, x[t * k + i + 32 * j], sum[t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tile; ++t) {
+#pragma unroll
+        for (int d = 16; d; d /= 2) { sum[t] += __shfl_down_sync(0xffffffff, sum[t], d); }
+        if (lane == 0 && col + t < columns) {
+            out[std::int64_t(col + t) * stride + r] = sum[t] * scale[r];
+        }
+    }
+}
+
+// At the intermediate row counts, smaller tiles expose more warps to the device.
+// Long rows amortize the extra registers for eight columns on a wide verification.
+void ternary_vectors(const Byte* data, int bytes, int n, int k, const float* rotated,
+                     const float* scale, float* out, int stride, int columns, cudaStream_t stream) {
+    const auto run = [&]<int Tile>() {
+        const dim3 grid((n + 3) / 4, (columns + Tile - 1) / Tile);
+        ternary_product<Tile>
+            <<<grid, 128, 0, stream>>>(data, bytes, n, k, rotated, scale, out, stride, columns);
+    };
+    const bool middle = n > 4096 && n <= 8192;
+    if (columns == 1) { return run.template operator()<1>(); }
+    if (columns <= 2 || (middle && columns <= 4)) { return run.template operator()<2>(); }
+    if (columns <= 4 || (middle && (columns <= 16 || k <= 4096))) {
+        return run.template operator()<4>();
+    }
+    run.template operator()<8>();
+}
+
 // A warp owns a row, with the same reduction for each decode and verification column.
 template <QType Type>
 __global__ void vector_product(const Byte* w, int bytes, int n, int k, const float* x,
@@ -207,8 +266,13 @@ void scaled_project(const Weight& w, ScaledHadamard scales, const __nv_bfloat16*
     with_type(w, [&]<QType Type>() {
         const int bytes = row_bytes(w);
         if (columns <= kVectorColumns) {
-            vector_product<Type><<<dim3((w.n + 3) / 4, columns), 128, 0, stream>>>(
-                data, bytes, w.n, w.k, rotated, scales.output, out, stride);
+            if constexpr (Type == QType::GGUF_TQ1_G) {
+                ternary_vectors(data, bytes, w.n, w.k, rotated, scales.output, out, stride, columns,
+                                stream);
+            } else {
+                vector_product<Type><<<dim3((w.n + 3) / 4, columns), 128, 0, stream>>>(
+                    data, bytes, w.n, w.k, rotated, scales.output, out, stride);
+            }
             return;
         }
         const int rows = slab_rows(w);
