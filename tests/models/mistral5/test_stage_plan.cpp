@@ -1,10 +1,12 @@
 #include "models/mistral5/model.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <iostream>
 #include <span>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -72,6 +74,21 @@ int main() {
         (void)plan_stages(10, 2, std::span<const std::uint32_t>(counts));
     }, "empty stages are rejected");
     check_throws([] { (void)plan_stages(1, 2); }, "more ranks than layers are rejected");
+
+    for (const char* pattern : {ninfer::models::mistral5::Nano::pattern,
+                                ninfer::models::mistral5::Flash::pattern}) {
+        const std::string text(pattern);
+        const auto layers = static_cast<std::uint32_t>(
+            text.size() - std::size_t(std::count(text.begin(), text.end(), 'E')));
+        const StagePlan plan = plan_stages(layers, 2);
+        std::uint32_t covered = 0;
+        for (std::size_t stage = 0; stage < plan.stages(); ++stage) {
+            check(plan.stage_layers(stage) > 0, "every geometry rank owns a layer");
+            covered += plan.stage_layers(stage);
+        }
+        check(covered == layers && plan.layer_count() == layers,
+              "geometry stage ranges cover every stored layer exactly once");
+    }
 
     if (failures) { return 1; }
     std::cout << "Mistral 5 PP2 stage-plan checks passed\n";

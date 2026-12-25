@@ -59,13 +59,17 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto& hybrid = options.hybrid_experts;
     const auto& spec   = options.speculative;
     const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
+    const bool pipeline = !options.tensor_parallel && options.devices.size() > 1;
     if (options.prefill_stall_budget_ms != 0) {
         throw std::invalid_argument("Mistral 5 sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
-    if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
-        throw std::invalid_argument("Mistral 5 runs on one GPU, or divides its routed experts "
-                                    "over several with --tensor-parallel");
+    if (options.tensor_parallel ? device.size() < 2 : (!pipeline && device.size() != 1)) {
+        throw std::invalid_argument("Mistral 5 runs on one GPU, divides its routed experts "
+                                    "over several with --tensor-parallel, or uses two PP2 ranks");
+    }
+    if (pipeline && device.size() != 2) {
+        throw std::invalid_argument("Mistral 5 PP2 phase 2 requires exactly two pipeline devices");
     }
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (hot && (!options.tensor_parallel || options.expert_residency != ExpertResidency::Device)) {
@@ -100,6 +104,18 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
+    if (pipeline &&
+        (options.expert_residency != ExpertResidency::Device || options.enable_vision || mtp ||
+         spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0 ||
+         spec.ngram_draft_tokens != 0 || spec.lookup_ngram != 0 ||
+         spec.lookup_draft_tokens != 0 || spec.automatic || options.kv_page_budget_mib != 0 ||
+         form == models::mistral5::KvForm::Index || options.cuda_graph_mode == CudaGraphMode::On ||
+         options.context_cache.enabled || options.structured_output || !options.lora_adapters.empty() ||
+         options.fast_prefill)) {
+        throw std::invalid_argument(
+            "Mistral 5 PP2 phase 2 requires text-only device experts, no MTP or Vision, unpaged "
+            "non-sealed KV, no CUDA graphs or context cache, and no speculative or adapter options");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument(
@@ -168,7 +184,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                        .later_pins_bytes   = pinning.later_pins_bytes,
                        .locked_after_bytes = hybrid.locked_bytes},
                       pinning, mtp, draft_head, options.enable_vision, stream_vision,
-                      host_embedding, device, &options.startup_observer, split, counts);
+                      host_embedding, device, &options.startup_observer, split, counts,
+                      pipeline ? options.devices.size() : 1, options.stage_layers);
     device.synchronize();
     materialize.complete();
     // --lora: the adapters' directions for the executor, and what the frontend resolves a
@@ -223,8 +240,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                             .rows;
     run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
-    run.image_blocks = options.context_cache.host_cache_sharing.value();
-    run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    run.image_blocks = !pipeline && options.context_cache.host_cache_sharing.value();
+    run.cuda_graphs = pipeline ? false : resolve_cuda_graphs(options, !model->banks.empty());
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
     run.holds = options.structured_output;
     run.expert_cache_bytes = options.expert_cache_bytes;

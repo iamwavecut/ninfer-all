@@ -8,6 +8,7 @@
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
 #include "core/sealed_kv.h"
+#include "core/stage_link.h"
 #include "core/pinned_memory.h"
 #include "core/tensor_parallel.h"
 #include "core/tensor_split.h"
@@ -120,13 +121,20 @@ struct Core {
     const Model& model;
     DeviceContext& device;
     Options options;
+    std::size_t rank = 0, stage_begin = 0, stage_end = 0;
+    bool pipeline = false;
+    // Phase 2 keeps the existing full-model sequence allocation on each rank. Phase 3 compacts
+    // these allocations to the layers and state owned by the rank.
+    std::unique_ptr<Core> next;
+    std::unique_ptr<StageLink> forward_link, backward_link;
+    DeviceBuffer stage_input;
     // Routed experts a token: the trained ten, or --experts-per-token's.
     const int routes = options.experts_per_token ? int(options.experts_per_token) : selected;
     cudaStream_t stream;
     bool tensor_cores;
     bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
-    Blas blas;
+    std::unique_ptr<Blas> blas;
     // Beside an automatic cache of host or disk experts the attention caches grow with their
     // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
     // back when a sequence needs more rows and takes it again when one is reset.
@@ -248,8 +256,10 @@ struct Core {
     struct Mark {
         cudaEvent_t event = nullptr;
 
-        Mark() { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
-
+        Mark() = default;
+        void create() {
+            if (!event) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+        }
         ~Mark() { (void)cudaEventDestroy(event); }
     } forked, joined;
 
@@ -265,6 +275,9 @@ struct Core {
         cudaStream_t copy = nullptr;
         Mark copied[2], used[2];
 
+        Window() {
+            for (auto* mark : {&copied[0], &copied[1], &used[0], &used[1]}) { mark->create(); }
+        }
         ~Window() {
             if (copy) { (void)cudaStreamDestroy(copy); }
         }
@@ -435,13 +448,21 @@ struct Core {
                                     model.recurrent * state_stride);
     }
 
-    Core(const Model& m, DeviceContext& context, Options opt)
-        : model(m), device(context), options(std::move(opt)), stream(context.entry().stream),
-          tensor_cores(device.entry().compute_capability() >= 80),
+    Core(const Model& m, DeviceContext& context, Options opt, std::size_t rank = 0,
+         bool pipeline = false)
+        : model(m), device(context), options(std::move(opt)), rank(rank),
+          stage_begin(pipeline ? m.stages.stage_begin(rank) : 0),
+          stage_end(pipeline ? m.stages.stage_end(rank) : m.layers.size()), pipeline(pipeline),
+          stream(context.rank(rank).stream),
+          tensor_cores(context.rank(rank).compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()),
           growing(!m.banks.empty() && !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
-                  vmm::granularity(context.rank(0).device) != 0),
+                  vmm::granularity(context.rank(rank).device) != 0),
           sequences(options.sequences) {
+        RankBinding bind(context, rank);
+        blas = std::make_unique<Blas>();
+        forked.create();
+        joined.create();
         sealed_kv    = options.kv_form == KvForm::Index;
         context_rows = options.max_context;
         if (sealed_kv) {
@@ -475,7 +496,7 @@ struct Core {
         image_floors.assign(options.sequences);
         if (options.kv_page_budget_bytes) {
             pages = std::make_unique<KvPagePool>(options.kv_page_budget_bytes,
-                                                 device.rank(0).device, options.sequences, 256);
+                                                 device.rank(rank).device, options.sequences, 256);
         }
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
@@ -492,7 +513,7 @@ struct Core {
                     });
                 }
             } else if (growing) {
-                s.kv.region = GrowableRegion(s.kv.bytes, {.device = device.rank(0).device});
+                s.kv.region = GrowableRegion(s.kv.bytes, {.device = device.rank(rank).device});
                 s.kv.p      = s.kv.region.data();
             } else {
                 s.kv.owned = DeviceBuffer(s.kv.bytes);
@@ -530,8 +551,8 @@ struct Core {
             memory.workspace_bytes += bytes;
         };
         reserve(handle_workspace, 8U << 20);
-        check_blas(cublasSetStream(blas.handle, stream));
-        check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
+        check_blas(cublasSetStream(blas->handle, stream));
+        check_blas(cublasSetWorkspace(blas->handle, handle_workspace.p, handle_workspace.bytes));
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
         if (options.fast_prefill && integer_dense()) {
             std::int64_t most = 0;
@@ -664,12 +685,31 @@ struct Core {
             lora_sequences.copy_from_host(numbers.data(), numbers.size() * sizeof(std::int32_t));
         }
         if (options.expert_parallel) { plan_ranges(); }
-        span_tokens = plan_span();
-        borrows     = growing && (span_tokens > n || kept_tokens < n);
+        span_tokens = pipeline ? n : plan_span();
+        borrows     = !pipeline && growing && (span_tokens > n || kept_tokens < n);
+        if (pipeline) {
+            // Phase 2 exchanges one prompt chunk at a time. Span borrowing and graph capture are
+            // later phases; keeping the chunk fixed also bounds every StageLink slot.
+            reserve(stage_input, span_tokens * span_row);
+        }
         if (m.coded) {
-            const std::int64_t band = m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
+            std::int64_t coded_values = 0;
+            for (std::size_t i = stage_begin; i < stage_end; ++i) {
+                const Layer& layer = model.layers[i];
+                for (const Matrix* matrix : {&layer.q, &layer.k, &layer.v, &layer.out, &layer.decay,
+                                             &layer.beta, &layer.gate, &layer.idx_q, &layer.idx_k,
+                                             &layer.idx_w, &layer.up, &layer.down, &layer.router,
+                                             &layer.compress, &layer.expand}) {
+                    if (matrix->encoded()) { coded_values = std::max(coded_values, matrix->values); }
+                }
+            }
+            if (rank == 0 && model.head.encoded()) {
+                coded_values = std::max(coded_values, model.head.values);
+            }
+            const std::int64_t band =
+                rank == 0 && m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
-            reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
+            reserve(words, std::max({coded_values, band, span}) * sizeof(B));
         }
         reserve(tokens, span_tokens * sizeof(int));
         reserve(streams, std::size_t(borrows ? kept_tokens : span_tokens) * span_row);
@@ -771,7 +811,7 @@ struct Core {
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = threads[0];
             }
-            delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
+            delivery = std::make_unique<ExpertDelivery>(device.rank(rank), m.files, std::move(sources),
                                                         transport);
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
@@ -802,10 +842,26 @@ struct Core {
                     rank, m.files, delivery_sources(ranges[r].first, ranges[r].second), peer);
             }
         }
+        if (pipeline && rank == 0) {
+            next = std::make_unique<Core>(m, device, options, 1, true);
+            const auto bytes = span_tokens * span_row;
+            forward_link = std::make_unique<StageLink>(
+                device, 0, 1, StageLinkOptions{.slot_bytes = bytes, .slots = 1, .force_staged = true});
+            backward_link = std::make_unique<StageLink>(
+                device, 1, 0, StageLinkOptions{.slot_bytes = bytes, .slots = 1, .force_staged = true});
+        }
     }
 
     ~Core() {
+        RankBinding bind(device, rank);
         if (growing) { (void)ninfer::wait_for_stream(stream); }
+        if (next) {
+            RankBinding child(device, next->rank);
+            (void)ninfer::wait_for_stream(next->stream);
+            next.reset();
+        }
+        forward_link.reset();
+        backward_link.reset();
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
             if (!peer.stream) { continue; }
@@ -818,6 +874,7 @@ struct Core {
             (void)cudaStreamDestroy(peer.stream);
         }
         exchange.reset();
+        blas.reset();
     }
 
     Core(const Core&)            = delete;
@@ -948,6 +1005,22 @@ struct Core {
         s.kv.backed = 0;
         count_backed();
         delivery->grow_cache();
+    }
+
+    void reset_sequence(std::uint32_t slot, bool keep_pages = false) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        if (!keep_pages) { release(sequence); }
+        sequence.position = 0;
+        sequence.sealed   = 0;
+        sequence.items.clear();
+        sequence.payloads.clear();
+        sequence.next_image = 0;
+        image_floors.lower(slot, 0);
+        sequence.held_at.reset();
+        sequence.hold_wanted.reset();
+        CUDA_CHECK(cudaMemsetAsync(sequence.recurrence.p, 0, sequence.recurrence.bytes, stream));
+        if (next) { next->reset_sequence(slot, keep_pages); }
     }
 
     // The pages of sequence `slot` past `tokens` (never past its position) go back to the pool once
@@ -1285,11 +1358,11 @@ struct Core {
         return base + decoded.back().second;
     }
 
-    // Dense projections run on the entry device. Volta and Turing keep FP16, and the A100 class
+    // Dense projections run on this rank's device. Volta and Turing keep FP16, and the A100 class
     // keeps BF16, as does a card whose profile measured BF16 faster.
     bool integer_dense() const {
-        const auto& rank = device.entry();
-        return !fp16 && rank.compute_capability() != 80 &&
+        const auto& rank_context = device.rank(rank);
+        return !fp16 && rank_context.compute_capability() != 80 &&
                ops::device_route_schedule("mistral5_fast_prefill/dense", 1) != "bf16" &&
                ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
     }
@@ -1366,11 +1439,11 @@ struct Core {
         }
         if (!tensor_cores) {
             kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
-                                 static_cast<float*>(products32.p), blas.handle, stream);
+                                 static_cast<float*>(products32.p), blas->handle, stream);
             return;
         }
         const float alpha = 1.f, beta = 0.f;
-        check_blas(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, &alpha, w,
+        check_blas(cublasGemmEx(blas->handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, &alpha, w,
                                 CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta, out,
                                 fp32 ? CUDA_R_32F : CUDA_R_16BF, stride, CUBLAS_COMPUTE_32F,
                                 CUBLAS_GEMM_DEFAULT));
@@ -2000,9 +2073,13 @@ struct Core {
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
-    void run(Parts parts, int n, int limit, int rows, int first) {
+    void run(Parts parts, int n, int limit, int rows, int first,
+             const float* input = nullptr, bool embed = true, bool head = true,
+             bool layers = true) {
         const int chunk = std::min(n, int(options.prefill_chunk));
-        auto* residual  = span_rows ? span_rows : static_cast<float*>(streams.p);
+        const float* selected = input ? input
+                                      : (span_rows ? span_rows : static_cast<float*>(streams.p));
+        auto* residual = const_cast<float*>(selected);
         auto* ids       = static_cast<int*>(tokens.p);
         auto* at        = static_cast<int*>(position.p);
         auto* x         = prompt_scratch ? prompt_scratch : static_cast<B*>(scratch.p);
@@ -2010,8 +2087,8 @@ struct Core {
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
         B* tmp          = down + chunk * latent;
-        kernels::embed<G>(ids, model.embedding, residual, n, stream);
-        const bool image = model.vision && parts.size() == 1 && n == chunk &&
+        if (embed) { kernels::embed<G>(ids, model.embedding, residual, n, stream); }
+        const bool image = embed && model.vision && parts.size() == 1 && n == chunk &&
                            inject(*parts.front().sequence, n, residual);
         if (image && model.mtp) {
             kernels::save_embeddings<G>(residual, static_cast<B*>(image_input.p), n, stream);
@@ -2088,49 +2165,103 @@ struct Core {
         keeps_decoded  = model.coded && n > chunk;
         integer_layers = options.fast_prefill && prompting && q8_weights.p;
         fast_experts   = options.fast_prefill && prompting;
-        for (const Layer& l : model.layers) {
-            decoded.clear();
-            decoded_end = 0;
-            rounded.clear();
-            rounded_end = 0;
-            for (int row = 0; row < n; row += chunk) {
-                const int m = std::min(chunk, n - row);
-                layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
-                      limit - n + row + m);
+        if (layers) {
+            for (std::size_t layer_index = stage_begin; layer_index < stage_end; ++layer_index) {
+                const Layer& l = model.layers[layer_index];
+                decoded.clear();
+                decoded_end = 0;
+                rounded.clear();
+                rounded_end = 0;
+                for (int row = 0; row < n; row += chunk) {
+                    const int m = std::min(chunk, n - row);
+                    layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
+                          limit - n + row + m);
+                }
             }
         }
         keeps_decoded  = false;
         integer_layers = false;
         fast_experts   = false;
-        for (int row = 0; row < n; row += chunk) {
-            const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
-            const int outputs = model.mtp ? m : kept;
-            if (!outputs) { continue; }
-            const kernels::Read readout{model.readout, model.norm, x};
-            if (pending.connection && outputs < n) { connect(residual, {}, n); }
-            connect(residual + std::int64_t(row + m - outputs) * 3 * hidden, {readout}, outputs);
-            if (model.mtp) {
-                for (std::size_t i = 0; i < parts.size(); ++i) {
-                    const Part& part = parts[i];
-                    const int from = part.first, count = parts.size() == 1 ? m : part.n;
-                    if (part.trail.p && count > 1) {
-                        CUDA_CHECK(cudaMemcpy2DAsync(part.trail.p + model.recurrent * state_stride,
-                                                     part.trail.stride, x + from * hidden,
-                                                     hidden * sizeof(B), hidden * sizeof(B),
-                                                     count - 1, cudaMemcpyDeviceToDevice, stream));
+        if (head) {
+            for (int row = 0; row < n; row += chunk) {
+                const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
+                const int outputs = model.mtp ? m : kept;
+                if (!outputs) { continue; }
+                const kernels::Read readout{model.readout, model.norm, x};
+                if (pending.connection && outputs < n) { connect(residual, {}, n); }
+                connect(residual + std::int64_t(row + m - outputs) * 3 * hidden, {readout}, outputs);
+                if (model.mtp) {
+                    for (std::size_t i = 0; i < parts.size(); ++i) {
+                        const Part& part = parts[i];
+                        const int from = part.first, count = parts.size() == 1 ? m : part.n;
+                        if (part.trail.p && count > 1) {
+                            CUDA_CHECK(cudaMemcpy2DAsync(
+                                part.trail.p + model.recurrent * state_stride, part.trail.stride,
+                                x + from * hidden, hidden * sizeof(B), hidden * sizeof(B), count - 1,
+                                cudaMemcpyDeviceToDevice, stream));
+                        }
+                        advance_draft(*part.sequence, ids + row + from, at + row / chunk + i,
+                                      x + from * hidden, tmp, count, image);
                     }
-                    advance_draft(*part.sequence, ids + row + from, at + row / chunk + i,
-                                  x + from * hidden, tmp, count, image);
                 }
-            }
-            if (kept) {
-                linear(model.head, x + (outputs - kept) * hidden,
-                       static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                if (kept) {
+                    linear(model.head, x + (outputs - kept) * hidden,
+                           static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                }
             }
         }
         if (pending.connection) { connect(residual, {}, n); }
         if (reads_ahead) { ahead->join(stream); }
         reads_ahead = false;
+    }
+
+    // Run the two rank-local layer ranges and return the residual to rank zero for the head.
+    // The caller has already backed and uploaded the rank-zero parts. Rank one gets the same
+    // positions, but no token ids: phase 2 has neither Vision nor MTP, so its input is the residual.
+    void run_pipeline(Parts parts, int n, int limit, int rows, int first) {
+        if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
+        RankBinding bind(device, rank);
+        run(parts, n, limit, 0, 0, nullptr, true, false, true);
+        const std::size_t bytes = std::size_t(n) * span_row;
+        forward_link->send(streams.p, bytes, 0, stream);
+
+        std::vector<Part> child_parts;
+        child_parts.reserve(parts.size());
+        std::array<int, kSpanChunks> child_at{};
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Part& part = parts[i];
+            const auto slot = static_cast<std::uint32_t>(part.sequence - sequences.data());
+            if (slot >= next->sequences.size() || i >= child_at.size()) {
+                throw std::invalid_argument("Mistral 5 pipeline part is outside the rank state");
+            }
+            child_at[i] = int(part.sequence->position);
+            child_parts.push_back(
+                Part{&next->sequences.at(slot), part.first, part.n, kernels::Trail{}});
+        }
+        {
+            RankBinding child(device, next->rank);
+            for (const Part& part : child_parts) {
+                auto& sequence = *part.sequence;
+                next->back(sequence, sequence.position + std::uint32_t(part.n));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(next->position.p, child_at.data(),
+                                       parts.size() * sizeof(int), cudaMemcpyHostToDevice,
+                                       next->stream));
+            forward_link->recv(next->stage_input.p, bytes, 0, next->stream);
+            next->run(Parts(child_parts), n, limit, 0, 0,
+                      static_cast<float*>(next->stage_input.p), false, false, true);
+            backward_link->send(next->stage_input.p, bytes, 0, next->stream);
+        }
+        backward_link->recv(stage_input.p, bytes, 0, stream);
+        run(parts, n, limit, rows, first, static_cast<float*>(stage_input.p), false, true, false);
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        {
+            RankBinding child(device, next->rank);
+            CUDA_CHECK(ninfer::wait_for_stream(next->stream));
+            for (const Part& part : child_parts) {
+                part.sequence->position += std::uint32_t(part.n);
+            }
+        }
     }
 
     // A first prompt would load the prompt's kernels, cuBLAS's among them, as it reaches them:
@@ -2145,7 +2276,20 @@ struct Core {
             CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
-            run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0);
+            const auto warm = std::array{Part{&sequences.front(), 0, n, {}}};
+            if (next) {
+                const auto saved = sequences.front().position;
+                sequences.front().position = std::uint32_t(from);
+                try {
+                    run_pipeline(warm, n, from + n, 1, 0);
+                } catch (...) {
+                    sequences.front().position = saved;
+                    throw;
+                }
+                sequences.front().position = saved;
+            } else {
+                run(warm, n, from + n, 1, 0);
+            }
         } else {
             CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
             auto* x = static_cast<B*>(scratch.p);
@@ -2224,8 +2368,12 @@ struct Core {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
                                                       std::size_t(n) * span_row);
             }
-            run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
-                int(seq.position) + n, int(rows), int(first));
+            const auto call = std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}};
+            if (next) {
+                run_pipeline(call, n, int(seq.position) + n, int(rows), int(first));
+            } else {
+                run(call, n, int(seq.position) + n, int(rows), int(first));
+            }
             span_rows      = nullptr;
             prompt_scratch = nullptr;
         }
@@ -2289,7 +2437,11 @@ struct Core {
             if (pair && pair->ready()) {
                 pair->launch(stream);
             } else {
-                run(Parts(parts).first(count), n, limit, n, int(row));
+                if (next) {
+                    run_pipeline(Parts(parts).first(count), n, limit, n, int(row));
+                } else {
+                    run(Parts(parts).first(count), n, limit, n, int(row));
+                }
             }
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
@@ -2370,16 +2522,32 @@ struct Executor::Impl {
     // Calls `f` with the geometry's executor.
     template <class F>
     decltype(auto) operator()(F&& f) const {
-        return std::visit([&](const auto& p) -> decltype(auto) { return f(*p); }, core);
+        return std::visit(
+            [&](const auto& p) -> decltype(auto) {
+                RankBinding bind(p->device, p->rank);
+                return f(*p);
+            },
+            core);
     }
 };
 
 Executor::Executor(const Model& m, DeviceContext& device, Options options)
     : impl_(std::make_unique<Impl>()) {
+    const bool pipeline = m.stages.stages() > 1;
+    if (pipeline &&
+        (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
+         m.placement != ExpertResidency::Device || m.mtp || m.vision || !m.banks.empty() ||
+         options.cuda_graphs || options.kv_form == KvForm::Index || options.kv_page_budget_bytes ||
+         options.expert_parallel || options.checkpoints || options.holds || options.lookup_tokens ||
+         options.mtp_tokens || options.trail_rows || options.image_cells || options.image_blocks ||
+         options.share_context || options.expert_cache_bytes || options.lora || options.fast_prefill)) {
+        throw std::invalid_argument(
+            "Mistral 5 PP2 phase 2 supports only text, device experts, unpaged KV and eager execution");
+    }
     if (m.flash) {
-        impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options));
+        impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
     } else {
-        impl_->core = std::make_unique<Core<Nano>>(m, device, std::move(options));
+        impl_->core = std::make_unique<Core<Nano>>(m, device, std::move(options), 0, pipeline);
     }
 }
 
@@ -2415,6 +2583,16 @@ std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
 
 Memory Executor::rank_memory(std::size_t rank) const {
     return (*impl_)([rank](auto& p) {
+        if (p.next) {
+            if (rank > 1) { throw std::out_of_range("Mistral 5 PP2 rank out of range"); }
+            const auto& selected = rank == 0 ? p : *p.next;
+            RankBinding bind(p.device, selected.rank);
+            Memory out = selected.memory;
+            out.kv_backed_bytes = selected.kv_backed.load(std::memory_order_relaxed);
+            if (selected.delivery) { out.experts = selected.delivery->memory(); }
+            if (selected.exchange) { out.workspace_bytes += selected.exchange->device_bytes(rank); }
+            return out;
+        }
         Memory out;
         if (rank == 0) {
             out = p.memory;
@@ -2433,6 +2611,13 @@ Memory Executor::rank_memory(std::size_t rank) const {
 Memory Executor::memory() const {
     return (*impl_)([this](auto& p) {
         auto out = rank_memory(0);
+        if (p.next) {
+            const auto peer = rank_memory(1);
+            out.kv_bytes          += peer.kv_bytes;
+            out.kv_backed_bytes   += peer.kv_backed_bytes;
+            out.workspace_bytes   += peer.workspace_bytes;
+            return out;
+        }
         for (std::size_t r = 1; r < p.peers.size(); ++r) {
             const auto peer = rank_memory(r);
             out.workspace_bytes += peer.workspace_bytes;
@@ -2624,19 +2809,7 @@ double Executor::vision_seconds(std::uint32_t slot) const {
 }
 
 void Executor::reset(std::uint32_t slot, bool keep_pages) {
-    (*impl_)([&](auto& p) {
-        auto& s = p.sequences.at(slot);
-        if (!keep_pages) { p.release(s); }
-        s.position = 0;
-        s.sealed   = 0;
-        s.items.clear();
-        s.payloads.clear();
-        s.next_image = 0;
-        p.image_floors.lower(slot, 0);
-        s.held_at.reset();
-        s.hold_wanted.reset();
-        CUDA_CHECK(cudaMemsetAsync(s.recurrence.p, 0, s.recurrence.bytes, p.stream));
-    });
+    (*impl_)([&](auto& p) { p.reset_sequence(slot, keep_pages); });
 }
 
 std::uint32_t Executor::position(std::uint32_t slot) const {

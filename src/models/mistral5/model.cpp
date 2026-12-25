@@ -47,7 +47,8 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         ExpertResidency placement, const artifact::MaterializeOptions& materialize,
         const ExpertPinning& pinning, bool mtp, bool draft_head, bool vision, bool stream_vision,
         bool host_embedding, DeviceContext& device, const StartupObserver* observer,
-        std::span<const double> expert_split, const ExpertRouteCounts& expert_counts) {
+        std::span<const double> expert_split, const ExpertRouteCounts& expert_counts,
+        std::size_t pipeline_ranks, std::span<const std::uint32_t> stage_layers) {
     constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     constexpr const char* pattern = G::pattern;
     constexpr int count = int(sizeof(G::pattern)) - 1;
@@ -88,6 +89,15 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     auto& out         = *model;
     out.flash         = std::is_same_v<G, Flash>;
     out.placement     = placement;
+    const std::size_t stored_layers =
+        std::size_t(count) - std::size_t(std::count(pattern, pattern + count, 'E'));
+    if (pipeline_ranks > 1 &&
+        (pipeline_ranks != device.size() || placement != ExpertResidency::Device ||
+         !expert_split.empty() || mtp || vision || host_embedding)) {
+        throw std::invalid_argument(
+            "Mistral 5 PP2 phase 2 requires two devices, device experts, text embeddings and no MTP or Vision");
+    }
+    out.stages = plan_stages(static_cast<std::uint32_t>(stored_layers), pipeline_ranks, stage_layers);
     out.identity.name = reader.directory().metadata.value("name", std::string(G::name));
     out.identity.artifact_id      = reader.artifact_id();
     out.identity.base_artifact_id = reader.base_artifact_id();
@@ -108,6 +118,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         throw artifact::ArtifactError("Mistral 5 requires the full Tekken vocabulary");
     }
     front.public_token_count = vocab;
+    std::size_t bind_rank = 0;
     std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending, pinned;
     std::vector<std::pair<Matrix*, artifact::ObjectHandle>> mxfp8;
     std::string component = "text/";
@@ -124,6 +135,9 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                                           " needs a contiguous weight at the start of its object");
         }
         const auto object = ref.binding.parts.front().object;
+        if (where == artifact::Residency::Device && bind_rank != 0) {
+            binder.device_rank(object, bind_rank);
+        }
         Weight* data      = nullptr;
         if constexpr (matrix) {
             const auto& geometry = reader.geometry(object);
@@ -162,10 +176,10 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     out.layers.reserve(count + 1);
     // Expert parallelism over the devices' own experts: each rank's experts of each MoE layer, the
     // MTP layer's in plain ranges (no profile counts its routes).
-    const std::size_t ranks = expert_split.size();
+    const std::size_t expert_ranks = expert_split.size();
     std::vector<std::tuple<std::size_t, int, bool, artifact::ObjectHandle>> pieces;
-    if (ranks) {
-        if (placement != ExpertResidency::Device || ranks != device.size() || ranks < 2) {
+    if (expert_ranks) {
+        if (placement != ExpertResidency::Device || expert_ranks != device.size() || expert_ranks < 2) {
             throw std::invalid_argument("Mistral 5 divides its device experts over two or more "
                                         "devices, a share each");
         }
@@ -200,6 +214,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             bind(d.linear, "linear/weight", {hidden, hidden * 2});
         }
         if (pattern[i] == 'E') { continue; }
+        bind_rank = drafting ? 0 : out.stages.placement(out.layers.size()).stage;
         auto& l               = drafting ? out.mtp->layer : out.layers.emplace_back();
         l.kind                = drafting ? '*' : pattern[i];
         const std::string p   = "layers/" + std::to_string(drafting ? 0 : i) + "/";
@@ -283,7 +298,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                     throw artifact::ArtifactError(name + " needs one MXFP4 object of every expert");
                 }
                 stored_as[second] = found->second.parts[0].object;
-                for (std::size_t r = 0; r < ranks; ++r) {
+                for (std::size_t r = 0; r < expert_ranks; ++r) {
                     artifact::ObjectSelection selection;
                     for (const std::uint32_t e : out.owners[std::size_t(l.bank)][r]) {
                         const std::uint64_t begin = std::uint64_t(e) * rows;
@@ -316,6 +331,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         }
         out.tiled = l.tiled;
     }
+    bind_rank = 0;
     if (vision) {
         const auto& config = reader.directory().component("vision").config;
         if (config.at("num_hidden_layers") != 30 || config.at("num_attention_heads") != 16 ||
@@ -351,6 +367,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             bind(b.down, prefix + "feed_forward/w2/weight", {2048, 6144}, QType::BF16, blocks);
         }
     }
+    bind_rank = 0;
     std::optional<artifact::ParameterReference> drafts;
     if (mtp && draft_head) {
         drafts = binder.parameter("proposal/head", {vocab, hidden}, artifact::Residency::Device);
@@ -377,7 +394,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     }
     for (const auto& [slot, id] : pinned) { *slot = out.backing.pinned_parent(id).data; }
     if (!out.owners.empty()) {
-        out.pieces.assign(ranks, std::vector<Model::Piece>(std::size_t(out.routed)));
+        out.pieces.assign(expert_ranks, std::vector<Model::Piece>(std::size_t(out.routed)));
         for (const auto& [rank, bank, second, id] : pieces) {
             auto& piece = out.pieces[rank][std::size_t(bank)];
             (second ? piece.w2 : piece.w1) = out.backing.device_parent(id).data;
@@ -400,7 +417,6 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
     }
-    out.stages = StagePlan(static_cast<std::uint32_t>(out.layers.size()));
     return model;
 }
 
@@ -430,11 +446,13 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             const ExpertPinning& pinning, bool mtp, bool draft_head, bool vision,
                             bool stream_vision, bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
-                            const ExpertRouteCounts& expert_counts) {
+                            const ExpertRouteCounts& expert_counts, std::size_t pipeline_ranks,
+                            std::span<const std::uint32_t> stage_layers) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
     return as(reader, path, placement, materialize, pinning, mtp, draft_head, vision, stream_vision,
-              host_embedding, device, observer, expert_split, expert_counts);
+              host_embedding, device, observer, expert_split, expert_counts, pipeline_ranks,
+              stage_layers);
 }
 
 } // namespace ninfer::models::mistral5
