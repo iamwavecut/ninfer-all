@@ -162,9 +162,9 @@ selected weights, measures the remaining GPU memory, and directly chooses the la
 capacity for the complete enabled runtime layout. This includes the selected speculative backend,
 fixed sequence state, unified workspace, and CUDA Graph allowance, while leaving the default 1 GiB
 automatic headroom unallocated. The allowance prices each MTP or DFlash graph class per 64 text
-layers from what the captures at startup took on each architecture, with about half as much again to
-spare: 4 MiB on compute 12.0 (RTX 50 series, RTX PRO 6000 Blackwell), 10 MiB on 8.0, 8.6 and 8.9
-(A100, RTX 30 and RTX 40 series), 12 MiB on 7.5 (Turing) beside 64 MiB with the first graph, and on
+layers above what the captures at startup took on each architecture, which differs by driver:
+6 MiB on compute 12.0 (RTX 50 series, RTX PRO 6000 Blackwell), 16 MiB on 8.0, 8.6 and 8.9
+(A100, RTX 30 and RTX 40 series), 16 MiB on 7.5 (Turing) beside 64 MiB with the first graph, and on
 7.0 (Volta) 12 MiB for up to four requests in a round and 40 MiB for more. Pascal, not measured,
 keeps 64 to 96 MiB a class. Drafts that the Engine chose without `--spec` for several requests give
 way when they would leave the pool less than half of the tokens it holds without them and less than

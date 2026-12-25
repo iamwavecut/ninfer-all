@@ -31,19 +31,20 @@ struct GraphPrice {
     }
 };
 
-// The price on a device of this compute capability, about half as much again as the captures at
-// startup took (cuda_graph_measured_bytes; Qwen3.8-27B, 64 layers, with MTP 3 and 5 and DFlash2 5 for
-// one, four and eight requests, 2026-12-24): 6.4 MiB a class on Ampere and Ada, 2.6 on Blackwell, 8.5
-// on Turing beside 62 with the first graph, and on Volta 8.8, or 30 for more than four requests. The
-// 40 layers of Qwen3.6-35B-A3B take as much a class. Pascal has not been measured.
+// The price on a device of this compute capability, above what the captures at startup took
+// (cuda_graph_measured_bytes; Qwen3.8-27B, 64 layers, with MTP 3 to 7 and DFlash2 5 for one, four and
+// eight requests, 2026-12-24 and 25). A class takes more with some drivers: 6.4 MiB on Ampere and Ada
+// on one day's hosts, 11.6 on an RTX 4090 with driver 615.71. On Blackwell it took 2.6, on Turing 8.5
+// beside 62 with the first graph, and on Volta 8.8, or 30 for more than four requests. The 40 layers
+// of Qwen3.6-35B-A3B take as much a class. Pascal has not been measured.
 [[nodiscard]] constexpr std::optional<GraphPrice> measured_graph_price(int capability) {
     constexpr std::size_t kMiB = 1024ULL * 1024ULL;
     switch (capability) {
-    case 120: return GraphPrice{.narrow = 4 * kMiB, .wide = 4 * kMiB};
+    case 120: return GraphPrice{.narrow = 6 * kMiB, .wide = 6 * kMiB};
     case 89:
     case 86:
-    case 80: return GraphPrice{.narrow = 10 * kMiB, .wide = 10 * kMiB};
-    case 75: return GraphPrice{.first = 64 * kMiB, .narrow = 12 * kMiB, .wide = 12 * kMiB};
+    case 80: return GraphPrice{.narrow = 16 * kMiB, .wide = 16 * kMiB};
+    case 75: return GraphPrice{.first = 64 * kMiB, .narrow = 16 * kMiB, .wide = 16 * kMiB};
     case 70: return GraphPrice{.narrow = 12 * kMiB, .wide = 40 * kMiB};
     default: return std::nullopt;
     }
