@@ -396,8 +396,15 @@ experts are [SGLang's](https://github.com/sgl-project/sglang/pull/58929), which 
 no broken answer in 1,200 greetings and repetitive prompts, against about half without it, and
 0.0001 more negative log-likelihood a token over 163,878 tokens. The engine recognizes 1214 by its
 routers, also in edited and quantized files, and refuses the option for another model. It is lossy
-and off by default. NInfer's own rate of broken answers, with it or without it, is not measured.
-Without the option, users of SGLang saw no break after system prompts of 149 tokens and more.
+and off by default. Without the option, users of SGLang saw no break after system prompts of 149
+tokens and more.
+
+The IQ2_XXS artifact on an RTX 4090 with experts in host memory, reasoning effort `none`, no drafts,
+December 25, 2026: 36 of 40 sampled answers to `hi` and `Hello` were broken without the option and
+none with it, and so were both greedy ones. The perplexity of 3,547 tokens of Wikipedia text is 1.8496
+without it and 1.8498 with it. After a prompt of 4,069 tokens it decoded 37.7 tok/s without it and
+36.1 with it, one run each with different texts; prompts read at 889 and 890 tok/s. Raw completions
+such as `{"ok":` stay unreliable with it.
 
 ### GSQ-RCO IQ1_M
 
