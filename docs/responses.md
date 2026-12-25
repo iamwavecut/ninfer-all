@@ -101,7 +101,7 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `input_video` | NInfer extension with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `video_url`; requires server `--vision` |
 | `reasoning` | its `reasoning_text` enters the prompt, or else the `encrypted_content` this server wrote. An Item with neither, only a summary or another server's `encrypted_content`, fails with `reasoning_content_not_supported` by default. With `--lenient-assistant-history`, the server retains these fields as input metadata |
 | `function_call` | completed assistant call with optional `id` and namespace, plus required `call_id`, `name`, and JSON-object string `arguments`; `async` may only be `false` |
-| `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`/`input_image` parts |
+| `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`, `input_image` and `input_video` parts |
 
 Contiguous assistant-owned Items form one assistant history turn: `reasoning` and assistant
 message content, then `function_call`. Multiple message Items append their content parts, multiple

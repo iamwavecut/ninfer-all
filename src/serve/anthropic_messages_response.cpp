@@ -2,6 +2,7 @@
 
 #include "serve/generation_service.h"
 #include "serve/json_dump.h"
+#include "text/exact_json.h"
 
 #include <nlohmann/json.hpp>
 
@@ -51,7 +52,7 @@ std::vector<ToolCall> materialize_tool_calls(const GenerationOutcome& outcome) {
 }
 
 OrderedJson parse_tool_input(const ToolCall& call) {
-    OrderedJson input = OrderedJson::parse(call.arguments_json, nullptr, false);
+    OrderedJson input = text::parse_exact_json(call.arguments_json);
     if (input.is_discarded() || !input.is_object()) {
         throw std::logic_error("Engine produced non-object Anthropic tool input");
     }
@@ -263,14 +264,15 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
                                       {"input", parse_tool_input(call)}});
     }
     const StopPresentation stop = stop_presentation(outcome);
-    return dump_response(OrderedJson{{"id", identity.message_id},
-                       {"type", "message"},
-                       {"role", "assistant"},
-                       {"model", identity.model},
-                       {"content", std::move(content)},
-                       {"stop_reason", stop.reason},
-                       {"stop_sequence", stop.sequence},
-                       {"usage", final_usage(outcome)}});
+    return text::dump_exact_json(OrderedJson{{"id", identity.message_id},
+                                             {"type", "message"},
+                                             {"role", "assistant"},
+                                             {"model", identity.model},
+                                             {"content", std::move(content)},
+                                             {"stop_reason", stop.reason},
+                                             {"stop_sequence", stop.sequence},
+                                             {"usage", final_usage(outcome)}},
+                                 OrderedJson::error_handler_t::replace);
 }
 
 std::string make_anthropic_count_tokens_response(int input_tokens) {

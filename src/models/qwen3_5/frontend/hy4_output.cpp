@@ -35,14 +35,7 @@ bool take_tagged(std::string_view text, std::size_t& at, std::string_view open,
     return true;
 }
 
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
-}
-
+constexpr std::array kBlockOpens{kHy4CallsOpen};
 constexpr std::array kValueOpens{kHy4ValueOpen};
 constexpr std::array kBeforeValues{kHy4KeyClose};
 constexpr std::array kValueCloses{kHy4ValueClose};
@@ -58,13 +51,16 @@ constexpr ArgumentValueTags kValueTags{.open       = kValueOpens,
 
 // One call at `at`, moving `at` past its close.
 CallBlockState parse_one_call(std::string_view region, std::size_t& at, std::string_view forced,
-                              const ToolCallOutputContract& contract, bool quotes,
+                              const ToolCallOutputContract& contract, CallReading reading,
                               GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics) {
     if (!region.substr(at).starts_with(kHy4CallOpen)) { return CallBlockState::Malformed; }
     at += kHy4CallOpen.size();
-    // The name runs to the first argument or to the call's close.
-    const std::size_t name_end =
-        std::min(region.find(kHy4KeyOpen, at), region.find(kHy4CallClose, at));
+    // The name runs to the first argument, or to the end of the call, which may lack its close.
+    std::size_t name_end = std::min({region.find(kHy4KeyOpen, at), region.find(kHy4CallClose, at),
+                                     region.find(kHy4CallOpen, at)});
+    if (name_end == std::string_view::npos && reading.end != CallTextEnd::Cut) {
+        name_end = region.size();
+    }
     if (name_end == std::string_view::npos) { return CallBlockState::Malformed; }
     std::string_view name = region.substr(at, name_end - at);
     at                    = name_end;
@@ -78,10 +74,25 @@ CallBlockState parse_one_call(std::string_view region, std::size_t& at, std::str
         (!forced.empty() && name != forced)) {
         return CallBlockState::Malformed;
     }
+    const auto* tool = declared_tool(name, &contract);
+    bool repaired    = false;
+    bool json        = true; // no value is open to doubt (ends_without_tag)
     std::vector<std::pair<std::string_view, std::string_view>> arguments;
     for (;;) {
         skip_space(region, at);
-        if (region.substr(at).starts_with(kHy4CallClose)) { break; }
+        if (region.substr(at).starts_with(kHy4CallClose)) {
+            at += kHy4CallClose.size();
+            break;
+        }
+        if (ends_without_tag(region, at, kValueTags, reading, json) &&
+            has_required_arguments(tool, [&](std::string_view parameter) {
+                return std::any_of(arguments.begin(), arguments.end(), [&](const auto& argument) {
+                    return argument.first == parameter;
+                });
+            })) {
+            repaired = true;
+            break;
+        }
         std::string_view key;
         if (!take_tagged(region, at, kHy4KeyOpen, kHy4KeyClose, key) || key.empty()) {
             return CallBlockState::Malformed;
@@ -89,12 +100,15 @@ CallBlockState parse_one_call(std::string_view region, std::size_t& at, std::str
         skip_space(region, at);
         if (!region.substr(at).starts_with(kHy4ValueOpen)) { return CallBlockState::Malformed; }
         at += kHy4ValueOpen.size();
-        const auto end = find_argument_value_end(region, at, kValueTags, quotes);
+        const auto end = find_argument_value_end(region, at, kValueTags, reading,
+                                                 declared_json_forms(tool, key));
         if (!end) { return CallBlockState::Open; }
-        arguments.emplace_back(key, region.substr(at, end->first - at));
-        at = end->first + end->second;
+        arguments.emplace_back(key, region.substr(at, end->at - at));
+        at       = end->at + end->closer;
+        repaired = repaired || end->closer == 0;
+        json     = end->json;
     }
-    at += kHy4CallClose.size();
+    if (repaired) { count_repaired_call(diagnostics); }
     out = normalize_untyped_tool_call(name, arguments, contract, diagnostics);
     return CallBlockState::Read;
 }
@@ -195,7 +209,7 @@ Hy4Markers Hy4Markers::from(const Tokenizer& tokenizer) {
 }
 
 CallBlockState parse_hy4_calls(std::string_view region, std::string_view forced,
-                               const ToolCallOutputContract& contract, bool quotes,
+                               const ToolCallOutputContract& contract, CallReading reading,
                                std::vector<GeneratedToolCall>& out,
                                ToolCallParseDiagnostics& diagnostics) {
     std::vector<GeneratedToolCall> parsed;
@@ -207,7 +221,7 @@ CallBlockState parse_hy4_calls(std::string_view region, std::string_view forced,
         GeneratedToolCall call;
         const CallBlockState state =
             parse_one_call(region, at, parsed.empty() ? forced : std::string_view{}, contract,
-                           quotes, call, counted);
+                           reading, call, counted);
         if (state != CallBlockState::Read) { return state; }
         parsed.push_back(std::move(call));
     }
@@ -232,8 +246,22 @@ std::string_view Hy4ToolCallDecoder::forced_name() const noexcept {
     return seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name) : std::string_view{};
 }
 
-CallBlockState Hy4ToolCallDecoder::read_region(std::string_view region, bool quotes) {
-    return parse_hy4_calls(region, forced_name(), *contract_, quotes, calls_, diagnostics_);
+CallBlockState Hy4ToolCallDecoder::read_region(std::string_view region, CallReading reading) {
+    return parse_hy4_calls(region, forced_name(), *contract_, reading, calls_, diagnostics_);
+}
+
+bool Hy4ToolCallDecoder::forced_call_lacks_close() const noexcept {
+    if (seeded_bytes_ == 0 || region_.find(kHy4CallClose) != std::string::npos ||
+        region_.find(kHy4CallOpen, kHy4CallOpen.size()) != std::string::npos) {
+        return false;
+    }
+    // It stands behind its name or behind an argument.
+    std::size_t end = region_.size();
+    while (end > seeded_bytes_ && std::isspace(static_cast<unsigned char>(region_[end - 1])) != 0) {
+        --end;
+    }
+    return end == seeded_bytes_ ||
+           std::string_view(region_).substr(0, end).ends_with(kHy4ValueClose);
 }
 
 std::string Hy4ToolCallDecoder::feed(std::string_view text) {
@@ -241,15 +269,10 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_block_) {
-            const std::size_t open = pending_.find(kHy4CallsOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kHy4CallsOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            if (text_.take_opener(pending_, kBlockOpens, {published, calls_, diagnostics_})
+                    .empty()) {
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + kHy4CallsOpen.size());
             in_block_                = true;
             diagnostics_.marker_seen = true;
             region_.clear();
@@ -264,20 +287,21 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
         }
         region_.append(pending_, 0, close);
         pending_.erase(0, close + kHy4CallsClose.size());
-        const CallBlockState state = read_region(region_, quotes_);
-        if (state == CallBlockState::Open && quotes_) {
+        const bool cut_short =
+            values_ == ValueReading::First && text_.cuts_value(region_, pending_, kValueTags.close);
+        const CallBlockState state = cut_short
+                                         ? CallBlockState::Malformed
+                                         : read_region(region_, {values_, CallTextEnd::Block});
+        if (state == CallBlockState::Open && values_ != ValueReading::First) {
             region_.append(kHy4CallsClose);
             holds_close_ = true;
             continue;
         }
         in_block_    = false;
         holds_close_ = false;
-        if (state != CallBlockState::Read) {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { published.append(kHy4CallsOpen); }
-            published.append(region_, seeded_bytes_, std::string::npos);
-            published.append(kHy4CallsClose);
-        }
+        text_.close_call(state == CallBlockState::Read,
+                         std::string_view(region_).substr(seeded_bytes_), kHy4CallsClose, pending_,
+                         {published, calls_, diagnostics_});
         region_.clear();
         seeded_bytes_ = 0;
     }
@@ -286,44 +310,49 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
 Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_block_) {
-        // A forced turn may end after its last argument, without the call's close.
-        const auto read_unclosed = [&](bool quotes) {
+        const auto read_unclosed = [&](ValueReading values) {
             std::string closed = region_;
-            if (seeded_bytes_ != 0 && closed.find(kHy4CallClose) == std::string::npos) {
-                closed.append(kHy4CallClose);
-            }
-            return read_region(closed, quotes) == CallBlockState::Read;
+            if (forced_call_lacks_close()) { closed.append(kHy4CallClose); }
+            return read_region(closed, {values, ended_by_model ? CallTextEnd::Message
+                                                               : CallTextEnd::Cut}) ==
+                   CallBlockState::Read;
         };
         region_.append(std::exchange(pending_, {}));
-        bool read = read_unclosed(true);
-        if (!read && holds_close_ && ended_by_model) {
-            // No quote after all: the first closing marker ended its block.
+        // No quote after all: the text is read again from the block that a closing marker left
+        // open.
+        const auto read_again = [&](ValueReading values) {
             const std::string text = region_.substr(seeded_bytes_);
             region_.resize(seeded_bytes_);
             holds_close_ = false;
-            quotes_      = false;
-            out.content  = feed(text);
+            values_      = values;
+            out.content.append(feed(text));
             if (in_block_) { region_.append(std::exchange(pending_, {})); }
+        };
+        bool read = read_unclosed(ValueReading::Json);
+        if (!read) {
+            if (holds_close_) { read_again(ValueReading::Arguments); }
+            read = !in_block_ || read_unclosed(ValueReading::Arguments);
         }
-        read = read || !in_block_ || (ended_by_model && read_unclosed(false));
-        if (!in_block_) {
-            out.content.append(pending_);
-        } else if (read) {
-            if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { out.content.append(kHy4CallsOpen); }
-            out.content.append(region_, seeded_bytes_, std::string::npos);
+        if (!read && holds_close_ && ended_by_model) { read_again(ValueReading::First); }
+        read =
+            read || !in_block_ ||
+            (ended_by_model && !text_.holds_opener(region_) && read_unclosed(ValueReading::First));
+        if (in_block_ &&
+            text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
+                              {out.content, calls_, diagnostics_}) &&
+            seeded_bytes_ != 0) {
+            diagnostics_.forced_call_closed = true;
         }
-    } else {
-        out.content = pending_;
+    }
+    if (!in_block_) {
+        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
     }
     pending_.clear();
     region_.clear();
     seeded_bytes_   = 0;
     in_block_       = false;
     holds_close_    = false;
-    quotes_         = true;
+    values_         = ValueReading::Json;
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;

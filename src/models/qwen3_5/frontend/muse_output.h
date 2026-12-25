@@ -16,6 +16,7 @@
 // special tokens; the headers and the ATEM markup are text. Values are untyped: strings as they
 // are, other values as JSON, read by the parameter's declared types.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -29,7 +30,6 @@ namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
 enum class CallBlockState : std::uint8_t;
-struct ToolCallOutputContract;
 
 inline constexpr std::string_view kMuseStart          = "<|start|>";
 inline constexpr std::string_view kMuseMessage        = "<|message|>";
@@ -93,20 +93,21 @@ enum class MuseBlock : std::uint8_t { None, Header, Reasoning, Content, Call };
 // The calls of one `<atem:function_calls>` block's body (what lies between its tags): each invoke's
 // name and parameters, the values read by the declared parameters' types. Malformed when the body
 // is anything else; `forced` names the function the prompt opened, which the first invoke has to
-// name, and `quotes` is find_argument_value_end's. A tag may lack the colon of its name
-// (`</atemparameter>`), a slip of the model.
+// name. An invoke that has every parameter that its function requires may lack its closing tag
+// (ends_without_tag), and a tag the colon of its name (`</atemparameter>`), slips of the model.
 [[nodiscard]] CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
-                                              const ToolCallOutputContract& contract, bool quotes,
+                                              const ToolCallOutputContract& contract,
+                                              CallReading reading,
                                               std::vector<GeneratedToolCall>& out,
                                               ToolCallParseDiagnostics& diagnostics);
 
 // Grammars of Muse Glimmer's calls, XGrammar structural-tag formats over the turn's text, its
-// message markers included. Every `<atem:function_calls>` block holds invokes of declared tools,
-// each parameter written as the chat template writes it; a strict tool's parameters follow its
-// JSON Schema (XGrammar's muse_atem_xml style). The text around blocks (headers, reasoning and
-// content) is free. A forced call starts the format inside its invoke, after the head the prompt
-// ends with. A strict tool's schema that strict arguments cannot honor throws
-// std::invalid_argument.
+// message markers included. Every `<atem:function_calls>` block that opens a message holds invokes
+// of declared tools, each parameter written as the chat template writes it; a strict tool's
+// parameters follow its JSON Schema (XGrammar's muse_atem_xml style). Other text (headers,
+// reasoning and content, also a tag quoted in them) is free. A forced call starts the format inside
+// its invoke, after the head the prompt ends with. A strict tool's schema that strict arguments
+// cannot honor throws std::invalid_argument.
 //
 // A response without a structured final format: the turn's messages, calls as above.
 [[nodiscard]] std::string muse_tool_call_text_format(const ToolCallOutputContract& contract);
@@ -137,6 +138,10 @@ public:
     explicit MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
+
+    // A message ended or another began: a call that is still open ended with it. Returns its text
+    // when it could not be read.
+    [[nodiscard]] std::string begin_message();
     // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
     // the caller's stop tokens or strings, which may have cut a value.
     [[nodiscard]] Terminal finish(bool ended_by_model);
@@ -146,19 +151,21 @@ public:
 
 private:
     // Reads `body` as a block's calls into calls_.
-    [[nodiscard]] CallBlockState read_block(std::string_view body, bool quotes);
+    [[nodiscard]] CallBlockState read_block(std::string_view body, CallReading reading);
+    // The turn or the message ended inside a call: reads it, or adds its text to `content`.
+    void end_call(bool ended_by_model, std::string& content);
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
-    std::string_view opener_; // the block's opening tag as the model wrote it
     // Bytes of region_ that came from the prompt's forced opener rather than from the model.
     std::size_t seeded_bytes_ = 0;
     bool in_call_             = false;
-    // Whether region_ holds a closing marker that a value still open may quote, and whether the
-    // calls are read again after that proved wrong: the first marker then ends its block.
-    bool holds_close_ = false;
-    bool quotes_      = true;
+    // Whether region_ holds a closing marker that a value still open may quote, and how the calls
+    // are read: at the turn's end once more with fewer quotes, where that proved wrong.
+    bool holds_close_    = false;
+    ValueReading values_ = ValueReading::Json;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };

@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -53,6 +54,8 @@ struct RuntimeOptions {
     std::uint32_t piece_columns = 2048;
     // The head's own workspace at up to draft_tokens * draft_rows columns.
     std::size_t head_bytes = 0;
+    // The rows of the head this rank of a divided DFlash2 drafter projects (0: the whole head's).
+    std::uint32_t head_rows = 0;
     // Capture and replay CUDA graphs for draft() and small column-0 commit() calls.
     bool cuda_graphs = true;
 };
@@ -61,9 +64,12 @@ class Runtime {
 public:
     // A standalone DSpine drafter.
     Runtime(const Model& model, Target target, RuntimeOptions options);
-    // A DFlash2 drafter of the family's artifact; `config` outlives the runtime.
+    // A DFlash2 drafter of the family's artifact; `config` outlives the runtime. With `share` it is
+    // one tensor-parallel rank's: every rank's runtime takes the same calls, the ranks' draft()s
+    // run at once (they meet inside), and only the rank that selects writes drafts and
+    // confidence. A divided drafter proposes no tree.
     Runtime(const dflash2::Config& config, dflash2::Operands operands, Target target,
-            RuntimeOptions options);
+            RuntimeOptions options, dflash2::Share share = {});
     // A DFlash or DSpark drafter of the family's artifact; `config` outlives the runtime. Its
     // sliding-window layers read a ring of their window, its full-attention layers one of
     // dflash::full_window(config, max_context, draft_tokens + 1).
@@ -207,6 +213,9 @@ private:
         bool warmed = false;
     };
     std::unordered_map<std::uint32_t, GraphSlot> draft_graphs_;
+    // A divided drafter's: its proposals' graphs span every rank's stream (dflash2::Share).
+    std::function<void(std::uint32_t, const std::function<void()>&)> replay_;
+    bool selects_ = true;
     // The operands hold a coupled call's sampling configs rather than greedy ones.
     bool sampled_configs_ = false;
     std::unordered_map<std::uint32_t, GraphSlot> commit_graphs_;

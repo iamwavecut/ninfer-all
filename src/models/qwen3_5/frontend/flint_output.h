@@ -5,6 +5,7 @@
 // GLM-4.7 tool calls `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...
 // </tool_call>`, whose values are text: a string as it is, anything else as its JSON.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -18,7 +19,6 @@ namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
 enum class CallBlockState : std::uint8_t;
-struct ToolCallOutputContract;
 
 // The reasoning markers and the call opener, single tokens of Flint's vocabulary; -1 where the
 // vocabulary lacks one.
@@ -67,30 +67,33 @@ public:
 private:
     // The function of the call being read when the prompt opened it, else empty.
     [[nodiscard]] std::string_view forced_name() const noexcept;
-    // Reads region_ as a call into calls_.
-    [[nodiscard]] CallBlockState read_region(bool quotes);
+    // Reads region_ into calls_.
+    [[nodiscard]] CallBlockState read_region(CallReading reading);
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
     // Bytes at the head of region_ that came from the prompt rather than from the model; non-zero
     // only while the region being read is the forced call.
     std::size_t seeded_bytes_ = 0;
     bool in_call_             = false;
-    // Whether region_ holds a closing marker that a value still open may quote, and whether the
-    // calls are read again after that proved wrong: the first marker then ends its call.
-    bool holds_close_ = false;
-    bool quotes_      = true;
+    // Whether region_ holds a closing marker that a value still open may quote, and how the calls
+    // are read: at the turn's end once more with fewer quotes, where that proved wrong.
+    bool holds_close_    = false;
+    ValueReading values_ = ValueReading::Json;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };
 
-// `NAME<arg_key>...` (the text between the call markers) as a structured call; malformed when
-// unreadable, or when `forced` (empty for none) is another function. `quotes` is
-// find_argument_value_end's.
-[[nodiscard]] CallBlockState parse_flint_call(std::string_view region, std::string_view forced,
-                                              const ToolCallOutputContract& contract, bool quotes,
-                                              GeneratedToolCall& out,
-                                              ToolCallParseDiagnostics& diagnostics);
+// `NAME<arg_key>...` (the text between the call markers) as a structured call, appended to `out`;
+// malformed when unreadable, or when `forced` (empty for none) is another function. A call that has
+// every argument that its function requires may lack its closing marker before the next call's
+// opener (ends_without_tag), which `region` then holds; `out` gets each of them, or none.
+[[nodiscard]] CallBlockState parse_flint_calls(std::string_view region, std::string_view forced,
+                                               const ToolCallOutputContract& contract,
+                                               CallReading reading,
+                                               std::vector<GeneratedToolCall>& out,
+                                               ToolCallParseDiagnostics& diagnostics);
 
 } // namespace ninfer::models::qwen3_5::frontend

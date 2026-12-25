@@ -43,7 +43,8 @@ records prefixed `media |`: FFmpeg errors are warnings and everything milder is 
   > answer.txt 2> run.log
 ```
 
-`--chat-template FILE` overrides the artifact's built-in template with a local Jinja file.
+`--chat-template FILE` overrides the artifact's built-in template with a local Jinja file. The template
+must write the images and videos of a message in the order of the input: placeholders bind by position.
 Changes to the file take effect after restarting NInfer:
 
 ```bash
@@ -98,7 +99,9 @@ budget` when it differs from the requested one, and nothing extra when the budge
 exact rule is in [Chat Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
 
 Normal output sends the inserted guidance to stderr as reasoning. `--print-token-ids` includes the
-inserted IDs, while `--raw-output` preserves the raw control representation.
+inserted IDs, while `--raw-output` preserves the raw control representation. Gemma 4, Flint,
+Inkling 2, Muse Glimmer and Mistral 5 Nano open their reasoning themselves, which raw output does
+not follow: there `--raw-output` refuses `--thinking-budget` and `--reasoning-loop`.
 
 For example, this allows at most 512 model-origin thinking tokens while retaining enough total
 output capacity for the inserted suffix and the answer:

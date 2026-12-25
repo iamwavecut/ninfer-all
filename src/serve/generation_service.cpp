@@ -439,7 +439,8 @@ void GenerationService::refuse_family_options() const {
         architecture == "Gemma4ForCausalLM" || architecture == "FlintForCausalLM" ||
         architecture == "DeepseekV41ForCausalLM" || architecture == "HYV4FlashForCausalLM" ||
         architecture == "Inkling2ForCausalLM" || architecture == "Qwen4ExpForCausalLM" ||
-        architecture == "Qwen4ForCausalLM";
+        architecture == "Qwen4ForCausalLM" || architecture == "Mistral5ForCausalLM" ||
+        architecture == "MuseGlimmerForCausalLM";
     const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
     if (!own_cache && !options_.catalog_cache_flag.empty()) {
         throw std::invalid_argument(options_.hybrid_cache_flag +

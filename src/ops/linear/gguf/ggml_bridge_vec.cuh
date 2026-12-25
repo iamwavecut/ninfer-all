@@ -71,16 +71,13 @@ __device__ __forceinline__ void stage_wait() {
 #endif
 }
 
-enum class VectorFamily { Dense, Moe, MoeUp };
+enum class VectorFamily { Dense, MoeUp };
 
 template <ggml_type type, VectorFamily Family = VectorFamily::Dense>
 bool cooperative_loads(int width) {
     if (width < 1 || width > 8) { return false; }
-    if constexpr (Family != VectorFamily::Dense) {
-        if (width != 1 && width != 2 && width != 4 && width != 8) { return false; }
-        if constexpr (Family == VectorFamily::MoeUp) {
-            if (width > 4) { return false; }
-        }
+    if constexpr (Family == VectorFamily::MoeUp) {
+        if (width != 1 && width != 2 && width != 4) { return false; }
     }
     if constexpr (type == GGML_TYPE_Q5_K && Family == VectorFamily::Dense) {
         return device_route_schedule("gguf_vector/q5_k", width) == "cooperative";
@@ -88,23 +85,53 @@ bool cooperative_loads(int width) {
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
         constexpr bool q4 = type == GGML_TYPE_Q4_K;
         constexpr std::string_view key = Family == VectorFamily::Dense
-            ? (q4 ? "gguf_vector/q4_k" : "gguf_vector/q6_k")
-            : Family == VectorFamily::Moe
-                ? (q4 ? "gguf_moe_vector/q4_k" : "gguf_moe_vector/q6_k")
-                : (q4 ? "gguf_moe_up/q4_k" : "gguf_moe_up/q6_k");
+                                             ? (q4 ? "gguf_vector/q4_k" : "gguf_vector/q6_k")
+                                             : (q4 ? "gguf_moe_up/q4_k" : "gguf_moe_up/q6_k");
         return device_route_schedule(key, width) == "cooperative";
     }
     return false;
 }
 
-// The route key of `type`'s MoE vector products' columns a pass (moe_launch), for rows whose K
+// The three products over routed experts that moe_launch runs, each with route keys of its own: a
+// call of two to eight tokens shares the rows of an Up or a Down product evenly over the card
+// (moe_shares), and a Fused one keeps a block per expert, so the same columns and loads need not
+// suit both.
+enum class MoeProduct {
+    Up,    // every pair's rows: a [gate; up] matrix, or gate and up apart
+    Fused, // every pair's act(gate) * up
+    Down,  // every pair's rows, weighted and summed into the tokens' outputs
+};
+
+// KEY with the name of `product`.
+#define NINFER_MOE_PRODUCT_KEY(KEY)                                                                \
+    (product == MoeProduct::Up      ? std::string_view(KEY "/up")                                  \
+     : product == MoeProduct::Fused ? std::string_view(KEY "/fused")                               \
+                                    : std::string_view(KEY "/down"))
+
+// The route key of the loads of `type`'s products over routed experts; empty for the types without
+// cooperative loads.
+template <ggml_type type>
+constexpr std::string_view moe_loads_key([[maybe_unused]] MoeProduct product) {
+    if constexpr (type == GGML_TYPE_Q4_K) {
+        return NINFER_MOE_PRODUCT_KEY("gguf_moe_vector/q4_k");
+    } else if constexpr (type == GGML_TYPE_Q6_K) {
+        return NINFER_MOE_PRODUCT_KEY("gguf_moe_vector/q6_k");
+    } else {
+        return {};
+    }
+}
+
+// The route key of the columns a pass of `type`'s products over routed experts, for rows whose K
 // leaves a remainder of 32-value slices past whole warps (`spread`, kSpreadForm) or not: a device
 // profile that names "one" at a requested chunk runs that chunk one column a pass, which computes
 // the same bits.
-#define NINFER_MOE_COLUMNS_KEY(TYPE, NAME)                                                           \
-    case TYPE: return spread ? "gguf_moe_columns/" NAME "/spread" : "gguf_moe_columns/" NAME "/whole"
+#define NINFER_MOE_COLUMNS_KEY(TYPE, NAME)                                                         \
+    case TYPE:                                                                                     \
+        return spread ? NINFER_MOE_PRODUCT_KEY("gguf_moe_columns/" NAME "/spread")                 \
+                      : NINFER_MOE_PRODUCT_KEY("gguf_moe_columns/" NAME "/whole")
+
 template <ggml_type type>
-constexpr std::string_view moe_columns_key(bool spread) {
+constexpr std::string_view moe_columns_key(bool spread, MoeProduct product) {
     switch (type) {
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q8_0, "q8_0");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q4_0, "q4_0");
@@ -139,6 +166,7 @@ constexpr std::string_view moe_columns_key(bool spread) {
     }
 }
 #undef NINFER_MOE_COLUMNS_KEY
+#undef NINFER_MOE_PRODUCT_KEY
 
 struct Slice {
     int w[8];
@@ -2506,6 +2534,45 @@ void moe_launch_fused(const MoeVecArgs& args, int max_active, int chunk, cudaStr
     throw std::invalid_argument("gguf moe product: chunk must be 1, 2, 4 or 8");
 }
 
+// How moe_launch runs a product over routed experts whose call asks for `chunk` columns a pass over
+// an expert's rows: at once or, where the device's profile measured it faster at this chunk, one a
+// pass; then with the loads the profile names for that many columns.
+struct MoeSchedule {
+    int columns      = 1;
+    bool cooperative = false;
+};
+
+// The columns' routes are measured on calls of up to kShareTokens tokens in which few pairs share an
+// expert, and serve such calls alone: a token routes to fewer experts than it may reach
+// (`max_active`). Where every token runs the same ones, as a shared expert's or a grouped
+// projection's do (whose calls name one pair a token), one column a pass reads and decodes a row
+// once a pair: eight groups of 1024 Q5_K rows over 4096 values took a Quadro
+// RTX 6000 159 us instead of 60 at four tokens. A wider call keeps the columns its caller asks
+// for.
+template <ggml_type type>
+MoeSchedule moe_schedule(const MoeVecArgs& args, int max_active, bool fused, int chunk) {
+    // `gate`: the up launch of a pair of two block types, which keeps a block per expert as the
+    // fused launch does.
+    const MoeProduct product = fused || args.gate != nullptr ? MoeProduct::Fused
+                               : args.weighted != nullptr    ? MoeProduct::Down
+                                                             : MoeProduct::Up;
+    const int slices         = args.k / 32;
+    MoeSchedule schedule{chunk, false};
+    if (chunk > 1 && args.pairs <= kShareTokens * args.per_token && args.per_token < max_active) {
+        const bool spread = kSpreadForm<type> && slices % 32 != 0;
+        if (device_route_schedule(moe_columns_key<type>(spread, product), chunk) == "one") {
+            schedule.columns = 1;
+        }
+    }
+    // Lanes share the loads of whole passes over 32 slices alone, which shorter rows lack.
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+        schedule.cooperative =
+            slices >= 32 &&
+            device_route_schedule(moe_loads_key<type>(product), schedule.columns) == "cooperative";
+    }
+    return schedule;
+}
+
 // --- The MoE of one decode or verification call in few launches --------------------------------
 // moe_decode_up computes silu(gate . x) * (up . x) of every pair of an expert in one block row;
 // moe_decode_down runs the down rows, adds each weighted pair into the 2^-32 fixed-point sum and,
@@ -3444,20 +3511,18 @@ void moe_launch(const MoeVecArgs& args, int max_active, int chunk, bool fused,
         max_active <= 0 || max_active > 65535) {
         throw std::invalid_argument("gguf moe product: unsupported geometry");
     }
-    // One column a pass where the device's profile measured it faster at this chunk.
-    if (chunk > 1) {
-        const bool spread = vec::kSpreadForm<type> && (args.k / 32) % 32 != 0;
-        if (device_route_schedule(vec::moe_columns_key<type>(spread), chunk) == "one") { chunk = 1; }
-    }
+    const vec::MoeSchedule schedule = vec::moe_schedule<type>(args, max_active, fused, chunk);
     const auto launch = [&]<bool Cooperative>() {
         if (fused) {
-            vec::moe_launch_fused<type, true, Cooperative>(args, max_active, chunk, stream);
+            vec::moe_launch_fused<type, true, Cooperative>(args, max_active, schedule.columns,
+                                                           stream);
         } else {
-            vec::moe_launch_fused<type, false, Cooperative>(args, max_active, chunk, stream);
+            vec::moe_launch_fused<type, false, Cooperative>(args, max_active, schedule.columns,
+                                                            stream);
         }
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
-        if (vec::cooperative_loads<type, vec::VectorFamily::Moe>(chunk)) { return launch.template operator()<true>(); }
+        if (schedule.cooperative) { return launch.template operator()<true>(); }
     }
     launch.template operator()<false>();
 }

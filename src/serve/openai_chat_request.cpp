@@ -320,8 +320,8 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
         } else if (type == "video_url") {
             // Qwen, vLLM, and SGLang use video_url as a Chat Completions extension for
             // multimodal models. NInfer maps it to the Engine's native Video input.
-            if (turn.role != ChatRole::User) {
-                bad_request("video_url is only supported on user messages", "messages",
+            if (turn.role != ChatRole::User && turn.role != ChatRole::Tool) {
+                bad_request("video_url is only supported on user or tool messages", "messages",
                             "modality_not_supported");
             }
             parsed.kind   = ContentKind::Video;
@@ -345,6 +345,7 @@ std::string require_history_arguments(const Json& call, const std::string& param
     }
     std::string arguments = call.at("arguments").get<std::string>();
     if (arguments.find_first_not_of(" \t\r\n") == std::string::npos) { return "{}"; }
+    refuse_deep_json(arguments, "function call of the history", param);
     const Json value = Json::parse(arguments, nullptr, false);
     if (value.is_null()) { return "{}"; }
     if (!value.is_object()) {

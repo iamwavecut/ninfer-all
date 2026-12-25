@@ -3827,7 +3827,7 @@ struct Executor::Impl {
                 gguf::MoeOutput out;
                 out.f32 = gu + bank.offset;
                 gguf::moe_vector_product(bank.type, table, routing, max_active, k, k, act, t, out,
-                                         8, on);
+                                         gguf::moe_columns(t), on);
             }
         }
         if (p.down_format != QType::BF16 && matrix_route(p, false, p.down_type, hidden, w, t)) {
@@ -3852,8 +3852,8 @@ struct Executor::Impl {
         gguf::quantize_vector_activation(middle, w, pairs, nullptr, act, on);
         gguf::MoeOutput out;
         out.f32 = rows;
-        gguf::moe_vector_product(p.down_type, down, routing, max_active, 1, k, act, pairs, out, 8,
-                                 on);
+        gguf::moe_vector_product(p.down_type, down, routing, max_active, 1, k, act, pairs, out,
+                                 gguf::moe_columns(t), on);
     }
 
     // The block's MoE: routed experts and the shared expert into y, added to the streams. A loop
@@ -3986,7 +3986,7 @@ struct Executor::Impl {
         const int max_active = std::max(1, std::min(pairs, n));
         auto* gu             = static_cast<float*>(take(std::size_t(pairs) * 2 * w * 4));
         if (vector) {
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+            const int chunk = gguf::moe_columns(t);
             void* act2      = take(gguf::vector_activation_bytes(w, pairs));
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, on));
             CUDA_CHECK(cudaMemsetAsync(gu, 0, std::size_t(pairs) * 2 * w * 4, on));
@@ -4222,7 +4222,7 @@ struct Executor::Impl {
         combine.tokens = t;
         combine.hidden = hidden;
         if (vector) {
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+            const int chunk = gguf::moe_columns(t);
             void* act2 = workspace->alloc_bytes(gguf::vector_activation_bytes(w, pairs)).data;
             auto* fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));

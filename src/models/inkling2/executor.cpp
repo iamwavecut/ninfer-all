@@ -2568,7 +2568,7 @@ struct Executor::Impl {
             return;
         }
         if (act != nullptr) {
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+            const int chunk = gguf::moe_columns(t);
             void* act2      = space.alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, on));
             // Another rank's pairs keep zero rows; their middles are never read.
@@ -3838,7 +3838,7 @@ struct Executor::Impl {
         auto* gu = static_cast<float*>(
             workspace->alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
         if (vector) {
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+            const int chunk = gguf::moe_columns(t);
             void* act2 = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
             gguf::MoeOutput rows;
             rows.f32 = gu;
@@ -4672,6 +4672,9 @@ struct Executor::Impl {
             tokens.push_back(2);
             for (int pass = 0; pass < 2; ++pass) {
                 decode(sequences, tokens);
+                // The next step loads its kernels. With host or disk experts no load may start
+                // while a captured graph waits for the experts' service.
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
                 for (const std::uint32_t s : sequences) { stand(s, 0); }
             }
         }
@@ -4682,6 +4685,7 @@ struct Executor::Impl {
             std::vector<std::int32_t> row(k + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
                 const std::uint32_t one = 1;
                 commit({&s, 1}, {&one, 1});
                 stand(0, 0);

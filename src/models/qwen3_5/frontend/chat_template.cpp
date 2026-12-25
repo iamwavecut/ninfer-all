@@ -10,6 +10,7 @@
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -155,6 +156,18 @@ std::optional<std::string> probe_render(const text::JinjaTemplate& compiled,
 
 Json probe_message(std::string_view role, std::string_view content = "probe") {
     return Json{{"role", role}, {"content", content}};
+}
+
+// What the template writes behind a user message to open the assistant's turn, under the variables
+// of `context`: nothing for a template whose model opens its messages itself.
+std::string generation_prompt_after_user(const text::JinjaTemplate& compiled, Json context,
+                                         const text::TemplateRenderOptions& options) {
+    context["messages"]              = Json::array({probe_message("user")});
+    context["add_generation_prompt"] = false;
+    const std::string without        = compiled.render(context, options).text;
+    context["add_generation_prompt"] = true;
+    const std::string with           = compiled.render(context, options).text;
+    return with.starts_with(without) ? with.substr(without.size()) : std::string();
 }
 
 // Renders a one-message chat once per effort to learn which thinking efforts and which disable
@@ -571,9 +584,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                      {"type", "function"},
                      {"function",
                       {{"name", call.name},
-                       {"arguments",
-                        (call.arguments_json.empty() ? Json::object()
-                                                     : Json::parse(call.arguments_json))}}}});
+                       {"arguments", (call.arguments_json.empty()
+                                          ? Json::object()
+                                          : text::parse_exact_json(call.arguments_json))}}}});
             }
         }
         if (!message.tool_call_id.empty()) value["tool_call_id"] = message.tool_call_id;
@@ -593,7 +606,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     if (!options.tool_jsons.empty()) {
         context["tools"] = Json::array();
         for (std::size_t i = 0; i < options.tool_jsons.size(); ++i) {
-            Json tool = Json::parse(options.tool_jsons[i]);
+            Json tool = text::parse_exact_json(options.tool_jsons[i]);
             // `strict` selects the output contract's grammar; the model reads a definition as its
             // template was trained on it, without that server flag.
             if (tool.is_object()) {
@@ -607,7 +620,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     // Like every other input string, the schema's strings stay text: a control token's spelling in
     // them does not become that token.
     if (!options.response_format_json.empty()) {
-        context["response_format"] = Json::parse(options.response_format_json);
+        context["response_format"] = text::parse_exact_json(options.response_format_json);
     }
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens_.items()) control_variables.push_back(item.key());
@@ -680,6 +693,33 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         ~StopProbes() { stop.store(true, std::memory_order_relaxed); }
     } stop_on_exit{stop_probes};
     auto output = compiled_.render(context, execution);
+    const bool new_turn = !continuation && options.add_generation_prompt;
+    // The conversation without the generation prompt, where a step before the boundaries needed it.
+    std::optional<text::TemplateOutput> history;
+    if (const ChatRole last = messages.back().role;
+        new_turn && last != ChatRole::User && last != ChatRole::Tool) {
+        // A template may write no generation prompt behind an answer (Hy4-Flash's) or behind the
+        // first instruction (DeepSeek-V4.1's release). The turn opens there as it does behind a
+        // user message, unless the template left the answer itself open for the model to continue.
+        const auto content = unique_output_region(output, sources.back().tag);
+        if (last != ChatRole::Assistant || !content || content->end != output.text.size()) {
+            try {
+                if (history_render.valid()) {
+                    history = history_render.get();
+                } else {
+                    Json probe                     = context;
+                    probe["add_generation_prompt"] = false;
+                    history                        = compiled_.render(probe, execution);
+                }
+                if (history->text == output.text) {
+                    output.text +=
+                        generation_prompt_after_user(compiled_, context, next_turn_options);
+                }
+            } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
+                // The template renders this conversation only with the generation prompt.
+            }
+        }
+    }
     if (developer_role_ == DeveloperRole::OwnThenSystem && !developer_as_system) {
         for (std::size_t i = 0; i < messages.size(); ++i) {
             if (messages[i].role == ChatRole::Developer && has_text(messages[i]) &&
@@ -717,7 +757,6 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     // thinking block). Flint and Gemma 4 open their reasoning in a new turn while the template
     // has thinking on: Flint's has no switch (thinking off closes an empty block), Gemma's
     // thinks only when asked.
-    const bool new_turn = !continuation && options.add_generation_prompt;
     if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
         result.model_opens_reasoning = true;
     } else if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
@@ -747,8 +786,8 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         std::optional<std::size_t> boundary;
         try {
             text::TemplateOutput rendered;
-            if (count == messages.size() && history_render.valid()) {
-                rendered = history_render.get();
+            if (count == messages.size() && (history || history_render.valid())) {
+                rendered = history ? std::move(*history) : history_render.get();
             } else {
                 Json probe = context;
                 probe["messages"].erase(probe["messages"].begin() +

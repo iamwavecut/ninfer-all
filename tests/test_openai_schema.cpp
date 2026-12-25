@@ -939,6 +939,8 @@ int test_messages_and_media() {
     };
     failures +=
         check(content_rejected("assistant", "image_url"), "assistant media history rejected");
+    failures +=
+        check(content_rejected("assistant", "video_url"), "assistant video history rejected");
     failures += check(content_rejected("system", "image_url"),
                       "system media rejected at protocol boundary");
 
@@ -967,8 +969,11 @@ int test_messages_and_media() {
 
     body["messages"].back()["content"] = Json::array(
         {Json{{"type", "video_url"}, {"video_url", "https://example.test/capture.mp4"}}});
-    failures += check(api_error([&] { (void)parse(body); }).code == "modality_not_supported",
-                      "tool result video remains outside the Chat compatibility extension");
+    const GenerationRequest tool_video = parse(body).generation;
+    failures += check(tool_video.messages.back().role == ninfer::ChatRole::Tool &&
+                          tool_video.messages.back().content.size() == 1 &&
+                          tool_video.messages.back().content[0].kind == ContentKind::Video,
+                      "a tool result's video is a media part of its turn");
 
     body = base_request();
     body["messages"][0]["content"] =
@@ -1087,6 +1092,37 @@ int test_messages_and_media() {
         "mcp.server.get weather";
     failures += check(parse(body).generation.has_tool_history(),
                       "history tool-call names are not restricted to the definition charset");
+    return failures;
+}
+
+// JSON inside a string of the request, which the body's own limit does not see.
+int test_deep_json_in_strings() {
+    const auto nested = [](std::size_t levels) {
+        std::string text = "1";
+        for (std::size_t i = 0; i < levels; ++i) { text = "{\"a\":" + text + "}"; }
+        return text;
+    };
+    const auto history = [&](std::size_t levels) {
+        Json body        = base_request();
+        body["messages"] = Json::array(
+            {Json{{"role", "user"}, {"content", "go"}},
+             Json{{"role", "assistant"},
+                  {"content", nullptr},
+                  {"tool_calls",
+                   Json::array({Json{
+                       {"id", "a"},
+                       {"type", "function"},
+                       {"function", Json{{"name", "probe"}, {"arguments", nested(levels)}}}}})}},
+             Json{{"role", "tool"}, {"tool_call_id", "a"}, {"content", "ok"}}});
+        return api_error([&] { (void)parse(std::move(body)); });
+    };
+    int failures = check(history(128).message == "no exception", "128 levels of arguments");
+    for (const std::size_t levels : {std::size_t{129}, std::size_t{100000}}) {
+        const ApiError error = history(levels);
+        failures +=
+            check(error.status == 400 && error.message.find("128 levels") != std::string::npos,
+                  "arguments nested " + std::to_string(levels) + " deep: " + error.message);
+    }
     return failures;
 }
 
@@ -1990,7 +2026,7 @@ int main() {
     failures += test_tools();
     failures += test_tool_name_diagnostics();
     failures += test_messages_and_media();
-    failures += test_tool_result_order();
+    failures += test_deep_json_in_strings() + test_tool_result_order();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
     failures += test_bad_words();

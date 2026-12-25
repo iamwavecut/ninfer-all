@@ -446,6 +446,18 @@ void test_thinking_control() {
     const auto prompt = frontend.prepare(std::move(input));
     expect(frontend.thinking_control_token_count() > 1, "Flint has an early-close control span");
     {
+        // Raw output does not follow the reasoning that the model opens itself.
+        const auto raw = [&](const ninfer::ThinkingControlOptions& thinking) {
+            try {
+                (void)frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.raw = true},
+                                                   thinking);
+            } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        expect(raw({.budget = 4}) && raw({.loop = ninfer::ReasoningLoopAction::Stop}) && !raw({}),
+               "raw output takes no thinking budget and no loop guard");
+    }
+    {
         auto session = frontend.make_output_session(
             prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
             ninfer::ThinkingControlOptions{.budget = 4});
@@ -613,6 +625,111 @@ void test_call_in_open_thought() {
     }
 }
 
+struct Turn {
+    std::string reasoning, content;
+    std::vector<ninfer::GeneratedToolCall> calls;
+};
+
+// Generates `text`, whose markers are their tokens, and EOS: one round, or one token per round.
+Turn generate(const ninfer::models::qwen3_5::Frontend& frontend, const std::string& tool,
+              std::string_view text, bool streamed,
+              const std::vector<std::string>& bad_words = {}) {
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    if (!tool.empty()) { input.options.tool_jsons = {tool}; }
+    const auto prompt = frontend.prepare(std::move(input));
+    auto session      = frontend.make_output_session(
+        prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64}, {}, {}, bad_words);
+    std::vector<ninfer::TokenId> tokens;
+    while (!text.empty()) {
+        std::size_t size = 1;
+        int id           = static_cast<unsigned char>(text.front());
+        for (std::size_t marker = 0; marker < kMarkers.size(); ++marker) {
+            if (text.starts_with(kMarkers[marker])) {
+                size = kMarkers[marker].size();
+                id   = 256 + static_cast<int>(marker);
+            }
+        }
+        tokens.push_back(id);
+        text.remove_prefix(size);
+    }
+    tokens.push_back(kEosId);
+    Turn turn;
+    const std::size_t round = streamed ? 1 : tokens.size();
+    for (std::size_t at = 0; at < tokens.size(); at += round) {
+        (void)session.preview_model(std::span(tokens).subspan(at, round), 4096,
+                                    ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            (delta.channel == ninfer::OutputChannel::Reasoning ? turn.reasoning : turn.content) +=
+                delta.text;
+        }
+    }
+    turn.calls = session.take_tool_calls();
+    return turn;
+}
+
+// The markers of the reasoning are text where the answer shows them, and open and close reasoning
+// elsewhere.
+void test_shown_reasoning_markers() {
+    const auto frontend = flint_frontend();
+    const std::string tool =
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})";
+    const auto call = [](const std::string& value) {
+        return "<tool_call>write<arg_key>text</arg_key><arg_value>" + value +
+               "</arg_value></tool_call>";
+    };
+    const std::string template_text = "{% if t %}<think>{{ t }}</think>{% endif %}";
+    // A closing tag of the call in its own argument ends nothing.
+    const std::string parser_text =
+        "{% if '</tool_call>' in c %}{{ c.split('</think>')[0].split('<think>')[-1] }}{% endif %}";
+
+    struct Case {
+        std::string text, reasoning, content, value;
+    };
+
+    const std::vector<Case> cases{
+        {"<think>Plan</think>Use `<think>` and `</think>`.", "Plan",
+         "Use `<think>` and `</think>`.", ""},
+        {"See:\n```\n<think>a</think>\n```\nDone.", "", "See:\n```\n<think>a</think>\n```\nDone.",
+         ""},
+        {"The <think> tag, the </think> tag.", "", "The <think> tag, the </think> tag.", ""},
+        {"<think>Plan</think>Sure." + call(template_text), "Plan", "Sure.", template_text},
+        // The model's own reasoning: at the start, on a line of its own and after a call.
+        {"\n<think>Plan</think>OK", "Plan", "\nOK", ""},
+        {"First.\n<think>Plan</think>OK", "Plan", "First.\nOK", ""},
+        {"</think>OK", "", "OK", ""},
+        {call("a") + "\n<think>Plan</think>OK", "Plan", "\nOK", "a"},
+        {call("a") + "<think>Plan</think>OK", "Plan", "OK", "a"},
+        {call(parser_text) + "\n<think>Plan</think>OK", "Plan", "\nOK", parser_text},
+        // Behind the end of a sentence, or a backtick left alone on an earlier line, it is the
+        // model's own; in quotes, brackets, bold, a list or a script without blanks it is named.
+        {"Let me check. <think>Plan</think>\nOK", "Plan", "Let me check. OK", ""},
+        {"Press the ` key.\n<think>Plan</think>OK", "Plan", "Press the ` key.\nOK", ""},
+        {"Use \"<think>\" (<think>) **</think>**", "", "Use \"<think>\" (<think>) **</think>**",
+         ""},
+        {"1. <think> opens\n- </think> closes", "", "1. <think> opens\n- </think> closes", ""},
+        {"使用<think>标签。\n<think>Plan</think>好", "Plan", "使用<think>标签。\n好", ""},
+    };
+    for (const Case& test : cases) {
+        for (const int mode : {0, 1, 2}) {
+            // Banned words alone change nothing.
+            const bool streamed = mode == 1;
+            const std::vector<std::string> bad_words =
+                mode == 2 ? std::vector<std::string>{"zzz"} : std::vector<std::string>{};
+            const Turn turn = generate(frontend, tool, test.text, streamed, bad_words);
+            const bool same = test.value.empty() ? turn.calls.empty()
+                                                 : turn.calls.size() == 1 &&
+                                                       Json::parse(turn.calls[0].arguments_json) ==
+                                                           Json({{"text", test.value}});
+            expect(turn.reasoning == test.reasoning && turn.content == test.content && same,
+                   "markers in [" + test.text + "]: reasoning [" + turn.reasoning + "], content [" +
+                       turn.content + "], calls " + std::to_string(turn.calls.size()));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -624,6 +741,7 @@ int main() {
         test_thinking_control();
         test_reasoning_closed();
         test_call_in_open_thought();
+        test_shown_reasoning_markers();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         return 1;

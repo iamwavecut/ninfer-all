@@ -52,11 +52,6 @@ constexpr int kVectorTokens = 8;
 static_assert(kGgufMoeVectorPairs >= 0 && kGgufMoeVectorPairs <= kVectorTokens &&
                   kGgufMoeSplitTokens > kVectorTokens,
               "a wide call leaves the vector kernel at most eight pairs of an expert");
-// Columns of one expert a vector pass takes in such a call: each pass decodes the expert's rows
-// again, and wider passes hold more registers. On an RTX A6000 (Q2_0 device experts, 48-token
-// windows) passes of one, two, four and eight scored 228-230, 252, 250 and 215-216 tokens/s, and
-// two and four 268-274 once the down products no longer added each row atomically.
-constexpr int kDividedVectorChunk = 4;
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("moe_experts_gguf: ") + message); }
@@ -258,7 +253,8 @@ void vector_gate_up(const gguf::MoeRouting& routing, int active, int per_token,
                     int chunk, cudaStream_t stream) {
     if (fusable(gate, up)) {
         gguf::moe_vector_swiglu(detail::gguf_type(gate.format), gate_table, up_table, routing,
-                                active, per_token, activation, tokens, middle_p, chunk, stream);
+                                active, per_token, per_token, activation, tokens, middle_p, chunk,
+                                stream);
         return;
     }
     gguf::moe_vector_swiglu_pair(detail::gguf_type(gate.format), detail::gguf_type(up.format),
@@ -307,7 +303,7 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
         split.matrix = split.all;
     }
     const int active                = std::min(pairs, experts);
-    const int chunk                 = divided ? kDividedVectorChunk : chunk_for(pairs, active);
+    const int chunk                 = divided ? gguf::moe_columns(tokens) : chunk_for(pairs, active);
     const auto down_type            = detail::gguf_type(down.format);
     // An undivided call whose three projections all take the matrix kernel computes the middles
     // into the down product's activation as it quantizes them (gguf::quantize_moe_glu_activation),
@@ -489,7 +485,7 @@ void run_shared_vector(const float* shared_weights, const void* activation, std:
     const gguf::MoeTable up_table   = table(banks.shared_up, width, banks.hidden);
     if (fusable(banks.shared_gate, banks.shared_up)) {
         gguf::moe_vector_swiglu(detail::gguf_type(banks.shared_gate.format), gate_table, up_table,
-                                routing, 1, 1, activation, tokens, middle_p, chunk, stream);
+                                routing, 1, 1, 1, activation, tokens, middle_p, chunk, stream);
     } else {
         Tensor gate_plane = workspace.alloc(DType::FP32, {width, tokens});
         auto* gate_p      = static_cast<float*>(gate_plane.data);

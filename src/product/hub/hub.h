@@ -16,8 +16,9 @@ namespace ninfer::product::hub {
 
 struct Reference {
     std::string repository; // OWNER/REPO
-    // A path in the repository. Empty: its one .ninfer file, not counting NAME-ninfer-v3.ninfer
-    // where it also holds NAME-ninferall-v4.ninfer.
+    // A path in the repository. Empty: its one .ninfer file, not counting a model's earlier files:
+    // NAME-ninfer-v3.ninfer beside NAME-ninferall-v4.ninfer, and either beside
+    // NAME-r2-ninferall-v4.ninfer.
     std::string file;
 };
 

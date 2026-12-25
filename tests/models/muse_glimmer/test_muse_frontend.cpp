@@ -394,10 +394,14 @@ struct Turn {
 // Generates `tokens` and <|eot|>, one round or one token per round.
 Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
               const ninfer::models::qwen3_5::PreparedPrompt& prompt,
-              std::vector<ninfer::TokenId> tokens, bool streamed) {
-    auto session =
-        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
-    tokens.push_back(kEotId);
+              std::vector<ninfer::TokenId> tokens, bool streamed, bool cut = false,
+              const std::vector<std::string>& stops = {}) {
+    ninfer::StopPolicy policy;
+    for (const std::string& text : stops) { policy.strings.push_back({.text = text}); }
+    auto session = frontend.make_output_session(prompt, policy,
+                                                ninfer::OutputOptions{.tool_name_max_length = 64});
+    // `cut`: the output limit ends the output, not the model.
+    if (!cut) { tokens.push_back(kEotId); }
     Turn turn;
     const auto commit = [&] {
         for (const ninfer::OutputDelta& delta : session.commit_preview()) {
@@ -405,10 +409,10 @@ Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
                 delta.text;
         }
     };
-    const auto budget = static_cast<std::uint32_t>(tokens.size() + 8);
+    auto budget = static_cast<std::uint32_t>(tokens.size() + (cut ? 0 : 8));
     if (streamed) {
         for (const ninfer::TokenId token : tokens) {
-            (void)session.preview_model(std::span(&token, 1), budget,
+            (void)session.preview_model(std::span(&token, 1), budget--,
                                         ninfer::FinishReason::OutputLimit);
             commit();
         }
@@ -532,6 +536,132 @@ void test_prompt_and_output() {
         }
     }
     {
+        // A call message, or an answer, that writes the call without the ATEM names.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools      = frontend.prepare(std::move(input));
+        const std::string xml = "<function_calls>\n<invoke name=\"get_weather\">\n<parameter "
+                                "name=\"city\">Paris</parameter>\n</invoke>\n</function_calls>";
+        for (const std::string_view recipient : {"get_weather", "user"}) {
+            for (const bool streamed : {false, true}) {
+                const Turn turn = generate(
+                    frontend, tools, joined({to(recipient), {kMessageId}, bytes(xml)}), streamed);
+                expect(turn.content.empty() && turn.calls.size() == 1 &&
+                           Json::parse(turn.calls[0].arguments_json) == Json({{"city", "Paris"}}),
+                       "an XML call: [" + turn.content + "] " + std::to_string(turn.calls.size()));
+            }
+        }
+    }
+    {
+        // <|eom|> in a call's argument and in inline code is text when no other message follows it.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools = frontend.prepare(std::move(input));
+        const auto open =
+            joined({to("get_weather"),
+                    {kMessageId},
+                    bytes("<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                          "<atem:parameter name=\"city\">a")});
+        const auto close = bytes("b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+        for (const bool streamed : {false, true}) {
+            Turn turn = generate(frontend, tools,
+                                 joined({to("user"),
+                                         {kMessageId},
+                                         bytes("End with `"),
+                                         {kEomId},
+                                         bytes("`."),
+                                         {kEomId},
+                                         next_header(),
+                                         open,
+                                         {kEomId},
+                                         close}),
+                                 streamed);
+            expect(turn.content == "End with `<|eom|>`." && turn.calls.size() == 1 &&
+                       Json::parse(turn.calls[0].arguments_json) == Json({{"city", "a<|eom|>b"}}),
+                   "a shown <|eom|>: [" + turn.content + "] " + std::to_string(turn.calls.size()));
+            // The message did end there: another one follows, with its header or without <|start|>.
+            for (const bool header : {true, false}) {
+                turn = generate(frontend, tools,
+                                joined({to("user"),
+                                        {kMessageId},
+                                        bytes("See `x"),
+                                        {kEomId},
+                                        header ? next_header() : bytes(""),
+                                        to("user"),
+                                        {kMessageId},
+                                        bytes("Done.")}),
+                                streamed);
+                expect(turn.content == "See `x\n\nDone." && turn.calls.empty(),
+                       "an <|eom|> behind an open backtick: [" + turn.content + "]");
+                turn = generate(frontend, tools,
+                                joined({open,
+                                        {kEomId},
+                                        header ? next_header() : bytes(""),
+                                        to("user"),
+                                        {kMessageId},
+                                        bytes("Done.")}),
+                                streamed);
+                expect(turn.content.ends_with("Done.") && turn.calls.empty(),
+                       "an <|eom|> in a call that breaks off: [" + turn.content + "]");
+            }
+        }
+    }
+    {
+        // Calls that end with their message behind the last bracket of an array, without a closing
+        // tag. Each message keeps its own call, and what follows is no part of it.
+        auto input               = user_prompt("Edit both files.");
+        input.options.tool_jsons = {
+            R"({"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array"}},"required":["path","edits"]}}})"};
+        const auto tools = frontend.prepare(std::move(input));
+        const auto call  = [&](std::string_view path, bool closed) {
+            std::string body = atem_call(
+                "edit", "<atem:parameter name=\"path\">" + std::string(path) +
+                            "</atem:parameter>\n<atem:parameter name=\"edits\">[{\"new\":\"1\"}]"
+                            "</atem:parameter>\n");
+            if (!closed) { body.resize(body.find("}]") + 2); }
+            return joined({to("edit"), {kMessageId}, bytes(body)});
+        };
+        const auto edits = [](const Turn& turn, const std::vector<std::string>& paths) {
+            return std::equal(
+                turn.calls.begin(), turn.calls.end(), paths.begin(), paths.end(),
+                [](const auto& read, const std::string& path) {
+                    return read.name == "edit" &&
+                           Json::parse(read.arguments_json) ==
+                               Json({{"path", path}, {"edits", Json::array({{{"new", "1"}}})}});
+                });
+        };
+        for (const bool streamed : {false, true}) {
+            for (const bool header : {true, false}) {
+                const auto next = joined({{kEomId}, header ? next_header() : bytes("")});
+                for (const bool closed : {true, false}) {
+                    const Turn turn =
+                        generate(frontend, tools,
+                                 joined({call("a", false), next, call("b", closed)}), streamed);
+                    expect(turn.content.empty() && edits(turn, {"a", "b"}),
+                           "calls that end with their messages: [" + turn.content + "] " +
+                               std::to_string(turn.calls.size()));
+                }
+                // A later message's stop string ends the output again.
+                const Turn turn = generate(
+                    frontend, tools,
+                    joined({call("a", false), next, to("user"), {kMessageId}, bytes("Yes STOP")}),
+                    streamed, true, {"STOP"});
+                expect(turn.content == "Yes " && edits(turn, {"a"}),
+                       "an answer behind a call that ended with its message: [" + turn.content +
+                           "] " + std::to_string(turn.calls.size()));
+            }
+            // The output limit behind the message takes nothing from the call; inside it, it does.
+            Turn turn =
+                generate(frontend, tools, joined({call("a", false), {kEomId}, next_header()}),
+                         streamed, true);
+            expect(turn.content.empty() && edits(turn, {"a"}),
+                   "a call that ended with its message before a cut: [" + turn.content + "]");
+            turn = generate(frontend, tools, call("a", false), streamed, true);
+            expect(!turn.content.empty() && turn.calls.empty(),
+                   "a call cut at the output limit: [" + turn.content + "]");
+        }
+    }
+    {
         // An empty message to a function that requires no parameter is a call without arguments.
         // One that requires some, or that nobody declared, is nothing; so is a message cut at its
         // start.
@@ -603,14 +733,55 @@ void test_prompt_and_output() {
                 joined({to("user"), {kMessageId}, bytes("One."), {kEomId}, bytes(" too late")}),
                 streamed);
             expect(turn.content == "One. too late", "text after a message: " + turn.content);
+            // Markdown code ends with its message: a fence left open there quotes no later call.
+            turn = generate(frontend, tools,
+                            joined({to("user"),
+                                    {kMessageId},
+                                    bytes("Run:\n```\nls"),
+                                    {kEomId},
+                                    next_header(),
+                                    to("ping"),
+                                    {kMessageId},
+                                    bytes(atem_call("ping", "")),
+                                    {kEomId}}),
+                            streamed);
+            expect(turn.content == "Run:\n```\nls" && turn.calls.size() == 1,
+                   "a call message after an open fence: [" + turn.content + "]");
+            const std::string example = "Run:\n```\n" + atem_call("ping", "") + "\n```\nDone.";
+            turn = generate(frontend, tools, joined({to("user"), {kMessageId}, bytes(example)}),
+                            streamed);
+            expect(turn.content == example && turn.calls.empty(),
+                   "a call that the answer only shows: [" + turn.content + "]");
+            // The message ended behind the call: the output limit after it takes nothing away.
+            const std::vector<ninfer::TokenId> behind_fence = joined(
+                {to("user"), {kMessageId}, bytes("```\nls\n" + atem_call("ping", "")), {kEomId}});
+            for (const auto& rest :
+                 {std::vector<ninfer::TokenId>{}, next_header(),
+                  joined({next_header(), to("self"), {kMessageId}, bytes("x")})}) {
+                turn = generate(frontend, tools, joined({behind_fence, rest}), streamed, true);
+                expect(turn.content == "```\nls\n" && turn.calls.size() == 1,
+                       "a call that ended its message before a cut: [" + turn.content + "]");
+            }
+            // A stop string inside a call right behind a closing fence is an argument's text.
+            turn = generate(
+                frontend, tools,
+                joined({to("user"),
+                        {kMessageId},
+                        bytes("```\nls\n```" + atem_call("get_weather",
+                                                         "<atem:parameter name=\"city\">a STOP b"
+                                                         "</atem:parameter>\n"))}),
+                streamed, false, {"STOP"});
+            expect(turn.content == "```\nls\n```" && turn.calls.size() == 1 &&
+                       turn.calls[0].arguments_json == R"({"city":"a STOP b"})",
+                   "a stop string in a call behind a fence: [" + turn.content + "]");
             // Text that could begin a header until the turn ends.
             turn =
                 generate(frontend, tools,
                          joined({to("user"), {kMessageId}, bytes("One."), {kEomId}, bytes(" to")}),
                          streamed);
             expect(turn.content == "One. to", "the turn's last word: " + turn.content);
-            // A block without its closing tag ends with the turn; an empty message after it adds
-            // nothing to it.
+            // A block without its closing tag ends with its message; an empty message after it is
+            // a call of its own.
             const std::string block = atem_call("ping", "");
             turn = generate(frontend, tools,
                             joined({to("ping"),
@@ -620,7 +791,8 @@ void test_prompt_and_output() {
                                     next_header(),
                                     empty("ping")}),
                             streamed);
-            expect(turn.content.empty() && turn.calls.size() == 1 && turn.calls[0].name == "ping",
+            expect(turn.content.empty() && turn.calls.size() == 2 && turn.calls[0].name == "ping" &&
+                       turn.calls[1].name == "ping",
                    "an empty message after an open block: [" + turn.content + "]");
         }
         auto session = frontend.make_output_session(
@@ -772,6 +944,20 @@ void test_prompt_and_output() {
                    admits(grammar, joined({think, oslo}), kEotId) &&
                    admits(grammar, joined({think, to("user"), {kMessageId}, bytes("Hi")}), kEotId),
                "strict tools constrain call blocks only");
+        // A tag quoted in the reasoning or in the answer is text: the message can end behind it.
+        const auto quoted = bytes("Calls open with `<atem:function_calls>");
+        expect(admits(grammar, joined({to("self"), {kMessageId}, quoted}), '`') &&
+                   admits(grammar, joined({to("self"), {kMessageId}, quoted}), kEomId) &&
+                   admits(grammar, joined({think, to("user"), {kMessageId}, quoted}), '`') &&
+                   admits(grammar, joined({think, to("user"), {kMessageId}, quoted}), kEotId),
+               "a quoted tag does not start a call");
+        // Whatever a message's recipient, a block that opens it is a call.
+        expect(!admits(grammar,
+                       joined({to("search"),
+                               {kMessageId},
+                               bytes("<atem:function_calls>\n<atem:invoke name=\"")}),
+                       'x'),
+               "a block that opens a message is constrained");
         const Turn turn = generate(frontend, strict_prompt, joined({think, oslo}), false);
         expect(turn.calls.size() == 1 && turn.calls[0].name == "get_weather" &&
                    Json::parse(turn.calls[0].arguments_json) == Json{{"city", "Oslo"}},
@@ -855,11 +1041,12 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_v
     return fi::build_tool_call_output_contract(tools, true, forced);
 }
 
+// `ended`: the model ended the turn, not the output limit.
 fi::MuseToolCallDecoder::Terminal run(const std::string& text, std::string& streamed,
-                                      std::string_view forced = {}) {
+                                      std::string_view forced = {}, bool ended = true) {
     fi::MuseToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish(true);
+    auto terminal = decoder.finish(ended);
     streamed += terminal.content;
     return terminal;
 }
@@ -954,7 +1141,8 @@ void test_tool_calls() {
                "unreadable block returns to content: " + streamed);
     }
     {
-        // An unterminated block that holds a whole invoke is a call; one that does not is content.
+        // An unterminated block that holds a whole invoke is a call; one that the output limit cut
+        // before the invoke's close is content.
         std::string streamed;
         auto terminal = run("<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n" + city +
                                 "</atem:invoke>\n",
@@ -963,7 +1151,7 @@ void test_tool_calls() {
                "unterminated block with a whole invoke: " + streamed);
         streamed.clear();
         const std::string cut = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n" + city;
-        terminal              = run(cut, streamed);
+        terminal              = run(cut, streamed, {}, false);
         expect(terminal.tool_calls.empty() && streamed == cut,
                "unterminated block without its invoke close: " + streamed);
     }

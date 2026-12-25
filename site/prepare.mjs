@@ -33,6 +33,15 @@ if (!dates.length || dates.some((date, index) => index > 0 && date >= dates[inde
 if (highlights.join() !== dates.slice(0, 10).join() || !intro.includes('[Full changelog](./CHANGELOG)')) {
   throw new Error("Update What's New in README.md with the ten latest CHANGELOG dates and a link to the full file.")
 }
+// Details belong in the linked guides, so a date's news stays a list of names.
+function checkLength(file, text, limit) {
+  for (const [, date, entry] of text.matchAll(/^- \*\*(\d{4}-\d{2}-\d{2})(?::\*\*|\*\* ·) (.+)$/gm)) {
+    const words = entry.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').split(/\s+/).length
+    if (words > limit) throw new Error(`${file}, ${date}: ${words} words. Name the news in ${limit} at most.`)
+  }
+}
+checkLength('CHANGELOG', changelog, 50)
+checkLength('README.md', intro, 25)
 let month
 const timeline = changelog.replace(/^- \*\*(\d{4}-\d{2})-(\d{2}):\*\* (.+)$/gm, (_, yearMonth, day, entry) => {
   const section = month === yearMonth ? '' : '\n## ' + yearMonth + '\n'

@@ -180,8 +180,10 @@ assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call 
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
 answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
 are not one JSON object, or that the output limit cuts off, stays in the content. Where the model ends
-the turn itself after a whole object or list and leaves out only the closing brackets around it, the
-server supplies them. With
+a call itself after a whole object or list and leaves out only the closing brackets around it, or
+leaves out the opening quote of a declared parameter's name (`{"path": "a.txt", line": 1}`), the
+server supplies them. Any other broken call stays in the content alone: the calls behind it are still
+returned, also when a quote it left open runs into them. With
 `--structured-output`, strict tools, a forced function and a response format beside tools constrain
 the calls with a grammar; a response format leaves no room for a reasoning block. Without it, Chat
 Completions runs strict tools non-strict and refuses a response format
@@ -449,6 +451,12 @@ OpenUncensored adapter, means of two runs; the products on the recorded inputs o
 | code, 1,200 tokens, seeds 1 / 2 | 119.0 / 119.9 tok/s | 122.7 / 123.8 tok/s | +3.1 / +3.2% |
 | prose, 1,200 tokens, seeds 1 / 2 | 94.2 / 95.8 tok/s | 97.8 / 99.5 tok/s | +3.9 / +3.9% |
 | reading 6.7K / 120K / 193K tokens | 3,667 / 3,737 / 3,514 tok/s | 3,715 / 3,770 / 3,546 tok/s | +1.3 / +0.9 / +0.9% |
+
+On an RTX 5090 (600 W, PCIe 5.0 x16) the
+[Uncensored edition](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all) with its
+experts in RAM decoded five greedy prompts of 40 to 3,856 tokens at 174.4 tok/s from column tiles and
+169.8 from rows without drafts (+1.7 to +3.8%), and at 270.1 and 255.7 with the automatic drafts (+5.2 to
++6.3%), the same texts each time (harmonic means of two runs, December 24, 2026).
 
 Every card reads the layout, with the experts on the GPU, in RAM or on disk. Both products of a
 call's experts from synthetic weights, 14% of `w2`'s inputs other than zero, rows → column tiles:
@@ -887,9 +895,10 @@ python3.11 -m tools.artifact.pack repack NemoChonk-Nano-95B-A7B-Preview-MXFP4-ni
   NemoChonk-Nano-95B-A7B-Preview-MXFP4-tiles.ninfer --expert-layout tiles
 ```
 
-`--expert-layout rows` turns such an artifact back into rows, which releases before 2026-12-24 need.
+`--expert-layout rows` turns such an artifact back into rows, which releases before 2026-12-24.3 need.
 
 The same command converts a release with the Preview's tensors and files, such as
 [OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
 its [artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all)
-comes from the edit's v2 weights.
+comes from the edit's v2 weights (revision `ebe02149`), with `w2` in [column tiles](#expert-columns). The
+published Preview file keeps them in rows.

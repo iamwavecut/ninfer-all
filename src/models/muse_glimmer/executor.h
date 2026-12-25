@@ -20,8 +20,9 @@
 //
 // Over several devices (a Model loaded with LoadOptions::tensor_split) each rank computes its KV
 // heads' attention and its run of the MLP rows on a thread of its own, and the ranks sum the o- and
-// down-projections' partials in FP32 (core/tensor_parallel.h); the head, the drafter and the vision
-// tower run on rank 0, whose stream is head_stream().
+// down-projections' partials in FP32 (core/tensor_parallel.h). Each also computes its rows of the
+// head and its part of the drafter (Model::head_divided()), whose logits and candidates rank 0
+// gathers; the vision tower runs on rank 0, whose stream is head_stream().
 
 #include "core/device.h"
 #include "core/device_buffer.h"
@@ -43,6 +44,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::dspine { struct ProposalTree; }
@@ -70,6 +72,9 @@ struct ExecutorOptions {
     std::uint32_t draft_tree = 0;
     // Drafts of a context lookup a verification may carry per sequence (0: no lookup).
     std::uint32_t lookup_tokens = 0;
+    // Rows a verification of several sequences may take, their anchors included (at least one draft
+    // each for up to three sequences where anything drafts).
+    std::uint32_t shared_rows = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     // Drafts with the model's DFlash2 drafter (Model::dflash2()).
@@ -153,6 +158,8 @@ public:
     // The DFlash2 block includes its anchor. A lookup can use up to 128 verification rows.
     static constexpr std::uint32_t kMaxDrafts       = 15;
     static constexpr std::uint32_t kMaxLookupDrafts = 127;
+    // The most sequences a drafter's call takes.
+    static constexpr std::uint32_t kMaxDraftedSequences = 8;
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
@@ -160,6 +167,10 @@ public:
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
+    // The seconds that verifications of several sequences took at startup, by their rows in all
+    // (runtime::SharedRoundPlanner::seed); none without shared_rows.
+    [[nodiscard]] std::span<const std::pair<std::uint32_t, double>> shared_round_seconds()
+        const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
     [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // The sequence holds nothing; with the shared KV page pool its pages go back unless

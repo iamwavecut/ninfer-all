@@ -469,7 +469,8 @@ ToolCall parse_function_call_item(
     if (!item.contains("arguments") || !item.at("arguments").is_string()) {
         bad_request("function_call arguments must be a JSON string", "input");
     }
-    call.arguments_json  = item.at("arguments").get<std::string>();
+    call.arguments_json = item.at("arguments").get<std::string>();
+    refuse_deep_json(call.arguments_json, "function_call arguments", "input");
     const Json arguments = Json::parse(call.arguments_json, nullptr, false);
     if (arguments.is_discarded() || !arguments.is_object()) {
         bad_request("function_call arguments must encode a JSON object", "input");
@@ -555,6 +556,13 @@ ChatTurn parse_function_call_output_item(
                 part.kind     = ContentKind::Image;
                 part.type_raw = type;
                 part.source   = parse_image_source(value, part);
+                apply_shared_breakpoint(part, value, breakpoint_count);
+                turn.content.push_back(std::move(part));
+            } else if (type == "input_video") {
+                ContentPart part;
+                part.kind     = ContentKind::Video;
+                part.type_raw = type;
+                part.source   = parse_video_source(value);
                 apply_shared_breakpoint(part, value, breakpoint_count);
                 turn.content.push_back(std::move(part));
             } else if (type == "input_file") {

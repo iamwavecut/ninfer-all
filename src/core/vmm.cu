@@ -116,7 +116,8 @@ void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices)
         access[index].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
     const DeviceWaitScope waiting("a change of memory access");
-    NINFER_CU_CHECK(cuMemSetAccess(va, bytes, access.data(), access.size()));
+    check_device_allocation(cuMemSetAccess(va, bytes, access.data(), access.size()),
+                            "cuMemSetAccess");
 }
 
 CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
@@ -126,7 +127,7 @@ CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
 
 void map(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
          std::span<const int> devices) {
-    NINFER_CU_CHECK(cuMemMap(va, bytes, 0, handle, 0));
+    check_device_allocation(cuMemMap(va, bytes, 0, handle, 0), "cuMemMap");
     try {
         set_access(va, bytes, devices);
     } catch (...) {

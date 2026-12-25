@@ -66,18 +66,10 @@ constexpr ArgumentValueTags kValueTags{.open       = kParameterOpens,
                                        .call_close = kInvokeCloses,
                                        .call_open  = kInvokeOpens};
 
-// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
-}
-
 // The longest suffix of `text` that begins either form of `tag`.
 std::size_t partial_suffix(std::string_view text, const Tag& tag) {
-    return std::max(partial_suffix(text, tag.text), partial_suffix(text, tag.slip));
+    return std::max(frontend::partial_suffix(text, tag.text),
+                    frontend::partial_suffix(text, tag.slip));
 }
 
 // `open` at `at` (after white space), an attribute value up to `">`, moving `at` past it.
@@ -94,6 +86,14 @@ bool take_name(std::string_view text, std::size_t& at, const Tag& open, std::str
 }
 
 using Json = nlohmann::ordered_json;
+
+// How a message that calls begins, from the end of its header on. Only there is a block's tag
+// markup: quoted in reasoning or in an answer, it is text. (A trigger for each tool's header would
+// also hold a message to a tool to a call, but the masks of so many trigger states take seconds to
+// build.)
+constexpr std::string_view kCallMessage = "<|message|><atem:function_calls>";
+static_assert(kCallMessage.starts_with(kMuseMessage) && kCallMessage.ends_with(kMuseCallsOpen) &&
+              kCallMessage.size() == kMuseMessage.size() + kMuseCallsOpen.size());
 
 Json literal(std::string_view text) {
     return Json{{"type", "const_string"}, {"value", std::string(text)}};
@@ -157,14 +157,14 @@ Json block_content(const ToolCallOutputContract& contract) {
     return sequence({whitespace(), Json{{"type", "plus"}, {"content", any_invoke(contract)}}});
 }
 
-// Free text in which every `<atem:function_calls>` block holds declared tools' invokes, after the
-// forced call's invoke and its block's close when the prompt opened one. The free text holds none
-// of `excludes`.
-Json calls_in_blocks(const ToolCallOutputContract& contract, Json::array_t excludes) {
+// Free text in which every `<atem:function_calls>` block that opens a message holds declared tools'
+// invokes, after the forced call's invoke and its block's close when the prompt opened one. The
+// free text holds none of `excludes`.
+Json calls_in_messages(const ToolCallOutputContract& contract, Json::array_t excludes) {
     Json blocks{{"type", "triggered_tags"},
-                {"triggers", Json::array({kMuseCallsOpen})},
+                {"triggers", Json::array({kCallMessage})},
                 {"tags", Json::array({Json{{"type", "tag"},
-                                           {"begin", kMuseCallsOpen},
+                                           {"begin", kCallMessage},
                                            {"content", block_content(contract)},
                                            {"end", kMuseCallsClose}}})},
                 {"at_least_one", false},
@@ -198,26 +198,26 @@ std::string muse_escape_attribute(std::string_view value) {
 }
 
 std::string muse_tool_call_text_format(const ToolCallOutputContract& contract) {
-    return calls_in_blocks(contract, {}).dump();
+    return calls_in_messages(contract, {}).dump();
 }
 
 std::string muse_messages_before_response_format(const ToolCallOutputContract& contract) {
-    return calls_in_blocks(contract, {kMuseResponseHeader}).dump();
+    return calls_in_messages(contract, {kMuseResponseHeader}).dump();
 }
 
 std::string muse_calls_turn_format(const ToolCallOutputContract& contract) {
     // A forced call is the turn's first call. Otherwise the messages before the first block, which
     // the triggered tags' at_least_one would not admit, then that block and the messages after it.
     if (!contract.forced_tool_name.empty()) {
-        return calls_in_blocks(contract, {kMuseResponseHeader}).dump();
+        return calls_in_messages(contract, {kMuseResponseHeader}).dump();
     }
     return sequence({Json{{"type", "any_text"},
-                          {"excludes", Json::array({kMuseCallsOpen, kMuseResponseHeader})}},
+                          {"excludes", Json::array({kCallMessage, kMuseResponseHeader})}},
                      Json{{"type", "tag"},
-                          {"begin", kMuseCallsOpen},
+                          {"begin", kCallMessage},
                           {"content", block_content(contract)},
                           {"end", kMuseCallsClose}},
-                     calls_in_blocks(contract, {kMuseResponseHeader})})
+                     calls_in_messages(contract, {kMuseResponseHeader})})
         .dump();
 }
 
@@ -316,7 +316,7 @@ std::string muse_unescape_attribute(std::string_view value) {
 }
 
 CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
-                                const ToolCallOutputContract& contract, bool quotes,
+                                const ToolCallOutputContract& contract, CallReading reading,
                                 std::vector<GeneratedToolCall>& out,
                                 ToolCallParseDiagnostics& diagnostics) {
     std::vector<GeneratedToolCall> calls;
@@ -330,10 +330,20 @@ CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
             (calls.empty() && !forced.empty() && declared_tool_name(name, contract) != forced)) {
             return CallBlockState::Malformed;
         }
+        const auto* tool = declared_tool(name, &contract);
+        bool repaired    = false;
+        bool json        = true; // no value is open to doubt (ends_without_tag)
         std::vector<std::string> keys;
         std::vector<std::pair<std::string_view, std::string_view>> arguments;
         for (;;) {
             skip_space(body, at);
+            if (ends_without_tag(body, at, kValueTags, reading, json) &&
+                has_required_arguments(tool, [&](std::string_view parameter) {
+                    return std::find(keys.begin(), keys.end(), parameter) != keys.end();
+                })) {
+                repaired = true;
+                break;
+            }
             if (const auto close = tag_at(body.substr(at), kInvokeClose); !close.empty()) {
                 at += close.size();
                 break;
@@ -341,12 +351,16 @@ CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
             std::string key;
             if (!take_name(body, at, kParameterOpen, key)) { return CallBlockState::Malformed; }
             // Spaces of a value are its own: it runs to the parameter's close as written.
-            const auto end = find_argument_value_end(body, at, kValueTags, quotes);
+            const auto end = find_argument_value_end(body, at, kValueTags, reading,
+                                                     declared_json_forms(tool, key));
             if (!end) { return CallBlockState::Open; }
             keys.push_back(std::move(key));
-            arguments.emplace_back(std::string_view{}, body.substr(at, end->first - at));
-            at = end->first + end->second;
+            arguments.emplace_back(std::string_view{}, body.substr(at, end->at - at));
+            at       = end->at + end->closer;
+            repaired = repaired || end->closer == 0;
+            json     = end->json;
         }
+        if (repaired) { count_repaired_call(counted); }
         for (std::size_t i = 0; i < keys.size(); ++i) { arguments[i].first = keys[i]; }
         calls.push_back(normalize_untyped_tool_call(name, arguments, contract, counted));
     }
@@ -375,10 +389,10 @@ MuseToolCallDecoder::MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputCon
     diagnostics_.marker_seen = true;
 }
 
-CallBlockState MuseToolCallDecoder::read_block(std::string_view body, bool quotes) {
+CallBlockState MuseToolCallDecoder::read_block(std::string_view body, CallReading reading) {
     const std::string_view forced =
         seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name) : std::string_view{};
-    return parse_muse_calls(body, forced, *contract_, quotes, calls_, diagnostics_);
+    return parse_muse_calls(body, forced, *contract_, reading, calls_, diagnostics_);
 }
 
 std::string MuseToolCallDecoder::feed(std::string_view text) {
@@ -386,16 +400,10 @@ std::string MuseToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_call_) {
-            const auto [open, tag] = find_tag(pending_, kCallsOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kCallsOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            constexpr std::array opens{kCallsOpen.text, kCallsOpen.slip};
+            if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + tag.size());
-            opener_                  = tag;
             in_call_                 = true;
             diagnostics_.marker_seen = true;
             region_.clear();
@@ -410,70 +418,79 @@ std::string MuseToolCallDecoder::feed(std::string_view text) {
         }
         region_.append(pending_, 0, close);
         pending_.erase(0, close + tag.size());
-        const CallBlockState state = read_block(region_, quotes_);
-        if (state == CallBlockState::Open && quotes_) {
+        const bool cut_short =
+            values_ == ValueReading::First && text_.cuts_value(region_, pending_, kValueTags.close);
+        const CallBlockState state = cut_short ? CallBlockState::Malformed
+                                               : read_block(region_, {values_, CallTextEnd::Block});
+        if (state == CallBlockState::Open && values_ != ValueReading::First) {
             region_.append(tag);
             holds_close_ = true;
             continue;
         }
         in_call_     = false;
         holds_close_ = false;
-        if (state != CallBlockState::Read) {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            // Only what the model produced: a forced call's head came from the prompt.
-            if (seeded_bytes_ == 0) { published.append(opener_); }
-            published.append(region_, seeded_bytes_, std::string::npos);
-            published.append(tag);
-        }
+        text_.close_call(state == CallBlockState::Read,
+                         std::string_view(region_).substr(seeded_bytes_), tag, pending_,
+                         {published, calls_, diagnostics_});
         region_.clear();
         seeded_bytes_ = 0;
     }
 }
 
+void MuseToolCallDecoder::end_call(bool ended_by_model, std::string& content) {
+    // A turn that was cut after `</atem:invoke>` misses only the block's close; one that the model
+    // ended may miss more (parse_muse_calls).
+    const auto read_unclosed = [&](ValueReading values) {
+        return read_block(region_,
+                          {values, ended_by_model ? CallTextEnd::Message : CallTextEnd::Cut}) ==
+               CallBlockState::Read;
+    };
+    region_.append(std::exchange(pending_, {}));
+    // No quote after all: the text is read again from the block that a closing tag left open.
+    const auto read_again = [&](ValueReading values) {
+        const std::string text = region_.substr(seeded_bytes_);
+        region_.resize(seeded_bytes_);
+        holds_close_ = false;
+        values_      = values;
+        content.append(feed(text));
+        if (in_call_) { region_.append(std::exchange(pending_, {})); }
+    };
+    bool read = read_unclosed(ValueReading::Json);
+    if (!read) {
+        if (holds_close_) { read_again(ValueReading::Arguments); }
+        read = !in_call_ || read_unclosed(ValueReading::Arguments);
+    }
+    if (!read && holds_close_ && ended_by_model) { read_again(ValueReading::First); }
+    read = read || !in_call_ ||
+           (ended_by_model && !text_.holds_opener(region_) && read_unclosed(ValueReading::First));
+    if (in_call_ &&
+        text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
+                          {content, calls_, diagnostics_}) &&
+        seeded_bytes_ != 0) {
+        diagnostics_.forced_call_closed = true;
+    }
+    region_.clear();
+    seeded_bytes_ = 0;
+    in_call_      = false;
+    holds_close_  = false;
+    values_       = ValueReading::Json;
+}
+
 MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
-    if (in_call_) {
-        // A call ended without its closing tags is read only when its invoke is whole: a forced
-        // turn that ends after `</atem:invoke>` misses only the block's close.
-        const auto read_unclosed = [&](bool quotes) {
-            std::string_view body(region_);
-            while (!body.empty() && space(body.back())) { body.remove_suffix(1); }
-            return (body.ends_with(kInvokeClose.text) || body.ends_with(kInvokeClose.slip)) &&
-                   read_block(body, quotes) == CallBlockState::Read;
-        };
-        region_.append(std::exchange(pending_, {}));
-        bool read = read_unclosed(true);
-        if (!read && holds_close_ && ended_by_model) {
-            // No quote after all: the first closing tag ended its block.
-            const std::string text = region_.substr(seeded_bytes_);
-            region_.resize(seeded_bytes_);
-            holds_close_ = false;
-            quotes_      = false;
-            out.content  = feed(text);
-            if (in_call_) { region_.append(std::exchange(pending_, {})); }
-        }
-        read = read || !in_call_ || (ended_by_model && read_unclosed(false));
-        if (!in_call_) {
-            out.content.append(pending_);
-        } else if (read) {
-            if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { out.content.append(opener_); }
-            out.content.append(region_, seeded_bytes_, std::string::npos);
-        }
-    } else {
-        out.content = pending_;
-    }
-    pending_.clear();
-    region_.clear();
-    seeded_bytes_   = 0;
-    in_call_        = false;
-    holds_close_    = false;
-    quotes_         = true;
+    if (in_call_) { end_call(ended_by_model, out.content); }
+    text_.finish_text(std::exchange(pending_, {}), ended_by_model,
+                      {out.content, calls_, diagnostics_});
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;
+}
+
+std::string MuseToolCallDecoder::begin_message() {
+    std::string content;
+    if (in_call_) { end_call(true, content); }
+    text_.begin_message({content, calls_, diagnostics_});
+    return content;
 }
 
 } // namespace ninfer::models::qwen3_5::frontend

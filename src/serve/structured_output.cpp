@@ -1,4 +1,6 @@
 #include "serve/structured_output.h"
+
+#include "serve/request_validation.h"
 #include "text/structured_output.h"
 
 #include <algorithm>
@@ -69,6 +71,7 @@ std::string string_value(const RequestJson& value, const std::string& param) {
 StructuredOutputOptions json_schema_constraint(const RequestJson& value, const std::string& param) {
     RequestJson schema = value;
     if (value.is_string()) {
+        refuse_deep_json(value.get_ref<const std::string&>(), param, param);
         schema = RequestJson::parse(value.get_ref<const std::string&>(), nullptr, false);
         if (schema.is_discarded()) { invalid_constraint(param + " is not valid JSON", param); }
     }

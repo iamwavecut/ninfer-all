@@ -116,6 +116,28 @@ def test_drifted_split_pattern_is_normalized_to_standard(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "stored, think_special, expected",
+    [
+        (None, True, True),  # Qwen4, saved by a library older than the flag
+        (False, True, False),  # a stated value stays
+        (None, False, None),  # Qwen3.5-3.8: absent means false
+    ],
+)
+def test_qwen4_ignore_merges_is_restored(tmp_path, stored, think_special, expected):
+    model = {"type": "BPE", "vocab": {"a": 0}}
+    if stored is not None:
+        model["ignore_merges"] = stored
+    tokenizer = {
+        "model": model,
+        "added_tokens": [{"id": 1, "content": "<think>", "special": think_special}],
+    }
+    _write_text_resources(tmp_path, tokenizer, {})
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
+    result = json.loads(payloads[references["text"]["tokenizer.json"]])["model"]
+    assert result.get("ignore_merges") is expected
+
+
 def test_standard_tokenizer_assets_are_not_reserialized(tmp_path):
     tokenizer = {
         "model": {"type": "BPE", "vocab": {"a": 0}},

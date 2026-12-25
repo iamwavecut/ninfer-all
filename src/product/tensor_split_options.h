@@ -60,9 +60,10 @@ inline ExpertPlacement parse_expert_placement(std::string_view text) {
 }
 
 inline constexpr std::string_view kExpertPlacementHelp =
-    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint\n"
-    "                                or Inkling 2 device experts, which experts each\n"
-    "                                device holds: a run of consecutive experts\n"
+    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint,\n"
+    "                                Hy4-Flash, Inkling 2 or Mistral 5 device\n"
+    "                                experts, which experts each device holds: a run\n"
+    "                                of consecutive experts\n"
     "                                (default), or each layer's most routed on the\n"
     "                                first device, the next on the next, by\n"
     "                                --expert-profile, embedded v4 counts or the family\n"

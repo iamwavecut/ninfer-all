@@ -183,10 +183,11 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     auto instance = std::make_unique<FlintInstance>(FlintInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(), {.chat_template_path = options.chat_template_path,
-                                 .architecture       = models::Architecture::Flint,
-                                 .vision_enabled     = false,
-                                 .max_context        = options.max_context}),
+            model->resources(), {.chat_template_path      = options.chat_template_path,
+                                 .architecture            = models::Architecture::Flint,
+                                 .vision_enabled          = false,
+                                 .max_context             = options.max_context,
+                                 .thinking_budget_message = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();

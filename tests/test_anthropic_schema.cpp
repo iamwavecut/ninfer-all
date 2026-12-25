@@ -954,7 +954,15 @@ int test_tool_call_presentation() {
     });
 
     const Json aggregate = Json::parse(make_anthropic_messages_response(identity, outcome));
+    GenerationOutcome wide = outcome;
+    const std::string digits =
+        R"({"id":340282366920938463463374607431768211456,"rate":0.12345678901234567890123})";
+    wide.tool_calls.front().arguments_json = digits;
     int failures =
+        check(make_anthropic_messages_response(identity, wide).find("\"input\":" + digits) !=
+                  std::string::npos,
+              "Anthropic response changed the digits of a tool input's number");
+    failures +=
         check(aggregate.at("stop_reason") == "tool_use" && aggregate.at("content").size() == 2 &&
                   aggregate.at("content").at(0).at("type") == "text" &&
                   aggregate.at("content").at(1).at("type") == "tool_use" &&

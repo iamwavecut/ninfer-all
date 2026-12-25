@@ -423,14 +423,23 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
             throw std::invalid_argument("cannot read chat template: " + name);
         }
     }
-    auto compiled         = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
-    const auto maintained = qwen && override_path.empty() ? fi::maintained_template(source)
-                                                          : std::nullopt;
-    if (maintained) {
+    const auto maintained = override_path.empty() ? fi::maintained_template(source) : std::nullopt;
+    const DiagnosticObserver observer = diagnostics ? *diagnostics : DiagnosticObserver{};
+    if (maintained && maintained->replaces) {
+        runtime::publish_diagnostic(
+            observer, DiagnosticLevel::Info,
+            "chat template: the artifact stores an earlier text of NInfer's %.*s template; the "
+            "current one renders in its place",
+            static_cast<int>(maintained->release.size()), maintained->release.data());
+        return fi::CompiledChatTemplate::resolve(maintained->source, std::string(maintained->name),
+                                                 std::move(tokens));
+    }
+    auto compiled = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
+    if (maintained && qwen) {
         compiled.set_fallback(fi::CompiledChatTemplate::resolve(
             maintained->source, std::string(maintained->name), std::move(tokens)));
         runtime::publish_diagnostic(
-            diagnostics ? *diagnostics : DiagnosticObserver{}, DiagnosticLevel::Info,
+            observer, DiagnosticLevel::Info,
             "chat template: %.*s's official text; NInfer's %.*s renders the conversations it "
             "refuses (a system or developer message after the first message, tool results without "
             "their user message)",
@@ -2541,7 +2550,15 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         filter  = vocabulary->filter(words);
         grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
     }
-    if (output.raw) { policy.publish_stop_token = true; }
+    if (output.raw) {
+        // These models open their reasoning themselves, which raw output does not follow.
+        if ((impl_->gemma || impl_->flint || impl_->inkling || impl_->muse) &&
+            (thinking.budget || thinking.loop != ReasoningLoopAction::Off)) {
+            throw std::invalid_argument("raw output of a model that opens its reasoning itself "
+                                        "takes no thinking budget and no reasoning-loop guard");
+        }
+        policy.publish_stop_token = true;
+    }
     // The Muse message the prompt leaves open: a forced call's body, the header of a new turn's
     // first message (`<|start|>assistant`), or else a continued content body.
     std::optional<fi::MuseBlock> muse_start;
@@ -2558,7 +2575,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
         impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
-        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start);
+        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start,
+        structured.kind != StructuredOutputKind::None);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
