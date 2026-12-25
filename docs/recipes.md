@@ -489,6 +489,22 @@ hf download WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all Muse-Glimmer-
 ninfer-serve --config configs/muse-glimmer-iq2_xs.ini
 ```
 
+### Loyal Puli 1.5
+
+Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). This text-only NInfer v4 conversion adds Meta's DFlash2 drafter.
+Read the [license and attribution requirements](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15) first.
+The server does not add the required credit. Include it in your API documentation and
+in each inference response, once per stream, before you offer access.
+
+```bash
+hf download WaveCut/Loyal-Puli-1.5-30B-NInfer-all Loyal-Puli-1.5-30B-Q4_K_M-ninferall-v4.ninfer --local-dir models
+echo 'Based on Loyal Puli 1.5 by Loyal (https://loyal.ai) — NInfer-all Q4_K_M with Meta DFlash2'
+ninfer models/Loyal-Puli-1.5-30B-Q4_K_M-ninferall-v4.ninfer --max-context 8192 --max-new 128 --no-thinking --prompt 'What is the capital of Poland?'
+```
+
+For a server behind a layer that adds the credit, use `ninfer-serve --config configs/loyal-puli.ini`.
+The configuration caps the context at 131,072 tokens. Add `--spec none` to turn drafting off.
+
 ## Flint
 
 Unsloth's UD-Q4_K_XL GGUF as one artifact ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html)); 23.4 GiB of weights fit a 32 GB card.
