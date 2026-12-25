@@ -10,6 +10,11 @@ namespace ninfer {
 // of the transform: 512, 1,024 or 4,096, which divides K. Null data marks an ordinary matrix.
 struct HadamardSigns : Tensor {
     std::int32_t block = 1024;
+
+    // The same rotation: the same stored signs over the same columns.
+    friend bool operator==(const HadamardSigns& a, const HadamardSigns& b) noexcept {
+        return a.data == b.data && a.ne[0] == b.ne[0] && a.block == b.block;
+    }
 };
 
 } // namespace ninfer
