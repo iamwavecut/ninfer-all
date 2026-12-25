@@ -1804,7 +1804,7 @@ struct Executor::Impl {
                     ids, weights, t, fixed, grouped.p, *workspace, stream);
         shared();
         std::vector<const unsigned long long*> parts;
-        for (void* received : expert_exchange->collect(part, slot, stream)) {
+        for (void* received : expert_exchange->collect(stream)) {
             parts.push_back(static_cast<const unsigned long long*>(received));
         }
         gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), std::int64_t(t) * hidden,
