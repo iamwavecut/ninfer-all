@@ -27,9 +27,9 @@ inline constexpr int cache_width = 256 + 256 + 128;
 // of two as the exponent byte of an FP32 (640-644; 0 when the 128 are zero), padded to 16 bytes.
 // The MTP layer, whose keys and values are not rounded, keeps cache_width BF16 values.
 inline constexpr int fp8_row = row_layout(KvForm::Exact).bytes, bf16_row = cache_width * 2;
-// Calls of this many pairs or more group them by expert, of this many tokens or more run the
-// recurrent mixer in spans.
-inline constexpr int grouped_pairs = 160, span_tokens = 96;
+// Calls of this many pairs or more group them by expert (projection_tokens of ten routes do not),
+// of this many tokens or more run the recurrent mixer in spans.
+inline constexpr int grouped_pairs = 161, span_tokens = 96;
 
 void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t stream);
 void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
@@ -204,7 +204,7 @@ struct Attention {
 };
 
 // The rows of a call whose fixed weights are read once for several sequences (project()).
-inline constexpr int projection_tokens = 8;
+inline constexpr int projection_tokens = 16;
 
 // The sequences of a call's rows, one after another from row `first` on: a layer's cache, the
 // device cell with the position of the first row and, for the MTP block, the target's hidden state
@@ -284,7 +284,7 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
 // check of a round's drafts (projection_tokens rows at most), takes the same number of them on a
 // card, so that a token's result is the same with any drafts and without. The calls attend_tiles
 // leaves take attention_pieces; merge_pieces makes the pieces' softmaxes one.
-inline constexpr int piece_tokens = 8;
+inline constexpr int piece_tokens = 16;
 template <class G>
 void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream);
 

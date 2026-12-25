@@ -226,8 +226,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const std::uint32_t widest = std::max(run.lookup_tokens, run.mtp_tokens);
     run.trail_rows             = verification_rows(run.sequences, widest);
     if (run.sequences > 1 && widest != 0) {
-        run.shared_rows = Executor::kMaxSharedRows;
-        run.trail_rows  = std::max(run.trail_rows, run.shared_rows - 2);
+        // With device experts on four RTX 3090 rounds of sixteen rows decoded file edits at 485,
+        // 513 and 547 tok/s for three, four and eight clients against 447, 456 and 458 with eight
+        // rows, code of eight at 494 against 468 and the rest within 1.3%. Host and disk experts
+        // keep eight: every row brings experts that the GPU's cache may lack.
+        run.shared_rows = model->banks.empty() ? Executor::kMaxSharedRows : 8;
+        run.trail_rows =
+            std::max(run.trail_rows, std::min(run.shared_rows - 2, run.sequences * widest));
     }
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();

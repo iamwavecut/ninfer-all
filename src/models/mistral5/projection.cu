@@ -8,19 +8,30 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-// A warp's rows, a load's columns. Two rows a warp instead of four spread a call's rows over twice
-// the warps: 256 greedy tokens with drafts and host experts spent 1,564 instead of 1,772 ms in the
-// projections on a Quadro RTX 6000 and 762 instead of 801 ms on an RTX 3090, the same answers; one
-// row a warp took 1,571 and 758 ms.
-constexpr int kWarpRows = 2, kChunk = 256;
-// The most input bytes a block stages in shared memory (the limit without an opt-in).
+// The columns of a load.
+constexpr int kChunk = 256;
+// The tokens of a call whose input rows a warp holds in registers beside its weights; a block of a
+// wider call stages them in shared memory (project_rows).
+constexpr int kHeldTokens = 6;
+// The chunks a block stages at once of input rows of more than kStagedBytes, the shared memory a
+// block has without an opt-in.
+constexpr int kRing                = 4;
 constexpr std::size_t kStagedBytes = 48 << 10;
+// Two rows a warp, in blocks of four warps with the input in registers, of eight with it staged.
+template <int N>
+constexpr int block_rows = N <= kHeldTokens ? 8 : 16;
+
+__host__ __device__ constexpr bool stages_whole(int n, int cols) {
+    return std::size_t(n) * cols * sizeof(B) <= kStagedBytes;
+}
 
 struct Parts {
     Projection at[projection_parts];
@@ -30,198 +41,191 @@ struct Parts {
 // A row's storage: BF16 words, their 12-bit form (ops/hyper_connection/coded_bf16.cuh), or MXFP8.
 enum class Form { Words, Coded, Mxfp8 };
 
-// Eight columns of a warp's rows: words() as BF16 words, values() (MXFP8) as four FP32 pairs.
+// The 12-bit words of a lane's eight columns with the block's exceptions among them put right.
+__device__ __forceinline__ uint4 with_exceptions(uint4 out, const uint4& tail, int lane) {
+    const int count = ops::detail::coded_exceptions(tail);
+#pragma unroll 1
+    for (int k = 0; k < count; ++k) {
+        const unsigned record = ops::detail::coded_exception(tail, k);
+        const int index       = int(record & 511u) - 8 * lane;
+        if (index < 0 || index >= 8) { continue; }
+        unsigned& word  = index < 4 ? (index < 2 ? out.x : out.y) : (index < 6 ? out.z : out.w);
+        const int shift = index & 1 ? 24 : 8;
+        word            = (word & ~(0x7fu << shift)) | (record >> 9) << shift;
+    }
+    return out;
+}
+
+// One row of a matrix: load() reads a lane's eight columns of chunk c, pairs() gives them in FP32.
 template <Form F>
-struct Columns;
+struct Row {
+    struct Columns {
+        uint2 low;
+        unsigned codes;
+        uint4 tail;
+    };
 
-template <>
-struct Columns<Form::Words> {
-    uint4 w[kWarpRows];
+    const unsigned char* at;
 
-    __device__ __forceinline__ void load(const unsigned char* at, int r, int cols, int c,
-                                         int lane) {
-        w[r] = *reinterpret_cast<const uint4*>(at + std::int64_t(r) * cols * 2 + 512 * c +
-                                               16 * lane);
+    __device__ __forceinline__ Row(const Matrix& w, int row, int cols)
+        : at(static_cast<const unsigned char*>(w.data) +
+             std::int64_t(row) * (cols / kChunk) * ops::detail::kCodedBytes<kChunk>) {}
+
+    __device__ __forceinline__ Columns load(int c, int lane) const {
+        const auto* p = at + c * ops::detail::kCodedBytes<kChunk>;
+        return {*reinterpret_cast<const uint2*>(p + 8 * lane),
+                *reinterpret_cast<const unsigned*>(p + kChunk + 4 * lane),
+                *reinterpret_cast<const uint4*>(p + kChunk / 2 * 3)};
     }
 
-    __device__ __forceinline__ uint4 words(int r, int) const { return w[r]; }
+    __device__ __forceinline__ static void pairs(const Columns& z, int lane, float2 (&v)[4]) {
+        uint4 w =
+            ops::detail::coded_words(z.low.x, z.low.y, z.codes, ops::detail::coded_base4(z.tail));
+        w    = with_exceptions(w, z.tail, lane);
+        v[0] = pair_of(w.x), v[1] = pair_of(w.y), v[2] = pair_of(w.z), v[3] = pair_of(w.w);
+    }
 };
 
 template <>
-struct Columns<Form::Coded> {
-    uint2 low[kWarpRows];
-    unsigned codes[kWarpRows];
-    uint4 tail[kWarpRows];
+struct Row<Form::Words> {
+    using Columns = uint4;
+    const unsigned char* at;
 
-    __device__ __forceinline__ void load(const unsigned char* at, int r, int cols, int c,
-                                         int lane) {
-        constexpr std::int64_t bytes = ops::detail::kCodedBytes<kChunk>;
-        const auto* p = at + (std::int64_t(r) * (cols / kChunk) + c) * bytes;
-        low[r]        = *reinterpret_cast<const uint2*>(p + 8 * lane);
-        codes[r]      = *reinterpret_cast<const unsigned*>(p + kChunk + 4 * lane);
-        tail[r]       = *reinterpret_cast<const uint4*>(p + kChunk / 2 * 3);
+    __device__ __forceinline__ Row(const Matrix& w, int row, int cols)
+        : at(static_cast<const unsigned char*>(w.data) + std::int64_t(row) * cols * 2) {}
+
+    __device__ __forceinline__ Columns load(int c, int lane) const {
+        return *reinterpret_cast<const uint4*>(at + 2 * kChunk * c + 16 * lane);
     }
 
-    __device__ __forceinline__ uint4 words(int r, int lane) const {
-        uint4 out = ops::detail::coded_words(low[r].x, low[r].y, codes[r],
-                                             ops::detail::coded_base4(tail[r]));
-        for (int k = 0; k < ops::detail::coded_exceptions(tail[r]); ++k) {
-            const unsigned record = ops::detail::coded_exception(tail[r], k);
-            const int index       = int(record & 511u) - 8 * lane;
-            if (index < 0 || index >= 8) { continue; }
-            unsigned& word  = index < 4 ? (index < 2 ? out.x : out.y) : (index < 6 ? out.z : out.w);
-            const int shift = index & 1 ? 24 : 8;
-            word            = (word & ~(0x7fu << shift)) | (record >> 9) << shift;
-        }
-        return out;
+    __device__ __forceinline__ static void pairs(const Columns& w, int, float2 (&v)[4]) {
+        v[0] = pair_of(w.x), v[1] = pair_of(w.y), v[2] = pair_of(w.z), v[3] = pair_of(w.w);
     }
 };
 
 // A code read as FP16 times 2^-8 (ops' x2m8 expansion) times its group's scale times 2^8 is the
 // value exactly, as FP32: the value of the matrix's decoded BF16 word.
 template <>
-struct Columns<Form::Mxfp8> {
-    uint2 codes[kWarpRows];
-    unsigned scale[kWarpRows];
+struct Row<Form::Mxfp8> {
+    struct Columns {
+        uint2 codes;
+        unsigned scale;
+    };
 
-    __device__ __forceinline__ void load(const unsigned char* at, const unsigned char* scales,
-                                         int row, int r, int cols, int c, int lane) {
-        codes[r] = *reinterpret_cast<const uint2*>(at + std::int64_t(r) * cols + kChunk * c +
-                                                   8 * lane);
-        scale[r] = scales[std::int64_t(row) * (cols / 32) + kChunk / 32 * c + lane / 4];
+    const unsigned char *at, *scales;
+
+    __device__ __forceinline__ Row(const Matrix& w, int row, int cols)
+        : at(static_cast<const unsigned char*>(w.data) + std::int64_t(row) * cols),
+          scales(static_cast<const unsigned char*>(w.scales) + std::int64_t(row) * (cols / 32)) {}
+
+    __device__ __forceinline__ Columns load(int c, int lane) const {
+        return {*reinterpret_cast<const uint2*>(at + kChunk * c + 8 * lane),
+                scales[kChunk / 32 * c + lane / 4]};
     }
 
-    __device__ __forceinline__ void values(int r, float2 (&v)[4]) const {
-        const float s = __uint_as_float((scale[r] + 8u) << 23); // the exponent times 2^8
+    __device__ __forceinline__ static void pairs(const Columns& z, int, float2 (&v)[4]) {
+        const float s = __uint_as_float((z.scale + 8u) << 23); // the exponent times 2^8
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const unsigned word = j < 2 ? codes[r].x : codes[r].y;
-            const float2 x = __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8(word >> 16 * (j & 1)));
-            v[j]           = {x.x * s, x.y * s};
+            const unsigned word = j < 2 ? z.codes.x : z.codes.y;
+            const float2 x =
+                __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8(word >> 16 * (j & 1)));
+            v[j] = {x.x * s, x.y * s};
         }
     }
 };
 
-// Warp w of a block holds kWarpRows rows, each as 32 partial FP32 sums; lane l multiplies columns
-// 8 l .. 8 l + 7 of every 256, the next 256 already on their way. With S the block first copies the
-// call's input rows to shared memory, where its eight warps read them: they no longer bring every
-// token's columns of the next two chunks through L1 into registers, as many bytes as the weights
-// they stream or more, and the registers this frees let three blocks of four warps share an SM.
-template <int N, Form F, bool S>
+// Rows `first` and first + 1 of a matrix (past its last row, that one again, left out at the end),
+// each as 32 partial FP32 sums a token; lane l multiplies columns 8 l .. 8 l + 7 of every 256, the
+// next 256 already on their way. A call of up to kHeldTokens brings its input rows through
+// registers as the weights. For more tokens they would crowd the weights out: the block copies the
+// input rows to shared memory, where its warps read them, whole where they fit kStagedBytes, else
+// two chunks ahead in a ring of kRing.
+template <int N, Form F>
 __device__ __forceinline__ void project_rows(const Projection& part, int first,
-                                             const B* __restrict__ x, int cols, int n) {
+                                             const B* __restrict__ x, int cols) {
+    constexpr bool kHeld = N <= kHeldTokens;
     const int lane = threadIdx.x & 31, chunks = cols / kChunk;
-    const std::int64_t row_bytes = F == Form::Coded ? chunks * ops::detail::kCodedBytes<kChunk>
-                                   : F == Form::Mxfp8 ? std::int64_t(cols)
-                                                      : std::int64_t(cols) * 2;
-    const auto* w = static_cast<const unsigned char*>(part.weights.data) + first * row_bytes;
-    const auto* v = reinterpret_cast<const uint4*>(x) + lane;
+    const auto* inputs = reinterpret_cast<const uint4*>(x);
 
-    extern __shared__ uint4 staged[]; // S: the call's n input rows
+    extern __shared__ uint4 staged[]; // [chunk][token][lane]
+    const bool whole = stages_whole(N, cols);
+    const int mask   = whole ? ~0 : kRing - 1;
+    const auto stage = [&](int from, int count) {
+        for (int i = int(threadIdx.x); i < 32 * N * count; i += int(blockDim.x)) {
+            const int c = from + i / (32 * N), t = i / 32 % N, l = i % 32;
+            if (c < chunks) {
+                staged[(c & mask) * 32 * N + 32 * t + l] = inputs[t * (cols / 8) + 32 * c + l];
+            }
+        }
+    };
+
     struct Chunk {
-        Columns<F> w;
-        uint4 x[S ? 1 : N]; // !S: each token's eight columns
+        typename Row<F>::Columns w[2];
+        uint4 x[kHeld ? N : 1]; // kHeld: each token's eight columns
     };
 
-    const auto load = [&](Chunk& z, int c) {
+    const Row<F> rows[2] = {{part.weights, min(first, part.rows - 1), cols},
+                            {part.weights, min(first + 1, part.rows - 1), cols}};
+    const auto load      = [&](Chunk& z, int c) {
         if (c >= chunks) { return; }
+        z.w[0] = rows[0].load(c, lane), z.w[1] = rows[1].load(c, lane);
+        if constexpr (kHeld) {
 #pragma unroll
-        for (int r = 0; r < kWarpRows; ++r) {
-            if (first + r >= part.rows) { continue; }
-            if constexpr (F == Form::Mxfp8) {
-                z.w.load(w, static_cast<const unsigned char*>(part.weights.scales), first + r, r,
-                         cols, c, lane);
-            } else {
-                z.w.load(w, r, cols, c, lane);
-            }
-        }
-        if constexpr (!S) {
-#pragma unroll
-            for (int t = 0; t < N; ++t) {
-                if (t < n) { z.x[t] = v[t * (cols / 8) + 32 * c]; }
-            }
+            for (int t = 0; t < N; ++t) { z.x[t] = inputs[t * (cols / 8) + 32 * c + lane]; }
         }
     };
-    float sum[kWarpRows][N] = {};
-    Chunk even{}, odd{};
-    const auto add = [&](const Chunk& z, int c) {
-        if (c >= chunks) { return; }
-        if constexpr (S) { // the weights first, then each token's input read once from shared memory
-            float2 wv[kWarpRows][4];
+    float sum[2][N] = {};
+    const auto add  = [&](const Chunk& z, int c) {
+        float2 w[2][4];
+        Row<F>::pairs(z.w[0], lane, w[0]);
+        Row<F>::pairs(z.w[1], lane, w[1]);
 #pragma unroll
-            for (int r = 0; r < kWarpRows; ++r) {
-                if constexpr (F == Form::Mxfp8) {
-                    z.w.values(r, wv[r]);
-                } else {
-                    const uint4 words = z.w.words(r, lane);
-                    wv[r][0] = pair_of(words.x), wv[r][1] = pair_of(words.y);
-                    wv[r][2] = pair_of(words.z), wv[r][3] = pair_of(words.w);
+        for (int t = 0; t < N; ++t) {
+            const uint4 values =
+                kHeld ? z.x[kHeld ? t : 0] : staged[(c & mask) * 32 * N + 32 * t + lane];
+            const float2 y[4] = {pair_of(values.x), pair_of(values.y), pair_of(values.z),
+                                 pair_of(values.w)};
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                float f = sum[r][t];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    f = fmaf(w[r][j].x, y[j].x, f), f = fmaf(w[r][j].y, y[j].y, f);
                 }
-            }
-#pragma unroll
-            for (int t = 0; t < N; ++t) {
-                if (t >= n) { continue; }
-                const uint4 in = staged[t * (cols / 8) + 32 * c + lane];
-                const float2 p = pair_of(in.x), q = pair_of(in.y), s = pair_of(in.z),
-                             u = pair_of(in.w);
-#pragma unroll
-                for (int r = 0; r < kWarpRows; ++r) {
-                    const float2 a = wv[r][0], b = wv[r][1], d = wv[r][2], e = wv[r][3];
-                    float f = sum[r][t];
-                    f = fmaf(a.x, p.x, f), f = fmaf(a.y, p.y, f);
-                    f = fmaf(b.x, q.x, f), f = fmaf(b.y, q.y, f);
-                    f = fmaf(d.x, s.x, f), f = fmaf(d.y, s.y, f);
-                    f = fmaf(e.x, u.x, f), f = fmaf(e.y, u.y, f);
-                    sum[r][t] = f;
-                }
-            }
-            return;
-        }
-#pragma unroll
-        for (int r = 0; r < kWarpRows; ++r) {
-            float2 a, b, d, e;
-            if constexpr (F == Form::Mxfp8) {
-                float2 w[4];
-                z.w.values(r, w);
-                a = w[0], b = w[1], d = w[2], e = w[3];
-            } else {
-                const uint4 words = z.w.words(r, lane);
-                a = pair_of(words.x), b = pair_of(words.y), d = pair_of(words.z), e = pair_of(words.w);
-            }
-#pragma unroll
-            for (int t = 0; t < N; ++t) {
-                const float2 p = pair_of(z.x[t].x), q = pair_of(z.x[t].y), s = pair_of(z.x[t].z),
-                             u = pair_of(z.x[t].w);
-                float f        = sum[r][t];
-                f = fmaf(a.x, p.x, f), f = fmaf(a.y, p.y, f);
-                f = fmaf(b.x, q.x, f), f = fmaf(b.y, q.y, f);
-                f = fmaf(d.x, s.x, f), f = fmaf(d.y, s.y, f);
-                f = fmaf(e.x, u.x, f), f = fmaf(e.y, u.y, f);
                 sum[r][t] = f;
             }
         }
     };
+    Chunk even, odd;
     load(even, 0);
     load(odd, 1);
-    if constexpr (S) {
-        const auto* in = reinterpret_cast<const uint4*>(x);
-        for (int i = int(threadIdx.x); i < n * cols / 8; i += int(blockDim.x)) { staged[i] = in[i]; }
-        __syncthreads();
+    if constexpr (!kHeld) {
+        stage(0, whole ? chunks : 2);
+        if (whole) { __syncthreads(); }
     }
-    for (int c = 0; c < chunks; c += 2) {
-        Chunk now = even;
+    for (int c = 0;; c += 2) {
+        if constexpr (!kHeld) {
+            if (!whole) { // every warp has read the two chunks that the next two replace
+                __syncthreads();
+                stage(c + 2, 2);
+            }
+        }
+        const Chunk now = even;
         load(even, c + 2);
         add(now, c);
-        now = odd;
+        if (c + 1 >= chunks) { break; }
+        const Chunk next = odd;
         load(odd, c + 3);
-        add(now, c + 1);
+        add(next, c + 1);
+        if (c + 2 >= chunks) { break; }
     }
 #pragma unroll
-    for (int r = 0; r < kWarpRows; ++r) {
+    for (int r = 0; r < 2; ++r) {
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const float z = warp_sum(sum[r][t]);
-            if (lane || t >= n || first + r >= part.rows) { continue; }
+            if (lane || first + r >= part.rows) { continue; }
             const std::int64_t at = std::int64_t(t) * part.rows + first + r;
             if (part.fp32) {
                 static_cast<float*>(part.out)[at] = z;
@@ -232,65 +236,40 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     }
 }
 
-// A block's warps: four with the inputs staged, eight without.
-template <bool S>
-constexpr int kWarps = S ? 4 : 8;
-
-int blocks_of(const Parts& parts, int rows) {
-    int blocks = 0;
-    for (int i = 0; i < parts.count; ++i) { blocks += (parts.at[i].rows + rows - 1) / rows; }
-    return blocks;
-}
-
-// Block b: kWarpRows kWarps<S> rows of one matrix. Only a call with an MXFP8 part takes the kernel
-// with the MXFP8 reader, so that BF16 and 12-bit calls run the code they run without it. A block of
-// rows of one part reads one form, so all its threads reach the staging's barrier (project_rows).
-template <int N, bool Mxfp8, bool S>
-__global__ void __launch_bounds__(32 * kWarps<S>)
-    project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
-    constexpr int kRows = kWarps<S> * kWarpRows;
+// Block b: block_rows rows of one matrix, all of one form, so that its threads meet the same
+// barriers.
+// All fixed matrices of a Nano step for 1, 4, 6, 8 and 16 tokens, ms, against two rows a warp with
+// input rows staged up to 48 KiB and in registers past it, eight tokens a call: RTX 3090 7.4, 8.2,
+// 8.9, 10.0 and 17.0 against 7.8, 8.5, 12.9, 13.2 and 26.0; RTX 4090 6.8, 7.0, 7.2, 7.6 and 9.1
+// against 6.8, 7.2, 8.2, 8.3 and 15.9; RTX PRO 4000 10.2, 11.0, 11.8, 13.0 and 20.0 against 10.2,
+// 11.3, 15.8, 16.5 and 32.2. With the input in registers 16 tokens took 41.9, 23.7 and 49.0 ms.
+template <int N>
+__global__ void __launch_bounds__(16 * block_rows<N>)
+    project_kernel(Parts parts, const B* __restrict__ x, int cols) {
+    constexpr int kRows = block_rows<N>;
     int tile = blockIdx.x, which = 0;
     while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
         tile -= (parts.at[which++].rows + kRows - 1) / kRows;
     }
     const Projection& part = parts.at[which];
-    const int first        = tile * kRows + (threadIdx.x >> 5) * kWarpRows;
+    const int first        = tile * kRows + 2 * int(threadIdx.x >> 5);
     if (part.weights.coded) {
-        project_rows<N, Form::Coded, S>(part, first, x, cols, n);
-    } else if (Mxfp8 && part.weights.scales) {
-        project_rows<N, Form::Mxfp8, S>(part, first, x, cols, n);
+        project_rows<N, Form::Coded>(part, first, x, cols);
+    } else if (part.weights.scales) {
+        project_rows<N, Form::Mxfp8>(part, first, x, cols);
     } else {
-        project_rows<N, Form::Words, S>(part, first, x, cols, n);
+        project_rows<N, Form::Words>(part, first, x, cols);
     }
 }
 
-// One to four tokens' inputs that fit in 48 KiB wait in shared memory, read by blocks of four warps
-// (S): three such blocks share an SM where one block of eight warps with the inputs in registers
-// fits, and the last wave of a grid is half as coarse.
-template <bool Mxfp8, bool S>
-void launch_projection(const Parts& parts, bool coded, const B* x, int cols, int n,
-                       std::size_t staged, cudaStream_t stream) {
-    const int blocks = blocks_of(parts, kWarps<S> * kWarpRows), threads = 32 * kWarps<S>;
-    if (n == 1) {
-        project_kernel<1, Mxfp8, S><<<blocks, threads, staged, stream>>>(parts, x, cols, n);
-    } else if (n == 2 && !coded) { // on Blackwell the kernel for four reads 12-bit words faster
-        project_kernel<2, Mxfp8, S><<<blocks, threads, staged, stream>>>(parts, x, cols, n);
-    } else if (n <= 4) {
-        project_kernel<4, Mxfp8, S><<<blocks, threads, staged, stream>>>(parts, x, cols, n);
-    } else if constexpr (!S) {
-        project_kernel<8, Mxfp8, false><<<blocks, threads, 0, stream>>>(parts, x, cols, n);
-    }
-}
-
-template <bool Mxfp8>
-void launch_projection(const Parts& parts, bool coded, const B* x, int cols, int n,
-                       cudaStream_t stream) {
-    const std::size_t staged = std::size_t(n) * cols * sizeof(B);
-    if (n <= 4 && staged <= kStagedBytes) {
-        launch_projection<Mxfp8, true>(parts, coded, x, cols, n, staged, stream);
-    } else {
-        launch_projection<Mxfp8, false>(parts, coded, x, cols, n, 0, stream);
-    }
+template <int N>
+void launch_projection(const Parts& parts, const B* x, int cols, cudaStream_t stream) {
+    constexpr int kRows = block_rows<N>;
+    int blocks          = 0;
+    for (int i = 0; i < parts.count; ++i) { blocks += (parts.at[i].rows + kRows - 1) / kRows; }
+    const std::size_t staged =
+        N <= kHeldTokens ? 0 : sizeof(B) * N * (stages_whole(N, cols) ? cols : kRing * kChunk);
+    project_kernel<N><<<blocks, 16 * kRows, staged, stream>>>(parts, x, cols);
 }
 
 // MXFP8 values as BF16 words, eight a thread (exact: the converter stores no value outside BF16's).
@@ -299,13 +278,13 @@ __global__ void __launch_bounds__(256)
                 std::int64_t eights, B* __restrict__ out) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= eights) { return; }
-    const uint2 c  = reinterpret_cast<const uint2*>(codes)[i];
-    const float s  = __uint_as_float((unsigned(scales[i / 4]) + 8u) << 23);
+    const uint2 c = reinterpret_cast<const uint2*>(codes)[i];
+    const float s = __uint_as_float((unsigned(scales[i / 4]) + 8u) << 23);
     unsigned w[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float2 x =
-            __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8((j < 2 ? c.x : c.y) >> 16 * (j & 1)));
+        const float2 x = __half22float2(
+            ops::kv_cache_fp8_code2_to_half2_x2m8((j < 2 ? c.x : c.y) >> 16 * (j & 1)));
         w[j] = pack(x.x * s, x.y * s);
     }
     reinterpret_cast<uint4*>(out)[i] = {w[0], w[1], w[2], w[3]};
@@ -319,17 +298,11 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
     }
     Parts parts;
     parts.count = count;
-    bool coded  = false, mxfp8 = false;
-    for (int i = 0; i < count; ++i) {
-        parts.at[i] = list[i];
-        coded |= list[i].weights.coded;
-        mxfp8 |= list[i].weights.scales != nullptr;
-    }
-    if (mxfp8) {
-        launch_projection<true>(parts, coded, x, cols, n, stream);
-    } else {
-        launch_projection<false>(parts, coded, x, cols, n, stream);
-    }
+    std::copy_n(list, count, parts.at);
+    static constexpr auto launches = []<int... N>(std::integer_sequence<int, N...>) {
+        return std::array{launch_projection<N + 1>...};
+    }(std::make_integer_sequence<int, projection_tokens>{});
+    launches[std::size_t(n - 1)](parts, x, cols, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -360,8 +333,8 @@ __global__ void round_q8_0_kernel(const B* x, std::int64_t blocks, unsigned char
     const float v  = __bfloat162float(x[block * 32 + lane]);
     float most     = fabsf(v);
     for (int o = 16; o; o /= 2) { most = fmaxf(most, __shfl_xor_sync(~0U, most, o)); }
-    const float d   = most / 127.F;
-    const float inv = d != 0.F ? 1.F / d : 0.F;
+    const float d    = most / 127.F;
+    const float inv  = d != 0.F ? 1.F / d : 0.F;
     unsigned char* q = out + block * 34;
     if (lane == 0) { *reinterpret_cast<__half*>(q) = __float2half_rn(d); }
     reinterpret_cast<signed char*>(q + 2)[lane] = static_cast<signed char>(roundf(v * inv));
