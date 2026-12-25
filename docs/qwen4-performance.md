@@ -167,8 +167,9 @@ perplexity over 65,304 targets is 6.629401 in both forms:
 ### Experts of 9 to 32 columns
 
 A pass of 9 to 64 columns gives the GGUF experts up to 32 columns in one call instead of eight. The
-call groups the columns' routes by expert, so an expert that several groups of eight route to is
-read and decoded once, and each output keeps the bits of the calls of eight. A layer's experts with
+call groups the routes of all its columns by expert, so an expert's rows are read and decoded once
+for each eight routes to it, not once for each eight columns that hold one, and each output keeps
+the bits of the calls of eight. A layer's experts with
 the shared one, in µs, on an RTX 3090 (370 W, 2026-12-25), random routes with a skew like a model's:
 
 | Columns | Qwen4-35B-A3B's shape, IQ3_S: calls of eight | One call | Flash-Next's shape, Q2_0: calls of eight | One call |
