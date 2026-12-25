@@ -266,6 +266,16 @@ std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
     return static_cast<std::int64_t>(cursor.offset);
 }
 
+// The demuxers a request may reach, by libavformat's names: files that hold their own pixels. The
+// Linux build has only those of cmake/NinferFFmpeg.cmake; an FFmpeg with every format also reads
+// texts that name other files or addresses (playlists, stream descriptions), which stay out.
+constexpr const char* kFormats =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,asf,ogg,mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,"
+    "obu,ivf,yuv4mpegpipe,gif,apng,jpeg_pipe,jpegls_pipe,jpegxl_pipe,jpegxl_anim,j2k_pipe,png_pipe,"
+    "webp_pipe,webp_anim,bmp_pipe,tiff_pipe,ppm_pipe,pgm_pipe,pbm_pipe,pam_pipe,qoi_pipe,ico,exr_"
+    "pipe,"
+    "hdr_pipe,psd_pipe,sgi_pipe,sunrast_pipe,xbm_pipe,xpm_pipe";
+
 class Decoder {
 public:
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels)
@@ -284,6 +294,12 @@ public:
             }
             format_->pb = io_;
             format_->flags |= AVFMT_FLAG_CUSTOM_IO;
+            // No protocol is allowed either: a listed format opens nothing beside these bytes.
+            format_->format_whitelist   = av_strdup(kFormats);
+            format_->protocol_whitelist = av_strdup("");
+            if (format_->format_whitelist == nullptr || format_->protocol_whitelist == nullptr) {
+                throw std::bad_alloc();
+            }
             AVFormatContext* raw = format_;
             int rc               = avformat_open_input(&raw, nullptr, nullptr, nullptr);
             format_              = raw;
