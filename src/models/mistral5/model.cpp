@@ -204,8 +204,9 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                 throw artifact::ArtifactError(std::string("Expected the ") + G::name +
                                               " MTP block");
             }
-            component = "mtp/";
-            auto& d   = out.mtp.emplace();
+            component  = "mtp/";
+            bind_rank  = 0;
+            auto& d    = out.mtp.emplace();
             bind(d.norm_e, "norm_e/weight", {hidden});
             bind(d.norm_h, "norm_h/weight", {hidden});
             bind(d.norm, "norm/weight", {hidden});
