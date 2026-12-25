@@ -593,8 +593,8 @@ Python function and a summary of a 2,000-token text decoded within 0.3% of the a
 same bytes. At two drafts a round the copy decoded at 358.0, and `--lookup-ngram 4` cost 7% on the
 Python function (287.0 against 308.5).
 
-26B-A4B drafts with its assistant by default with host or disk experts, and with device experts at
-`--max-concurrency 1` on one GPU: up to six tokens a round, which ends at the first draft at or
+26B-A4B drafts with its assistant by default with host or disk experts, and with device experts on
+one GPU at up to `--max-concurrency 8`: up to six tokens a round, which ends at the first draft at or
 below probability 0.9 (`--draft-min-p`). Over ten requests of up to 512 tokens (code, summaries,
 reasoning, stories in Russian, JSON; greedy or sampled; INT8 KV, a context of 32,768, no context
 lookup, two runs each with the same texts, 2026-12-15) an RTX PRO 4500 Blackwell (200 W) decoded, by
@@ -928,6 +928,24 @@ decodes 61.8 tok/s after an 8,192-token prompt of the bench corpus (acceptance 0
 chat answers of 229 to 384 tokens decode at 42.1 to 42.2 tok/s plainly, 72.3 to 77.6 with one
 draft, 94.8 to 109.5 with two and 98.0 to 132.4 with three (acceptance 59% to 96%), each answer
 byte for byte the plain one. llama.cpp was not measured on the 31B.
+
+### Drafts with several slots
+
+One decoding request takes the full width of its drafts, two or three take at most one draft each,
+and more run plain steps. A server of eight slots, `--spec none` / default, decode tok/s of all
+clients. Each client sends prompt after prompt and takes up to 300 greedy tokens an answer; the edits
+ask for a file of 45 lines back with one change. RTX 3090 (400 W), the QAT artifact with its experts
+on the GPU, a context of 4,096 tokens, two runs each, December 25, 2026:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 232 / 333 | 352 / 433 | 427 / 527 | 508 / 506 | 676 / 673 |
+| Code | 232 / 413 | 363 / 479 | 456 / 593 | 543 / 540 | 744 / 743 |
+| Edits | 225 / 685 | 344 / 517 | 432 / 628 | 519 / 520 | 694 / 688 |
+
+Every prompt had the same answer in all rows. At temperature 1 one client decoded 306-683 tok/s
+against 223-231, two 427-508 against 343-361 and three 515-616 against 423-453; four and eight lost
+up to 1.6% (one run).
 
 ### Drafting by default
 

@@ -152,37 +152,39 @@ struct SpeculativeOptions {
     // at max_concurrency 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram
     // is set; the Gemma 4 26B-A4B with its assistant, kAutomaticLongDraftTokens and
     // kAutomaticLongDraftMinP, with host or disk experts and, beside the context lookup, with
-    // device experts at max_concurrency 1 on one device; the dense Gemma 4 31B at max_concurrency 1
-    // on one device with its assistant, or with its DSpark drafter without one,
-    // kAutomaticDenseGemmaDraftTokens and kAutomaticDenseGemmaDraftMinP, or kAutomaticDraftTokens
-    // without a floor on Volta and Turing; Inkling 2 at
-    // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
-    // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
-    // kAutomaticDSparkMinP, a lookup of kAutomaticLookupNgram tokens beside it for the rows of
-    // tables alone (lookup_rows_only) unless lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
-    // kAutomaticNanoDraftTokens a round, with device experts, with host experts on Volta and
-    // newer (also at max_concurrency up to kAutomaticHostDraftConcurrency) and with disk
-    // experts on those with at least kAutomaticDiskDraftMemory bytes,
-    // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
-    // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
-    // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact on one Volta or
-    // newer device, with copy proposals of kDefaultNgramDraftTokens tokens beside its drafts: at
-    // max_concurrency 1 the dense model with its DFlash2 drafter where the
-    // artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round on Ampere and
-    // newer, kAutomaticVoltaDenseDFlash2Tokens on Volta except for a GGUF's blocks; not on
-    // Turing), else with its MTP block (kAutomaticDraftTokens a round); at max_concurrency 2 to
-    // kMaximumSpeculativeRows with its MTP block, up to kAutomaticDraftTokens a round adapting
-    // (Adaptive), unless the drafts leave the KV pool too small (runtime::drafts_leave_kv); DeepSeek-V4.1 on Volta and newer with its DSpark
-    // drafter, at max_concurrency 1 with device experts and up to kAutomaticHostDraftConcurrency
-    // with host experts that the CPU shares (dma_share below 1) or, on a head device with at least
-    // kAutomaticDiskDraftMemory bytes, with disk experts; Muse Glimmer with its DFlash2 drafter at
-    // max_concurrency up to kMaximumSpeculativeRows: on a single Volta or newer GPU with up to
-    // kAutomaticMuseDFlash2Tokens drafts, over a GGUF's text blocks on Ampere and newer with an
-    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card with
-    // kAutomaticGgufDFlash2Tokens, in other cases with up to kAutomaticDFlash2Tokens. A lookup of
-    // kAutomaticLookupNgram tokens runs beside the drafter unless lookup_ngram is set, or alone
-    // without the drafter. Others run without drafts.
-    // options() report the backend.
+    // device experts on one device at max_concurrency up to kMaximumSpeculativeRows; the dense
+    // Gemma 4 31B at max_concurrency 1 on one device with its assistant, or with its DSpark drafter
+    // without one, kAutomaticDenseGemmaDraftTokens and kAutomaticDenseGemmaDraftMinP, or
+    // kAutomaticDraftTokens without a floor on Volta and Turing; Inkling 2 at max_concurrency 1,
+    // also over tensor parallelism, and with device experts on one device up to
+    // kMaximumSpeculativeRows, with its DSpark drafter, kAutomaticDSparkTokens a round adapting
+    // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup of
+    // kAutomaticLookupNgram tokens beside it for the rows of tables alone (lookup_rows_only) unless
+    // lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
+    // kAutomaticNanoDraftTokens a round, with device experts (also at max_concurrency up to
+    // kAutomaticNanoDraftConcurrency), with host experts on Volta and newer (also at
+    // max_concurrency up to kAutomaticHostDraftConcurrency) and with disk experts on those with at
+    // least kAutomaticDiskDraftMemory bytes, ending at the first draft at or below
+    // kAutomaticNanoDraftMinP with host or disk experts (kAutomaticNanoTuringDraftMinP on Turing),
+    // with a context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set;
+    // a Qwen3.5-core artifact on one Volta or newer device, with copy proposals of
+    // kDefaultNgramDraftTokens tokens beside its drafts: at max_concurrency 1 the dense model with
+    // its DFlash2 drafter where the artifact keeps the official vocabulary
+    // (kAutomaticDenseDFlash2Tokens a round on Ampere and newer, kAutomaticVoltaDenseDFlash2Tokens
+    // on Volta except for a GGUF's blocks; not on Turing), else with its MTP block
+    // (kAutomaticDraftTokens a round); at max_concurrency 2 to kMaximumSpeculativeRows with its MTP
+    // block, up to kAutomaticDraftTokens a round adapting (Adaptive), unless the drafts leave the
+    // KV pool too small (runtime::drafts_leave_kv); DeepSeek-V4.1 on Volta and newer with its
+    // DSpark drafter, at max_concurrency 1 with device experts and up to
+    // kAutomaticHostDraftConcurrency with host experts that the CPU shares (dma_share below 1) or,
+    // on a head device with at least kAutomaticDiskDraftMemory bytes, with disk experts; Muse
+    // Glimmer with its DFlash2 drafter at max_concurrency up to kMaximumSpeculativeRows: on a
+    // single Volta or newer GPU with up to kAutomaticMuseDFlash2Tokens drafts, over a GGUF's text
+    // blocks on Ampere and newer with an adaptive width of up to
+    // kAutomaticGgufAdaptiveDFlash2Tokens and on an older card with kAutomaticGgufDFlash2Tokens, in
+    // other cases with up to kAutomaticDFlash2Tokens. A lookup of kAutomaticLookupNgram tokens runs
+    // beside the drafter unless lookup_ngram is set, or alone without the drafter. Others run
+    // without drafts. options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
@@ -196,6 +198,7 @@ struct SpeculativeOptions {
     static constexpr std::size_t kAutomaticDiskDraftMemory     = std::size_t{30} << 30;
     static constexpr std::size_t kAutomaticLatentDiskDraftMemory   = std::size_t{40} << 30;
     static constexpr std::uint32_t kAutomaticHostDraftConcurrency     = 2;
+    static constexpr std::uint32_t kAutomaticNanoDraftConcurrency      = 8;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
     static constexpr std::uint32_t kAutomaticGgufDFlash2Tokens        = 3;

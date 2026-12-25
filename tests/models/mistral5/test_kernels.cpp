@@ -1370,7 +1370,7 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     first.upload();
     k::Attention early{};
     early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
-    k::draft_cache<G>(early, cache.p(), first.p(), base, nullptr);
+    k::draft_cache<G>(early, k::Sequences{{cache.p()}, {first.p()}}, base, nullptr);
     pos[0] = base;
     pos.upload();
     k::Attention a{q.p(),
@@ -1484,7 +1484,7 @@ void same_widths(KvForm form, int base) {
     first.upload();
     k::Attention early{};
     early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
-    k::draft_cache<G>(early, cache.p(), first.p(), base, nullptr);
+    k::draft_cache<G>(early, k::Sequences{{cache.p()}, {first.p()}}, base, nullptr);
     const auto run = [&](int from, int n) {
         const std::size_t row = std::size_t(base + from);
         pos[0]                = base + from;
@@ -1516,33 +1516,55 @@ void same_widths(KvForm form, int base) {
     }
 }
 
+// The MTP block's inputs and caches for the rows of three sequences in one call. The first pair of
+// each uses the preceding target's final row, which its last row then replaces.
 template <class G>
 void draft() {
-    // At a chunk boundary the first pair uses the preceding target's final row.
-    constexpr int n = 3, hidden = G::hidden;
-    Array<B> table(n * hidden), h(n * hidden), prior(hidden), we(hidden), wh(hidden),
-        paired(2 * n * hidden), sum(n * hidden), out(n * hidden);
-    Array<int> ids(n);
-    table.random();
-    h.random();
-    prior.random();
-    we.random();
-    wh.random();
-    ids.host = {2, 0, 1};
+    constexpr int n = 6, hidden = G::hidden, count = 3, room = 8;
+    const int first[count] = {0, 1, 4}, base[count] = {0, 5, 3}; // position 0 has no cell before it
+    Array<B> table(n * hidden), h(n * hidden), prior(count * hidden), we(hidden), wh(hidden),
+        paired(2 * n * hidden), sum(n * hidden), out(n * hidden), keys(n * 256), values(n * 256),
+        index(n * 128), cache(count * room * k::cache_width);
+    Array<int> ids(n), at(count);
+    for (auto* x : {&table, &h, &prior, &we, &wh, &keys, &values, &index}) { x->random(); }
+    ids.host = {2, 0, 1, 5, 4, 3};
     ids.upload();
-    k::draft_input<G>(ids.p(), table.p(), prior.p(), h.p(), we.p(), wh.p(), paired.p(), n, nullptr);
+    for (int s = 0; s < count; ++s) { at[s] = base[s]; }
+    at.upload();
+    std::fill(cache.host.begin(), cache.host.end(), B(-7.f));
+    cache.upload();
+    k::Sequences rows;
+    rows.count = count;
+    for (int s = 0; s < count; ++s) {
+        rows.cache[s]    = cache.p() + s * room * k::cache_width;
+        rows.position[s] = at.p() + s;
+        rows.prior[s]    = prior.p() + s * hidden;
+        rows.first[s]    = first[s];
+    }
+    k::draft_input<G>(ids.p(), table.p(), rows, h.p(), we.p(), wh.p(), paired.p(), n, nullptr);
     k::residual_norm<G>(h.p(), table.p(), table.p(), wh.p(), sum.p(), out.p(), n, nullptr);
+    k::draft_prior<G>(rows, h.p(), n, nullptr);
+    k::Attention a{};
+    a.k = keys.p(), a.v = values.p(), a.idx_k = index.p();
+    a.form     = KvForm::Bf16;
+    a.round_kv = false;
+    k::draft_cache<G>(a, rows, n, nullptr);
     out.load();
     sum.load();
     paired.load();
+    cache.load();
+    const std::vector<B> before = prior.host;
+    prior.load();
     for (int t = 0; t < n; ++t) {
+        const int s = rows.of(t);
+        expect(s == (t < 1 ? 0 : t < 4 ? 1 : 2), "a row's sequence");
         for (int part = 0; part < 3; ++part) {
             double sq = 0;
             std::vector<double> x(hidden);
             for (int i = 0; i < hidden; ++i) {
                 int j = t * hidden + i;
                 x[i]  = part == 0   ? double(table[ids[t] * hidden + i])
-                        : part == 1 ? double(t ? h[j - hidden] : prior[i])
+                        : part == 1 ? double(t > first[s] ? h[j - hidden] : before[s * hidden + i])
                                     : double(h[j]) + 2 * double(table[j]);
                 sq += x[i] * x[i];
                 if (part == 2) { close(sum[j], rounded(x[i]), 0, "MTP residual"); }
@@ -1553,6 +1575,28 @@ void draft() {
                                           : double(paired[(2 * t + part) * hidden + i]);
                 close(actual, x[i] * inv * float(part == 0 ? we[i] : wh[i]), 1e-6, "MTP pair",
                       .004);
+            }
+        }
+    }
+    for (int s = 0; s < count; ++s) {
+        const int end = s + 1 < count ? first[s + 1] : n;
+        for (int i = 0; i < hidden; ++i) {
+            close(prior[s * hidden + i], h[(end - 1) * hidden + i], 0, "MTP hidden state");
+        }
+        for (int p = 0; p < room; ++p) { // the cell of position p holds the pair of p and p + 1
+            const int t       = p + 1 - base[s] + first[s];
+            const bool stored = p + 1 >= base[s] && t < end;
+            std::vector<float> want(k::cache_width, -7.f);
+            if (stored) {
+                for (int i = 0; i < 256; ++i) {
+                    want[i]       = float(keys[t * 256 + i]);
+                    want[256 + i] = float(values[t * 256 + i]);
+                }
+                for (int i = 0; i < 128; ++i) { want[512 + i] = float(index[t * 128 + i]); }
+                round_fp8(&want[512], 128);
+            }
+            for (int i = 0; i < k::cache_width; ++i) {
+                close(cache[(s * room + p) * k::cache_width + i], want[i], 0, "MTP cache");
             }
         }
     }

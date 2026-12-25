@@ -203,12 +203,35 @@ struct Attention {
     bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
 };
 
+// The rows of a call whose fixed weights are read once for several sequences (project()).
+inline constexpr int projection_tokens = 8;
+
+// The sequences of a call's rows, one after another from row `first` on: a layer's cache, the
+// device cell with the position of the first row and, for the MTP block, the target's hidden state
+// before that row.
+struct Sequences {
+    void* cache[projection_tokens]{};
+    const int* position[projection_tokens]{};
+    B* prior[projection_tokens]{};
+    int first[projection_tokens]{};
+    int count = 1;
+
+    __host__ __device__ int of(int row) const {
+        int s = count - 1;
+        while (first[s] > row) { --s; }
+        return s;
+    }
+};
+
 // The MTP cache for token t uses its embedding and the hidden row of t-1.
 template <class G>
-void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
-                 Weight norm_h, B* paired, int n, cudaStream_t stream);
+void draft_input(const int* ids, Weight embedding, const Sequences& rows, const B* current,
+                 Weight norm_e, Weight norm_h, B* paired, int n, cudaStream_t stream);
 template <class G>
-void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream);
+void draft_cache(Attention a, const Sequences& rows, int n, cudaStream_t stream);
+// Each sequence's last row of the n becomes its `prior`.
+template <class G>
+void draft_prior(const Sequences& rows, const B* current, int n, cudaStream_t stream);
 template <class G>
 void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* sum, B* out, int n,
                    cudaStream_t stream);
@@ -275,7 +298,7 @@ struct Projection {
     bool fp32 = false;
 };
 
-inline constexpr int projection_parts = 6, projection_tokens = 8;
+inline constexpr int projection_parts = 6;
 static_assert(piece_tokens >= projection_tokens);
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 

@@ -220,43 +220,64 @@ One cell takes one token. Each row has an extra separator, with an image end tok
 row. The default upper bound is 3025 cells per image. The processor also applies the context
 limit. Causal scoring accepts text.
 
-Without `--spec`, one request at a time with its experts on the GPU, in RAM on Volta and newer
-cards, or on disk on those with at least 30 GiB of memory, drafts two tokens a round with the MTP
-block. With RAM or disk experts a round ends at the first draft at or below 0.5
-(`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it off. Beside the drafts a
-round verifies a context lookup of 8 tokens (`--lookup-ngram 8`), which proposes where the reply
-repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens of code, prose,
-arithmetic and a file edit, three runs each, decoded 234.1, 234.8, 277.0 and 251.0 tok/s with it and
-234.4, 222.1, 271.6 and 253.3 without it with device experts, and 206.5, 209.1, 240.2 and 217.7
-against 206.6, 197.6, 235.4 and 221.2 with RAM experts, and 209.3, 212.2, 243.6 and 220.0 against
-209.4, 199.4, 238.2 and 221.0 with disk experts. With RAM experts two requests at once draft too:
-on an RTX 3090, two clients each sending those four prompts for 512 tokens decoded 120.2 tok/s
-together against 109.7 without drafts, and 117.7 against 108.7 at the release's sampling; four
-clients decoded 125.5 against 137.2 and eight 182.2 against 188.9, so more requests run without
-drafts, as several requests do with device or disk experts. Disk experts on cards with less
-memory and RAM experts on Pascal run without drafts: a verification needs more experts than a
-step, and a smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and
-256 new tokens, two drafts decoded 125.2 instead of 110.2 tok/s on an RTX 5090 and 55.6 instead of
-49.4 on a Tesla V100 32 GB, both with about 60% of the experts in their caches, but 42.1 instead of
-44.3 on an RTX 3090, whose 24 GB held 43%. The block pairs a token embedding with the preceding
-hidden state, has its own sparse attention cache, and shares the target embedding. It drafts through
-a Q4_0 copy of the output matrix that the artifact stores beside it (0.42 GiB); `--full-draft-head`
-takes the BF16 matrix instead, as an artifact without the copy does. `--spec mtp --draft-tokens N`
-takes one to three drafts; [two were fastest](#measurements). With `--adaptive-mtp` each round
-drafts one to `--draft-tokens`, the width with the most committed tokens a second by the drafts'
-measured survival and the measured round times
-([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)),
-and verifies every draft the floor keeps. It is not faster than the default: on an RTX A6000 with
-host experts, 512 greedy tokens of code, prose, arithmetic and a file edit decoded 86.0, 78.2, 103.8
-and 101.4 tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 with three,
-against 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them with the target's
-BF16 matrix. A verification keeps the recurrent state after each token, so a round that rejects
-drafts continues from the last accepted one without another pass. The startup log gives the size
-of the verification trail. All slots share it. One decoding request can use the full draft width,
-two or three use at most one draft each, and four or more decode without drafts. With seven lookup
-drafts and two MTP drafts, the engine therefore reserves seven intermediate states in total,
-including at `--max-concurrency 8`. `--lookup-ngram N` sets the
-lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this drafter.
+Without `--spec`, up to eight slots (`--max-concurrency`) with the experts on the GPU, up to two
+with them in RAM on Volta and newer cards, and one with them on disk on those with at least 30 GiB
+of memory draft two tokens a round with the MTP block. With RAM or disk experts a round ends at the
+first draft at or below 0.5 (`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it
+off. Beside the drafts a round verifies a context lookup of 8 tokens (`--lookup-ngram 8`), which
+proposes where the reply repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens
+of code, prose, arithmetic and a file edit, three runs each, decoded 234.1, 234.8, 277.0 and 251.0
+tok/s with it and 234.4, 222.1, 271.6 and 253.3 without it with device experts, and 206.5, 209.1,
+240.2 and 217.7 against 206.6, 197.6, 235.4 and 221.2 with RAM experts, and 209.3, 212.2, 243.6 and
+220.0 against 209.4, 199.4, 238.2 and 221.0 with disk experts. With RAM experts a server of two
+slots drafts too: on an RTX 3090, two clients that send prompt after prompt decoded 152 tok/s
+together on chat and on code against 144 and 139 without drafts, and one client 109 and 113 against
+91 and 89. Four clients decoded 125.5 against 137.2 and eight 182.2 against 188.9, so more slots run
+without drafts, as several slots do with disk experts. Disk experts on cards with less memory and
+RAM experts on Pascal run without drafts: a verification needs more experts than a step, and a
+smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and 256 new tokens, two
+drafts decoded 125.2 instead of 110.2 tok/s on an RTX 5090 and 55.6 instead of 49.4 on a Tesla V100
+32 GB, both with about 60% of the experts in their caches, but 42.1 instead of 44.3 on an RTX 3090,
+whose 24 GB held 43%. The block pairs a token embedding with the preceding hidden state, has its own
+sparse attention cache, and shares the target embedding. It drafts through a Q4_0 copy of the output
+matrix that the artifact stores beside it (0.42 GiB); `--full-draft-head` takes the BF16 matrix
+instead, as an artifact without the copy does. `--spec mtp --draft-tokens N` takes one to three
+drafts; [two were fastest](#measurements). With `--adaptive-mtp` each round drafts one to
+`--draft-tokens`, the width with the most committed tokens a second by the drafts' measured survival
+and the measured round times ([Adaptive
+MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)), and verifies
+every draft the floor keeps. It is not faster than the default: on an RTX A6000 with host experts,
+512 greedy tokens of code, prose, arithmetic and a file edit decoded 86.0, 78.2, 103.8 and 101.4
+tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 with three, against
+86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them with the target's BF16
+matrix. A verification keeps the recurrent state after each token, so a round that rejects drafts
+continues from the last accepted one without another pass. The startup log gives the size of the
+verification trail. All slots share it: with seven lookup drafts and two MTP drafts, the engine
+reserves seven intermediate states in total, including at `--max-concurrency 8`. `--lookup-ngram N`
+sets the lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this
+drafter.
+
+### Drafts with several slots
+
+Requests that decode together share a round: the MTP block drafts for all of them in one call, and
+one pass of at most eight rows verifies the drafts. Before each round the Engine
+[plans](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)
+how many drafts each request gets, and runs a plain step where drafts do not pay.
+
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. Four RTX 3090 (400 W) with `--tensor-parallel`, the MXFP4 file with its experts
+on the GPUs, a context of 4,096 tokens, the mean of two runs, December 25, 2026:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 110 / 157 | 197 / 247 | 276 / 293 | 328 / 326 | 398 / 403 |
+| Code | 111 / 181 | 200 / 271 | 274 / 311 | 335 / 353 | 412 / 409 |
+| Edits | 104 / 299 | 189 / 346 | 261 / 326 | 321 / 391 | 399 / 397 |
+
+Every prompt had the same answer in all rows. At temperature 1 one client decoded 148-275 tok/s
+against 103-111, two 236-340 against 188-200, three 269-314 against 260-275 and four 326-376 against
+318-334; chat of three and four clients lost up to 2.3% (one run).
 
 ## Measurements
 
@@ -772,7 +793,8 @@ A call of up to eight tokens multiplies the matrices that share an input in one 
 with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into
 the cache while the mixer runs. Decode steps and verifications of several requests share such calls,
 eight tokens at a time: the fixed weights are read once for all of them, and each request's
-recurrence and attention advance its own state.
+recurrence and attention advance its own state. The MTP block takes the rows of all these requests
+in one call too.
 
 ## Checks on a real artifact
 
