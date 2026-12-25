@@ -465,10 +465,14 @@ void ExpertCache::adapt() {
     // whole round at once would hold the bus past the draft and delay the next pass's misses. A
     // started swap's victim leaves the tables now, its candidate's copy starts once it has.
     auto round = tier_->end_pass();
-    if (!round.empty()) { queued_ = std::move(round); }
-    const std::uint32_t every = std::max<std::uint32_t>(tier_->options().every, 1);
-    const std::size_t share   = (std::size_t(tier_->options().swaps) + every - 1) / every;
-    const std::size_t take    = std::min(share, queued_.size());
+    if (!round.empty()) {
+        queued_                 = std::move(round);
+        const std::size_t every = std::max<std::uint32_t>(tier_->options().every, 1);
+        // A small round goes at the pace of the smallest full one (expert_tier.h).
+        const std::size_t small = (std::size_t(tier_->options().swaps) + 3) / 4;
+        share_                  = (std::max(queued_.size(), small) + every - 1) / every;
+    }
+    const std::size_t take = std::min(share_, queued_.size());
     const std::vector<ExpertTier::Swap> swaps(queued_.begin(),
                                               queued_.begin() + std::ptrdiff_t(take));
     queued_.erase(queued_.begin(), queued_.begin() + std::ptrdiff_t(take));

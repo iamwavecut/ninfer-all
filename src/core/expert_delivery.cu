@@ -813,7 +813,14 @@ struct ExpertDelivery::Impl {
             allocation.experts += widths.back();
             layer_pools.push_back(layer.pool);
         }
-        tier = std::make_unique<ExpertTier>(widths, layer_pools, options.tier);
+        // A round's victims leave at once and their slots serve nobody until post work has copied
+        // the candidates in, so a round swaps no more than the calls until the next one copy.
+        ExpertTierOptions rule = options.tier;
+        rule.swaps             = std::uint32_t(std::min<std::uint64_t>(
+            rule.swaps, std::uint64_t(rule.every) * layers.size() *
+                            std::max<std::uint64_t>(
+                                kRoundBytes / std::max<std::uint64_t>(largest_expert, 1), 1)));
+        tier                   = std::make_unique<ExpertTier>(widths, layer_pools, rule);
         for (std::size_t li = 0; li < layers.size(); ++li) {
             for (std::size_t e = 0; e < widths[li]; ++e) {
                 float cost = 1.0F;

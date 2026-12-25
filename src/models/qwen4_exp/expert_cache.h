@@ -264,8 +264,10 @@ private:
     void drop(Layer& layer, std::size_t index, std::int32_t expert);
 
     std::vector<Copy> copies_;          // a round's copies in flight
-    // The last round's swaps that no pass has started yet, best gain first.
+    // The last round's swaps that no pass has started yet, best gain first, and how many of them a
+    // pass starts.
     std::vector<ExpertTier::Swap> queued_;
+    std::size_t share_ = 0;
     std::size_t mtp_ = ~std::size_t{0}; // the MTP block's layer, which the draft reads
     std::vector<std::vector<std::uint64_t>> profile_; // construction's, which grow continues
     // By rank: events of landed copies, reused on that rank's side stream (CUDA records an event

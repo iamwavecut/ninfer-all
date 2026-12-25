@@ -146,11 +146,11 @@ bool holds(const std::vector<int>& set, int expert) {
     return std::find(set.begin(), set.end(), expert) != set.end();
 }
 
-// Rounds every four decode passes, each pass starting up to sixteen of a round's swaps.
+// Rounds every four decode passes, each pass starting sixteen swaps of a small round.
 void rounds(DeviceContext& device) {
     Model model;
     ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400}, nullptr,
-                      false, ExpertTierOptions{.every = 4, .swaps = 64});
+                      false, ExpertTierOptions{.every = 4, .swaps = 256});
     require(cache.stats().slots == 12 + 12,
             "without a profile every layer gets the same slots: " + std::to_string(cache.stats().slots));
     const auto pass = [&](const std::vector<std::int32_t>& ids, bool learn) {
@@ -210,9 +210,9 @@ void rounds(DeviceContext& device) {
             "a route to a cached expert is a hit");
 }
 
-// A round's swaps start over the passes until the next round, an even share of the tier's swaps
-// a pass (rounds every four passes of up to eight swaps: two a pass), best gain first, so one pass
-// never copies a whole round.
+// A round's swaps start over the passes until the next round, an even share a pass (rounds every
+// four passes of up to eight swaps: two a pass), best gain first, so one pass never copies a whole
+// round.
 void paced(DeviceContext& device) {
     Model model;
     ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400}, nullptr,
@@ -239,8 +239,11 @@ void paced(DeviceContext& device) {
     // The fifth pass after the round lands its last share; the next round takes 1 and 0.
     pass();
     require(model.cached(0, "round done").size() == 8, "the round's eight swaps have landed");
+    // It has two swaps, and a round starts at least a sixteenth of the tier's swaps a pass: one.
     pass();
-    require(model.cached(0, "next round").size() == 10, "the next round fills the rest");
+    require(model.cached(0, "next round").size() == 9, "a small round starts one swap a pass");
+    pass();
+    require(model.cached(0, "next round done").size() == 10, "the next round fills the rest");
     require(cache.stats().admitted == 10, "every swap started once");
 }
 
@@ -835,7 +838,7 @@ void two_ranks(int devices) {
         // Twelve slots a layer (10,496 and 5,888 bytes a slot).
         ExpertCache cache(pair, std::move(layers),
                           std::vector<std::uint64_t>{12 * 10496, 12 * 5888}, nullptr, false,
-                          ExpertTierOptions{.every = 4, .swaps = 64});
+                          ExpertTierOptions{.every = 4, .swaps = 256});
         require(cache.stats().slots == 24, "each rank's layer takes its own budget");
         const auto cached = [&](std::size_t l, const std::string& label) {
             RankBinding bind(pair, l);

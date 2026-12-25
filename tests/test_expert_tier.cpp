@@ -109,6 +109,17 @@ void tier_rounds() {
     const auto filled = capped.end_pass();
     require(filled.size() == 1 && filled[0].layer == 1 && filled[0].out < 0,
             "admissions do not keep a round from a free slot");
+    // Admissions shrink a round for every pool, to a quarter at least.
+    ExpertTier shrinking({16, 16}, {0, 1}, plain(1, 8));
+    for (std::int32_t e = 0; e < 8; ++e) { shrinking.set(1, e, State::Held); }
+    const auto round_after = [&](std::uint32_t admissions) {
+        for (std::int32_t e = 8; e < 16; ++e) { shrinking.route(1, e, 10); }
+        if (admissions != 0) { shrinking.admitted(0, admissions); }
+        return shrinking.end_pass().size();
+    };
+    require(round_after(0) == 8 && round_after(3) == 5 && round_after(7) == 2 &&
+                round_after(100) == 2,
+            "a round's size follows the admissions");
     // Pending experts are neither candidates nor victims.
     ExpertTier pending({4}, {0}, plain(1));
     pending.set(0, 0, State::Pending);
@@ -301,13 +312,14 @@ struct PlainTier {
             std::stable_sort(swaps.begin(), swaps.end(), [](const auto& a, const auto& b) {
                 return std::get<2>(a) > std::get<2>(b);
             });
-            // The best `swaps` of them, of those that evict where misses enter on their own at
-            // most `swaps` less these misses.
-            const std::size_t paid = options.swaps - std::min(options.swaps, admitted);
-            std::size_t evictions  = 0;
+            // The best `swaps` of them less the misses that entered on their own, at least a
+            // quarter of `swaps`; where misses enter, those misses count against every eviction.
+            const std::size_t paid  = options.swaps - std::min(options.swaps, admitted);
+            const std::size_t whole = std::max(paid, std::size_t(options.swaps + 3) / 4);
+            std::size_t evictions   = 0;
             decltype(swaps) kept;
             for (const auto& swap : swaps) {
-                if (kept.size() == options.swaps) { break; }
+                if (kept.size() == whole) { break; }
                 if (std::get<1>(swap) >= 0 && admits[pool_of[std::get<0>(swap)]] &&
                     ++evictions > paid) {
                     continue;

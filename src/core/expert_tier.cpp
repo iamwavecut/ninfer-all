@@ -243,8 +243,10 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap, float rat
     }
     std::stable_sort(swaps.begin(), swaps.end(),
                      [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-    // The evictions left to the pools that misses enter.
+    // What the admissions left: the evictions of the pools that misses enter, and, at least a
+    // quarter of the cap, the whole round.
     std::size_t left = cap - std::min(cap, std::size_t(admitted_));
+    cap              = std::max(left, (cap + 3) / 4);
     std::vector<Swap> kept;
     for (const Swap& swap : swaps) {
         if (kept.size() == cap) { break; }

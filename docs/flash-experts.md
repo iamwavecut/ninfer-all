@@ -89,7 +89,8 @@ so does every miss of the MTP block.
 Every four decode passes a round swaps the missing experts with the highest scores (and a count of at
 least 2) into the slots with the lowest ones while the score grows, best gain first, up to 32. The
 swaps that evict from a pool whose misses enter by themselves number at most 32 less the misses that
-did since the last round. Then every count is multiplied by 0.975. Each pass until
+did since the last round. Then every count is multiplied by 0.975 (by 0.5
+for Mistral 5 Nano). Each pass until
 the next round starts up to 8 of those swaps: their victims leave the tables at once, and their
 candidates' copies run on a side stream beside the draft, ahead of the next verification, whose
 missing experts would otherwise queue on the bus behind a whole round. The candidates' table entries
@@ -98,8 +99,7 @@ copies those with the highest counts, whose copies the cache is the likeliest to
 CPU computes the rest.
 
 Prompt chunks feed the statistics only. A routing profile (`--expert-profile`, then embedded v4
-counts, then the built-in profile for the family) fills the slots and seeds the counts at startup
-and, ranking its counts over every layer, gives each text layer the slots
+counts, then the built-in profile for the family) fills the slots at startup and, ranking its counts over every layer, gives each text layer the slots
 its most routed experts take; the MTP block keeps an even share. A run without the MTP block (no
 drafts, DFlash2, perplexity) takes the text layers' counts of a profile recorded with it.
 

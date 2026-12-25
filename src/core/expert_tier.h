@@ -12,12 +12,11 @@
 // copy crosses the bus either way. A miss the CPU computes moves no expert bytes and enters only
 // through a round: every `every` decode passes a round swaps the missing experts of the highest
 // scores into the slots of the coldest held ones, best gain first, each candidate counted at least
-// `min_count` times. A round makes at most `swaps` swaps over all layers, and evicts at most that
-// many less the misses that entered on their own since the last one (admitted()), so rounds serve
-// the caches whose misses the CPU computes and leave the bus to the others' copies. Pools that no
-// miss enters on its own (Flash-Next's MTP block) and free slots keep the whole budget. Then every
-// count is multiplied by `decay`, so the cache follows the conversation and forgets what it
-// stopped routing.
+// `min_count` times. A round makes at most `swaps` swaps over all layers less the misses that
+// entered on their own since the last one (admitted()), so rounds serve the caches whose misses the
+// CPU computes and leave the bus to the others' copies. Pools that no miss enters on its own
+// (Flash-Next's MTP block) and free slots keep at least a quarter of `swaps`. Then every count is
+// multiplied by `decay`, so the cache follows the conversation and forgets what it stopped routing.
 //
 // A layer's counts settle near a steady sum: `every` passes of a token's routes between rounds,
 // over 1 - decay (steady()). A routing profile seeds them at that sum (seed()); a prompt's routes
@@ -41,8 +40,8 @@
 namespace ninfer {
 
 struct ExpertTierOptions {
-    std::uint32_t every = 4;  // decode passes between rounds; 0: no rounds
-    std::uint32_t swaps = 32; // swaps a round, at most, over every pool
+    std::uint32_t every = 4;   // decode passes between rounds; 0: no rounds
+    std::uint32_t swaps = 128; // swaps a round, at most, over every pool
     float decay         = 0.975F;
     float min_count     = 2.0F;
     float settle_ratio  = 3.0F;
