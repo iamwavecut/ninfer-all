@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/hadamard_signs.h"
+#include "core/matrix_basis.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/sparse_moe.h"
@@ -17,15 +18,13 @@ struct WeightInput {
     const WeightView& weight;
     LinearPolicy policy = LinearPolicy::A16Only;
     std::optional<float> activation_input_divisor;
-    // The signs of a Hadamard-rotated matrix: the Use multiplies the stored rows with
-    // hadamard_transform(input, signs) instead of the input. Empty for an ordinary matrix. No Op
-    // reads it; the caller rotates the activation (see the model's execution layer).
-    HadamardSigns hadamard_signs{};
+    // The rotation of the matrix's input, if it has one. A prepared weight carries HadamardSigns
+    // beside it for the caller, which rotates the activation (see the model's execution layer), and
+    // RpbhInput in Weight::rpbh for the Op.
+    MatrixBasis basis{};
     // INT32 [K] input gather of a GGUF matrix stored over permuted input columns (see
     // Weight::input_columns). Empty for every other matrix.
     Tensor input_columns{};
-    // The input basis of an STQ matrix (see Weight::rpbh). Empty for every other matrix.
-    RpbhInput rpbh{};
 };
 
 struct SingleProjectionWeight {

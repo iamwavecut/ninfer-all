@@ -95,6 +95,21 @@ struct ModelFixture {
         }
     }
 
+    // The signs of a Hadamard-rotated matrix over `width` columns, one block, on the Use
+    // `name`@`input`.
+    void signs(const std::string& name, const std::string& input, std::uint64_t width) {
+        tensor("signs", {1, width}, QType::BF16);
+        const auto offset = file.root["objects"].back()["offset"].get<std::size_t>();
+        for (std::uint64_t i = 0; i < width; ++i) {
+            put_word(file.payload, offset + 2 * i, i % 3 ? 0x3F80U : 0xBF80U, 2);
+        }
+        for (auto& use : file.root["uses"]) {
+            if (use["parameter"] == name && use["input"] == input) {
+                use["auxiliaries"]["hadamard_signs"] = {{"object", "signs"}};
+            }
+        }
+    }
+
     // The input basis of an STQ matrix over `width` columns on the Use `name`@`input`: two reversed
     // rounds, alternating signs and, with `levels`, an activation codebook.
     void rpbh(const std::string& name, const std::string& input, std::uint64_t width,
@@ -508,6 +523,41 @@ void input_gathers() {
         "a native linear accepted an input gather it does not read");
 }
 
+// A rotated matrix's Use carries stored signs, which are 1 or -1, and no second basis.
+void hadamard_inputs() {
+    const std::string down    = "text/layers/0/mlp/down";
+    const std::string product = "text/layers/0/mlp/product";
+    const auto load           = [&](ModelFixture& fixture) {
+        fixture.file.write();
+        artifact::Reader reader(fixture.file.entry);
+        const auto plan = qwen::plan_load(reader);
+        const auto& ffn = std::get<qwen::DenseWeights>(plan.weights().text.layers[0].ffn);
+        return plan.uses(ffn.down)[0].hadamard_signs.has_value();
+    };
+    {
+        ModelFixture fixture(512);
+        fixture.signs(down, product, 512);
+        require(load(fixture), "a rotated matrix lost its signs");
+    }
+    rejects(
+        [&] {
+            ModelFixture fixture(512);
+            fixture.signs(down, product, 512);
+            const auto offset = fixture.file.root["objects"].back()["offset"].get<std::size_t>();
+            put_word(fixture.file.payload, offset + 2 * 7, 0x3F00, 2); // 0.5
+            (void)load(fixture);
+        },
+        "a Hadamard sign other than 1 and -1 was accepted");
+    rejects(
+        [&] {
+            ModelFixture fixture(512, QType::STQ4_ROW_BF16, QuantLayout::TrellisTiles);
+            fixture.rpbh(down, product, 512, 512);
+            fixture.signs(down, product, 512);
+            (void)load(fixture);
+        },
+        "a matrix with Hadamard signs and RPBH tables was accepted");
+}
+
 // An STQ matrix's Use carries the basis its input is rotated into (Weight::rpbh).
 void rpbh_inputs() {
     const std::string down    = "text/layers/0/mlp/down";
@@ -593,12 +643,13 @@ void rpbh_inputs() {
                                    "an STQ matrix was accepted without its input basis");
     const std::vector<std::int32_t> permutation(64);
     const std::vector<std::int8_t> signs(64, 1);
-    input.rpbh = RpbhInput{
+    const RpbhInput rotation{
         .permutation = permutation.data(), .signs = signs.data(), .rounds = 1, .block = 64};
-    require(ops::prepare_linear_weight(input).weight.rpbh == input.rpbh,
+    input.basis = rotation;
+    require(ops::prepare_linear_weight(input).weight.rpbh == rotation,
             "an STQ matrix lost its input basis in the Op");
     ops::WeightInput other{{{128, 64}, {{&native_parent, 0, 8192}}}, ops::LinearPolicy::A16Only};
-    other.rpbh = input.rpbh;
+    other.basis = rotation;
     rejects<std::invalid_argument>([&] { (void)ops::prepare_linear_weight(other); },
                                    "a native linear accepted an input basis it does not read");
 }
@@ -752,6 +803,7 @@ int main() {
         native_uses();
         bf16_projection_parts();
         input_gathers();
+        hadamard_inputs();
         rpbh_inputs();
         bf16_head_beside_gguf_blocks();
         automatic_embedding_residency();

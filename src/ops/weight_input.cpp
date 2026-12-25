@@ -79,13 +79,27 @@ LinearPolicy common_policy(std::span<const WeightInput> inputs) {
 }
 
 // Rows fused into one native operand read one activation, so they must agree on its rotation.
-HadamardSigns common_signs(std::span<const WeightInput> inputs) {
-    const HadamardSigns signs = inputs.front().hadamard_signs;
+const MatrixBasis& common_basis(std::span<const WeightInput> inputs) {
+    const MatrixBasis& basis = inputs.front().basis;
     for (const auto& input : inputs) {
-        require(input.hadamard_signs.data == signs.data &&
-                    input.hadamard_signs.ne[0] == signs.ne[0] &&
-                    input.hadamard_signs.block == signs.block,
-                "fused projection rows must share one Hadamard rotation");
+        require(input.basis == basis, "fused projection rows must share one input basis");
+    }
+    return basis;
+}
+
+// The signs with which the caller rotates the input; empty for every other basis.
+HadamardSigns caller_signs(const MatrixBasis& basis) {
+    const auto* signs = std::get_if<HadamardSigns>(&basis);
+    return signs != nullptr ? *signs : HadamardSigns{};
+}
+
+// The parts of a projection read one activation from the caller, rotated once. Each STQ part names
+// its own RPBH basis, and the Op rotates for it.
+HadamardSigns common_signs(std::span<const WeightInput> inputs) {
+    const HadamardSigns signs = caller_signs(inputs.front().basis);
+    for (const auto& input : inputs) {
+        require(caller_signs(input.basis) == signs,
+                "the parts of a projection must share one Hadamard rotation");
     }
     return signs;
 }
@@ -122,7 +136,8 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
         // Keep that ABI detail out of the artifact's optional Use auxiliaries.
         if (divisor == 0) { divisor = 1.0F; }
     }
-    SingleProjectionWeight result{native_weight(view, divisor), policy, common_signs(inputs)};
+    const MatrixBasis& basis = common_basis(inputs);
+    SingleProjectionWeight result{native_weight(view, divisor), policy, caller_signs(basis)};
     const Tensor& columns = inputs.front().input_columns;
     for (const auto& input : inputs) {
         require(input.input_columns.data == columns.data,
@@ -136,13 +151,10 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
                 "an input gather must be INT32 [K]");
         result.weight.input_columns = static_cast<const std::int32_t*>(columns.data);
     }
-    const RpbhInput& basis = inputs.front().rpbh;
-    for (const auto& input : inputs) {
-        require(input.rpbh == basis, "fused projection rows must share one RPBH input basis");
-    }
-    require(is_stq(result.weight.qtype) == (basis.permutation != nullptr),
+    const auto* rpbh = std::get_if<RpbhInput>(&basis);
+    require(is_stq(result.weight.qtype) == (rpbh != nullptr),
             "an STQ matrix requires an RPBH input basis, and no other matrix takes one");
-    result.weight.rpbh = basis;
+    if (rpbh != nullptr) { result.weight.rpbh = *rpbh; }
     return result;
 }
 

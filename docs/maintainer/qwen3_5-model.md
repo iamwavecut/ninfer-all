@@ -402,6 +402,13 @@ auxiliaries reach the Op as `Weight::rpbh`, and `src/ops/linear/stq/orbit_linear
 OrbitQuant's `orbitquant_stq` library to rotate and quantize the input and to multiply. The execution
 layer sees primal inputs and outputs only.
 
+A matrix takes its input in one basis at most: `MatrixBasis` (`src/core/matrix_basis.h`), the
+`basis` of a `WeightInput`, holds `HadamardSigns`, `RpbhInput` or neither. The loader refuses a Use
+with the auxiliaries of both, and signs other than 1 and -1. Both follow one rule for the rotation:
+an RPBH round with the identity permutation writes the bits of `hadamard_transform` with the same
+signs and block (`ninfer_hadamard_rpbh_test`). They differ in what follows. `hadamard_transform`
+rounds to BF16, and RPBH quantizes the FP32 values, so neither replaces the other.
+
 The parts of a GDN or attention input projection may differ in bit width but share one basis: the
 input is quantized once for all of them, and contiguous rows of one parent run as one product. FFN
 gate and up are one parent. The product ignores the Use's activation policy, because the format fixes

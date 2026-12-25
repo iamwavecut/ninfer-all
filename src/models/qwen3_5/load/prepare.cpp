@@ -699,6 +699,11 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
             }
             result.activation_input_divisor = value;
         }
+        if (use.auxiliaries.contains("hadamard_signs") && result.rpbh) {
+            throw artifact::ArtifactError(name + "@" + input +
+                                          ": a matrix takes its input in one basis, Hadamard signs "
+                                          "or RPBH tables");
+        }
         if (stq != result.rpbh.has_value()) {
             throw artifact::ArtifactError(name + "@" + input +
                                           ": an STQ matrix requires an RPBH input basis, and no "
@@ -733,6 +738,13 @@ WeightId Bindings::hadamard_signs(const artifact::Binding& binding, std::uint64_
         binder.binding("hadamard_signs/" + std::to_string(signs_.size()), binding,
                        blocks ? artifact::Shape{width / block, block} : artifact::Shape{width},
                        artifact::Residency::Device, QType::BF16);
+    // BF16 1 and -1 are the little-endian words 0x3F80 and 0xBF80.
+    const auto values = binder.values(pending.reference.binding, QType::BF16).data;
+    for (std::size_t i = 0; i + 1 < values.size(); i += 2) {
+        if (values[i] != std::byte{0x80} || (values[i + 1] & std::byte{0x7F}) != std::byte{0x3F}) {
+            throw artifact::ArtifactError(use + ": Hadamard signs must be 1 or -1");
+        }
+    }
     for (const auto& part : pending.reference.binding.parts) {
         pending.source_objects.push_back(
             artifact::object_id(binder.reader().directory().object(part.object)));

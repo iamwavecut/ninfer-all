@@ -49,7 +49,7 @@ ops::WeightInput Model::input(WeightUseId id) const {
     if (use.input_columns) {
         result.input_columns = replicas_.on_rank(bound_, *use.input_columns, parameter.rank);
     }
-    result.rpbh = rpbh_input(use, parameter.rank);
+    if (use.rpbh) { result.basis = rpbh_input(use, parameter.rank); }
     return result;
 }
 
@@ -71,15 +71,15 @@ ops::WeightInput Model::rotated_input(WeightUseId id) const {
             throw std::invalid_argument(parameter.name + "@" + use.input +
                                         ": Hadamard signs must cover the input width");
         }
-        result.hadamard_signs = {replicas_.on_rank(bound_, *use.hadamard_signs, parameter.rank)
-                                     .slice(0, static_cast<std::int32_t>(use.hadamard_begin),
-                                            static_cast<std::int32_t>(parameter.view.shape[1])),
-                                 static_cast<std::int32_t>(hadamard_block(signs.shape))};
+        result.basis = HadamardSigns{replicas_.on_rank(bound_, *use.hadamard_signs, parameter.rank)
+                                         .slice(0, static_cast<std::int32_t>(use.hadamard_begin),
+                                                static_cast<std::int32_t>(parameter.view.shape[1])),
+                                     static_cast<std::int32_t>(hadamard_block(signs.shape))};
     }
     if (use.input_columns) {
         result.input_columns = replicas_.on_rank(bound_, *use.input_columns, parameter.rank);
     }
-    result.rpbh = rpbh_input(use, parameter.rank);
+    if (use.rpbh) { result.basis = rpbh_input(use, parameter.rank); }
     return result;
 }
 
