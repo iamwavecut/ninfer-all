@@ -56,7 +56,7 @@ void test_hy4_tool_decoder() {
     const auto inner    = std::string_view(payload).substr(
         open_pos + kHy4CallsOpen.size(),
         payload.find(kHy4CallsClose) - (open_pos + kHy4CallsOpen.size()));
-    require(parse_hy4_calls(inner, {}, *contract, true, calls, diag) == CallBlockState::Read,
+    require(parse_hy4_calls(inner, {}, *contract, {}, calls, diag) == CallBlockState::Read,
             "parse_hy4_calls failed");
     require(calls.size() == 2, "expected 2 parsed tool calls");
     require(calls[0].name == "get_weather", "first tool call name mismatch");

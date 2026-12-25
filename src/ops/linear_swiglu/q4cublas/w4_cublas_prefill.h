@@ -160,13 +160,46 @@ struct CublasProjection {
 void w4_cublas_projection_launch(const Tensor& x, const CublasProjection* parents, int parent_count,
                                  WorkspaceArena& workspace, cudaStream_t stream);
 
+// One NVFP4 matrix in this route's int8 form, for the calls of one prompt pass whose products the
+// caller reads as FP32 rows (Muse Glimmer). The rows of the pass that write it set the channel
+// scales. Each call then quantises its own rows, a scale per row, so a pass multiplied in pieces has
+// the bits of one call.
+//
+// An NVFP4 block's scale bounds its values by six times itself, but few blocks use the code six
+// where the channel scale is large, so the row scale comes from the values here, not from a bound:
+// both passes over a row read it from the cache.
+struct CublasInt8Matrix {
+    const Weight* source = nullptr;
+    std::int8_t* values  = nullptr; // [n][k]
+    float* row_scale     = nullptr; // [n]
+    float* channel_scale = nullptr; // [k]
+    void* scratch        = nullptr; // what the write works in
+    bool written         = false;
+};
+
+[[nodiscard]] bool nvfp4_cublas_supported(const Weight& weight);
+
+// The planes of one matrix, and what a call of `tokens` rows takes beside them.
+[[nodiscard]] std::size_t nvfp4_cublas_matrix_bytes(std::int32_t rows, std::int32_t cols);
+[[nodiscard]] std::size_t nvfp4_cublas_multiply_bytes(std::int32_t cols, std::int32_t tokens);
+// Whether `workspace` still holds both.
+[[nodiscard]] bool nvfp4_cublas_int8_fits(const WorkspaceArena& workspace, std::int32_t rows,
+                                          std::int32_t cols, std::int32_t tokens);
+
+// Room for `weight`'s int8 form in `workspace`; nvfp4_cublas_write fills it from rows x [T][K].
+[[nodiscard]] CublasInt8Matrix nvfp4_cublas_matrix(const Weight& weight,
+                                                   WorkspaceArena& workspace);
+void nvfp4_cublas_write(CublasInt8Matrix& matrix, const Tensor& x, cudaStream_t stream);
+
+// out FP32 [T][N] = the products of BF16 rows x [T][K].
+void nvfp4_cublas_multiply(const CublasInt8Matrix& matrix, const Tensor& x, float* out,
+                           WorkspaceArena& workspace, cudaStream_t stream);
+
 // The exact product of an NVFP4 matrix through cuBLAS. BF16 holds a code times its block scale
 // exactly, so rows of the matrix are widened a slab at a time into `workspace` and multiplied with
 // FP32 sums, over the source matrix's divisor. The sums' order is cuBLAS's own. Every call writes
 // its slabs, which takes enough tokens to pay for: nvfp4_cublas_exact_takes()
 // (cublas_prefill_gate.h) names them.
-
-[[nodiscard]] bool nvfp4_cublas_supported(const Weight& weight);
 
 // The most a call over up to `rows` rows takes from `workspace`, and whether that much is left in it.
 // A plan may leave these bytes out where memory is short, and another Engine's start may install a

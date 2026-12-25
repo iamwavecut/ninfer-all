@@ -578,7 +578,9 @@ the tokenizer's supported BPE/normalization semantics and token-domain agreement
 template runs in NInfer's Jinja engine (`third_party/llama-jinja`), compiled once when the model
 loads. An official Qwen3.6 or Qwen3.8 text, recognized by its SHA-256, has the maintained text
 compiled beside it (`frontend/maintained_template.cpp.in`), which renders only the conversations that
-the official one refuses. Mode sampling presets are architecture-owned, with explicit
+the official one refuses. An earlier state of the converter's DeepSeek-V4.1 template, recognized the
+same way, is replaced by the current one: a change to that template adds the SHA-256 of the state
+that artifacts store to `kStoredTexts`. Mode sampling presets are architecture-owned, with explicit
 application/request overrides.
 Resource loading does not infer execution identity from tokenizer filenames, release names or
 sampling values.

@@ -79,20 +79,21 @@ private:
     // only while the block being read is the forced call's.
     std::size_t seeded_bytes_ = 0;
     bool in_block_            = false;
-    // Whether region_ holds a closing marker that a value still open may quote, and whether the
-    // calls are read again after that proved wrong: the first marker then ends its block.
-    bool holds_close_ = false;
-    bool quotes_      = true;
+    // Whether region_ holds a closing marker that a value still open may quote, and how the calls
+    // are read: at the turn's end once more with fewer quotes, where that proved wrong.
+    bool holds_close_    = false;
+    ValueReading values_ = ValueReading::Json;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };
 
 // The invokes of a calls block (the text between its markers) as structured calls, appended to
-// `out`; `out` stays as it was when any of them is unreadable. `quotes` is
-// find_argument_value_end's.
+// `out`; `out` stays as it was when any of them is unreadable. An invoke that has every parameter
+// that its function requires may lack its closing tag (ends_without_tag).
 [[nodiscard]] CallBlockState parse_deepseek_calls(std::string_view region,
                                                   const ToolCallOutputContract& contract,
-                                                  bool quotes, std::vector<GeneratedToolCall>& out,
+                                                  CallReading reading,
+                                                  std::vector<GeneratedToolCall>& out,
                                                   ToolCallParseDiagnostics& diagnostics);
 
 // The DSML forms of tool_call_text_format and structured_tool_call_format (tool_call_parser.h),

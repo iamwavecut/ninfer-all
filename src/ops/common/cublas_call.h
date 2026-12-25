@@ -81,7 +81,9 @@ private:
 
     // The first product may come inside a stream capture. The handle allocates its workspace as it
     // is created, which the capture's global mode forbids, so this thread relaxes the mode for the
-    // call; captured products then use that workspace and allocate nothing.
+    // call. Captured products do not use that workspace: cublasSetStream returns the handle to its
+    // default pool, from which each of them takes memory nodes of its own in the graph, at most
+    // 32 MiB a device together.
     static void start(Device& device, bool required) {
         cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
         check(cudaThreadExchangeStreamCaptureMode(&mode), "cudaThreadExchangeStreamCaptureMode");

@@ -10,17 +10,20 @@ The [single-request tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comp
 draft limit explicitly. They compare decode speed and time to first token with drafting off.
 Use the [automatic settings](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--spec) to test the server defaults.
 
-With `--adaptive-mtp`, `--draft-tokens K` is the most drafts an MTP round verifies; every round
-still proposes `K` for the next one. Each request tracks how far its drafts survive, position by
+With `--adaptive-mtp`, `--draft-tokens K` is the most drafts an MTP round verifies; a round proposes
+as many for the next one as it verified, a copy round `K`. Qwen3.5-core artifacts run this way with 2 to 8
+slots unless `--spec` or `--draft-tokens` says otherwise. Each request tracks how far its drafts survive, position by
 position, with a fast and a slow moving average; the Engine prices each verification width from the
 round times it has measured at that width and batch size (a width not yet run is priced from a
 relative cost shape scaled by the widths that have; in the Flash-Next and Gemma 4 Engines, so is a
 width not run for 64 rounds, whose time may date from a cold expert cache) and picks the width with
 the most expected committed tokens per second over this round and the next. A width changes only
 after it has won several rounds, and a width is probed upward when every row's drafts have kept
-surviving. While three drafts are ready the width stays at three or more, so the Engine captures
-CUDA Graphs for widths `min(3, K)..K`: the graph memory, and the startup capture time, grow with the
-number of widths. Committed tokens are still the target's greedy choices, but attention splits its
+surviving. The widths are 1 and 3 to `K` (two drafts commit tokens at about the rate of the better
+of one and three), each with CUDA Graphs of its own: the graph memory, and the startup capture time,
+grow with the number of widths. Where several requests decode together, a copy found for one of them
+makes a copy round only if it repays the columns of the others. Rounds of a number of requests at
+which plain one-token steps commit more tokens per second give way to those steps. Committed tokens are still the target's greedy choices, but attention splits its
 reduction by the verify width, so a near-tie can resolve differently at another width, as it does
 between two fixed `--draft-tokens` settings (`--invariant-attention` removes attention's part of
 that difference; the other Ops keep theirs). The per-request log reports the rounds run at each
@@ -42,7 +45,7 @@ request starts from the pooled averages of the requests before it. The Engine ca
 for both widths, and the KV sizing reserves graph memory for both: on an RTX 5090 with eight
 requests and an 8,192-token window, DSpine's graphs measured 264 MiB against 186 MiB with one width,
 but the reservation doubled to 4.5 GiB and the KV pool fell from 52,544 tokens to 15,680, which
-`--cuda-graph-allowance-mib 2304` restored. Compute 8.6 and 12.0 now reserve the measured 24 MiB a
+`--cuda-graph-allowance-mib 2304` restored. Compute 8.6 and 12.0 then reserved a measured 24 MiB a
 graph class instead of 96 MiB ([context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)), 1,152 MiB for these
 classes, so the two widths no longer cost that card its one-width pool; on other cards the option
 still keeps it. On that card with Qwen3.8-27B

@@ -656,8 +656,9 @@ heads each (their query, gate, key and value rows, the matching input columns of
 projection and those heads' planes of the full blocks' KV cache and the sliding blocks' rings) and
 a range of the MLP's 19,968 gate and up rows with those input columns of down. With more ranks than
 KV heads the others hold no attention. Every rank holds the norms and the token table (one copy in
-mapped host memory with `--embedding-residency host`); rank 0 alone holds the head, the DFlash2
-drafter and the vision tower, whose image rows it copies to the other ranks before a prompt pass.
+mapped host memory with `--embedding-residency host`); rank 0 alone holds the vision tower, whose
+image rows it copies to the other ranks before a prompt pass. The head and the DFlash2 drafter divide
+as "The head and the drafter" below says.
 `--tensor-split` sizes the MLP ranges (shares end on whole stored blocks); without it the shares
 follow each card's copy bandwidth within its free memory (`models::default_expert_split`). The
 shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its heads' planes from
@@ -669,6 +670,22 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
   between two sets of events. A pass exchanges twice a block, 104 times a decode step (102 when the
   last block skips its MLP). The decode and verification graphs are captured once over every rank's
   stream.
+- **The head and the drafter.** Each rank projects its range of the head's rows and caps its logits;
+  rank 0 gathers the other ranks' (`RankTeam::gather`, a `StageLink` from each rank, which a graph
+  over the ranks' streams captures) beside its own. A row is the same product on either rank, so the
+  logits are the same bits as an undivided head's. The drafter divides with the head over two ranks
+  (`dflash2::Share`): each runs 16 of its 32 query heads with their 4 KV heads, whose ring it keeps,
+  and a range of the MLP's middle rows, and the ranks sum both branches' FP32 partials into the
+  BF16 residual every rank holds. The norms, the convolutions, the feature projection and the
+  selector's projection run whole on each. A proposal ends with each rank's 16 best rows of its
+  range (`candidate_topk_shard`), which rank 0 merges and chains into drafts. The partial sums round
+  otherwise than one device's rows, so a draft can differ where two candidates nearly tie. With
+  three to eight ranks the head divides only without a drafter; a stored head or drafter whose
+  blocks cut nowhere near the shares stays on rank 0 (`models::muse_glimmer::divides_head`).
+  Two RTX 5060 Ti on PCIe 3.0 x8 without peer access, NVFP4 weights, 7 drafts: a proposal with the
+  commit before it takes 4.5 ms in place of 6.4, a verification of 8 rows 28.5 in place of 29.1 and
+  a plain step decodes 47.4 tok/s in place of 45.6; chat answers went from 60.9 to 65.5 tok/s and
+  code from 110.3 to 119.0. GPU 0 keeps 1.1 GiB more free, GPU 1 1.5 GiB less.
 - **Prompt passes in runs.** A pass of 512 rows or more divides its rows into up to four runs of
   whole 64-row blocks (at least 256 rows, but for the last), and each run is a piece of both of a
   block's exchanges (`RankTeam::exchange_piece`): its partials cross on streams beside the compute
@@ -698,6 +715,9 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
 - **Numerics.** A rank's partial is its own heads' or rows' FP32 sum; the exchange adds the
   partials in rank order, so the result differs from one device's sum in the last bits and the
   greedy text can differ from one card's. One device keeps its own path, bit for bit as before.
+  Under Muse Glimmer's `--fast-prefill` each rank also rounds its own rows of a matrix and its own
+  part of a split input to int8, with scales of its own, so a team rounds a prompt differently from
+  one card.
 
 ### Expert parallelism of the other MoE families
 

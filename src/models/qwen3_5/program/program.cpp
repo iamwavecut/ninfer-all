@@ -803,9 +803,9 @@ void Program::reset_memory_peaks() noexcept { impl_->reset_memory_peaks(); }
 
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options,
-                                      std::uint32_t resident_main_pages) {
-    return SequencePlanner(
-        detail::make_sequence_planner_impl(parameters, device, options, resident_main_pages));
+                                      std::uint32_t resident_main_pages, bool without_drafts) {
+    return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options,
+                                                              resident_main_pages, without_drafts));
 }
 
 std::size_t prepare_vision_overlay(const execution::Parameters& parameters, DeviceContext& device,

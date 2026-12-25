@@ -911,7 +911,7 @@ struct Inkling2Core::Impl {
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
         if (block_drafts != 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             block_controller.emplace();
-            block_controller->reset(block_drafts, 1);
+            block_controller->reset(block_drafts);
             block_gate.emplace();
         }
         if (reuse_prefixes) {

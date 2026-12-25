@@ -1,5 +1,6 @@
 #pragma once
 #include "models/qwen3_5/program/internal.h"
+#include "models/qwen3_5/program/planning/graph_profiles.h"
 
 #include "core/cyclic_kv_cache.h"
 #include "core/dtype.h"
@@ -152,9 +153,8 @@ struct SequencePlanningInputs {
     bool use_cuda_graph    = true;
     // Nonzero replaces the computed per-profile CUDA Graph allowance in total.
     std::size_t cuda_graph_allowance_bytes = 0;
-    // Every device's compute capability has a measured price for a drafting graph class
-    // (kMeasuredDraftGraphClassBytes): 8.6 and 12.0.
-    bool measured_graph_price = false;
+    // What a graph takes on the devices (measured_graph_price); none where one is not measured.
+    std::optional<GraphPrice> graph_price;
     bool causal_scoring    = false;
     // EngineOptions::prompt_logprobs: a generation request may score its prompt.
     bool prompt_scoring    = false;
@@ -281,7 +281,8 @@ namespace ninfer::models::qwen3_5::detail {
 
 [[nodiscard]] std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
 make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContext& device,
-                           const EngineOptions& options, std::uint32_t resident_main_pages);
+                           const EngineOptions& options, std::uint32_t resident_main_pages,
+                           bool without_drafts = false);
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
                             std::uint32_t main_page_groups, std::uint32_t kv_host_pages = 0);

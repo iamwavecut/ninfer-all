@@ -102,10 +102,16 @@ struct SpeculativeOptions {
     // The lookup proposes a table's next rows and no copies, unless lookup_draft_tokens is set: the
     // Engine's choice beside a drafter that copies as well by itself (automatic).
     bool lookup_rows_only = false;
-    // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
-    // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
-    // drafter adapts a lone request's round the same way.
+    // Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone request's
+    // round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark drafter and
+    // Muse Glimmer's DFlash2 drafter adapt a lone request's round the same way.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
+    // Muse DFlash2: the most drafts a request may take in a round of two requests, of three and so
+    // on, the last for every larger round (0: plain steps); empty: as many as draft_tokens. Within
+    // it, and 64 verified tokens in all, the Engine plans each request's drafts by what the drafter
+    // expects of them and the round times it measures, and runs rounds only while they commit tokens
+    // faster than plain steps. Rounds of more than 8 requests take no drafts.
+    std::vector<std::uint32_t> batch_draft_tokens;
     // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
     bool draft_probes = true;
     // Keep the one-row NVFP4 projection arithmetic for Muse DFlash2 target verification.
@@ -159,20 +165,21 @@ struct SpeculativeOptions {
     // experts on those with at least kAutomaticDiskDraftMemory bytes,
     // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
     // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
-    // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact at max_concurrency 1
-    // on one Volta or newer device, the dense model with its DFlash2 drafter where the
+    // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact on one Volta or
+    // newer device, with copy proposals of kDefaultNgramDraftTokens tokens beside its drafts: at
+    // max_concurrency 1 the dense model with its DFlash2 drafter where the
     // artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round on Ampere and
     // newer, kAutomaticVoltaDenseDFlash2Tokens on Volta except for a GGUF's blocks; not on
-    // Turing),
-    // else with its MTP block (kAutomaticDraftTokens a round), with copy proposals of
-    // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 on Volta and newer with its DSpark
+    // Turing), else with its MTP block (kAutomaticDraftTokens a round); at max_concurrency 2 to
+    // kMaximumSpeculativeRows with its MTP block, up to kAutomaticDraftTokens a round adapting
+    // (Adaptive), unless the drafts leave the KV pool too small (runtime::drafts_leave_kv); DeepSeek-V4.1 on Volta and newer with its DSpark
     // drafter, at max_concurrency 1 with device experts and up to kAutomaticHostDraftConcurrency
     // with host experts that the CPU shares (dma_share below 1) or, on a head device with at least
     // kAutomaticDiskDraftMemory bytes, with disk experts; Muse Glimmer with its DFlash2 drafter at
-    // max_concurrency up to kMaximumSpeculativeRows. One request on a single Volta or newer GPU uses up to
-    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on Ampere and newer an
-    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card
-    // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. A lookup of
+    // max_concurrency up to kMaximumSpeculativeRows: on a single Volta or newer GPU with up to
+    // kAutomaticMuseDFlash2Tokens drafts, over a GGUF's text blocks on Ampere and newer with an
+    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card with
+    // kAutomaticGgufDFlash2Tokens, in other cases with up to kAutomaticDFlash2Tokens. A lookup of
     // kAutomaticLookupNgram tokens runs beside the drafter unless lookup_ngram is set, or alone
     // without the drafter. Others run without drafts.
     // options() report the backend.
@@ -825,6 +832,10 @@ struct EngineOptions {
     // activations; their sums differ in rounding. Gemma 4 and Flint run every call wider than
     // eight tokens on the matrix kernel.
     bool iq1m_expert_matrix = true;
+    // DeepSeek-V4.1-Flash-1214 (lossy): 22 routed experts of blocks 15 to 37 amplify the first
+    // token of a text, and in short prompts the model also routes other tokens to them, which
+    // breaks its answer. On, only the first token may select them. Another checkpoint is refused.
+    bool first_token_expert_guard = false;
     // Decode rounds that run before a prefill chunk while other requests generate, proportionally
     // fewer (at least one) before a shorter prefill unit and more before a longer one. A decode
     // round takes tens of milliseconds and a chunk hundreds, so strict alternation (1) leaves
@@ -908,9 +919,11 @@ struct EngineOptions {
     // runs about twice as fast (ops/linear_swiglu/q4cublas/w4_cublas_prefill.h) and is a further
     // quality trade on top of prefill_a8 -- hence off by default. Its dequantise pass is
     // weight-sized, so it wants a large prefill_chunk to amortise; the two belong together.
+    // The Qwen3.5 core's Q4 and Q5 weights and Muse Glimmer's NVFP4 blocks have this route.
     bool prefill_cublas                    = false;
     // Lossy prompt routes a family offers past its defaults, off by default (--fast-prefill).
-    // Qwen3.5 core: prefill_cublas. Mistral 5: a prompt's dense products of its text layers (not
+    // Qwen3.5 core and Muse Glimmer: prefill_cublas (Muse on Turing and Ampere; on Ada its int8
+    // tensor cores, which cost less). Mistral 5: a prompt's dense products of its text layers (not
     // the router's) run on the MMQ integer kernels, the weights rounded to Q8_0 and the inputs to
     // Q8_1, on every card but Volta. Decode and the other families are unchanged.
     // docs/maintainer/quality-trade-experiments.md has the costs.

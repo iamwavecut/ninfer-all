@@ -231,9 +231,8 @@ FrontendResources resources(const std::string& chat_template = thinking_toggle_t
     FrontendResources result;
     result.chat_template_jinja  = chat_template;
     const nlohmann::json tokens = nlohmann::json::array(
-        {added(1, "helloST"), added(2, "OPtail"), added(5, "}STOPgarbage"),
-         added(3, "thought</thi"),
-         added(4, "nk>\n\nanswer"), added(6, "<eos>", true), added(7, "<0.0 seconds>"),
+        {added(1, "helloST"), added(2, "OPtail"), added(5, "}STOPgarbage"), added(3, "thought"),
+         added(4, "</think>\n\nanswer"), added(6, "<eos>", true), added(7, "<0.0 seconds>"),
          added(8, std::string(kThinkingControlGuidance)), added(30, "user\n"),
          added(31, "assistant\n"), added(32, "\n"), added(248045, "<|im_start|>", true),
          added(248046, "<|im_end|>", true), added(248053, "<|vision_start|>", true),
@@ -1127,6 +1126,54 @@ int test_developer_role_without_template_support() {
             .render(messages, {.add_generation_prompt = false});
     failures += check(generic.text == "developer|user|",
                       "a template that renders any role did not receive the developer role");
+    return failures;
+}
+
+// A template may write its generation prompt only behind some roles. The assistant's turn opens
+// behind any last message with what the template writes behind a user message, except where the
+// template leaves the final answer open and where it never writes a generation prompt.
+int test_generation_prompt_behind_any_message() {
+    using enum ninfer::ChatRole;
+    const auto rendered = [](const std::string& prompt, std::string_view end, auto... turns) {
+        const std::vector<fi::ChatMessage> messages{turns...};
+        return fi::CompiledChatTemplate::resolve(
+                   "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                   "{% if not loop.last or m.role != 'assistant' or " +
+                   std::string(end) + " %}<|im_end|>\n{% endif %}{% endfor %}" + prompt)
+            .render(messages, {.enable_thinking = false});
+    };
+    const auto system = chat_message(System, "s"), user = chat_message(User, "q"),
+               answer = chat_message(Assistant, "a"), tool = chat_message(Tool, "t");
+    constexpr std::string_view kOpener = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const std::string opener           = "<|im_start|>assistant\n{% if enable_thinking %}<think>\n"
+                                         "{% else %}<think>\n\n</think>\n\n{% endif %}";
+    const std::string after_user =
+        "{% if add_generation_prompt and messages[-1].role == 'user' %}" + opener + "{% endif %}";
+    const std::string always = "{% if add_generation_prompt %}" + opener + "{% endif %}";
+
+    int failures = 0;
+    for (const std::string& prompt : {after_user, always}) {
+        const auto instruction = rendered(prompt, "true", system);
+        failures += check(
+            instruction.text == "<|im_start|>system\ns<|im_end|>\n" + std::string(kOpener) &&
+                !instruction.starts_in_reasoning &&
+                instruction.message_boundaries.back() == instruction.text.size() - kOpener.size(),
+            "no turn opened behind an instruction");
+        const auto answered = rendered(prompt, "true", user, answer);
+        failures +=
+            check(answered.text == "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\na"
+                                   "<|im_end|>\n" +
+                                       std::string(kOpener) &&
+                      answered.message_boundaries.back() == answered.text.size() - kOpener.size(),
+                  "no turn opened behind an answer");
+    }
+    failures += check(rendered(after_user, "false", user, answer).text.ends_with("assistant\na"),
+                      "a turn opened behind an answer that the template leaves open");
+    failures += check(rendered(after_user, "true", user, answer, tool)
+                          .text.ends_with("<|im_start|>tool\nt<|im_end|>\n"),
+                      "a turn opened behind a tool result, whose model turn may be open");
+    failures += check(rendered("", "true", user, answer).text.ends_with("assistant\na<|im_end|>\n"),
+                      "a turn opened for a template without a generation prompt");
     return failures;
 }
 
@@ -3662,6 +3709,45 @@ int test_reasoning_close_requires_boundary(const Frontend& frontend,
         check(channel_text(close_output, ninfer::OutputChannel::Reasoning).empty() &&
                   channel_text(close_output, ninfer::OutputChannel::Content) == "real answer",
               "the real close did not open the content channel");
+    return failures;
+}
+
+// The model closes its reasoning with the `</think>` token. The same marker spelled by several
+// tokens is text it writes about the marker, also where a line break follows it: in the answer to
+// a question about chat templates, for one.
+int test_spelled_close_is_reasoning(const Frontend& frontend) {
+    int failures              = 0;
+    const std::string mention = "The template writes\n</think>\n\nbehind it.\n";
+    std::vector<ninfer::TokenId> tokens;
+    for (const char byte : mention) {
+        const auto one = fixture_tokens(std::string(1, byte));
+        tokens.insert(tokens.end(), one.begin(), one.end());
+    }
+    failures +=
+        check(std::find(tokens.begin(), tokens.end(), kFixtureThinkCloseToken) == tokens.end(),
+              "the spelled marker holds the close token");
+    const std::size_t thinking = tokens.size() + 1U;
+    tokens.push_back(kFixtureThinkCloseToken);
+    const auto answer = fixture_tokens("\n\nIt closes with </think>.");
+    tokens.insert(tokens.end(), answer.begin(), answer.end());
+    for (const std::size_t round : {tokens.size(), std::size_t{1}, std::size_t{5}}) {
+        auto session = frontend.make_output_session(thinking_prompt(frontend), {});
+        std::string reasoning;
+        std::string content;
+        for (std::size_t at = 0; at < tokens.size(); at += round) {
+            const std::span<const ninfer::TokenId> part =
+                std::span(tokens).subspan(at, std::min(round, tokens.size() - at));
+            (void)session.preview_model(part, 1'000, ninfer::FinishReason::OutputLimit);
+            const auto output = session.commit_preview();
+            reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+            content += channel_text(output, ninfer::OutputChannel::Content);
+        }
+        failures += check(reasoning == mention && content.starts_with("It closes with "),
+                          "a spelled close marker before a line break ended the reasoning");
+        failures += check(session.reasoning_tokens() == thinking &&
+                              session.thinking_stats().model_thinking_tokens == thinking,
+                          "a spelled close marker ended the count of the thinking tokens");
+    }
     return failures;
 }
 
@@ -6408,6 +6494,7 @@ int main() {
     failures += test_rendered_special_tokens();
     failures += test_developer_role_without_template_support();
     failures += test_developer_role_left_out();
+    failures += test_generation_prompt_behind_any_message();
     failures += test_repeated_special_tokens_scan_linearly();
     failures += test_bounded_tokenizer_prefix();
     failures += test_context_capacity_guard();
@@ -6460,6 +6547,7 @@ int main() {
     failures += test_reasoning_close_requires_boundary(frontend);
     failures += test_reasoning_close_requires_boundary(
         frontend, std::vector<std::string>{"<message", "<daily_persona"});
+    failures += test_spelled_close_is_reasoning(frontend);
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);
     failures += test_thinking_budget_control(frontend);

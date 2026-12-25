@@ -184,6 +184,13 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
             add(family, {"on", "off"});
             add(std::string(family) + "/a8", {"on", "off"});
         }
+        // The same gate per NVFP4 matrix of Muse Glimmer (--fast-prefill). A 12.0 card keeps its
+        // products whichever tier runs it, so its catalog leaves these keys out.
+        if (tier != ops::DeviceTier::Blackwell) {
+            for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
+                if (!shape.int8.empty()) { add(std::string(shape.int8), {"on", "off"}); }
+            }
+        }
         // Q8 G32 K-split contractions (MTP heads, DFlash2 drafters, the official artifacts' heads):
         // the four-K-warp form of each 8-column tile (ops/linear/q8/q8_ksplit_config.h).
         for (const char* shape :
@@ -289,7 +296,8 @@ std::string catalog_digest(ops::DeviceTier tier, int cc = 0) {
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
         if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q5_0" ||
                          entry.key == "gguf_vector/q8_0" ||
-                         entry.key == "gguf_vector_fused/q8_0")) {
+                         entry.key == "gguf_vector_fused/q8_0" ||
+                         entry.key.starts_with("nvfp4_cublas_int8/"))) {
             continue;
         }
         feed(entry.key, '\n');

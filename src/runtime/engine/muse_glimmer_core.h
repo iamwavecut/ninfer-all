@@ -38,9 +38,16 @@ struct MuseGlimmerInstance {
 
     using ImageHeader = LoraImageHeader<Image>;
 
-    // A state image holds the drafter's lane when the drafter runs.
+    // A state image holds the drafter's lane when the drafter runs, and one part a rank of a
+    // divided model, whose KV heads its size does not tell.
     std::string draft_identity() const {
-        return executor && executor->draft_tokens() > 0 ? "-dflash2" : std::string();
+        std::string identity =
+            executor && executor->draft_tokens() > 0 ? "-dflash2" : std::string();
+        for (std::size_t rank = 0; model->ranks() > 1 && rank < model->ranks(); ++rank) {
+            const auto& share = model->share(rank);
+            identity += "-r" + std::to_string(share.kv_head_end - share.kv_head_begin);
+        }
+        return identity;
     }
 
     // DFlash2 loads through the model binder. Its allocations already contribute

@@ -1,10 +1,12 @@
 // RankTeam::exchange with FP32 and rounded partials: every rank's output against the same sum on
 // the host, each partial rounded first where the exchange rounds, whole and in runs of rows that
-// cross on the side streams (RankTeam::exchange_piece). The ranks share device 0, and run
-// on two devices where the machine has them.
+// cross on the side streams (RankTeam::exchange_piece); the sum rounded once to BF16; and
+// RankTeam::gather, eagerly and in one graph over the ranks' streams. The ranks share device 0,
+// and run on two devices where the machine has them.
 
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/decode_graph.h"
 #include "core/tensor_parallel.h"
 #include "models/muse_glimmer/rank_team.h"
 
@@ -15,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <random>
@@ -141,6 +144,109 @@ int run_case(const std::vector<int>& devices, std::int64_t rows, TensorParallelP
     return 0;
 }
 
+// The columns a divided drafter and a divided head exchange: a sum rounded to BF16 on every rank,
+// then each other rank's own number of bytes on rank 0, four times eagerly (each slot twice) and
+// four times from one captured graph.
+int run_shares(const std::vector<int>& devices, std::int64_t rows) {
+    const std::int64_t values = rows * kHidden;
+    const std::size_t ranks   = devices.size();
+    const auto part_bytes     = [&](std::size_t r) { return std::size_t(values) * 2 - 64 * r; };
+    ninfer::DeviceContext context(std::span<const int>(devices.data(), devices.size()));
+    ninfer::TensorParallelExchangeOptions options;
+    options.slot_bytes = std::size_t(values) * sizeof(float);
+    RankTeam team(context, options, std::size_t(values) * 2);
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> range(-3.0F, 3.0F);
+    std::vector<std::vector<float>> in(ranks, std::vector<float>(std::size_t(values)));
+    for (auto& rank : in) {
+        for (float& value : rank) { value = range(rng); }
+    }
+    std::vector<std::vector<std::uint16_t>> sums(
+        ranks, std::vector<std::uint16_t>(std::size_t(values)));
+    std::vector<std::vector<std::uint8_t>> gathered(ranks);
+    ninfer::DecodeGraphDefinition definition;
+    ninfer::DecodeGraphExecutable graph;
+    std::size_t wrong = 0;
+    for (int pass = 0; pass < 8; ++pass) {
+        const bool captured = pass >= 4;
+        for (auto& rank : sums) { std::fill(rank.begin(), rank.end(), std::uint16_t(0)); }
+        team.run([&](std::size_t r) {
+            const cudaStream_t stream = context.rank(r).stream;
+            static thread_local ninfer::DeviceBuffer source, sum, arrived;
+            if (pass == 0) {
+                source  = ninfer::DeviceBuffer(std::size_t(values) * sizeof(float));
+                sum     = ninfer::DeviceBuffer(std::size_t(values) * 2);
+                arrived = ninfer::DeviceBuffer(ranks * std::size_t(values) * 2);
+                source.copy_from_host(in[r].data(), source.bytes);
+            }
+            arrived.fill(0);
+            sum.fill(0);
+            std::vector<void*> into(ranks);
+            for (std::size_t i = 0; i < ranks; ++i) {
+                into[i] = static_cast<std::uint8_t*>(arrived.p) + i * std::size_t(values) * 2;
+            }
+            const auto body = [&] {
+                check(cudaMemcpyAsync(team.partial(r), source.p, source.bytes,
+                                      cudaMemcpyDeviceToDevice, stream));
+                team.exchange(r, static_cast<__nv_bfloat16*>(sum.p), values, ranks);
+                team.gather(r, sum.p, part_bytes(r), into);
+            };
+            if (!captured) {
+                body();
+            } else {
+                if (pass == 4) {
+                    const auto ranked = [&] {
+                        team.fork(r);
+                        body();
+                        team.join(r);
+                    };
+                    if (r == 0) {
+                        definition.capture(stream, ranked);
+                        graph.instantiate(definition);
+                    } else {
+                        ranked();
+                    }
+                    team.meet(r);
+                }
+                team.join(r);
+                if (r == 0) { graph.launch(stream); }
+                team.fork(r);
+            }
+            check(cudaMemcpyAsync(sums[r].data(), sum.p, sum.bytes, cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
+            if (r == 0) {
+                for (std::size_t i = 1; i < ranks; ++i) {
+                    gathered[i].assign(std::size_t(values) * 2, 0);
+                    check(cudaMemcpyAsync(gathered[i].data(), into[i], gathered[i].size(),
+                                          cudaMemcpyDeviceToHost, stream));
+                }
+                check(cudaStreamSynchronize(stream));
+            }
+            if (pass == 7) { source = {}, sum = {}, arrived = {}; }
+        });
+        for (std::size_t i = 0; i < std::size_t(values); ++i) {
+            float exact = in[0][i];
+            for (std::size_t r = 1; r < ranks; ++r) { exact += in[r][i]; }
+            const __nv_bfloat16 want = __float2bfloat16(exact);
+            std::uint16_t bits       = 0;
+            std::memcpy(&bits, &want, 2);
+            for (std::size_t r = 0; r < ranks; ++r) { wrong += sums[r][i] != bits; }
+        }
+        for (std::size_t r = 1; r < ranks; ++r) {
+            wrong += std::memcmp(gathered[r].data(), sums[r].data(), part_bytes(r)) != 0;
+            // Nothing past what the rank brought.
+            wrong += std::any_of(gathered[r].begin() + std::ptrdiff_t(part_bytes(r)),
+                                 gathered[r].end(), [](std::uint8_t b) { return b != 0; });
+        }
+    }
+    if (wrong != 0) {
+        std::cerr << "rank team on device " << devices.back() << ", " << rows
+                  << " rows: " << wrong << " wrong BF16 sums or gathered parts\n";
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -163,6 +269,7 @@ int main() {
             }
             failures += run_case(team, 2048, TensorParallelPartials::Int8, 512);
             failures += run_case(team, 1500, TensorParallelPartials::Int8, 384);
+            for (const std::int64_t rows : {1, 8, 32, 128}) { failures += run_shares(team, rows); }
         }
         if (failures == 0) { std::cout << "Muse Glimmer rank team: ok\n"; }
         return failures == 0 ? 0 : 1;

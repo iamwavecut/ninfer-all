@@ -8,6 +8,8 @@
 #include "models/expert_parallel.h"
 #include "models/kv_storage_name.h"
 #include "models/muse_glimmer/kv_format.h"
+#include "ninfer/ops/batch_rows.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
@@ -17,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <variant>
 
@@ -24,11 +27,6 @@ namespace ninfer::runtime {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-// --fast-prefill's measured cards (docs/muse-glimmer.md#fast-prefill): the int8 tensor cores
-// beat the W4A16 prompt route on Ada (an RTX 4090's 63,807-token prompt: 23.0 s against 26.6 s),
-// and Blackwell's W4A4 MLPs beat them (an RTX 5090's 4,097-token prompt: 0.42 s against 1.0 s).
-bool fast_prefill_int8(int compute_capability) { return compute_capability == 89; }
 
 } // namespace
 
@@ -143,9 +141,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                          .dflash2        = dflash2,
                          .host_embedding = options.embedding_residency == EmbeddingResidency::Host};
     // Tensor parallelism: each device's KV heads and run of the MLP rows. Without --tensor-split
-    // each takes a share of its speed that fits beside what it holds (rank 0: the head, the token
-    // table unless host memory holds it, the drafter and the vision tower).
+    // each takes a share of its speed that fits beside what it holds (rank 0: the token table
+    // unless host memory holds it, the vision tower, and the head and the drafter where the ranks
+    // do not divide them).
     if (options.tensor_parallel) {
+        const bool divided = mg::divides_head(device.size(), dflash2);
         load.tensor_split = options.tensor_split;
         if (load.tensor_split.empty()) {
             load.tensor_split = models::default_expert_split(
@@ -157,7 +157,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            (dflash2 && name.starts_with("dflash2/")) ||
                            (options.enable_vision && name.starts_with("vision/"));
                 },
-                [](std::string_view name) { return name.starts_with("text/layers/"); },
+                [&](std::string_view name) {
+                    return name.starts_with("text/layers/") ||
+                           (divided &&
+                            (name == "text/output_head" || name.starts_with("dflash2/layers/")));
+                },
                 rank_free_bytes(device), rank_copy_bandwidth(device));
         }
         if (load.tensor_split.size() != device.size()) {
@@ -179,6 +183,15 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("Muse Glimmer verifies 1 to " + std::to_string(most_drafts) +
                                     " DFlash2 drafts a round (--draft-tokens)");
     }
+    // A round of several requests verifies up to as many rows as a decode call takes; the Engine
+    // plans how many each request's drafts are worth, within --batch-draft-tokens.
+    const std::uint32_t most_shared = std::max(draft_tokens, lookups.rows);
+    const std::uint32_t shared_rows =
+        options.max_concurrency > 1 && most_shared != 0
+            ? std::min(std::min(options.max_concurrency, mg::Executor::kMaxDraftedSequences) *
+                           (most_shared + 1),
+                       std::uint32_t(ops::kMaximumDecodeRows))
+            : 0;
     const auto free_bytes = [] {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -247,25 +260,30 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.cuda_graphs   = resolve_cuda_graphs(options, false);
     executor.draft_tokens  = draft_tokens;
     executor.lookup_tokens = lookups.rows;
+    executor.shared_rows      = shared_rows;
     executor.dflash2       = dflash2;
     executor.draft_tree    = speculative.draft_tree;
     executor.draft_gemv_order = speculative.draft_gemv_order;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
     executor.int4_int8     = options.int4_w4a8 && mg::has_packed_int4_text(reader);
-    // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the
-    // card's default W4A16 route (docs/muse-glimmer.md#fast-prefill); --nvfp4-w4a16 and
-    // --nvfp4-w4a8-int name every pass's route themselves.
-    // A GGUF's text blocks have no NVFP4 projection for either route.
-    const bool gguf_text    = mg::has_gguf_text(reader);
+    // --fast-prefill, --prefill-cublas: the wide prompt passes' NVFP4 matrices as int8 through
+    // cuBLAS (docs/muse-glimmer.md#fast-prefill), whatever route the other passes take, unless
+    // --nvfp4-w4a16 asks for BF16 activations in all of them. On Ada --fast-prefill alone means the
+    // int8 tensor cores, slower than cuBLAS (an RTX 4090: 3,020 tok/s against 4,890, the default
+    // 2,500) at a quarter of its loss.
+    const bool ada = device.compute_capability() == 89;
+    executor.fast_prefill =
+        (options.prefill_cublas || (options.fast_prefill && !ada)) && !options.nvfp4_w4a16;
+    executor.fast_prefill_attention  = options.prefill_cublas_projections;
+    const bool gguf_text             = mg::has_gguf_text(reader);
+    executor.fast_prefill_int8_cores = options.fast_prefill && ada && !options.prefill_cublas &&
+                                       !gguf_text && !mg::has_packed_int4_text(reader) &&
+                                       !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     // Before Ada the vector kernels take six to eight rows of these blocks slower than the matrix
     // kernels take nine: with fixed widths of 4, 5, 7 and 8 drafts an RTX 3090 decoded code at
     // 102.1, 94.9, 92.1 and 105.1 tok/s and a story at 66.2, 57.5, 50.7 and 55.3.
     if (gguf_text && device.compute_capability() < 89) { instance->costly_drafts = {5, 7}; }
-    const bool int8_prompts = fast_prefill_int8(device.compute_capability());
-    executor.fast_prefill   = options.fast_prefill && int8_prompts && !gguf_text &&
-                            !options.nvfp4_w4a16 &&
-                            !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
     executor.tensor_transport       = options.tensor_parallel_transport;
     executor.tensor_prompt_partials = options.tensor_parallel_prompt_partials;
@@ -278,17 +296,24 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.checkpoints =
         options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     // Prompt chunks of 2048 tokens unless --prefill-chunk asks for fewer (at most 4096): a device
-    // without room for the chunk's workspace takes the widest of 1024 and 512 that fits.
+    // without room for the chunk's workspace takes the widest of 1024 and 512 that fits. The int8
+    // matrices of fast_prefill go only where no chunk leaves them room, before the Engine gives up
+    // an automatic drafter or a resident vision tower.
     const std::uint32_t widest =
         options.prefill_chunk != 0 ? std::clamp<std::uint32_t>(options.prefill_chunk, 512, 4096)
                                    : 2048U;
+    bool int8_room = true;
     for (std::uint32_t chunk = widest;; chunk = std::max(512U, chunk / 2)) {
         executor.prefill_chunk = chunk;
         try {
             instance->executor = std::make_unique<mg::Executor>(*model, device, executor);
             break;
         } catch (const mg::InsufficientMemory&) {
-            if (chunk <= 512) { throw; }
+            if (chunk > 512) { continue; }
+            if (!executor.fast_prefill) { throw; }
+            executor.fast_prefill = false;
+            int8_room             = false;
+            chunk                 = 2 * widest;
         }
     }
     device.synchronize();
@@ -323,6 +348,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                        : std::string("none")) +
                       ", MLP rows " + std::to_string(share.mlp_begin) + "-" +
                       std::to_string(share.mlp_end - 1);
+            if (model->head_divided()) {
+                shares += ", head rows " + std::to_string(share.head_begin) + "-" +
+                          std::to_string(share.head_end - 1);
+            }
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: tensor parallel over %zu devices (%s exchange); %s",
@@ -352,17 +381,27 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                : "Muse Glimmer: --int4-w4a8 does not apply: the text blocks are not "
                                  "packed INT4 in the tensor cores' order (fractional_q4_g256_mma)");
     }
-    if (executor.fast_prefill) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Muse Glimmer: prompt passes on the int8 tensor cores (--fast-prefill)");
-    } else if (options.fast_prefill && gguf_text) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Muse Glimmer: --fast-prefill does not apply to a GGUF's text blocks "
-                           "(--gguf-shared-scales does)");
-    } else if (options.fast_prefill && !int8_prompts) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Muse Glimmer: --fast-prefill keeps this card's prompt routes, which "
-                           "the int8 tensor cores do not beat here");
+    if (options.fast_prefill || options.prefill_cublas) {
+        const char* outcome =
+            instance->executor->int8_prompts() ? "wide prompt passes in int8 through cuBLAS"
+            : executor.fast_prefill_int8_cores
+                ? "prompt passes on the int8 tensor cores (--fast-prefill); --prefill-cublas is "
+                  "faster and costs more quality"
+            : !int8_room ? "--fast-prefill is off: its int8 matrices need more device memory than "
+                           "is free; lower --max-context or --max-concurrency"
+            : options.nvfp4_w4a16 ? "--fast-prefill does not apply beside --nvfp4-w4a16, which "
+                                    "keeps every activation BF16"
+            : gguf_text           ? "--fast-prefill does not apply to a GGUF's text blocks "
+                                    "(--gguf-shared-scales does)"
+            : mg::has_packed_int4_text(reader)
+                ? "--fast-prefill does not apply to packed INT4 text blocks (--int4-w4a8 does)"
+            : options.nvfp4_w4a8_int && ada
+                ? "--fast-prefill adds nothing to --nvfp4-w4a8-int here; --prefill-cublas does"
+                : "--fast-prefill does not apply: it takes NVFP4 text blocks on cards from Turing "
+                  "to Ada";
+        publish_diagnostic(options.diagnostic_observer,
+                           int8_room ? DiagnosticLevel::Info : DiagnosticLevel::Warning,
+                           "Muse Glimmer: %s", outcome);
     }
     if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -371,13 +410,13 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            speculative.lookup_ngram, lookups.copies, lookups.rows);
     }
     if (dflash2) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Muse Glimmer: DFlash2 drafter, up to %u drafts a round%s; weights "
-                           "%.0f MiB, ring, features and workspace %.0f MiB",
-                           draft_tokens,
-                           lookups.copies != 0 ? " where no context lookup matches" : "",
-                           double(drafter_bytes) / 1048576.0,
-                           double(memory.drafter_bytes) / 1048576.0);
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "Muse Glimmer: DFlash2 drafter, up to %u drafts a round%s; weights "
+            "%.0f MiB, ring, features and workspace %.0f MiB%s",
+            draft_tokens, lookups.copies != 0 ? " where no context lookup matches" : "",
+            double(drafter_bytes) / 1048576.0, double(memory.drafter_bytes) / 1048576.0,
+            model->head_divided() ? ", divided over the devices" : "");
     }
     if (dflash2 && speculative.ngram_draft_tokens != 0) {
         // --spec dflash2 turns n-gram copy proposals on by default (the Qwen3.5-core models');

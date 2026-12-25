@@ -30,6 +30,11 @@ ninfer_add_test(ninfer_muse_wide_decode_real_test STANDALONE
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_muse_wide_decode_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_muse_divided_head_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_divided_head_real.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_muse_divided_head_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_muse_shared_prompt_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shared_prompt_real.cpp"
   LIBRARIES ninfer_model_runtime)
@@ -39,6 +44,11 @@ ninfer_add_test(ninfer_muse_branches_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_branches_real.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_muse_branches_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_muse_int8_prompts_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_int8_prompts_real.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_muse_int8_prompts_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_muse_engine_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_real.cpp"

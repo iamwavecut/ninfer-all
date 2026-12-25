@@ -130,11 +130,7 @@ bool Mistral5ToolCallDecoder::read_call(bool ended) {
     calls_.push_back(
         GeneratedToolCall{.name = name, .arguments_json = text::dump_exact_json(arguments)});
     ++diagnostics_.structured_call_count;
-    if (repaired) {
-        diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-        diagnostics_.recovered       = true;
-        ++diagnostics_.recovered_call_count;
-    }
+    if (repaired) { count_repaired_call(diagnostics_); }
     return true;
 }
 

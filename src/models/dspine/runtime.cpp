@@ -155,7 +155,7 @@ Runtime::Plan dflash2_plan(const dflash2::Config& c, const dflash2::Operands& p,
         c, p, 1, static_cast<std::int32_t>(o.commit_rows));
     plan.proposal = dflash2::Drafter::proposal_workspace_bytes(c, p, logits, o.max_context,
                                                                shape.width, shape.rows,
-                                                               o.head_bytes);
+                                                               o.head_bytes, o.head_rows);
     return plan;
 }
 
@@ -254,14 +254,15 @@ Runtime::Runtime(const Model& model, Target target, RuntimeOptions options) : op
 }
 
 Runtime::Runtime(const dflash2::Config& config, dflash2::Operands operands, Target target,
-                 RuntimeOptions options)
-    : options_(options) {
+                 RuntimeOptions options, dflash2::Share share)
+    : options_(options), replay_(share.replay), selects_(share.selects) {
+    require(!share || !options_.tree, "a divided drafter proposes no tree");
     const Plan plan = dflash2_plan(config, operands, target.logits, options_);
     allocate(plan);
     dflash2_ = std::make_unique<dflash2::Drafter>(
         config, std::move(operands), std::move(target), options_.max_context,
         static_cast<std::int32_t>(options_.draft_rows),
-        static_cast<std::int32_t>(options_.draft_tokens + 1));
+        static_cast<std::int32_t>(options_.draft_tokens + 1), std::move(share));
 }
 
 void Runtime::allocate(const Plan& plan) {
@@ -581,7 +582,7 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     const std::uint32_t key = (tree ? 1U << 17 : 0U) | (coupled ? 1U << 16 : 0U) |
                               (static_cast<std::uint32_t>(rows) << 8) |
                               static_cast<std::uint32_t>(steps);
-    replay_graph(draft_graphs_[key], options_.cuda_graphs, stream, [&] {
+    const auto propose = [&] {
         work_->reset();
         if (dflash2_) {
             dflash2_->propose(call, views_, *work_, stream);
@@ -591,7 +592,17 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
             drafter_->propose(call, views_, *work_, stream);
         }
         work_->reset();
-    });
+    };
+    if (replay_) {
+        replay_(key, propose);
+    } else {
+        replay_graph(draft_graphs_[key], options_.cuda_graphs, stream, propose);
+    }
+    if (!selects_) {
+        // The next call rewrites the staged inputs.
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        return;
+    }
     auto* back = host + 4 * kMaxRows;
     if (!drafts.empty()) {
         CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));

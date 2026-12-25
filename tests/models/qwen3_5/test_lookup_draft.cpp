@@ -8,7 +8,9 @@
 #include "runtime/contract/lookup_draft.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
@@ -542,10 +544,31 @@ void verification_fits_one_round() {
     }
 }
 
+// Requests that share a planned round take as many drafts as its rows hold for each of them, within
+// the caps of --batch-draft-tokens.
+void shared_rounds_fit_their_rows() {
+    for (unsigned n = 2; n <= 8; ++n) {
+        for (unsigned width = 0; width <= 15; ++width) {
+            const auto drafts = shared_round_drafts(n, width, 64);
+            require(drafts <= width && n * (drafts + 1) <= 64, "a shared round passed its rows");
+            require(drafts == width || n * (drafts + 2) > 64, "a shared round left room unused");
+        }
+    }
+    require(shared_round_drafts(1, 15, 8) == 15, "a lone request keeps its own width");
+    require(shared_round_drafts(8, 7, 7) == 0, "rows for fewer than the anchors took drafts");
+    const std::array<std::uint32_t, 3> caps{4, 3, 0}; // two requests, three, four and more
+    require(shared_round_drafts(2, 7, 64, caps) == 4 && shared_round_drafts(3, 7, 64, caps) == 3 &&
+                shared_round_drafts(4, 7, 64, caps) == 0 && shared_round_drafts(8, 7, 64, caps) == 0,
+            "the last cap holds for every larger round");
+    require(shared_round_drafts(2, 2, 64, caps) == 2 && shared_round_drafts(3, 7, 9, caps) == 2,
+            "a cap widened a round past its proposer or its rows");
+}
+
 } // namespace
 
 int main() {
     try {
+        shared_rounds_fit_their_rows();
         verification_fits_one_round();
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();

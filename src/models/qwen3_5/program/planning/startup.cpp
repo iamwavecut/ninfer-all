@@ -52,13 +52,6 @@ using execution::dimension;
 namespace workspace = execution::workspace;
 
 constexpr std::size_t kMiB        = 1024ULL * 1024ULL;
-// The device memory reserved for one MTP or DFlash graph topology class per 64 text layers on the
-// measured capabilities (SequencePlanningInputs::measured_graph_price). Every class is instantiated
-// and uploaded at startup (graphs.cpp), so cuda_graph_measured_bytes over the classes a
-// configuration captures is their whole cost (2026-11-27, one to four requests, MTP 3, adaptive MTP
-// 4 and DFlash2 5): Qwen3.8-27B (64 layers) at most 14.5 MiB a class on sm_86 and 7 MiB on sm_120,
-// Qwen3.6-35B-A3B (40 layers, host experts) 2.5 MiB on sm_120.
-constexpr std::size_t kMeasuredDraftGraphClassBytes = 24ULL * kMiB;
 constexpr std::size_t kArenaAlign = 256ULL;
 
 enum class GdnWorkspacePath : std::uint8_t {
@@ -549,8 +542,17 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     // A copy round verifies up to the widest window; the neural drafter still proposes drafts.
     const auto verify_drafts = static_cast<std::int32_t>(widest_verify_window(plan));
     const auto verify        = verify_drafts + 1;
-    // Neural rounds verify the draft window and copy rounds the ngram window.
+    // Neural rounds verify the draft window, adaptive MTP narrower ones too, and copy rounds the
+    // ngram window.
     std::vector<std::int32_t> round_widths{drafts + 1};
+    if (plan.speculative_backend == SpeculativeBackend::Mtp &&
+        plan.mtp_policy == MtpDraftPolicy::Adaptive) {
+        for (const std::uint32_t window : mtp_neural_windows(plan.draft_window, true)) {
+            if (window != plan.draft_window) {
+                round_widths.push_back(static_cast<std::int32_t>(window) + 1);
+            }
+        }
+    }
     if (plan.ngram_draft_window != 0 && plan.ngram_draft_window != plan.draft_window) {
         round_widths.push_back(static_cast<std::int32_t>(plan.ngram_draft_window) + 1);
     }
@@ -1878,31 +1880,50 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             static_cast<std::int32_t>(text_attention.num_key_value_heads)};
         // On a measured capability every drafting class takes the measured price, scaled by the
         // text layers past 64; elsewhere the earlier per-class allowances stand.
-        const std::size_t measured_draft_class =
-            kMeasuredDraftGraphClassBytes *
-            std::max<std::size_t>(impl->parameters->text.layers.size(), 64) / 64;
+        const auto measured_draft_class = [&](std::uint32_t batch_size) {
+            return inputs.graph_price->draft_class(batch_size) *
+                   std::max<std::size_t>(impl->parameters->text.layers.size(), 64) / 64;
+        };
+        // The sum over the batch sizes that rounds are captured for.
+        const auto every_batch = [&](std::uint32_t batches, auto&& allowance, const char* label) {
+            std::size_t total = 0;
+            for (std::uint32_t batch_size = 1; batch_size <= batches; ++batch_size) {
+                total = checked_add(total, allowance(batch_size), label);
+            }
+            return total;
+        };
+        // The ordinary rounds' captures, which MTP's batch gate runs too where they commit tokens
+        // faster than its rounds.
+        const auto ordinary_allowance = [&] {
+            return every_batch(
+                graph_rows(impl->max_concurrency),
+                [&](std::uint32_t batch_size) {
+                    return graph_topology_allowance(
+                        ordinary_graph_profiles(impl->capacity, attention_geometry,
+                                                impl->kv_storage, batch_size),
+                        [](GraphExecutionProfile) { return 12ULL * kMiB; },
+                        "ordinary graph allowance");
+                },
+                "ordinary exact-b graph allowance");
+        };
         if (impl->speculative_backend == SpeculativeBackend::None) {
-            impl->graph_allowance_bytes = checked_mul(
-                graph_topology_allowance(
-                    ordinary_graph_profiles(impl->capacity, attention_geometry, impl->kv_storage),
-                    [](GraphExecutionProfile) { return 12ULL * kMiB; },
-                    "ordinary graph allowance"),
-                graph_rows(impl->max_concurrency), "ordinary exact-b graph allowance");
+            impl->graph_allowance_bytes = ordinary_allowance();
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             // Adaptive MTP captures one graph set per verification width it can select, and copy
             // rounds one more at the ngram window, for every batch size of at most
             // kMaximumGraphRows rows: a wider round runs ordinary and uncaptured.
-            const auto family_allowance = [&](std::uint32_t verify_window) {
+            const auto family_allowance = [&](std::uint32_t verify_window, std::uint32_t proposed,
+                                              std::uint32_t batch_size) {
                 const auto profiles =
-                    mtp_graph_profiles(impl->capacity, verify_window, impl->draft_window,
-                                       attention_geometry, impl->kv_storage);
+                    mtp_graph_profiles(impl->capacity, verify_window, proposed, attention_geometry,
+                                       impl->kv_storage, batch_size);
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) -> std::size_t {
-                        if (inputs.measured_graph_price) { return measured_draft_class; }
+                        if (inputs.graph_price) { return measured_draft_class(batch_size); }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
-                            impl->capacity, static_cast<std::uint64_t>(profile.max) +
-                                                verify_window + impl->draft_window);
+                            impl->capacity,
+                            static_cast<std::uint64_t>(profile.max) + verify_window + proposed);
 #ifdef NINFER_SM8X_COMPAT
                         if (final_visible <= 4096) {
                             // The reduced-startup graph set still consumes 35.8 MiB at C1/K3 and
@@ -1917,26 +1938,32 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                     },
                     "MTP graph allowance");
             };
-            const std::uint32_t first_window = impl->mtp_policy == MtpDraftPolicy::Adaptive
-                                                   ? mtp_minimum_adaptive_window(impl->draft_window)
-                                                   : impl->draft_window;
-            std::size_t per_batch_allowance  = 0;
-            for (std::uint32_t verify_window = first_window; verify_window <= impl->draft_window;
-                 ++verify_window) {
-                per_batch_allowance = checked_add(
-                    per_batch_allowance, family_allowance(verify_window), "MTP graph allowance");
+            impl->graph_allowance_bytes = ordinary_allowance();
+            for (const std::uint32_t verify_window : mtp_neural_windows(
+                     impl->draft_window, impl->mtp_policy == MtpDraftPolicy::Adaptive)) {
+                impl->graph_allowance_bytes = checked_add(
+                    impl->graph_allowance_bytes,
+                    every_batch(
+                        graph_rows(impl->max_concurrency),
+                        [&](std::uint32_t batch_size) {
+                            return family_allowance(verify_window, verify_window, batch_size);
+                        },
+                        "MTP exact-b graph allowance"),
+                    "MTP exact-b graph allowance");
             }
-            impl->graph_allowance_bytes =
-                checked_mul(per_batch_allowance, graph_rows(impl->max_concurrency),
-                            "MTP exact-b graph allowance");
             if (impl->ngram_draft_window != 0) {
                 const std::uint32_t copy_batches =
                     impl->ngram_draft_window > 15U ? 1U : graph_rows(impl->max_concurrency);
-                impl->graph_allowance_bytes =
-                    checked_add(impl->graph_allowance_bytes,
-                                checked_mul(family_allowance(impl->ngram_draft_window),
-                                            copy_batches, "ngram MTP graph allowance"),
-                                "MTP exact-b graph allowance");
+                impl->graph_allowance_bytes = checked_add(
+                    impl->graph_allowance_bytes,
+                    every_batch(
+                        copy_batches,
+                        [&](std::uint32_t batch_size) {
+                            return family_allowance(impl->ngram_draft_window, impl->draft_window,
+                                                    batch_size);
+                        },
+                        "ngram MTP graph allowance"),
+                    "MTP exact-b graph allowance");
             }
         } else {
             // Each DFlash family's profiles are captured at the family's own window for every
@@ -1948,7 +1975,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) -> std::size_t {
-                        if (inputs.measured_graph_price) { return measured_draft_class; }
+                        if (inputs.graph_price) { return measured_draft_class(batch_size); }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
                             impl->capacity, static_cast<std::uint64_t>(profile.max) + width + 1ULL);
                         return (final_visible <= 4096 ? 64ULL : 96ULL) * kMiB;
@@ -1971,6 +1998,11 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                     "DFlash exact-b graph allowance");
                 }
             }
+        }
+        if (inputs.graph_price) {
+            impl->graph_allowance_bytes =
+                checked_add(impl->graph_allowance_bytes, inputs.graph_price->first,
+                            "first graph allowance");
         }
         if (inputs.cuda_graph_allowance_bytes != 0) {
             impl->graph_allowance_bytes = inputs.cuda_graph_allowance_bytes;
@@ -2153,14 +2185,17 @@ MtpAttentionWindow planned_mtp_attention_window(const EngineOptions& options) {
                                                                      : MtpAttentionWindow{};
 }
 
-// Whether every device's capability has a measured drafting graph price
-// (kMeasuredDraftGraphClassBytes).
-bool measured_graph_price(const DeviceContext& device) {
+// The dearest price of the devices, or none where one of them has not been measured.
+std::optional<GraphPrice> graph_price(const DeviceContext& device) {
+    GraphPrice dearest;
     for (std::size_t rank = 0; rank < device.size(); ++rank) {
-        const int capability = device.rank(rank).compute_capability();
-        if (capability != 86 && capability != 120) { return false; }
+        const auto price = measured_graph_price(device.rank(rank).compute_capability());
+        if (!price) { return std::nullopt; }
+        dearest.first  = std::max(dearest.first, price->first);
+        dearest.narrow = std::max(dearest.narrow, price->narrow);
+        dearest.wide   = std::max(dearest.wide, price->wide);
     }
-    return true;
+    return dearest;
 }
 
 // Every chunk but a prompt's last one has the effective width, so it is chosen near the request
@@ -2185,8 +2220,11 @@ std::uint32_t effective_prefill_chunk(const execution::Parameters& parameters,
 
 std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
 make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContext& device,
-                           const EngineOptions& options, std::uint32_t resident_main_pages) {
-    validate_target_options(parameters, device, options);
+                           const EngineOptions& requested, std::uint32_t resident_main_pages,
+                           bool without_drafts) {
+    validate_target_options(parameters, device, requested);
+    EngineOptions options = requested;
+    if (without_drafts) { options.speculative = {}; }
     SequencePlanningInputs inputs{
         .parameters                 = &parameters,
         .capacity                   = options.max_context,
@@ -2208,7 +2246,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .expert_cache_bytes         = options.expert_cache_bytes,
         .use_cuda_graph             = options.cuda_graph_mode == CudaGraphMode::On,
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
-        .measured_graph_price       = measured_graph_price(device),
+        .graph_price                = graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,
         .prompt_scoring =
             options.purpose == EnginePurpose::Generation && options.prompt_logprobs,

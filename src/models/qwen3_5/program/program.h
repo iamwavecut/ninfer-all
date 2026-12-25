@@ -251,7 +251,7 @@ public:
     std::unique_ptr<detail::SequencePlannerImpl> impl_;
 
     friend SequencePlanner make_sequence_planner(const execution::Parameters&, DeviceContext&,
-                                                 const EngineOptions&, std::uint32_t);
+                                                 const EngineOptions&, std::uint32_t, bool);
 };
 
 // Hybrid prefix cache admission quote (docs/maintainer/hybrid-prefix-cache-spec.md §6). The
@@ -1501,10 +1501,12 @@ struct RuntimeContractAccess {
 
 } // namespace detail
 
+// `without_drafts` plans the same loaded model as if it drafted nothing: what drafts cost its pool.
 [[nodiscard]] SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                                     DeviceContext& device,
                                                     const EngineOptions& options,
-                                                    std::uint32_t resident_main_pages = 0);
+                                                    std::uint32_t resident_main_pages = 0,
+                                                    bool without_drafts               = false);
 
 // Overlay Vision residency: sizes one encode window for these options, checks that the evictable
 // weight tail covers it and captures the weight pool's window mirror. Call once after load and
