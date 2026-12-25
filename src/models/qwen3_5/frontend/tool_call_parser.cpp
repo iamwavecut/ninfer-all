@@ -1,6 +1,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 
 #include "text/exact_json.h"
+#include "text/schema_forms.h"
 #include "text/schema_normalization.h"
 #include "text/structured_output.h"
 
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -385,7 +387,12 @@ private:
         if (!enter(schema, depth)) { return out; }
         if (const Json* target = referred(schema)) { intersect(out, admitted(*target, depth + 1)); }
         if (const auto type = schema.find("type"); type != schema.end()) {
-            intersect(out, named_types(*type));
+            Admitted named = named_types(*type);
+            // OpenAPI 3.0 writes a nullable type so.
+            if (schema.contains("nullable") && schema.at("nullable") == true) {
+                named.types.bits |= type_bit(SchemaType::Null);
+            }
+            intersect(out, std::move(named));
         }
         if (const auto value = schema.find("const"); value != schema.end()) {
             intersect(out, listed_values({&*value, 1}));
@@ -1088,12 +1095,39 @@ private:
     mutable std::uint32_t duplicate_parameters_repaired_ = 0;
 };
 
+// Of a strict tool, whose grammar takes a parameter's text for a string or for the JSON of another
+// type: the reading that meets the schema, where the usual one (normalize_declared_parameter) does
+// not.
+void read_by_schema(NormalizedParameter& read, const RawParameter& raw,
+                    const Contract::Parameter& parameter, const Json& schema) {
+    if (!schema.contains("properties") || !schema["properties"].contains(raw.name)) { return; }
+    const Json& declared = schema["properties"].at(std::string(raw.name));
+    const auto fit       = [&](const std::string& json) {
+        return text::fits_schema(Json::parse(json), declared, schema);
+    };
+    const text::SchemaFit usual = fit(read.json_value);
+    if (usual == text::SchemaFit::Yes) { return; }
+    const std::string_view framed = remove_parameter_framing_newlines(raw.value);
+    std::string other             = encode_json_string(framed);
+    if (read.json_value.starts_with('"')) {
+        const std::string_view value = trim_format_whitespace(framed);
+        JsonValueKind kind;
+        if (!classify_json_value(value, kind) || kind == JsonValueKind::String ||
+            !admits_value(parameter.types, kind)) {
+            return;
+        }
+        other = value;
+    }
+    if (fit(other) > usual) { read.json_value = std::move(other); }
+}
+
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
                                           ToolCallParseDiagnostics& diagnostics) {
     const std::string_view name = declared_tool_name(raw.name, contract);
     const Contract::Tool* tool  = find_tool_contract(contract, name);
     if (tool != nullptr && !tool->unambiguous) { tool = nullptr; }
 
+    std::optional<Json> schema; // of a strict tool, once a parameter needs it
     std::string arguments = "{";
     bool first            = true;
     for (const RawParameter& raw_parameter : raw.parameters) {
@@ -1103,6 +1137,19 @@ GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract
             normalize_parameter(raw_parameter.value, parameter, raw.framed);
         if (tool != nullptr && parameter == nullptr) {
             normalized.disposition = ParameterNormalization::SchemaMismatch;
+        }
+        if (parameter != nullptr && tool->strict &&
+            normalized.disposition == ParameterNormalization::Emitted &&
+            admits_type(parameter->types, SchemaType::String) &&
+            parameter->types.bits != type_bit(SchemaType::String)) {
+            if (!schema) {
+                try {
+                    schema = Json::parse(strict_tool_parameters_schema(*tool));
+                } catch (const std::invalid_argument&) {
+                    schema = Json::object(); // a family without strict tools never read it
+                }
+            }
+            read_by_schema(normalized, raw_parameter, *parameter, *schema);
         }
         if (normalized.disposition == ParameterNormalization::Omitted) {
             ++diagnostics.empty_arguments_omitted;
@@ -1791,8 +1838,13 @@ std::string strict_tool_parameters_schema(const ToolCallOutputContract::Tool& to
     } catch (const std::invalid_argument& error) {
         throw std::invalid_argument("strict tool " + tool.name + ": " + error.what());
     }
-    const Json parameters = Json::parse(text::normalize_json_schema(tool.schema_json));
-    if (!parameters.is_object() || parameters.value("type", std::string("object")) != "object") {
+    Json parameters = Json::parse(text::normalize_json_schema(tool.schema_json));
+    if (parameters.is_object() && parameters.contains("type") && parameters["type"].is_array() &&
+        std::ranges::find(parameters["type"], Json("object")) != parameters["type"].end()) {
+        parameters["type"] = "object"; // a call's arguments are always an object
+    }
+    if (!parameters.is_object() ||
+        (parameters.contains("type") && parameters["type"] != "object")) {
         throw std::invalid_argument("strict tool " + tool.name +
                                     ": parameters must be an object schema");
     }

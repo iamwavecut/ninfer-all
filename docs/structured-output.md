@@ -92,11 +92,27 @@ it.
 
 Supported schema constraints are `type`, `properties`, `required`, `additionalProperties`,
 `items`, `prefixItems`, `minItems`, `maxItems`, `minLength`, `maxLength`, `enum`, `const`,
-`anyOf`, `pattern`, asserted `format` (`date`, `date-time`, `time`), `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `$defs`, `definitions`,
-and local fragment `$ref` (including recursive schemas).
-Annotations `$schema`, `title`, `description`, `default`, `examples`, and `$comment`
-do not impose generation constraints. Other keywords are rejected with HTTP 400: this includes
-`multipleOf`, other formats, `oneOf`, `allOf`, and conditionals.
+`anyOf`, `pattern`, `format` (below), `minimum`, `maximum`, `exclusiveMinimum`,
+`exclusiveMaximum`, `$defs`, `definitions`, and local fragment `$ref` (including recursive schemas).
+Annotations do not impose generation constraints: `$schema`, `title`, `description`, `default`,
+`examples`, `example`, `$comment`, `deprecated`, `readOnly`, `writeOnly`, `contentEncoding`,
+`contentMediaType`, `externalDocs`, `markdownDescription` and `x-...`.
+Schemas written by Pydantic, zod, schemars and OpenAPI tools use some forms that are read as the
+constraints above:
+
+| Form | Read as |
+|---|---|
+| `{"type": ["string", "null"], "enum": ["a", "b"]}` | the listed values whose type is listed; `null` only where `enum` has it |
+| `{"type": ["integer", "null"], "minimum": 0}` | one branch a type, each with the keywords about that type |
+| `oneOf` | `anyOf`, where no value can meet two branches: their types or constants differ, or an object's required property does |
+| `oneOf` or `anyOf` with `discriminator` | the same, with the named property required in each branch and in the definitions they refer to |
+| `allOf` with one schema and annotations beside it | that schema |
+| `"nullable": true` beside `type` | that type or `null`; without `type` it says nothing |
+| `"propertyNames": {"type": "string"}` | nothing: every name is a string |
+
+Other keywords are rejected with HTTP 400: this includes `multipleOf`, `minProperties`,
+`patternProperties`, `allOf` of several schemas, a `oneOf` whose branches may hold together, and
+conditionals.
 Unsupported `uniqueItems` item domains and intersections are also rejected.
 Object required lists contain unique string names. A required name forbidden by
 additionalProperties is rejected; required additional names in open objects inherit the
@@ -121,7 +137,7 @@ proved safe are rejected; arbitrary unique object/number arrays are not advertis
 Semantic state follows accepted tokens, independent forks and speculative draft
 columns, including reasoning-to-JSON boundaries. Ordinary schemas have no semantic
 vocabulary-filter pass.
-Pattern/format require explicit string type. Patterns use JSON Schema search semantics and
+Patterns and asserted formats need `string` among the types. Patterns use JSON Schema search semantics and
 JSON-aware escaping; unsupported regex syntax fails compilation. Anchors must occur at the
 pattern boundaries; anchored top-level alternation requires an explicit group.
 Dot and whitespace classes follow ECMA262 Unicode semantics. Backreferences, boundary
@@ -129,21 +145,27 @@ assertions, inline flags, lookarounds and unknown alphabetic escapes are rejecte
 Whitespace class escapes adjacent to a range hyphen, spaced repetition counts and
 stacked/lazy quantifiers are unsupported. Unicode escapes require scalar values or
 valid paired surrogate spellings; an unsupported branch fails the whole schema.
-Pattern/format cannot be combined with each other or length constraints. Temporal formats
-validate Gregorian month lengths and leap years, positive four-digit years, and RFC 3339
-timezones; leap-second spellings are outside the generated subset.
-Numeric bounds require an explicit `integer` or `number` type and finite values within
+A pattern cannot be combined with length constraints. The formats `date`, `date-time`, `time`,
+`duration`, `uuid`, `email`, `hostname`, `ipv4`, `ipv6`, `uri` and `uri-reference` are asserted. Any
+other `format` is an annotation, as JSON Schema has it: an unknown name, one of a number (`int32`,
+`double`), and one of a string with a pattern or with lengths that the format alone does not keep.
+A `uri` with `maxLength` is a string of that length, a `uuid` with `maxLength: 36` a UUID. Temporal
+formats validate Gregorian month lengths and leap years, positive four-digit years, and RFC 3339
+timezones; leap-second spellings are outside the generated subset. Host names, also those of e-mail
+addresses, have no limit of length, and a URI's host is a name or an IPv4 address (no `[::1]`).
+Numeric bounds need `integer` or `number` among the types, and finite values within
 `+/- (2^53-1)`. Integer bounds must be whole numbers. Bounded numbers use ordinary decimal
 notation with at most six fractional digits; a range with no representable value is rejected.
-Reference-bearing `$id` scopes and external references are rejected. An explicit `$schema` must be JSON Schema 2020-12
-or draft-07. Local references use `#` or literal object paths such as `#/$defs/node`;
-escaped or empty path segments are rejected. Strings accept Unicode scalar values via raw UTF-8, short JSON escapes or Unicode
+Reference-bearing `$id` scopes and external references are rejected. An explicit `$schema` must be
+JSON Schema 2020-12, 2019-09, draft-07 or draft-06. Local references use `#` or literal paths such
+as `#/$defs/node`; escaped or empty path segments are rejected, and so is a reference that leads back
+to itself before any value (`{"$ref": "#"}`). Strings accept Unicode scalar values via raw UTF-8, short JSON escapes or Unicode
 escapes (including valid surrogate pairs); lone surrogates and malformed UTF-8 are
 rejected. Length bounds count decoded Unicode scalars, independent of escape spelling. Nonnegative length/item bounds
 must fit a signed 32-bit integer. `$ref` cannot have sibling constraints; `anyOf` permits
 the proven common `type`/`required` intersections described above. `const` and `enum`
-allow a matching single `type` declaration and compatible const/enum intersections,
-but no other sibling constraints. Move other assertions into the referenced schema
+allow a `type` declaration (values of other types leave the list) and compatible const/enum
+intersections, but no other sibling constraints. Move other assertions into the referenced schema
 or each union branch. Missing `additionalProperties`
 and `items` retain JSON Schema defaults unless the schema is strict (see below). Properties are emitted in schema declaration order;
 this is a valid subset of the requested schema. Whitespace between JSON elements is bounded to
@@ -152,7 +174,8 @@ where necessary to prevent escaped aliases from overwriting declared typed prope
 `strict:false` does not disable enforcement. With `strict:true` (Chat `json_schema.strict`,
 Responses `text.format.strict`), an object schema without `additionalProperties` admits only its
 declared properties, as OpenAI's strict mode requires; Anthropic `output_config.format` schemas are
-always strict.
+always strict. A strict tool's argument whose text could be a string or another value is read as the
+one its schema admits.
 
 Structured responses default to thinking disabled when no reasoning mode or budget is requested.
 This default takes precedence over `--default-reasoning-effort`. On Mistral 5 it selects
