@@ -107,7 +107,7 @@ public:
     static constexpr std::uint32_t kMaxLogitRows = 256;
     // A round's verification that reads the fixed weights once for its requests
     // (Options::shared_rows).
-    static constexpr std::uint32_t kMaxSharedRows = 8;
+    static constexpr std::uint32_t kMaxSharedRows = 16;
     Executor(const Model& model, DeviceContext& device, Options options);
     ~Executor();
     const Options& options() const;

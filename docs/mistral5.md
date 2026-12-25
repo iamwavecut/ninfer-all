@@ -252,30 +252,33 @@ tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 wi
 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them with the target's BF16
 matrix. A verification keeps the recurrent state after each token, so a round that rejects drafts
 continues from the last accepted one without another pass. The startup log gives the size of the
-verification trail. All slots share it: with seven lookup drafts and two MTP drafts, the engine
-reserves seven intermediate states in total, including at `--max-concurrency 8`. `--lookup-ngram N`
-sets the lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this
-drafter.
+verification trail. All slots share it: with seven lookup drafts and two MTP drafts the engine
+reserves seven intermediate states (190 MiB) in total, or fourteen with several slots and the experts
+on the GPU. `--lookup-ngram N` sets the lookup's length beside `--spec mtp` too. The engine ignores
+`--ngram-draft-tokens` for this drafter.
 
 ### Drafts with several slots
 
 Requests that decode together share a round: the MTP block drafts for all of them in one call, and
-one pass of at most eight rows verifies the drafts. Before each round the Engine
+one pass of at most sixteen rows (eight with the experts in host memory or files) verifies the
+drafts. Before each round the Engine
 [plans](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)
 how many drafts each request gets, and runs a plain step where drafts do not pay.
 
 A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
 prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
 back with one change. Four RTX 3090 (400 W) with `--tensor-parallel`, the MXFP4 file with its experts
-on the GPUs, a context of 4,096 tokens, the mean of two runs, December 25, 2026:
+on the GPUs, a context of 4,096 tokens, one run without drafts and the mean of two with them,
+December 25, 2026:
 
 | Text | 1 client | 2 | 3 | 4 | 8 |
 |---|---:|---:|---:|---:|---:|
-| Chat | 110 / 157 | 197 / 247 | 276 / 293 | 328 / 326 | 398 / 403 |
-| Code | 111 / 181 | 200 / 271 | 274 / 311 | 335 / 353 | 412 / 409 |
-| Edits | 104 / 299 | 189 / 346 | 261 / 326 | 321 / 391 | 399 / 397 |
+| Chat | 111 / 158 | 201 / 256 | 280 / 328 | 333 / 373 | 454 / 464 |
+| Code | 112 / 183 | 204 / 283 | 280 / 352 | 341 / 405 | 472 / 494 |
+| Edits | 105 / 327 | 192 / 404 | 265 / 485 | 326 / 513 | 462 / 547 |
 
-Every prompt had the same answer in all rows. At temperature 1 one client decoded 148-275 tok/s
+Every prompt had the same answer in all rows. At temperature 1, before the matrices were laid out by
+the tokens of a call and with rounds of eight rows, one client decoded 148-275 tok/s
 against 103-111, two 236-340 against 188-200, three 269-314 against 260-275 and four 326-376 against
 318-334; chat of three and four clients lost up to 2.3% (one run).
 
@@ -729,7 +732,7 @@ largest score is below its bound. The checkpoint specifies up to
 ([Run](#run)); otherwise each sequence reserves its configured capacity at startup.
 
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
-result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on
+result. With the experts on the GPU, a call of up to 16 tokens runs the two at the same time, on
 two CUDA streams. The router scores 512 experts with a sigmoid,
 adds the learned bias for selection, and normalizes the original ten scores to sum to 3.16.
 `--experts-per-token N` (1 to 16, lossy, [experimental routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing)) takes `N` experts a token
@@ -754,7 +757,7 @@ Answers differ from those of a file with the 112 matrices' BF16 words. With RAM 
 decodes 71.2 tok/s instead of 67.0 after 4,096 tokens and 69.3 instead of 66.4 after 64,000, and
 the perplexity of the quick corpus is 4.3613 instead of 4.3629.
 The router and the experts' latent projections stay BF16, which the GPU reads faster. A call of up
-to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 (on Volta
+to 16 tokens reads the codes directly. A wider call decodes a whole matrix to BF16 (on Volta
 and Turing, whose wide calls multiply FP16 values, on to those) and multiplies it as before, so
 both calls multiply by the same weights. In a prompt that runs layer by
 layer, a layer's matrices are decoded once for the whole span; with the experts on the GPU, encoded
@@ -789,10 +792,10 @@ routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Bla
 int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
-A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
+A call of up to 16 tokens multiplies the matrices that share an input in one kernel. On a card
 with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into
 the cache while the mixer runs. Decode steps and verifications of several requests share such calls,
-eight tokens at a time: the fixed weights are read once for all of them, and each request's
+16 tokens at a time: the fixed weights are read once for all of them, and each request's
 recurrence and attention advance its own state. The MTP block takes the rows of all these requests
 in one call too.
 

@@ -995,8 +995,9 @@ void products(int n, int used, bool tabled = false, int routes = selected, int s
             }
         }
         for (int i = p % stride; i < latent; i += stride) {
-            close(y[p * latent + i], rounded(dot(down, ids[p], i, width, &mid[p * width])), 1e-4,
-                  "expert down", .008);
+            double size    = 0;
+            const double s = dot(down, ids[p], i, width, &mid[p * width], &size);
+            close(y[p * latent + i], rounded(s), 1e-4 + 1e-5 * size, "expert down", .008);
         }
     }
     for (int t = 0; t < n; ++t) {
@@ -1817,10 +1818,12 @@ int main() {
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
-        // Inputs of up to 48 KiB staged in shared memory, larger ones in registers: seven tokens, four
-        // of 7168 columns (56 KiB), two of 12544 (49 KiB).
-        for (const auto [n, cols] : {std::pair{1, 3072}, std::pair{2, 3072}, std::pair{3, 768},
-                                     std::pair{7, 5632}, std::pair{4, 7168}, std::pair{2, 12544}}) {
+        // Input rows in registers (up to six tokens), staged whole (up to 48 KiB) and in a ring,
+        // with odd and even counts of 256 columns.
+        for (const auto [n, cols] :
+             {std::pair{1, 3072}, std::pair{2, 12544}, std::pair{3, 768}, std::pair{6, 7168},
+              std::pair{7, 3072}, std::pair{8, 256}, std::pair{8, 2816}, std::pair{7, 5632},
+              std::pair{9, 3072}, std::pair{12, 3328}, std::pair{16, 1536}, std::pair{16, 7168}}) {
             for (int form : {0, 1, 2}) { projections(n, cols, form); }
         }
         decoded(1001, 3072);
