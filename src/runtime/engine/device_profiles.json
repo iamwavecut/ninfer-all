@@ -2762,7 +2762,7 @@
         "gguf_moe_vector/q6_k/down": [[1, "cooperative"], [8, ""]],
         "q6_head/248320x2048": [[2, "gemv"], [8, "small_t"]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5070-ti-sm120", "multiprocessors": 70, "origin": "built in: RTX 5070 Ti at 300 W, 2026-11-23; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 300 W, 2026-12-07; two full calibrations with CUDA 13.4 at 300 W, 2026-12-24",
+    {"hardware_class": "nvidia-geforce-rtx-5070-ti-sm120", "multiprocessors": 70, "origin": "built in: RTX 5070 Ti at 300 W, 2026-11-23; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 300 W, 2026-12-07; two full calibrations with CUDA 13.4 at 300 W, 2026-12-24; gguf_moe_columns keys at 300 W, 2026-12-25",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[1048576, ""]],
@@ -3104,7 +3104,10 @@
         "gguf_moe_columns/tqp7/whole/up": [[8, ""]],
         "gguf_moe_vector/q4_k/down": [[1, "cooperative"], [8, ""]],
         "gguf_moe_vector/q6_k/down": [[1, "cooperative"], [8, ""]],
-        "q6_head/248320x2048": [[2, "gemv"], [8, "small_t"]]
+        "q6_head/248320x2048": [[2, "gemv"], [8, "small_t"]],
+        "gguf_moe_columns/t3_2/whole/down": [[8, ""]],
+        "gguf_moe_columns/t3_2/whole/fused": [[8, "one"]],
+        "gguf_moe_columns/t3_2/whole/up": [[8, "one"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5080-sm120", "multiprocessors": 84, "origin": "built in: RTX 5080 at 360 W, 2026-11-23; ternary small-T 33-64 columns at 360 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 360 W, 2026-12-07; gguf_projection, moe_route, q6_head keys at 360 W, 2026-12-13; gguf_grouped_columns at 360 W, 2026-12-16; two full calibrations with CUDA 13.4 at 360 W, 2026-12-24",
      "routes": {
