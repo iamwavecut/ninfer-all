@@ -8414,12 +8414,17 @@ struct Executor::Impl {
             return;
         }
         // A verification past kVectorTokens, or a step that keeps a decode step's bits, runs the
-        // fused decode kernels in calls of up to that many columns: on an RTX 4090 (Qwen4-35B-A3B
-        // GSQ-RCO IQ3_S) a round of 14 columns took 17.4 ms so and 20.7 ms through one wide call.
+        // decode kernels: calls of the wide form where the device takes it, else of up to
+        // kVectorTokens columns. On an RTX 4090 (Qwen4-35B-A3B GSQ-RCO IQ3_S) a round of 14 columns
+        // took 17.4 ms in the latter and 20.7 ms through one call of the matrix kernels.
         if ((verifying || exact_wide) && t > kVectorTokens && t <= ops::kGgufMoeSplitTokens &&
             m.banks().device_resident &&
             ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens)) {
-            const std::int32_t groups = (t + kVectorTokens - 1) / kVectorTokens;
+            const std::int32_t widest =
+                ops::moe_experts_gguf_wide_supported(m.banks(), kVectorTokens + 1)
+                    ? ops::kGgufMoeWideTokens
+                    : kVectorTokens;
+            const std::int32_t groups = (t + widest - 1) / widest;
             for (std::int32_t g = 0, first = 0; g < groups; ++g) {
                 const std::int32_t n = (t - first + groups - g - 1) / (groups - g);
                 auto group_scope     = ws.scope();
@@ -8429,13 +8434,19 @@ struct Executor::Impl {
                                            {top, n});
                 const Tensor group_shared(columns(shared.data, 1, first, 4), DType::FP32, {n});
                 Tensor group_y(columns(rank.y, h, first, 4), DType::FP32, {h, n});
+                first += n;
+                if (n > kVectorTokens) {
+                    ops::moe_experts_gguf_wide(group_mixed, group_ids, group_weights,
+                                               with_shared != nullptr ? &group_shared : nullptr,
+                                               m.banks(), ws, group_y, s, &rank.side);
+                    continue;
+                }
                 const auto state = ops::moe_experts_gguf_decode_begin(
                     group_mixed, group_ids, with_shared != nullptr ? &group_shared : nullptr,
                     m.banks(), ws, s, &rank.side, nullptr);
                 ops::moe_experts_gguf_decode_finish(state, group_ids, nullptr, group_weights,
                                                     m.banks(), nullptr, nullptr, nullptr, nullptr,
                                                     group_y, s);
-                first += n;
             }
             return;
         }

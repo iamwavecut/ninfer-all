@@ -916,6 +916,100 @@ int run_case(const Case& c, std::uint32_t seed) {
                 failures += differ == 0 ? 0 : 1;
             }
         }
+        if (ops::moe_experts_gguf_wide_supported(banks, tokens)) {
+            // The wide form must equal calls of up to eight tokens bit for bit: the call's routes,
+            // the even experts' alone (the other entries negative), and routes over five experts,
+            // each of more than eight pairs; the shared expert on the call's stream or a side
+            // stream, or none. A form with the side stream is captured and replayed twice.
+            ops::GgufMoeSide side;
+            check(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking), "side stream");
+            check(cudaEventCreateWithFlags(&side.fork, cudaEventDisableTiming), "fork event");
+            check(cudaEventCreateWithFlags(&side.join, cudaEventDisableTiming), "join event");
+            WorkspaceArena wide_workspace(
+                ops::moe_experts_gguf_wide_workspace_bytes(kHidden, tokens, kTopK));
+            for (const char* const routes :
+                 {"the call's routes", "the even experts", "five experts"}) {
+                std::vector<std::int32_t> routed(ids);
+                for (std::size_t p = 0; p < routed.size(); ++p) {
+                    if (routes[0] == 'f') {
+                        routed[p] = p % std::size_t(kTopK) < 5 ? std::int32_t(p % kTopK) * 5 : -1;
+                    } else if (routes[4] == 'e' && ids[p] % 2 != 0) {
+                        routed[p] = -1;
+                    }
+                }
+                DeviceBuffer d_routed(routed.size() * 4);
+                d_routed.copy_from_host(routed.data(), routed.size() * 4);
+                const Tensor t_routed(d_routed.p, DType::I32, {kTopK, tokens});
+                for (const bool with_shared : {true, false}) {
+                    std::vector<float> calls(got.size()), wide(got.size());
+                    for (int first = 0; first < tokens; first += 8) {
+                        const int n       = std::min(8, tokens - first);
+                        const Tensor mix  = t_s.slice(0, first, n);
+                        Tensor y          = t_y.slice(1, first, n);
+                        auto scope        = workspace.scope();
+                        const Tensor part = t_routed.slice(1, first, n);
+                        const auto state  = ops::moe_experts_gguf_decode_begin(
+                            t_m.slice(1, first, n), part, with_shared ? &mix : nullptr, banks,
+                            workspace, nullptr);
+                        ops::moe_experts_gguf_decode_finish(state, part, nullptr,
+                                                            t_w.slice(1, first, n), banks, nullptr,
+                                                            nullptr, nullptr, nullptr, y, nullptr);
+                    }
+                    check(cudaDeviceSynchronize(), "calls of eight tokens");
+                    d_y.copy_to_host(calls.data(), calls.size() * 4);
+                    for (const ops::GgufMoeSide* const beside :
+                         {static_cast<const ops::GgufMoeSide*>(nullptr),
+                          static_cast<const ops::GgufMoeSide*>(&side)}) {
+                        check(cudaMemset(d_y.p, 0xff, got.size() * 4), "clear y");
+                        const auto call = [&](cudaStream_t stream) {
+                            ops::moe_experts_gguf_wide(t_m, t_routed, t_w,
+                                                       with_shared ? &t_s : nullptr, banks,
+                                                       wide_workspace, t_y, stream, beside);
+                        };
+                        if (beside == nullptr) {
+                            call(nullptr);
+                        } else {
+                            cudaGraph_t graph      = nullptr;
+                            cudaGraphExec_t replay = nullptr;
+                            cudaStream_t capturing = nullptr;
+                            check(cudaStreamCreateWithFlags(&capturing, cudaStreamNonBlocking),
+                                  "capture stream");
+                            check(cudaStreamBeginCapture(capturing, cudaStreamCaptureModeRelaxed),
+                                  "begin capture");
+                            call(capturing);
+                            check(cudaStreamEndCapture(capturing, &graph), "end capture");
+                            check(cudaGraphInstantiateWithFlags(&replay, graph, 0), "graph");
+                            for (int run = 0; run < 2; ++run) {
+                                check(cudaGraphLaunch(replay, capturing), "replay");
+                            }
+                            check(cudaStreamSynchronize(capturing), "replays");
+                            check(cudaGraphExecDestroy(replay), "graph");
+                            check(cudaGraphDestroy(graph), "graph");
+                            check(cudaStreamDestroy(capturing), "capture stream");
+                        }
+                        check(cudaDeviceSynchronize(), "a wide call");
+                        d_y.copy_to_host(wide.data(), wide.size() * 4);
+                        std::size_t differ = 0;
+                        for (std::size_t i = 0; i < got.size(); ++i) {
+                            differ += std::memcmp(&wide[i], &calls[i], 4) != 0 ? 1 : 0;
+                        }
+                        std::cout << (differ == 0 ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                                  << ", " << routes << (with_shared ? ", shared" : "")
+                                  << (beside != nullptr ? " on a side stream, replayed" : "")
+                                  << ": the wide form differs from calls of eight tokens in "
+                                  << differ << " of " << got.size() << " outputs\n";
+                        failures += differ == 0 ? 0 : 1;
+                        if (wide_workspace.used() != 0) {
+                            std::cerr << "FAIL the wide form's workspace scope leaked\n";
+                            ++failures;
+                        }
+                    }
+                }
+            }
+            check(cudaEventDestroy(side.fork), "fork event");
+            check(cudaEventDestroy(side.join), "join event");
+            check(cudaStreamDestroy(side.stream), "side stream");
+        }
         if (tokens > 8 || c.scaled || !ops::moe_experts_gguf_decode_supported(banks, tokens)) {
             // Banks not declared device resident are refused past eight tokens.
             if (tokens > 8) {
