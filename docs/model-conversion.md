@@ -222,8 +222,34 @@ On an RTX 3090 (370 W, one request, greedy, 256 new tokens) it decodes 104.8 tok
 release's llama.cpp decodes 39.5 tok/s after an empty prompt. The same 14 WikiText windows of 2,048
 tokens score within 0.005 nats a token of that llama.cpp.
 
-A file whose token table is rotated too is a Ternary Bonsai release: its recipe is
+A 27B file whose token table is rotated too is a Ternary Bonsai release: its recipe is
 [`bonsai2_27b_ternary`](#ternary-bonsai-2-and-25-27b).
+
+### Ternary Bonsai 2 9B, 4B and 2B
+
+`qwen3_8_27b_gguf` also imports PrismML's smaller ternary models
+([9B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf),
+[4B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf),
+[2B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf)). Their rotation has blocks of 4,096
+inputs (9B) or 512 (4B and 2B).
+
+- Take the `PTQ1_0` file or the `PQ2_0` one: both hold the same ternary values, and the artifact
+  stores `gguf_ptq1_0` (1.75 bits a weight) from either.
+- The token table is rotated too. In 4B and 2B it is also the output head, and the artifact stores
+  it once.
+- The `PQ2_0-MTP-Q8_0` files of 9B and 4B give the `mtp` component, whose Q8_0 blocks stay as stored.
+- `--model` names the base Qwen3.5 checkpoint of the same size.
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.5-4B \
+  --recipe qwen3_8_27b_gguf \
+  --source gguf=/path/to/Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf \
+  --source vision=/path/to/Ternary-Bonsai-2-4B-mmproj-BF16.gguf \
+  --components text,vision,mtp \
+  --name ternary-bonsai-2-4b \
+  --out models/ternary_bonsai_2_4b.ninfer
+```
 
 ### A condensed vocabulary
 

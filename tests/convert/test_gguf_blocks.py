@@ -589,6 +589,7 @@ def test_a_rotated_text_tower_rotates_every_projection():
     gguf.stored_type = lambda name: gguf.tensors[name].type_id
     widths = [5120, 6144, 17408]
     gguf.kv |= HEADER | {
+        "prism.hadamard.version": 1, "prism.hadamard.block_size": 1024,
         "qwen35.block_count": gguf_blocks.QWEN3_8_27B.layers + 1, "qwen35.nextn_predict_layers": 1,
         "prism.hadamard.sign_mode": "explicit-post", "prism.hadamard.weight_names": names,
         "prism.hadamard.sign_widths": widths, "prism.hadamard.gdn_v_grouped": True,
@@ -611,9 +612,9 @@ def test_a_rotated_text_tower_rotates_every_projection():
     with pytest.raises(ValueError, match="blk.3.ffn_up.weight of one type"):
         gguf_blocks.text_rotation(gguf)
     gguf.tensors["blk.3.ffn_gate.weight"] = gate
-    # The rotated kernels take the 27B's sizes.
-    with pytest.raises(ValueError, match="the 27B's sizes"):
-        gguf_blocks.text_rotation(gguf, replace(gguf_blocks.QWEN3_8_27B, hidden=4096))
+    # With one value head a key head the tiled order is the grouped one (the 2B).
+    del gguf.kv["prism.hadamard.gdn_v_grouped"]
+    gguf_blocks.text_rotation(gguf, replace(gguf_blocks.QWEN3_8_27B, gdn_value_heads=16))
 
 
 def test_a_block_count_may_include_the_absent_mtp_block():

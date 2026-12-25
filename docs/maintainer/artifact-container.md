@@ -263,7 +263,8 @@ Shared activation quantization must satisfy the intersection of permissions and 
 The optional `auxiliaries` map binds extra inputs by role.
 
 - `activation_input_divisor` is a positive finite FP32 scalar. A part can select one vector element.
-- `hadamard_signs` is a contiguous BF16 vector of K signs, each +1 or −1. K must be divisible by 1,024.
+- `hadamard_signs` holds K contiguous BF16 signs, each +1 or −1: `[K]` for transform blocks of 1,024 values,
+  `[K / block, block]` for blocks of 512 or 4,096. K must be a whole number of blocks.
   Apply the signs before the normalized Sylvester Walsh–Hadamard transform in each block. Reject unsupported input positions.
 - `input_columns` is a contiguous INT32 permutation of `0..K-1` for GGUF weights.
   Stored column c consumes input element `input_columns[c]`. Read in that order during activation quantization.

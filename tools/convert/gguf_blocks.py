@@ -19,8 +19,10 @@ of the grouped activation. Its values, like every source's, are in the grouped o
 that re-quantises ``ssm_out`` writes grouped columns and no gather.
 
 A GGUF whose text projections are Hadamard-rotated (``prism.hadamard.*``, ``rotated_gguf``) keeps
-them so, with the signs on their Uses. Its ``TQ1_0`` and ``TQ2_0`` matrices become PTQ1_0 blocks of
-the same values, its ``ssm_out`` already has grouped columns.
+them so, with the signs on their Uses. Its ``PQ2_0``, ``TQ1_0`` and ``TQ2_0`` matrices become PTQ1_0
+blocks of the same values, its ``ssm_out`` already has grouped columns. The token table of Ternary
+Bonsai 2 (9B, 4B and 2B here, the 27B in ``ternary``) is rotated too, and in the 4B and 2B it is the
+output head.
 
 The GDN controls ``ssm_alpha`` and ``ssm_beta`` are BF16 operands of the Engine. Exporters store
 them as BF16 words or as Q8_0 blocks (Underdog-Saluki and similar releases), whose values are
@@ -349,9 +351,9 @@ def has_head(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> bool:
 def validate(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> None:
     """Refuse any GGUF that is not a dense Qwen3.5 text tower of `size` in stored block types."""
 
-    if gguf.kv.get("prism.hadamard.inverse_weight_names"):
+    if size == QWEN3_8_27B and gguf.kv.get("prism.hadamard.inverse_weight_names"):
         raise ValueError(
-            f"{gguf.path}: a GGUF with a Hadamard-rotated token table (Ternary Bonsai) converts "
+            f"{gguf.path}: a 27B GGUF with a Hadamard-rotated token table (Ternary Bonsai) converts "
             "with bonsai2_27b_ternary"
         )
     for key, expected in size.header().items():
@@ -378,7 +380,8 @@ def validate(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> None:
         kinds = (kind,) if isinstance(kind, str) else kind
         accepted = info.type_name in kinds or (
             "blocks" in kinds
-            and (info.type_id in GGUF_FORMATS_BY_TYPE or info.type_id in FLOAT_WORDS)
+            and (info.type_id in GGUF_FORMATS_BY_TYPE or info.type_id in FLOAT_WORDS
+                 or (info.type_id in TERNARY_TYPES and is_rotated(gguf)))
         )
         if info.shape != shape:
             raise ValueError(
@@ -404,8 +407,6 @@ def text_rotation(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> Rotation | No
 
     if not is_rotated(gguf):
         return None
-    if size != QWEN3_8_27B:
-        raise ValueError(f"{gguf.path}: a rotated text tower needs the 27B's sizes")
     rotation = read_rotation(gguf)
     projections = {
         name for name, (shape, _) in expected_tensors(False, size=size).items()
@@ -419,7 +420,9 @@ def text_rotation(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> Rotation | No
         gate, up = (f"blk.{layer}.ffn_{half}.weight" for half in ("gate", "up"))
         if gguf.info(gate).type_id != gguf.info(up).type_id:
             raise ValueError(f"{gguf.path}: a rotated MLP needs {gate} and {up} of one type")
-    if gguf.kv.get("prism.hadamard.gdn_v_grouped") is not True:
+    # With one value head a key head the two orders are one.
+    if (size.gdn_value_heads != size.gdn_key_heads
+            and gguf.kv.get("prism.hadamard.gdn_v_grouped") is not True):
         raise ValueError(f"{gguf.path}: a rotated ssm_out needs its value heads in grouped order "
                          "(prism.hadamard.gdn_v_grouped)")
     return rotation
@@ -819,7 +822,7 @@ def text_reader(rotation: Rotation | None) -> Callable[..., LogicalSource]:
         return block_source
 
     def read(gguf, tensor, shape, select, columns=None, stored_rows=None) -> LogicalSource:
-        if tensor not in rotation.names:
+        if not rotation.covers(tensor):
             return block_source(gguf, tensor, shape, select, columns, stored_rows)
         if gguf.stored_type(tensor) not in TERNARY_TYPES:
             return block_source(gguf, tensor, shape, select, stored_rows=stored_rows, rotated=True)
@@ -1420,10 +1423,13 @@ def qwen3_8_27b_gguf(model, recipe, sources):
         _group_same_format(recipe, [p + "mlp/gate", p + "mlp/up"], formats)
     if rotation is None:
         return
-    signs = {width: sign_auxiliary(values) for width, values in rotation.signs.items()}
-    for name in encoded:
-        if name.startswith("text/layers/") or (name == "text/output_head"
-                                               and "output.weight" in rotation.names):
+    signs = {width: sign_auxiliary(values, rotation.block)
+             for width, values in rotation.signs.items()}
+    head = rotation.tied or "output.weight" in rotation.names
+    if rotation.table and not head:
+        raise ValueError(f"{gguf.path}: a rotated token table needs a rotated output head")
+    for name in [*encoded, *(() if "text/output_head" in encoded else ("text/output_head",))]:
+        if name.startswith("text/layers/") or (name == "text/output_head" and head):
             parameter = model.parameters[name]
             for input_name in parameter.inputs:
                 recipe.use(name, input_name,

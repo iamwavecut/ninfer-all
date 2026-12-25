@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/hadamard_signs.h"
 #include "core/weight.h"
 #include "core/tensor.h"
 
@@ -13,14 +14,16 @@ namespace ninfer::ops::detail {
 void bf16_gdn_norm_gating_proj_27_launch(const Tensor& x, const Tensor& norm_weight, float eps,
                                          Tensor& h, const Weight& a_weight, const Weight& b_weight,
                                          const Tensor& alog, const Tensor& bias, Tensor& g,
-                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
-                                         void* vector_input = nullptr, bool transposed = false);
+                                         Tensor& beta, const HadamardSigns* signs,
+                                         cudaStream_t stream, void* vector_input = nullptr,
+                                         bool transposed = false);
 // The same fused SIMT route over the 35B-A3B's 2048 rows and 32 heads.
 void bf16_gdn_norm_gating_proj_35_launch(const Tensor& x, const Tensor& norm_weight, float eps,
                                          Tensor& h, const Weight& a_weight, const Weight& b_weight,
                                          const Tensor& alog, const Tensor& bias, Tensor& g,
-                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
-                                         void* vector_input = nullptr, bool transposed = false);
+                                         Tensor& beta, const HadamardSigns* signs,
+                                         cudaStream_t stream, void* vector_input = nullptr,
+                                         bool transposed = false);
 
 // The same fused SIMT route over any D that 16 divides, up to 128 rows a head.
 void bf16_gdn_norm_gating_proj_runtime_launch(const Tensor& x, const Tensor& norm_weight, float eps,

@@ -67,7 +67,8 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   a contiguous or row-scaled matrix, the group for ggml blocks, 128 for row-split groups, 64 for
   NVFP4; rows: NVFP4's 128-row scale tiles and its divisor rows), on whole tiles of the share's
   Linear route (`ops::linear_share_units`: T2 32 rows and 512 columns, FP8 64 and 512, NVFP4 128 and
-  256) and, for a Hadamard-rotated input, on whole 1024-column blocks of the rotation, and a
+  256) and, for a Hadamard-rotated input, on whole blocks of the rotation (1,024 columns in the
+  27B), and a
   projection whose stored columns are gathered (GSQ-RCO) must not cut a block the gather reads.
   `Bindings::column_ends` and
   `Bindings::row_ends` list those positions per tensor; the head ends every layer's GDN projections
@@ -297,7 +298,7 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   as one card's projections do): the GDN input projection as parts,
   one Linear per piece into the q/k/v and z planes; gate and up as two FP32 products that SwiGLU
   rounds once; the output and down projections as FP32 partials. A rotated share turns its whole
-  input, or its own 1024-column blocks of it, with its slice of the sign vector
+  input, or its own transform blocks of it, with its slice of the sign vector
   (`WeightUse::hadamard_begin`) in its own device's copy (`AuxiliaryReplicas`), so a rank reads no
   other card's memory. The native MoE models take expert parallelism (above). Refused:
   `--stage-layers` and `--vision-residency overlay` (as for pipeline stages). Ranks may share a

@@ -370,7 +370,7 @@ memory summary reports the cache, the banks and table storage.
 ## Hadamard-rotated checkpoints
 
 Some checkpoints, such as the ternary Bonsai releases, store a projection as `W * diag(s) * H`
-per 1024-column block, where `H` is the normalized Sylvester Walsh-Hadamard matrix and `s` a
+per block of columns (1,024 in the 27B, 512 or 4,096 in the smaller Bonsai 2 models), where `H` is the normalized Sylvester Walsh-Hadamard matrix and `s` a
 fixed sign vector per input width. The rotation spreads outliers so the rotated matrix quantizes
 well; the product is unchanged when the activation is rotated the same way:
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/hadamard_signs.h"
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/device_launch.h"
@@ -97,7 +98,7 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
                                    const Weight& a_weight, const Weight& b_weight,
                                    const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws,
                                    Tensor& g, Tensor& beta, DeviceExecutionView execution,
-                                   const Tensor* signs = nullptr, void* vector_input = nullptr,
-                                   bool transposed = false);
+                                   const HadamardSigns* signs = nullptr,
+                                   void* vector_input = nullptr, bool transposed = false);
 
 } // namespace ninfer::ops::detail

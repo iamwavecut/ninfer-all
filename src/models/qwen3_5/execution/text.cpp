@@ -1643,7 +1643,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     };
 
     const auto projection        = workspace::text_attention_projection(work_, config, T);
-    const Tensor& input_signs    = projection_signs(p.projection);
+    const HadamardSigns& input_signs = projection_signs(p.projection);
     const InputBasis input_basis = rotated(input_signs) ? InputBasis::Rotated : InputBasis::Primal;
     // A loop visit's low-rank updates of the query, key and value read the primal normed hidden.
     const std::array<const LoopLora*, 3> input_updates{loop_update(LoopLoraRole::Query),
@@ -2401,7 +2401,7 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
     const auto input_form  = residual_partial_ == nullptr ? ffn_vector_input(weights.ffn, x.ne[1])
                                                           : ops::GgufVectorInput::None;
     const bool input_lanes = input_form == ops::GgufVectorInput::Transposed;
-    if (const Tensor* signs = ffn_input_signs(weights.ffn)) {
+    if (const HadamardSigns* signs = ffn_input_signs(weights.ffn)) {
         void* vector_input =
             input_form == ops::GgufVectorInput::None
                 ? nullptr

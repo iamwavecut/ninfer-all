@@ -79,11 +79,12 @@ LinearPolicy common_policy(std::span<const WeightInput> inputs) {
 }
 
 // Rows fused into one native operand read one activation, so they must agree on its rotation.
-Tensor common_signs(std::span<const WeightInput> inputs) {
-    const Tensor signs = inputs.front().hadamard_signs;
+HadamardSigns common_signs(std::span<const WeightInput> inputs) {
+    const HadamardSigns signs = inputs.front().hadamard_signs;
     for (const auto& input : inputs) {
         require(input.hadamard_signs.data == signs.data &&
-                    input.hadamard_signs.ne[0] == signs.ne[0],
+                    input.hadamard_signs.ne[0] == signs.ne[0] &&
+                    input.hadamard_signs.block == signs.block,
                 "fused projection rows must share one Hadamard rotation");
     }
     return signs;
