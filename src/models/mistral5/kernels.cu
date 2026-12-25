@@ -55,7 +55,7 @@ template <class G>
 __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
     constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     const int t  = blockIdx.x;
-    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids[t]) * hidden;
+    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids ? ids[t] : t) * hidden;
     float4 x[turns];
 #pragma unroll
     for (int j = 0; j < turns; ++j) { x[j] = quad(row, j * T + threadIdx.x); }
@@ -895,7 +895,10 @@ template <class G>
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream, bool fast) {
-    if (n * routes >= grouped_pairs) {
+    if (l.gguf()) {
+        gguf_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n, routes,
+                        stream);
+    } else if (n * routes >= grouped_pairs) {
         grouped_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n,
                            routes, stream, fast);
     } else {

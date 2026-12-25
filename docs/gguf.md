@@ -7,8 +7,9 @@ each quantized tensor's blocks of a Qwen3.8-27B release into the artifact unchan
 [weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf)), and the runtime
 multiplies them in place. The Qwen3.8-Flash-Next releases convert the same way with
 `qwen3_8_flash_next_gguf`, their routed experts kept as expert-major banks
-([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)), and a Muse Glimmer 1.5 GGUF with
-`muse_glimmer_gguf` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gguf-blocks)).
+([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)), a Muse Glimmer 1.5 GGUF with
+`muse_glimmer_gguf` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gguf-blocks)), and a Mistral 5 one with
+`mistral5_gguf` ([Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#from-a-gguf)).
 
 ## Formats
 
