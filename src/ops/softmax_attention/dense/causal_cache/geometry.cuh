@@ -63,8 +63,10 @@ decltype(auto) with_causal_geometry(std::int32_t query_heads, std::int32_t kv_he
 // with eight query heads per KV head, whose calls take routes, chunks and tiles of their own.
 [[nodiscard]] inline std::int32_t causal_attention_small_t_widest(std::int32_t query_heads,
                                                                   std::int32_t kv_heads) {
-    return with_causal_geometry(query_heads, kv_heads,
-                                []<typename Geometry>() { return Geometry::SmallTWidest; });
+    std::int32_t widest = 0;
+    with_causal_geometry(query_heads, kv_heads,
+                         [&]<typename Geometry>() { widest = Geometry::SmallTWidest; });
+    return widest;
 }
 
 } // namespace ninfer::ops

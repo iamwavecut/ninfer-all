@@ -682,6 +682,14 @@ int main() {
     failures +=
         run_pair_case({"35b text native-context tail", 256, 64, 1, 7, kTextTheta}, 16, 2, 262'137);
     failures += run_pair_case({"35b text mrope", 256, 64, 3, 7, kTextTheta}, 16, 2, 2048, 16, 8);
+    // Qwen3.5 9B and 4B rotate 16 query and 4 key heads, 2B and 0.8B 8 and 2.
+    for (int axes : {1, 3}) {
+        for (int tokens : {1, 7, 128}) {
+            failures += run_pair_case({"9b text", 256, 64, axes, tokens, kTextTheta}, 16, 4, 4096);
+            failures += run_pair_case({"2b text", 256, 64, axes, tokens, kTextTheta}, 8, 2, 4096);
+        }
+        failures += run_single_case({"2b mtp q", 256, 64, axes, 9, kTextTheta}, 8, 8192);
+    }
 
     // YaRN at four times a 262,144-token window, for both head geometries, 1-D and MRoPE, and the
     // single-tensor form. Positions stay low: the phase is formed in FP32 as in the unscaled table.
