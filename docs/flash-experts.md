@@ -87,23 +87,24 @@ only a free one). A miss the CPU computes moves no expert bytes and enters only 
 so does every miss of the MTP block.
 
 Every four decode passes a round swaps the missing experts with the highest scores (and a count of at
-least 2) into the slots with the lowest ones while the score grows, best gain first, up to 32. The
-swaps that evict from a pool whose misses enter by themselves number at most 32 less the misses that
-did since the last round. Then every count is multiplied by 0.975 (by 0.5
-for Mistral 5 Nano). Each pass until
-the next round starts up to 8 of those swaps: their victims leave the tables at once, and their
-candidates' copies run on a side stream beside the draft, ahead of the next verification, whose
-missing experts would otherwise queue on the bus behind a whole round. The candidates' table entries
-move to their slots once the copies have landed. Of a call's misses with equally many pairs the GPU
-copies those with the highest counts, whose copies the cache is the likeliest to use again, and the
-CPU computes the rest.
+least 2) into the slots with the lowest ones while the score grows, best gain first. It makes up to
+128 swaps less the misses that entered by themselves since the last round. The MTP block, whose
+misses never do, and free slots keep at least 32. Then every count is multiplied by 0.975 (by 0.5 for
+Mistral 5 Nano). The passes until the next round start an equal share of the swaps each: their victims
+leave the tables at once, and their candidates' copies run on a side stream beside the draft, ahead of
+the next verification, whose missing experts would otherwise queue on the bus behind a whole round. The
+candidates' table entries move to their slots once the copies have landed. Of a call's misses with
+equally many pairs the GPU copies those with the highest counts, whose copies the cache is the
+likeliest to use again, and the CPU computes the rest.
 
 Prompt chunks feed the statistics only. A routing profile (`--expert-profile`, then embedded v4
-counts, then the built-in profile for the family) fills the slots at startup and, ranking its counts over every layer, gives each text layer the slots
-its most routed experts take; the MTP block keeps an even share. A run without the MTP block (no
-drafts, DFlash2, perplexity) takes the text layers' counts of a profile recorded with it.
+counts, then the built-in profile for the family) fills the slots at startup and, ranking its counts
+over every layer, gives each text layer the slots its most routed experts take; the MTP block keeps an
+even share. The counts start at zero: seeded with the profile's, Flash-Next kept its experts too long
+(189.3 tok/s on an RTX 4090 against 198.4, 116.9 on an RTX 3090 against 127.1). A run without the MTP
+block (no drafts, DFlash2, perplexity) takes the text layers' counts of a profile recorded with it.
 
-The constants come from replaying recorded routes through the tier's own code: 383 tokens of
+The score comes from replaying recorded routes through the tier's own code: 383 tokens of
 Flash-Next over three texts with a pool of slots per layer, and ten replies of 700 tokens by a
 Qwen3.6-35B-A3B with 160 experts a layer and one pool. Misses a token when the GPU copies every one
 of them, against a tier without the age, whose misses enter only with 1.5 times the count of an
@@ -117,8 +118,26 @@ expert that leaves:
 | 42% | 19.0 to 16.6 | 55.8 to 42.3 |
 | 60% | 4.4 to 4.3 | 24.2 to 17.2 |
 
-With every miss on the CPU the two miss alike, within 3%, and the rounds copy up to 2.7 times as many
-experts (8.0 a token against 3.0 at 16% of the Qwen3.6 model's).
+Decoding gained less, since a miss the GPU copies overlaps the experts it holds. tok/s of `ninfer`
+with host experts, 512 tokens after a prompt of about 4,100, release 2026-12-24.7 without the age
+against this rule, each run (RTX 4090 450 W on PCIe 4.0 x16, RTX 3090 370 W on PCIe 3.0 x16 with
+a lab build of the rule; the answers are the same):
+
+| Model, card | CPU share by measured speeds | `--expert-dma-share 0` |
+|---|---|---|
+| Flash-Next, RTX 4090 | 189.3, 198.6 to 197.8, 196.7 | 170.6, 171.5 to 189.2, 183.9 |
+| Flash-Next, RTX 3090 | 120.8 to 126.2, 126.1 | 72.2 to 91.7, 91.2 |
+| Qwen3.6-35B-A3B, 6 GiB cache, RTX 4090 | 238.6, 235.6 to 249.9, 249.4 | 216.1, 215.8 to 218.5, 218.8 |
+| Mistral 5 Nano, RTX 4090 | 238.5, 238.2 to 237.0, 238.3 | 209.7, 209.9 to 219.2, 216.1 |
+
+256 tokens after a prompt of 64,000 came as fast as before on the RTX 4090 (Flash-Next 158.0 to
+158.1-158.6 tok/s, Nano 147.6 to 146.6-146.9). Flash-Next's disk experts decoded at 45.3-45.9 tok/s
+before and 49.7-50.0 after on the RTX 3090, and at 70.1-81.5 and 73.1-84.7 on the RTX 4090.
+
+With every miss on the CPU nothing enters between rounds, so the round's size counts: at most 32 swaps
+decoded Flash-Next at 149.4 tok/s on the RTX 4090, 64 at 169.5-169.9, 128 at 183.5-188.9 and 256 at
+193.8; Qwen3.6-35B-A3B at 207.1-207.9, 216.1-216.5, 220.1-220.4 and 215.0, and 512 at 151.5, more than
+the calls between two rounds copy into the slots their victims left.
 
 The other families' caches (`core/expert_delivery`) also take a prompt's routes: a prompt chunk's
 counts join the tier's, scaled down to the sum the decode's counts settle to (four passes of a
@@ -128,7 +147,8 @@ decode call after it swaps in every expert with three times the score of the one
 routing profile seeds the counts at that sum.
 
 These caches copy a round's candidates on the side stream after each decode or verification call,
-the oldest first, 4 MiB a call (one expert at least). The copies share the card's copy engine with
+the oldest first, 4 MiB a call (one expert at least), and a round swaps no more than the calls until
+the next one copy. The copies share the card's copy engine with
 the misses of the next layers, which wait behind them. With eight experts a call, 27 MB of Mistral
 5 Nano's, host experts decoded more slowly. One `ninfer-serve` request, 256 tokens after a
 4,096-token and a 64,000-token prompt, drafts off: Nano at 99.4 and 100.0 tok/s on an RTX 4090
