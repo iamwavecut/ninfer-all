@@ -8,6 +8,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#    include <thread>
+#else
+#    include <pthread.h>
+#endif
 using namespace ninfer;
 using namespace ninfer::text;
 
@@ -273,6 +278,81 @@ void test_repeated_groups(StructuredCompiler& compiler) {
     }
 }
 
+// A schema as deep as a request may write it, its references included, compiles on a thread with
+// Windows' stack of 1 MiB; a deeper one is refused before anything walks it.
+void test_deep_schemas(StructuredCompiler& compiler) {
+    const auto references = [](int levels) {
+        std::string schema = R"({"$defs":{)";
+        for (int i = 1; i < levels - 1; ++i) {
+            schema += "\"d" + std::to_string(i) + R"(":{"anyOf":[{"$ref":"#/$defs/d)" +
+                      std::to_string(i + 1) + R"("},{"type":"null"}]},)";
+        }
+        return schema + "\"d" + std::to_string(levels - 1) +
+               R"(":{"type":"integer"}},"$ref":"#/$defs/d1"})";
+    };
+    const auto objects = [](int levels) {
+        std::string schema = R"({"$defs":{)";
+        for (int i = 1; i < levels; ++i) {
+            schema += (i == 1 ? "\"d" : ",\"d") + std::to_string(i) +
+                      R"(":{"type":"object","properties":{"a":{"$ref":"#/$defs/d)" +
+                      std::to_string(i + 1) + R"("}}})";
+        }
+        return schema + ",\"d" + std::to_string(levels) +
+               R"(":{"type":"integer"}},"$ref":"#/$defs/d1"})";
+    };
+    const auto groups = [](int levels) {
+        return R"({"type":"string","pattern":"^)" + std::string(levels, '(') + "a" +
+               std::string(levels, ')') + R"($"})";
+    };
+    const auto compiles = [&](const std::string& schema) {
+        try {
+            (void)compiler.compile({StructuredOutputKind::JsonSchema, schema});
+            return true;
+        } catch (const std::invalid_argument&) { return false; }
+    };
+    std::string failure;
+    const auto check = [&] {
+        for (const int levels : {8, 100}) {
+            if (!compiles(references(levels)) || !compiles(objects(levels)) ||
+                !compiles(groups(levels))) {
+                failure = "a schema " + std::to_string(levels) + " levels deep is refused";
+            }
+        }
+        for (const int levels : {300, 3000, 30000}) {
+            if (compiles(references(levels)) || compiles(objects(levels)) ||
+                compiles(groups(levels))) {
+                failure = "a schema " + std::to_string(levels) + " levels deep compiles";
+            }
+        }
+        // Many schemas side by side and one that leads back into itself are not deep.
+        std::string wide =
+            R"({"$defs":{"n":{"type":"object","properties":{"next":{"anyOf":)"
+            R"([{"$ref":"#/$defs/n"},{"type":"null"}]}}}},"type":"object","properties":{)";
+        for (int i = 0; i < 1000; ++i) {
+            wide += (i == 0 ? "\"p" : ",\"p") + std::to_string(i) + R"(":{"$ref":"#/$defs/n"})";
+        }
+        if (!compiles(wide + "}}")) { failure = "a wide recursive schema is refused"; }
+    };
+#ifdef _WIN32
+    std::thread(check).join();
+#else
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 1U << 20);
+    pthread_t thread;
+    const auto body = [](void* work) -> void* {
+        (*static_cast<const decltype(check)*>(work))();
+        return nullptr;
+    };
+    require(pthread_create(&thread, &attributes, body,
+                           const_cast<void*>(static_cast<const void*>(&check))) == 0,
+            "no thread for the deep schemas");
+    pthread_join(thread, nullptr);
+    pthread_attr_destroy(&attributes);
+#endif
+    require(failure.empty(), failure.c_str());
+}
+
 int main() {
     try {
         std::vector<std::string> vocab(257);
@@ -281,6 +361,7 @@ int main() {
         test_schema_forms(compiler);
         test_string_formats(compiler);
         test_repeated_groups(compiler);
+        test_deep_schemas(compiler);
         const auto schema =
             R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["a","b"],"additionalProperties":false})";
         auto state          = compiler.compile({StructuredOutputKind::JsonSchema, schema});
