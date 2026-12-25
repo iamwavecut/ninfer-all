@@ -86,8 +86,7 @@ Tensor tensor(const BoundWeight& bound) {
 }
 
 ops::WeightInput input(const BoundWeight& bound) {
-    if (bound.uses.size() != 1 || bound.uses.front().hadamard_signs ||
-        bound.uses.front().input_columns) {
+    if (bound.uses.size() != 1 || !bound.uses.front().auxiliaries().empty()) {
         throw std::invalid_argument(bound.name + ": a DSpine projection needs one plain use");
     }
     const auto& use = bound.uses.front();

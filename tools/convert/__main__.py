@@ -32,6 +32,7 @@ from .sources.gguf import GGUFFile, open_gguf
 from .sources.lora import LoraSource
 from .sources.safetensors import SafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
+from .orbitquant import RECIPES as ORBITQUANT_RECIPES
 from .gemma4 import ARCHITECTURES as GEMMA4_ARCHITECTURES
 from .gemma4 import RECIPES as GEMMA4_RECIPES
 from .gemma4 import build_model as build_gemma4
@@ -184,7 +185,8 @@ def _layers(value: str):
 
 
 def _function(value: str):
-    recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
+    recipes = {**RECIPES, **TERNARY_RECIPES, **ORBITQUANT_RECIPES, **GGUF_RECIPES,
+               **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
                **INKLING2_RECIPES, **MUSE_GLIMMER_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES,
                **DEXTER_RECIPES}

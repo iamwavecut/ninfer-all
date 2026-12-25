@@ -301,6 +301,10 @@ public:
                 } else {
                     out.gate_up = ops::prepare_linear_weight(gate);
                     out.up      = ops::prepare_linear_weight(up);
+                    if (is_stq(out.gate_up.weight.qtype) || is_stq(out.up->weight.qtype)) {
+                        throw std::invalid_argument(
+                            "STQ gate and up projections must be the rows of one stored matrix");
+                    }
                 }
                 out.down = rotated_linear(w.down);
                 // A tensor-parallel rank holds gate and up as two parents: its share of the 17408

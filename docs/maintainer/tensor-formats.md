@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer's closed registry has the following persistent numeric formats in six categories.
+NInfer's closed registry has the following persistent numeric formats in these categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -19,6 +19,7 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | `int32` | direct signed integer | 32 | 32-bit two's-complement integer |
 | `fp16` | direct floating point | 16 | IEEE-754 binary16 |
 | `uint16` | direct unsigned integer | 16 | 16-bit unsigned word |
+| `int8` | direct signed integer | 8 | 8-bit two's-complement integer |
 
 Coded BF16 formats hold the same BF16 words in 12 bits each, in blocks along K ([3.7](#37-coded-bf16)):
 
@@ -57,6 +58,14 @@ The group-scaled floating-point weight format is OCP MXFP8:
 | Canonical name | Code | K group | Group scale | Full-group logical bits/weight |
 |---|---|---:|---|---:|
 | `mxfp8` | E4M3FN, 8 bits/weight | 32 | one E8M0 exponent byte/group | 8.25 |
+
+The trellis formats hold OrbitQuant's STQ weights ([3.9](#39-stq-trellis-tiles)):
+
+| Canonical name | Code | Row scale | Stored bits/weight |
+|---|---|---|---:|
+| `stq2_row_bf16` | 16 × 16 tiles, 2 bits/weight | one BF16 norm per row | 2 |
+| `stq3_row_bf16` | 16 × 16 tiles, 3 bits/weight | one BF16 norm per row | 3 |
+| `stq4_row_bf16` | 16 × 16 tiles, 4 bits/weight | one BF16 norm per row | 4 |
 
 GGUF block formats keep ggml's quantized blocks byte for byte, so a GGUF tensor imports without
 decoding or requantizing (`gguf_ptq1_0` is PrismML's ternary block: five base-3 digits a byte, one
@@ -286,6 +295,11 @@ sentinel. It carries words whose meaning belongs to the consuming tensor role: t
 an STQ matrix (DeepSeek-V4.1's STQ drafter), which no numeric conversion may produce or change;
 the converter takes them only from unsigned 16-bit source words.
 
+#### `int8`
+
+`int8` is an 8-bit two's-complement integer in `[-128, 127]` with no scale. It carries the signs of an
+RPBH rotation and the codes of its activation levels ([3.9](#39-stq-trellis-tiles)).
+
 #### Common direct-format rules
 
 For a direct tensor, every logical coordinate owns one independent word of the selected format.
@@ -465,6 +479,36 @@ FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a gro
 `scale * (sum(q a) + offset * sum(a)) * s`, both sums exact in INT32, for a token's activations
 `a = clamp(rtne(x / s), -127, 127)` and scale `s = fp16(max(max|x| / 127, 2^-24))`. The placement is
 [`row_blocks_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1).
+
+### 3.9 STQ trellis tiles
+
+`stq2_row_bf16`, `stq3_row_bf16` and `stq4_row_bf16` are the weights of an
+[OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package at 2, 3 and 4 bits. Both dimensions of
+`[N,K]` are multiples of 16. A tile of 16 rows and 16 columns is one circular bit stream; a window of
+15 or 16 bits hashes to a value `v[n,k]` of unit variance, as `orbitquant/stq_format.h` of the
+`orbitquant_stq` library defines it. Each row has a finite BF16 norm `r[n]`, and
+
+```text
+w_hat[n,k] = r[n] / sqrt(K) * v[n,k]
+```
+
+These are weights in a rotated basis. The product with an input row `x` is `w_hat * R(x)`, where `R`
+is one or two RPBH rounds. A round takes column `i` from input `permutation[i]`, multiplies it by
+`signs[i]` and applies the normalized Sylvester Walsh-Hadamard transform to each block of `block`
+columns. Two rounds have a BF16 row between them where the input is BF16, as in OrbitQuant.
+
+The rotated row is quantized to INT8, and the format fixes that arithmetic, as `gguf_*` does:
+
+- without a codebook, `a[k] = clamp(rtne(x[k] / s), -127, 127)` with `s = max|x| / 127` over the row;
+- with a codebook of 4 to 64 levels, `a[k]` is the code of the level whose cell holds
+  `x[k] / (norm(x) + eps)`, and the row's scale is `norm(x) * code_scale`.
+
+The integer sum over `K` is exact. The rotation and the codebook are
+[auxiliaries of the Use](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html), so matrices
+over one width share them. The rotation mixes all `K` columns: a matrix can be divided by rows, not
+by columns. The only layout is
+[`trellis_tiles_m16_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#52-trellis_tiles_m16_v1).
+The converter copies tiles and norms and does not encode them.
 
 ## 4. Grouped signed-integer tensor model
 

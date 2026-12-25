@@ -174,6 +174,43 @@ void column_tiles() {
     require(refused([&] { (void)weight_row_planes(region); }), "a tile has no rows to view");
 }
 
+// STQ tiles: sixteen rows of K columns take K * bits * 2 bytes together, and each row has a BF16
+// norm behind the tiles, so an attention head's rows are cut as whole tiles beside their norms.
+void trellis_tiles() {
+    const auto whole = stored(QType::STQ3_ROW_BF16, QuantLayout::TrellisTiles, {48, 32});
+    require(whole.code_bytes == 576 && whole.scale_offset == 768 && whole.bytes == 768 + 96,
+            "tiles of 3 bits a weight, then a norm per row on the next 256-byte boundary");
+    const ObjectSelection tiles{.rows = {{0, 16}, {32, 48}}, .columns = {{0, 32}}};
+    const auto piece = selected_geometry(whole, tiles);
+    require(piece.shape == std::vector<std::uint64_t>({32, 32}) &&
+                piece.layout == QuantLayout::TrellisTiles && piece.scale_offset == 512,
+            "a piece of whole tiles is in trellis tiles");
+    const auto runs = selected_runs(whole, tiles);
+    const std::vector<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> expected{
+        {0, 0, 192}, {384, 192, 192}, {768, 512, 32}, {832, 544, 32}};
+    require(runs.size() == expected.size(), "whole tiles and norms gather in one run a range");
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        require(std::tuple(runs[i].source, runs[i].destination, runs[i].bytes) == expected[i],
+                "a run of trellis tiles or their norms");
+    }
+    const auto refused = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::exception&) { return true; }
+        return false;
+    };
+    require(refused([&] { (void)selected_runs(whole, {.rows = {{8, 24}}, .columns = {{0, 32}}}); }),
+            "a row bound inside a tile is refused");
+    require(
+        refused([&] { (void)selected_geometry(whole, {.rows = {{0, 48}}, .columns = {{0, 16}}}); }),
+        "the rotation of the input leaves no columns to divide");
+    require(
+        refused([] { (void)stored(QType::STQ4_ROW_BF16, QuantLayout::TrellisTiles, {40, 32}); }),
+        "part of a tile is refused");
+    require(refused([] { (void)stored(QType::STQ4_ROW_BF16, QuantLayout::RowScale, {48, 32}); }),
+            "STQ weights are only in trellis tiles");
+}
+
 void coded_bf16_rows() {
     // 12-bit BF16 [3, 2560]: ten blocks of 256 values in 400 bytes, or eight of 320 in 496.
     const auto whole = stored(QType::BF16_C12_G256, QuantLayout::RowBlocks, {3, 2560});
@@ -438,6 +475,7 @@ int main() {
         vector_object();
         ggml_blocks();
         column_tiles();
+        trellis_tiles();
         coded_bf16_rows();
         row_split_layouts();
         fp8_layouts();

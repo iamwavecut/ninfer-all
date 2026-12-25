@@ -15,23 +15,27 @@ from .codecs.fp8_row import encode_fp8_row_interleaved, encode_fp8_row_scaled
 from .codecs.nvfp4 import encode_nvfp4
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
+    BF16,
     RowBlockFormat,
     DirectFormat,
     Fp8RowFormat,
     GgufFormat,
     Nvfp4Format,
     QuantFormat,
+    TrellisFormat,
     get_format,
 )
 from .layouts import (
     COLUMN_TILE_ROWS,
     COLUMN_TILES_M64_V1,
+    TRELLIS_TILE_ROWS,
     block_scale_geometry,
     gguf_blocks_geometry,
     row_blocks_geometry,
     row_scale_geometry,
     row_interleaved_geometry,
     row_split_geometry,
+    trellis_tiles_geometry,
 )
 from .schema import TensorObject
 from .writer import ArtifactWriter
@@ -81,6 +85,9 @@ class TensorOutput:
             )
         elif isinstance(self.format, Fp8RowFormat) and self.format.scale_dtype == "bf16":
             g = row_scale_geometry(self.format, obj.shape)
+            gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
+        elif isinstance(self.format, TrellisFormat):
+            g = trellis_tiles_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Nvfp4Format):
             g = block_scale_geometry(self.format, obj.shape)
@@ -179,6 +186,25 @@ class TensorOutput:
                     raise ValueError(f"{obj.id}: column tiles take whole tiles of rows")
                 data = encode_column_tiles(data, (rows, k))
             self.write_bytes(row_begin * g.row_bytes, data)
+        elif isinstance(self.format, TrellisFormat):
+            # Tiles and norms as the source stores them, a row's share of its 16 rows' tiles a row.
+            g = trellis_tiles_geometry(self.format, obj.shape)
+            row_bytes = k * self.format.bits // 8
+            if row_begin % TRELLIS_TILE_ROWS or rows % TRELLIS_TILE_ROWS:
+                raise ValueError(f"{obj.id}: trellis tiles take whole tiles of rows")
+            if codes.dtype != torch.uint8 or tuple(codes.shape) != (rows, row_bytes):
+                raise ValueError(
+                    f"{obj.id}: expected uint8 tile rows [{rows}, {row_bytes}], "
+                    f"got {codes.dtype} {tuple(codes.shape)}"
+                )
+            if scales.dtype != torch.bfloat16 or tuple(scales.shape) != (rows,):
+                raise ValueError(f"{obj.id}: expected one BF16 norm for each of {rows} rows")
+            if not torch.isfinite(scales).all() or (scales < 0).any():
+                raise ValueError(f"{obj.id}: row norms must be finite and nonnegative")
+            self.write_bytes(row_begin * row_bytes, codes.contiguous().numpy().tobytes())
+            self.write_bytes(
+                g.scale_plane_offset + row_begin * 2, encode_direct(scales, BF16)
+            )
         elif isinstance(self.format, Nvfp4Format):
             if row_begin % 128 or rows % 128 or weight_divisor is None:
                 raise ValueError(

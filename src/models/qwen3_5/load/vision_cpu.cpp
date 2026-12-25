@@ -295,7 +295,7 @@ load_cpu_vision(artifact::Binder& binder, const VisionConfig& config, const Text
                                 const std::string& input) {
         for (const auto& [role, auxiliary] : binder.use(name, input).auxiliaries) {
             (void)auxiliary;
-            if (role == "hadamard_signs" || role == "input_columns") {
+            if (role == "hadamard_signs" || role == "input_columns" || role == "rpbh_permutation") {
                 throw artifact::ArtifactError(name + "@" + input + ": the CPU Vision residency " +
                                               "cannot apply " + role + "; use a device residency");
             }

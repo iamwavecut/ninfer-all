@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <iostream>
 
 namespace {
@@ -92,6 +93,40 @@ struct ModelFixture {
                 use["auxiliaries"]["input_columns"] = {{"object", "gather"}};
             }
         }
+    }
+
+    // The input basis of an STQ matrix over `width` columns on the Use `name`@`input`: two reversed
+    // rounds, alternating signs and, with `levels`, an activation codebook.
+    void rpbh(const std::string& name, const std::string& input, std::uint64_t width,
+              std::uint64_t block, std::uint64_t levels = 0) {
+        const auto add = [&](const std::string& role, std::vector<std::uint64_t> shape,
+                             QType format, int bytes, const auto& word) {
+            tensor(role, shape, format);
+            const auto offset   = file.root["objects"].back()["offset"].get<std::size_t>();
+            std::uint64_t count = 1;
+            for (const auto extent : shape) { count *= extent; }
+            for (std::uint64_t i = 0; i < count; ++i) {
+                put_word(file.payload, offset + bytes * i, word(i), bytes);
+            }
+            for (auto& use : file.root["uses"]) {
+                if (use["parameter"] == name && use["input"] == input) {
+                    use["auxiliaries"][role] = {{"object", role}};
+                }
+            }
+        };
+        add("rpbh_permutation", {2, width / block, block}, QType::INT32, 4,
+            [&](std::uint64_t i) { return width - 1 - i % width; });
+        add("rpbh_signs", {2, width / block, block}, QType::INT8, 1,
+            [](std::uint64_t i) { return i % 2 ? 0xFFU : 1U; });
+        if (levels == 0) { return; }
+        add("activation_codebook", {levels + 1}, QType::FP32, 4, [&](std::uint64_t i) {
+            return std::bit_cast<std::uint32_t>(i + 1 < levels    ? float(i) - float(levels) / 2
+                                                : i + 1 == levels ? 0.25F
+                                                                  : 1e-6F);
+        });
+        add("activation_codes", {levels}, QType::INT8, 1, [&](std::uint64_t i) {
+            return static_cast<std::uint8_t>(int(i) * 4 - int(levels) * 2);
+        });
     }
 
     explicit ModelFixture(std::uint64_t intermediate = 24, QType down = QType::Q6_G64_FP16,
@@ -412,6 +447,101 @@ void input_gathers() {
         "a native linear accepted an input gather it does not read");
 }
 
+// An STQ matrix's Use carries the basis its input is rotated into (Weight::rpbh).
+void rpbh_inputs() {
+    const std::string down    = "text/layers/0/mlp/down";
+    const std::string product = "text/layers/0/mlp/product";
+    const auto load           = [&](const auto& edit) {
+        ModelFixture fixture(32, QType::STQ4_ROW_BF16, QuantLayout::TrellisTiles);
+        fixture.rpbh(down, product, 32, 16, 16);
+        edit(fixture);
+        fixture.file.write();
+        artifact::Reader reader(fixture.file.entry);
+        const auto plan = qwen::plan_load(reader);
+        const auto& ffn = std::get<qwen::DenseWeights>(plan.weights().text.layers[0].ffn);
+        return plan.uses(ffn.down)[0].rpbh;
+    };
+    const auto basis = load([](ModelFixture&) {});
+    require(basis && basis->rounds == 2 && basis->block == 16 && basis->levels == 16 &&
+                basis->code_scale == 0.25F && basis->eps == 1e-6F && basis->codebook &&
+                basis->codes,
+            "an STQ matrix lost its input basis");
+    const auto offset = [](ModelFixture& fixture, const std::string& id) {
+        for (const auto& object : fixture.file.root["objects"]) {
+            if (object["id"] == id) { return object["offset"].get<std::size_t>(); }
+        }
+        throw std::runtime_error("no object " + id);
+    };
+    rejects(
+        [&] {
+            (void)load([&](ModelFixture& f) {
+                put_word(f.file.payload, offset(f, "rpbh_permutation"), 0, 4);
+            });
+        },
+        "a repeated column in an RPBH round was accepted");
+    rejects(
+        [&] {
+            (void)load(
+                [&](ModelFixture& f) { put_word(f.file.payload, offset(f, "rpbh_signs"), 2, 1); });
+        },
+        "an RPBH sign other than 1 and -1 was accepted");
+    rejects(
+        [&] {
+            (void)load([&](ModelFixture& f) {
+                put_word(f.file.payload, offset(f, "activation_codebook"), 0x42c80000, 4);
+            });
+        },
+        "unsorted boundaries of an activation codebook were accepted");
+    rejects(
+        [&] {
+            (void)load([&](ModelFixture& f) {
+                for (auto& use : f.file.root["uses"]) {
+                    if (use["parameter"] == down) { use["auxiliaries"].erase("rpbh_signs"); }
+                }
+            });
+        },
+        "an RPBH rotation without signs was accepted");
+    rejects(
+        [&] {
+            (void)load([&](ModelFixture& f) {
+                for (auto& use : f.file.root["uses"]) {
+                    if (use["parameter"] == down) { use.erase("auxiliaries"); }
+                }
+            });
+        },
+        "an STQ matrix was loaded without its input basis");
+    rejects(
+        [&] {
+            ModelFixture fixture(32);
+            fixture.rpbh(down, product, 32, 16);
+            fixture.file.write();
+            artifact::Reader reader(fixture.file.entry);
+            (void)qwen::plan_load(reader);
+        },
+        "a native matrix was loaded with an input basis");
+
+    // The Op takes the basis with an STQ matrix, and only with one.
+    const std::array<std::uint64_t, 2> shape{128, 64};
+    const auto tiles  = weight_geometry(QType::STQ4_ROW_BF16, QuantLayout::TrellisTiles, shape);
+    const auto native = weight_geometry(QType::Q6_G64_FP16, QuantLayout::RowSplit, shape);
+    std::vector<std::byte> bytes(std::max(tiles.bytes, native.bytes));
+    const WeightParent tiles_parent{tiles, bytes.data(), 0.0F};
+    const WeightParent native_parent{native, bytes.data(), 0.0F};
+    ops::WeightInput input{{{128, 64}, {{&tiles_parent, 0, 8192}}}, ops::LinearPolicy::AllowA8};
+    rejects<std::invalid_argument>([&] { (void)ops::prepare_linear_weight(input); },
+                                   "an STQ matrix was accepted without its input basis");
+    const std::vector<std::int32_t> permutation(64);
+    const std::vector<std::int8_t> signs(64, 1);
+    input.rpbh = RpbhInput{
+        .permutation = permutation.data(), .signs = signs.data(), .rounds = 1, .block = 64};
+    require(ops::prepare_linear_weight(input).weight.rpbh == input.rpbh,
+            "an STQ matrix lost its input basis in the Op");
+    ops::WeightInput other{{{128, 64}, {{&native_parent, 0, 8192}}}, ops::LinearPolicy::A16Only};
+    other.rpbh = input.rpbh;
+    rejects<std::invalid_argument>([&] { (void)ops::prepare_linear_weight(other); },
+                                   "a native linear accepted an input basis it does not read");
+}
+
 // A dense GGUF release may keep an untied BF16 output head beside its block-format token table: the
 // head binds as BF16 with its Use, the table as GGUF blocks.
 void bf16_head_beside_gguf_blocks() {
@@ -560,6 +690,7 @@ int main() {
         logical_data_and_instances();
         native_uses();
         input_gathers();
+        rpbh_inputs();
         bf16_head_beside_gguf_blocks();
         automatic_embedding_residency();
         drafters_need_the_official_vocabulary();

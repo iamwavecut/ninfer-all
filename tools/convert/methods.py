@@ -18,12 +18,13 @@ import torch
 from tools.artifact.formats import (
     ROW_BLOCK_FORMATS,
     GGUF_FORMATS,
+    TRELLIS_FORMATS,
     DirectFormat,
     QuantFormat,
     get_format,
     valid_positive_fp32_word,
 )
-from tools.artifact.layouts import COLUMN_TILE_ROWS, COLUMN_TILES_M64_V1
+from tools.artifact.layouts import COLUMN_TILE_ROWS, COLUMN_TILES_M64_V1, TRELLIS_TILE_ROWS
 from tools.artifact.schema import TensorSpec
 from tools.artifact.tensor_output import TensorOutput
 
@@ -160,6 +161,7 @@ _DIRECT_DTYPES = {
     "int32": torch.int32,
     "fp16": torch.float16,
     "uint16": torch.uint16,
+    "int8": torch.int8,
 }
 
 
@@ -409,17 +411,28 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
 
 
 def import_encoded(request: PrepareRequest) -> PreparedMethod:
-    """Preserve compatible FP8/NVFP4/T2/Q2/Q8/MXFP8/GGUF/row block source codes, scales, weight
+    """Preserve compatible FP8/NVFP4/T2/Q2/Q8/MXFP8/STQ/GGUF/row block source codes, scales, weight
     divisor and stored input order."""
     if (
         request.target.format not in ("nvfp4", "fp8_e4m3fn_row_bf16", "fp8_e4m3fn_row_fp16",
                                       "t2_g128_fp16", "q2_g64_fp16", "q8_g32_fp16", "mxfp8")
         and request.target.format not in GGUF_FORMATS
         and request.target.format not in ROW_BLOCK_FORMATS
+        and request.target.format not in TRELLIS_FORMATS
     ) or len(request.target.shape) != 2:
         raise ValueError("import_encoded requires a known encoded matrix target")
     _preflight(request, values=False)
     auxiliaries = {}
+    # Rows are read and written in whole tiles where the layout has them.
+    tile = (
+        128
+        if request.target.format == "nvfp4"
+        else COLUMN_TILE_ROWS
+        if request.target.layout == COLUMN_TILES_M64_V1.name
+        else TRELLIS_TILE_ROWS
+        if request.target.format in TRELLIS_FORMATS
+        else 1
+    )
     # The sources of one parent read one activation tensor, which is quantised once, and the
     # consumer holds one `input_scale_divisor` for the whole plane - so exactly one of their
     # calibrated divisors can survive. It cancels in the GEMM's alpha, so the choice only decides
@@ -444,7 +457,10 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
         source = item.source
         if source.read_encoded is None:
             raise ValueError(f"{item.parameter}: encoded rows are unavailable")
-        first = source.read_encoded(0, 1)
+        # A tile of a source's rows is readable only whole in the trellis layout.
+        first = source.read_encoded(
+            0, TRELLIS_TILE_ROWS if request.target.format in TRELLIS_FORMATS else 1
+        )
         if first.format != request.target.format:
             raise ValueError(
                 f"{item.parameter}: source {first.format} differs from target {request.target.format}"
@@ -473,14 +489,6 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
             for parameter, input_name in item.uses:
                 auxiliaries[(parameter, input_name, "input_columns")] = gather
     n = request.target.shape[0]
-    # Rows are written in whole tiles where the layout has them.
-    tile = (
-        128
-        if request.target.format == "nvfp4"
-        else COLUMN_TILE_ROWS
-        if request.target.layout == COLUMN_TILES_M64_V1.name
-        else 1
-    )
     chunk = max(tile, request.rows_per_chunk // tile * tile)
 
     def produce(output):

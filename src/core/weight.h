@@ -29,9 +29,13 @@ enum class QuantLayout : std::uint16_t {
     // so that a product reads only the columns whose inputs are not zero. A tile takes the bytes
     // its rows take in GgufBlocks, at the same offset.
     ColumnTiles = 8,
+    // An STQ matrix: its 16 x 16 tiles, the tiles of 16 consecutive rows together from the first
+    // column to the last, then one BF16 norm per row.
+    TrellisTiles = 9,
 };
 
-inline constexpr int kColumnTileRows = 64;
+inline constexpr int kColumnTileRows  = 64;
+inline constexpr int kTrellisTileRows = 16;
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the
 // prefill kernels need (measured flat from 2 to 64 in tools/w4a8_marlin_probe.cu), and it is the
@@ -46,6 +50,24 @@ static_assert((1 << kRowSplitPanelShift) == kRowSplitPanelRows,
 [[nodiscard]] constexpr int row_split_panel_shift(QuantLayout layout) {
     return layout == QuantLayout::RowSplitPanel ? kRowSplitPanelShift : 0;
 }
+
+// The basis and the quantization of an STQ matrix's input, on the device that holds the matrix:
+// `rounds` RPBH rotations (OrbitQuant's permutation, signs and block Hadamard transform) one after
+// the other, then INT8 codes: with a codebook, a row over its norm in `levels` cells whose codes
+// stand for code * code_scale; without one, the row over its largest magnitude / 127.
+struct RpbhInput {
+    const std::int32_t* permutation = nullptr; // [rounds, K]
+    const std::int8_t* signs        = nullptr; // [rounds, K], 1 or -1
+    std::int32_t rounds             = 0;
+    std::int32_t block              = 0;       // a power of two that divides K
+    const float* boundaries         = nullptr; // [levels - 1], ascending
+    const std::int8_t* codes        = nullptr; // [levels]
+    std::int32_t levels             = 0;       // 0 without a codebook
+    float code_scale                = 1.0F;
+    float eps                       = 0.0F; // added to a row's norm
+
+    friend bool operator==(const RpbhInput&, const RpbhInput&) = default;
+};
 
 struct Weight {
     const void* payload            = nullptr;
@@ -93,6 +115,9 @@ struct Weight {
     // A GGUF NVFP4 matrix's own FP32 factor (`<name>.scale`): its products are multiplier * (W x).
     // The GGUF kernels multiply every FP32 row sum by it; 1 for every other matrix.
     float multiplier = 1.0F;
+
+    // The input basis of an STQ matrix; empty for every other matrix.
+    RpbhInput rpbh{};
 };
 
 } // namespace ninfer
