@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -423,6 +424,28 @@ void test_unlisted_formats_are_refused() {
     expect_invalid_media([&] { (void)decode::decode_image(tiff, {}); }, "pixels.tiff");
 }
 
+// A text that names other files is no media: an FFmpeg that knows playlists would open the picture
+// it names in the working directory.
+void test_playlists_are_refused() {
+    namespace decode                      = ninfer::media::decode;
+    const std::vector<std::uint8_t> image = read_fixture("pixels.png");
+    {
+        std::ofstream file("playlist-picture.png", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(image.data()), std::streamsize(image.size()));
+    }
+    for (const std::string_view text :
+         {"ffconcat version 1.0\nfile playlist-picture.png\n",
+          "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nplaylist-picture.png\n#EXT-X-ENDLIST\n",
+          "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\n"
+          "m=video 50000 RTP/AVP 96\na=rtpmap:96 H264/90000\n"}) {
+        const std::vector<std::uint8_t> bytes(text.begin(), text.end());
+        expect_invalid_media([&] { (void)decode::decode_image(bytes, {}); }, text.substr(0, 8));
+        expect_invalid_media([&] { (void)decode::decode_video(bytes, {}, 6.0, 1, 64); },
+                             text.substr(0, 8));
+    }
+    std::remove("playlist-picture.png");
+}
+
 #endif // _WIN32
 
 #ifndef _WIN32
@@ -799,6 +822,7 @@ int main() {
         test_transparent_pictures();
         test_exif_orientation(read_fixture("pixels.png"));
         test_unlisted_formats_are_refused();
+        test_playlists_are_refused();
 #endif
 #ifdef NINFER_MEDIA_NATIVE_PNG
         test_png_decoders();

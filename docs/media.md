@@ -80,7 +80,8 @@ these formats ([`cmake/NinferFFmpeg.cmake`](../cmake/NinferFFmpeg.cmake)):
 Decoding ignores audio tracks. A file in another format returns HTTP 400 `invalid_media`.
 `tests/test_media_decode.cpp` decodes a sample of each listed format and refuses AVI, FFV1 video
 in Matroska and TIFF. The Windows archives decode through the FFmpeg DLLs they ship, which come from
-vcpkg and have a different set of formats; PNG images decode without FFmpeg there.
+vcpkg and read more formats; PNG images decode without FFmpeg there. On every build a file must hold
+its own pixels: a playlist or another text that names files or addresses gets the same HTTP 400.
 
 A JPEG, PNG or WebP image with an Exif orientation reaches the model upright, as a viewer shows it.
 A transparent image or animation reaches it over white, on every platform.
