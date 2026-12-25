@@ -933,6 +933,19 @@ projection and another type in the other, whose misses all go to the GPU.
 [`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill) leaves
 matrices and experts in ggml blocks as they are.
 
+ISTA-DASLab's IQ3_S beside the MXFP4 artifact on RTX 4090 cards (450 W, PCIe 4.0 x16, December 25,
+2026), 256 greedy tokens after a prompt of 4,075, tok/s:
+
+| Experts | File | Prompt | Decode | Decode with MTP |
+|---|---|---:|---:|---:|
+| host memory, one card | IQ3_S | 4,440 | 162.8 | 326.9 |
+| | MXFP4 | 3,460 | 110.9 | 203.1 |
+| two cards, `--tensor-parallel` | IQ3_S | 8,040 | 213.3 | 479.6 |
+
+The MXFP4 artifact does not fit two cards of 24 GB. A greedy answer to a short prompt was the same with the
+experts of IQ3_S on two cards, in host memory and on disk, with MTP and without it. Over 14,211 tokens
+of Wikipedia text its perplexity is 5.143, that of the MXFP4 artifact 4.941.
+
 ### Edited releases
 
 The `mistral5_mxfp4` command above converts a release with the Preview's tensors and files, such as
