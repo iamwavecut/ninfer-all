@@ -8517,8 +8517,7 @@ struct Executor::Impl {
 
     // The calls over `t` columns of an Op whose route changes with the width: f(first, count). An
     // exact wide pass (exact_wide) takes kVectorTokens columns a call, each column on a decode
-    // step's route: a wider hyper-connection call multiplies BF16 activations on the tensor cores,
-    // a wider recurrence takes the prompt kernels.
+    // step's route: a wider recurrence takes the prompt kernels.
     template <typename F>
     void step_columns(std::int32_t t, F&& f) const {
         if (!exact_wide || t <= kVectorTokens) {
@@ -8530,43 +8529,27 @@ struct Executor::Impl {
         }
     }
 
-    // ops::hyper_connection_write of a stack [h, hc, t] over step_columns.
-    void hc_write(const Tensor& stack, const Tensor& y, const Tensor& inject,
-                  cudaStream_t s) const {
-        step_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
-            Tensor part = stack.slice(2, c, n);
-            ops::hyper_connection_write(part, y.slice(1, c, n), inject.slice(1, c, n), s);
-        });
-    }
-
     // A second sequence entering a decode round must not change how the first
-    // sequence sums its hyper-connections. Target verification follows decode.
+    // sequence sums its hyper-connections. Target verification follows decode, and the columns of
+    // an exact wide pass (exact_wide) do in one call.
     [[nodiscard]] ops::HyperConnectionOrder hc_order() const {
-        return !prompt_weights()
-                   ? ops::HyperConnectionOrder::Decode
-                   : ops::HyperConnectionOrder::Profiled;
+        return exact_wide          ? ops::HyperConnectionOrder::DecodeColumns
+               : !prompt_weights() ? ops::HyperConnectionOrder::Decode
+                                   : ops::HyperConnectionOrder::Profiled;
     }
 
     // ops::hyper_connection_read of a stack [h, hc, t] into `mixed`, after the pending write of
     // `y` with `inject`'s old values when given (ops::hyper_connection_write_read, which needs
-    // `inject`), over step_columns.
-    void hc_read(const Tensor& stack, const Tensor* y, const ops::HyperConnectionWeights& weights,
+    // `inject`).
+    void hc_read(Tensor& stack, const Tensor* y, const ops::HyperConnectionWeights& weights,
                  WorkspaceArena& ws, Tensor& mixed, Tensor* inject, cudaStream_t s) const {
-        step_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
-            Tensor part = stack.slice(2, c, n);
-            Tensor out  = mixed.slice(1, c, n);
-            std::optional<Tensor> inject_part;
-            if (inject != nullptr) { inject_part = inject->slice(1, c, n); }
-            Tensor* const into = inject_part ? &*inject_part : nullptr;
-            if (y != nullptr) {
-                ops::hyper_connection_write_read(part, y->slice(1, c, n), inject_part.value(),
-                                                 weights, config.rms_norm_eps, ws, out, into, s,
-                                                 hc_order());
-            } else {
-                ops::hyper_connection_read(part, weights, config.rms_norm_eps, ws, out, into, s,
-                                           hc_order());
-            }
-        });
+        if (y != nullptr) {
+            ops::hyper_connection_write_read(stack, *y, *inject, weights, config.rms_norm_eps, ws,
+                                             mixed, inject, s, hc_order());
+        } else {
+            ops::hyper_connection_read(stack, weights, config.rms_norm_eps, ws, mixed, inject, s,
+                                       hc_order());
+        }
     }
 
     // Queues one segment of the pass for the parts' `t` tokens on its rank's stream; with `head`,
@@ -8634,12 +8617,12 @@ struct Executor::Impl {
             const bool ahead      = reads_ahead && !kv_only && read_ahead(i);
             // The loop adapter works on the completed stack.
             if (loop_enters(plan)) {
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 loop_enter(plan, rank, rank.stack, t, rank.loop);
             }
             if (plan.ple) {
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 for (std::size_t k = 0; k < parts.size(); ++k) {
                     LayerState& state = parts[k].sequence->layers[i];
@@ -8687,19 +8670,19 @@ struct Executor::Impl {
             rank.side.read_ahead = false;
             pending              = true;
             if (loop_exits(plan)) {
-                hc_write(stack, moe_out, inject, rank.stream);
+                ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
                 pending = false;
                 loop_exit(plan, rank, rank.stack, t, rank.loop, pass_lanes(rank, 0, t));
             }
             if (taps(i)) {
                 // The DFlash2 tap reads the completed stack, which takes the deferred write's
                 // rounding now.
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 capture_tap(rank, rank.stack, i);
             }
         }
-        if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+        if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
         for (std::size_t lane = 0; lane < rank.ahead.size(); ++lane) {
             // A capture ends with every stream it forked joined.
             if (!ahead_forked[lane]) { continue; }
@@ -8966,7 +8949,7 @@ struct Executor::Impl {
             }
         }
         const std::size_t first_row = branch_origin != nullptr ? 0 : std::size_t(t - n);
-        const Tensor last(rank.stack + std::size_t(hc) * h * first_row, DType::FP32, {h, hc, n});
+        Tensor last(rank.stack + std::size_t(hc) * h * first_row, DType::FP32, {h, hc, n});
         Tensor head_mixed(rank.mixed, DType::BF16, {h, n});
         auto scope = rank.workspace->scope();
         hc_read(last, nullptr, mixer.weights(), *rank.workspace, head_mixed, nullptr, rank.stream);
