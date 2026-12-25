@@ -1378,8 +1378,8 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
 }
 
 bool moe_experts_gguf_wide_supported(const GgufMoeWeights& banks, std::int32_t tokens) {
-    if (tokens <= kVectorTokens || tokens > kGgufMoeWideTokens || !banks.device_resident ||
-        banks.input_signs != nullptr || banks.middle_signs != nullptr ||
+    if (tokens <= kVectorTokens || tokens > kGgufMoeWideTokens || banks.experts > kExperts ||
+        !banks.device_resident || banks.input_signs != nullptr || banks.middle_signs != nullptr ||
         !moe_experts_gguf_decode_supported(banks, kVectorTokens) || tensor_core(banks)) {
         return false;
     }

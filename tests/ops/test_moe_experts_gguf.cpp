@@ -920,7 +920,7 @@ int run_case(const Case& c, std::uint32_t seed) {
             // The wide form must equal calls of up to eight tokens bit for bit: the call's routes,
             // the even experts' alone (the other entries negative), and routes over five experts,
             // each of more than eight pairs; the shared expert on the call's stream or a side
-            // stream, or none.
+            // stream, or none. A form with the side stream is captured and replayed twice.
             ops::GgufMoeSide side;
             check(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking), "side stream");
             check(cudaEventCreateWithFlags(&side.fork, cudaEventDisableTiming), "fork event");
@@ -961,8 +961,32 @@ int run_case(const Case& c, std::uint32_t seed) {
                          {static_cast<const ops::GgufMoeSide*>(nullptr),
                           static_cast<const ops::GgufMoeSide*>(&side)}) {
                         check(cudaMemset(d_y.p, 0xff, got.size() * 4), "clear y");
-                        ops::moe_experts_gguf_wide(t_m, t_routed, t_w, with_shared ? &t_s : nullptr,
-                                                   banks, wide_workspace, t_y, nullptr, beside);
+                        const auto call = [&](cudaStream_t stream) {
+                            ops::moe_experts_gguf_wide(t_m, t_routed, t_w,
+                                                       with_shared ? &t_s : nullptr, banks,
+                                                       wide_workspace, t_y, stream, beside);
+                        };
+                        if (beside == nullptr) {
+                            call(nullptr);
+                        } else {
+                            cudaGraph_t graph      = nullptr;
+                            cudaGraphExec_t replay = nullptr;
+                            cudaStream_t capturing = nullptr;
+                            check(cudaStreamCreateWithFlags(&capturing, cudaStreamNonBlocking),
+                                  "capture stream");
+                            check(cudaStreamBeginCapture(capturing, cudaStreamCaptureModeRelaxed),
+                                  "begin capture");
+                            call(capturing);
+                            check(cudaStreamEndCapture(capturing, &graph), "end capture");
+                            check(cudaGraphInstantiateWithFlags(&replay, graph, 0), "graph");
+                            for (int run = 0; run < 2; ++run) {
+                                check(cudaGraphLaunch(replay, capturing), "replay");
+                            }
+                            check(cudaStreamSynchronize(capturing), "replays");
+                            check(cudaGraphExecDestroy(replay), "graph");
+                            check(cudaGraphDestroy(graph), "graph");
+                            check(cudaStreamDestroy(capturing), "capture stream");
+                        }
                         check(cudaDeviceSynchronize(), "a wide call");
                         d_y.copy_to_host(wide.data(), wide.size() * 4);
                         std::size_t differ = 0;
@@ -971,7 +995,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                         }
                         std::cout << (differ == 0 ? "OK   " : "FAIL ") << c.name << " T=" << tokens
                                   << ", " << routes << (with_shared ? ", shared" : "")
-                                  << (beside != nullptr ? " on a side stream" : "")
+                                  << (beside != nullptr ? " on a side stream, replayed" : "")
                                   << ": the wide form differs from calls of eight tokens in "
                                   << differ << " of " << got.size() << " outputs\n";
                         failures += differ == 0 ? 0 : 1;
