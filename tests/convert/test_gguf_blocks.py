@@ -561,18 +561,61 @@ def test_an_mxfp4_scale_outside_binary16_is_refused(exponent):
         gguf_blocks.mxfp4_as_q8_0(blocks)
 
 
-def test_rotated_prismml_gguf_is_refused(tmp_path):
-    # PrismML's ternary GGUFs store Hadamard-rotated rows; only bonsai2_27b_ternary adds the
-    # signs that restore them.
-    path = tmp_path / "prism.gguf"
-    write_gguf(
-        path,
-        {"general.architecture": "qwen35", "prism.hadamard.version": 1},
-        [("w", (1, 32), TYPE_Q8_0, bytes(34))],
-    )
-    with GGUFFile(path) as gguf:
-        with pytest.raises(ValueError, match="bonsai2_27b_ternary"):
-            gguf_blocks.validate(gguf)
+def test_a_rotated_token_table_names_its_recipe():
+    # Ternary Bonsai also rotates the token table, whose rows bonsai2_27b_ternary restores.
+    gguf = _header(TYPE_Q8_0)
+    gguf.kv |= {"prism.hadamard.inverse_weight_names": ["token_embd.weight"]}
+    with pytest.raises(ValueError, match="bonsai2_27b_ternary"):
+        gguf_blocks.validate(gguf)
+
+
+def test_a_rotated_text_tower_rotates_every_projection():
+    # Loyal 6GB: 400 TQ1_0 matrices, the head and the token table in plain k-quant blocks, and a
+    # block count that includes an MTP block the file does not hold.
+    from dataclasses import replace
+
+    from tools.convert.rotated_gguf import HEADER
+    from tools.convert.sources.gguf import TYPE_TQ1_0
+
+    gguf = _header(TYPE_Q8_0)
+    names = [name for name in gguf.tensors if name.startswith("blk.") and name.endswith((
+        "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", "attn_q.weight", "attn_k.weight",
+        "attn_v.weight", "attn_output.weight", "attn_qkv.weight", "attn_gate.weight",
+        "ssm_out.weight"))]
+    assert len(names) == 400
+    for name in names:
+        gguf.tensors[name] = replace(gguf.tensors[name], type_id=TYPE_TQ1_0)
+    gguf.info = gguf.tensors.__getitem__
+    gguf.stored_type = lambda name: gguf.tensors[name].type_id
+    widths = [5120, 6144, 17408]
+    gguf.kv |= HEADER | {
+        "qwen35.block_count": gguf_blocks.LAYERS + 1, "qwen35.nextn_predict_layers": 1,
+        "prism.hadamard.sign_mode": "explicit-post", "prism.hadamard.weight_names": names,
+        "prism.hadamard.sign_widths": widths, "prism.hadamard.gdn_v_grouped": True,
+        "prism.hadamard.sign_values": [-1] * sum(widths)}
+    rotation = gguf_blocks.text_rotation(gguf)
+    assert sorted(rotation.signs) == sorted(rotation.folded) == widths
+    assert all(bool((signs == 1).all()) for signs in rotation.signs.values())
+    for change in ({"prism.hadamard.weight_names": names[1:]},
+                   {"prism.hadamard.weight_names": names + ["blk.0.ssm_alpha.weight"]},
+                   {"prism.hadamard.gdn_v_grouped": False}):
+        gguf.kv |= change
+        with pytest.raises(ValueError):
+            gguf_blocks.text_rotation(gguf)
+        gguf.kv |= {"prism.hadamard.weight_names": names, "prism.hadamard.gdn_v_grouped": True}
+    gguf.kv |= {"prism.hadamard.weight_names": names + ["output.weight"],
+                "prism.hadamard.sign_mode": "identity"}
+    assert "output.weight" in gguf_blocks.text_rotation(gguf).names
+
+
+def test_a_block_count_may_include_the_absent_mtp_block():
+    gguf = _header(TYPE_Q8_0)
+    gguf_blocks.validate(gguf)
+    gguf.kv |= {"qwen35.block_count": gguf_blocks.LAYERS + 1}
+    with pytest.raises(ValueError, match="65 blocks"):
+        gguf_blocks.validate(gguf)
+    gguf.kv |= {"qwen35.nextn_predict_layers": 1}
+    gguf_blocks.validate(gguf)
 
 
 def test_rotated_and_trellis_matrices_stay_with_the_recipes_that_read_them(tmp_path):

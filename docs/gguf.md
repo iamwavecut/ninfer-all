@@ -36,11 +36,12 @@ multiplied by the BF16 activation with FP32 sums. An `F16` or `F32` matrix with 
 does not hold stops the conversion. A block with BF16 experts keeps its calls' activations in BF16.
 A token table may have any stored type: its rows are decoded as they are read.
 
-The converter reads three more types as another one that holds the same values, bit for bit:
+The converter reads these types as another one that holds the same values, bit for bit:
 
 | GGUF type | Stored as | Why the values are the same |
 |---|---|---|
 | `TQ1_0`, `TQ2_0` (256 ternary values, one binary16 scale) | `Q2_0` | the codes -1, 0 and 1 exist in Q2_0, and each of its four 64-value blocks repeats the scale |
+| The same in a Hadamard-rotated text tower | `PTQ1_0` | two blocks of 128 values repeat the scale ([rotated ternary releases](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-rotated-ternary-gguf)) |
 | `PTQ1_0` in routed-expert banks | `Q2_0` | the same, two blocks for 128 values; dense PTQ1_0 matrices keep their blocks |
 | `F8_E4M3` | BF16; an n-gram or Engram table as `fp8_e4m3fn_row_fp16` rows | BF16 holds every finite E4M3 value; a table row keeps its codes with a scale of one, about half of BF16's bytes |
 

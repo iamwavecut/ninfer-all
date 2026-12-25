@@ -14,6 +14,10 @@ move without re-quantising. Its encoded rows keep the stored order, and their im
 of the grouped activation. Its values, like every source's, are in the grouped order, so a recipe
 that re-quantises ``ssm_out`` writes grouped columns and no gather.
 
+A GGUF whose text projections are Hadamard-rotated (``prism.hadamard.*``, ``rotated_gguf``) keeps
+them so, with the signs on their Uses. Its ``TQ1_0`` and ``TQ2_0`` matrices become PTQ1_0 blocks of
+the same values, its ``ssm_out`` already has grouped columns.
+
 The GDN controls ``ssm_alpha`` and ``ssm_beta`` are BF16 operands of the Engine. Exporters store
 them as BF16 words or as Q8_0 blocks (Underdog-Saluki and similar releases), whose values are
 rounded to BF16: the one place a stored value changes.
@@ -43,6 +47,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
+from .rotated_gguf import (TERNARY_TYPES, Rotation, is_rotated, read_rotation, ternary_rows)
 from .sources.gguf import (TYPE_BF16, TYPE_F8_E4M3, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, GGUFFile,
                            decode_ptq1_0)
 from .sources.logical import EncodedRows, LogicalSource, array_source, select_rows
@@ -68,6 +73,7 @@ from .ternary import (
     attention_rows,
     full_attention,
     rows,
+    sign_auxiliary,
     untile,
     untiled_rows,
 )
@@ -251,9 +257,10 @@ def has_mtp(gguf: GGUFFile) -> bool:
 def validate(gguf: GGUFFile) -> None:
     """Refuse any GGUF that is not a dense Qwen3.5/3.8-27B text tower of stored block types."""
 
-    if any(key.startswith("prism.hadamard.") for key in gguf.kv):
+    if gguf.kv.get("prism.hadamard.inverse_weight_names"):
         raise ValueError(
-            f"{gguf.path}: a Hadamard-rotated PrismML GGUF converts with bonsai2_27b_ternary"
+            f"{gguf.path}: a GGUF with a Hadamard-rotated token table (Ternary Bonsai) converts "
+            "with bonsai2_27b_ternary"
         )
     for key, expected in EXPECTED_HEADER.items():
         if gguf.kv.get(key) != expected:
@@ -262,7 +269,9 @@ def validate(gguf: GGUFFile) -> None:
             )
     mtp = has_mtp(gguf)
     blocks = gguf.kv.get("qwen35.block_count")
-    if blocks != LAYERS + (1 if mtp else 0):
+    # An exporter may count the MTP block without storing it.
+    counted = mtp or gguf.kv.get("qwen35.nextn_predict_layers") == 1
+    if blocks != LAYERS + mtp and not (counted and blocks == LAYERS + 1):
         raise ValueError(f"{gguf.path}: {blocks} blocks, expected {LAYERS} (+1 for MTP)")
     expected = expected_tensors(mtp, stored_vocabulary(gguf))
     if set(gguf.tensors) != set(expected):
@@ -293,6 +302,28 @@ def validate(gguf: GGUFFile) -> None:
             )
     if gguf.truncated():
         raise ValueError(f"{gguf.path}: the data section is truncated")
+
+
+def text_rotation(gguf: GGUFFile) -> Rotation | None:
+    """The Hadamard rotation of the GGUF's text projections, all of them (the output head may stay
+    plain), or None. The mixer inputs and the MLP input are rotated once for the matrices that read
+    them."""
+
+    if not is_rotated(gguf):
+        return None
+    rotation = read_rotation(gguf)
+    projections = {
+        name for name, (shape, _) in expected_tensors(False).items()
+        if name.startswith("blk.") and len(shape) == 2
+        and not name.endswith(("ssm_alpha.weight", "ssm_beta.weight", "ssm_conv1d.weight"))
+    }
+    if rotation.names - {"output.weight"} != projections:
+        raise ValueError(f"{gguf.path}: the rotated matrices must be every text projection, with "
+                         "or without the output head")
+    if gguf.kv.get("prism.hadamard.gdn_v_grouped") is not True:
+        raise ValueError(f"{gguf.path}: a rotated ssm_out needs its value heads in grouped order "
+                         "(prism.hadamard.gdn_v_grouped)")
+    return rotation
 
 
 def block_format(gguf: GGUFFile, tensor: str) -> str:
@@ -680,6 +711,37 @@ def block_source(
     )
 
 
+def text_reader(rotation: Rotation | None) -> Callable[..., LogicalSource]:
+    """block_source for the text matrices of a GGUF, or with a `rotation` the reader that takes the
+    rotated ones as they are stored: ternary types as PTQ1_0 blocks, `ssm_out` without its gather
+    (its columns are grouped)."""
+
+    if rotation is None:
+        return block_source
+
+    def read(gguf, tensor, shape, select, columns=None, stored_rows=None) -> LogicalSource:
+        if tensor not in rotation.names:
+            return block_source(gguf, tensor, shape, select, columns, stored_rows)
+        if gguf.stored_type(tensor) not in TERNARY_TYPES:
+            return block_source(gguf, tensor, shape, select, stored_rows=stored_rows, rotated=True)
+        if stored_rows not in (None, shape[0]) or gguf.info(tensor).shape[-1] != shape[1]:
+            raise ValueError(f"{tensor}: rotated ternary rows {gguf.info(tensor).shape} do not fill "
+                             f"{shape}")
+        folded, empty = rotation.folded.get(shape[1]), torch.empty(0, dtype=torch.float16)
+
+        def blocks(begin: int, end: int) -> np.ndarray:
+            return ternary_rows(gguf, tensor, select(begin, end), folded)
+
+        return LogicalSource(
+            shape, f"{tensor}[gguf_ptq1_0]{list(shape)}",
+            _flat(lambda first, last: torch.from_numpy(dequantize_ptq1_0(blocks(first, last))),
+                  shape[1]),
+            lambda begin, end: EncodedRows("gguf_ptq1_0", torch.from_numpy(blocks(begin, end)),
+                                           empty))
+
+    return read
+
+
 def bf16_source(
     gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap = rows(),
     columns: np.ndarray | None = None, stored_rows: int | None = None,
@@ -894,11 +956,11 @@ def table_digest(gguf: GGUFFile, *tensors: str) -> str:
     return digest.hexdigest()
 
 
-def head_source(gguf: GGUFFile) -> LogicalSource:
+def head_source(gguf: GGUFFile, read=block_source) -> LogicalSource:
     """The output head as stored, padded with zero rows up to a whole number of 128-row tiles."""
 
     shape = tuple(gguf.info("output.weight").shape)
-    return block_source(gguf, "output.weight", (padded_rows(shape[0]), shape[1]), rows(),
+    return read(gguf, "output.weight", (padded_rows(shape[0]), shape[1]), rows(),
                         stored_rows=shape[0])
 
 
@@ -1003,15 +1065,15 @@ def tiled_input_columns(
 
 
 def _attention(
-    gguf: GGUFFile, g: str, a: str
+    gguf: GGUFFile, g: str, a: str, read=block_source
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
     q_shape, kv_shape = (ATTENTION_QUERY_ROWS, HIDDEN), (ATTENTION_KV_ROWS, HIDDEN)
     encoded = {
-        a + "query": block_source(gguf, g + "attn_q.weight", q_shape, attention_rows(False)),
-        a + "gate": block_source(gguf, g + "attn_q.weight", q_shape, attention_rows(True)),
-        a + "key": block_source(gguf, g + "attn_k.weight", kv_shape, rows()),
-        a + "value": block_source(gguf, g + "attn_v.weight", kv_shape, rows()),
-        a + "output": block_source(
+        a + "query": read(gguf, g + "attn_q.weight", q_shape, attention_rows(False)),
+        a + "gate": read(gguf, g + "attn_q.weight", q_shape, attention_rows(True)),
+        a + "key": read(gguf, g + "attn_k.weight", kv_shape, rows()),
+        a + "value": read(gguf, g + "attn_v.weight", kv_shape, rows()),
+        a + "output": read(
             gguf, g + "attn_output.weight", (HIDDEN, ATTENTION_QUERY_ROWS), rows()
         ),
     }
@@ -1023,12 +1085,12 @@ def _attention(
 
 
 def _layer(
-    gguf: GGUFFile, g: str, p: str
+    gguf: GGUFFile, g: str, p: str, read=block_source
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
     encoded = {
-        p + "mlp/gate": block_source(gguf, g + "ffn_gate.weight", (INTERMEDIATE, HIDDEN), rows()),
-        p + "mlp/up": block_source(gguf, g + "ffn_up.weight", (INTERMEDIATE, HIDDEN), rows()),
-        p + "mlp/down": block_source(
+        p + "mlp/gate": read(gguf, g + "ffn_gate.weight", (INTERMEDIATE, HIDDEN), rows()),
+        p + "mlp/up": read(gguf, g + "ffn_up.weight", (INTERMEDIATE, HIDDEN), rows()),
+        p + "mlp/down": read(
             gguf, g + "ffn_down.weight", (HIDDEN, INTERMEDIATE), rows()
         ),
     }
@@ -1040,14 +1102,15 @@ def _layer(
 
 
 def text_sources(
-    gguf: GGUFFile, *, mtp: bool, vocabulary: int | None = None
+    gguf: GGUFFile, *, mtp: bool, vocabulary: int | None = None, rotation: Rotation | None = None
 ) -> tuple[dict[str, LogicalSource], dict[str, LogicalSource]]:
-    """Matrix sources (block_source) and direct sources of every GGUF-backed text (and MTP)
-    parameter."""
+    """Matrix sources (block_source, or text_reader's of a `rotation`) and direct sources of every
+    GGUF-backed text (and MTP) parameter."""
 
+    read = text_reader(rotation)
     vocabulary = stored_vocabulary(gguf) if vocabulary is None else vocabulary
     encoded = {
-        "text/token_embedding": block_source(
+        "text/token_embedding": read(
             gguf,
             "token_embd.weight",
             (padded_rows(vocabulary), HIDDEN),
@@ -1056,29 +1119,29 @@ def text_sources(
         ),
     }
     direct = {"text/final_norm": _norm(gguf, "output_norm.weight", True)}
-    encoded["text/output_head"] = head_source(gguf)
+    encoded["text/output_head"] = head_source(gguf, read)
     for layer in range(LAYERS):
         g, p = f"blk.{layer}.", f"text/layers/{layer}/"
-        e, d = _layer(gguf, g, p)
+        e, d = _layer(gguf, g, p, read)
         encoded |= e
         direct |= d
         if full_attention(layer):
-            e, d = _attention(gguf, g, p + "attention/")
+            e, d = _attention(gguf, g, p + "attention/", read)
             encoded |= e
             direct |= d
             continue
         n = p + "gdn/"
         qkv = g + "attn_qkv.weight"
-        encoded[n + "query"] = block_source(gguf, qkv, (GDN_KEY_DIM, HIDDEN), rows())
-        encoded[n + "key"] = block_source(gguf, qkv, (GDN_KEY_DIM, HIDDEN), rows(GDN_KEY_DIM))
-        encoded[n + "value"] = block_source(
+        encoded[n + "query"] = read(gguf, qkv, (GDN_KEY_DIM, HIDDEN), rows())
+        encoded[n + "key"] = read(gguf, qkv, (GDN_KEY_DIM, HIDDEN), rows(GDN_KEY_DIM))
+        encoded[n + "value"] = read(
             gguf, qkv, (GDN_VALUE_DIM, HIDDEN), untiled_rows(2 * GDN_KEY_DIM)
         )
-        encoded[n + "z"] = block_source(
+        encoded[n + "z"] = read(
             gguf, g + "attn_gate.weight", (GDN_VALUE_DIM, HIDDEN), untiled_rows(0)
         )
         # Tiled input columns: an import keeps them and its Use gathers the grouped activation.
-        encoded[n + "output"] = block_source(
+        encoded[n + "output"] = read(
             gguf,
             g + "ssm_out.weight",
             (HIDDEN, GDN_VALUE_DIM),
@@ -1215,6 +1278,7 @@ def qwen3_8_27b_gguf(model, recipe, sources):
     if not isinstance(gguf, GGUFFile):
         raise ValueError("--source gguf must name the model's .gguf file")
     validate(gguf)
+    rotation = text_rotation(gguf)
     vocabulary = stored_vocabulary(gguf)
     check_vocabulary(model, gguf, vocabulary)
     # The GGUF's own MTP head (block 64), unless `--source mtp` names another one, which takes the
@@ -1227,7 +1291,7 @@ def qwen3_8_27b_gguf(model, recipe, sources):
         for name, parameter in model.parameters.items():
             if name.startswith("mtp/") and parameter.projection:
                 recipe.assign(name, format=Q8, method=grouped_absmax)
-    encoded, direct = text_sources(gguf, mtp=mtp, vocabulary=vocabulary)
+    encoded, direct = text_sources(gguf, mtp=mtp, vocabulary=vocabulary, rotation=rotation)
     formats = {}
     for name, source in encoded.items():
         formats[name] = assign_matrix(recipe, name, source, "AllowA8")
@@ -1253,6 +1317,16 @@ def qwen3_8_27b_gguf(model, recipe, sources):
                 recipe, [a + "query", a + "key", a + "gate", a + "value"], formats
             )
         _group_same_format(recipe, [p + "mlp/gate", p + "mlp/up"], formats)
+    if rotation is None:
+        return
+    signs = {width: sign_auxiliary(values) for width, values in rotation.signs.items()}
+    for name in encoded:
+        if name.startswith("text/layers/") or (name == "text/output_head"
+                                               and "output.weight" in rotation.names):
+            parameter = model.parameters[name]
+            for input_name in parameter.inputs:
+                recipe.use(name, input_name,
+                           auxiliaries={"hadamard_signs": signs[parameter.shape[1]]})
 
 
 RECIPES = {"qwen3_8_27b_gguf": qwen3_8_27b_gguf}
@@ -1276,6 +1350,8 @@ __all__ = [
     "stored_vocabulary",
     "tokenizer_ids",
     "q8_native_source",
+    "text_reader",
+    "text_rotation",
     "text_sources",
     "tiled_input_columns",
     "validate",
