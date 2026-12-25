@@ -2941,7 +2941,8 @@ struct Inkling2Core::Impl {
         r.feed.assign(1, tokens[accepted > 0 ? accepted - 1 : 0]);
         if (decision.continuation == ContinuationAction::ApplyTargetControl) {
             // A reached thinking budget or the loop guard's conclusion closes Inkling's thinking
-            // block: append the control span (<guidance><|end_message|>) to the next step's feed.
+            // block: append the control span (<guidance><|end_message|><|message_model|>) to the
+            // next step's feed.
             const auto pending_control = r.output.pending_control_tokens();
             const std::vector<TokenId> control(pending_control.begin(), pending_control.end());
             const OutputDecision forced = r.output.preview_control(control, r.budget->remaining());
