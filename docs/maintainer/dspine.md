@@ -246,7 +246,9 @@ lane per sequence and one more per sequence with checkpoints, the head-write tab
 a pass, and pinned staging. A pass stores the taps of the rows it computes. A prompt chunk commits
 its last window of rows into the sequence's lane; a decode step commits its rows with
 `commit_rows`, which is device work only, so a decode graph may capture it; a verification commits
-the rows it keeps. Branch passes commit nothing. A snapshot copies the lane with the target's state,
+the rows it keeps with `commit_round`, which computes up to eight sequences' keys and values in one
+call of the widest kept row (a sequence that keeps more than 16 rows takes a call of its own).
+Branch passes commit nothing. A snapshot copies the lane with the target's state,
 and a context-cache image carries the lane's slots of the positions it holds. A rewind leaves the
 lane's later positions in place, and the sequence writes them again before a proposal reads them.
 Only a ring that has wrapped (a context longer than its capacity) then holds keys of positions given

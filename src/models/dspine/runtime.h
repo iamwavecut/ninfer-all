@@ -45,7 +45,8 @@ struct RuntimeOptions {
     std::uint32_t draft_tokens = 0;
     // Rows a draft() call proposes for at once, 1..8.
     std::uint32_t draft_rows = 1;
-    // Rows a commit_rows() call commits at once (a column each), 1..8.
+    // Rows a commit_rows() call commits at once (a column each), and a commit_round() context
+    // call, 1..8.
     std::uint32_t commit_rows = 1;
     // The widest run of taps a pass leaves (feature columns).
     std::uint32_t feature_columns = 0;
@@ -121,6 +122,15 @@ public:
     // later block sees). Count 0 does nothing.
     void commit(std::uint32_t lane, std::uint32_t position, std::uint32_t column,
                 std::uint32_t count, cudaStream_t stream);
+
+    // The positions a verified round kept of each of its sequences: commit() of every row, whose
+    // lanes differ and whose columns do not overlap, with the rows of up to kRoundColumns columns
+    // in one context call.
+    struct Kept {
+        std::uint32_t lane = 0, position = 0, column = 0, count = 0;
+    };
+
+    void commit_round(std::span<const Kept> rows, cudaStream_t stream);
     // One committed position a row (a decode step's sequences, distinct lanes): row i's position
     // positions[i] continues lane lanes[i] (device I32 [n] each, n <= commit_rows) with feature
     // column column + i. Only device work, so a CUDA graph may capture it.
@@ -184,8 +194,8 @@ public:
         // is the window.
         std::vector<std::uint32_t> layer_window;
         std::size_t table = 0, proposal = 0, prepare = 0;
-        // Workspace of a commit of `width` columns in `batch` rows.
-        std::size_t context_piece = 0, context_rows = 0;
+        // Workspace of a commit's piece, of commit_rows() and of commit_round()'s context call.
+        std::size_t context_piece = 0, context_rows = 0, context_round = 0;
     };
 
 private:
@@ -195,6 +205,8 @@ private:
     Geometry geometry_;
     RuntimeOptions options_;
     std::uint32_t window_ = 0;
+    // The widest row a round's context call takes (0: one row a commit).
+    std::uint32_t round_columns_ = 0;
     std::vector<int> tap_of_;
     DeviceBuffer table_, features_, operands_, workspace_backing_;
     // One ring per capacity, in the order the layers first read them; views_ has a layer each.
@@ -204,6 +216,9 @@ private:
     std::unique_ptr<WorkspaceArena> work_;
     // A proposal's inputs on their way to the device, then its drafts and confidences back.
     std::unique_ptr<PinnedHostBuffer> staging_, tree_staging_;
+    // A round's positions, counts and lanes on their way to the device, and past them.
+    std::unique_ptr<PinnedHostBuffer> round_staging_;
+    cudaEvent_t round_staged_ = nullptr;
     // The drafter: DSpine's, DFlash2's or DFlash's.
     std::unique_ptr<Drafter> drafter_;
     std::unique_ptr<dflash2::Drafter> dflash2_;

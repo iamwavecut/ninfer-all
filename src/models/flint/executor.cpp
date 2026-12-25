@@ -3279,11 +3279,17 @@ struct Executor::Impl {
             }
         }
         // The verification left each sequence's taps at its rows' columns, in call order.
-        for (std::size_t j = 0, column = 0; j < sequences.size(); column += verify_widths[j++]) {
-            const std::uint32_t s = sequences[j];
-            if (spine) {
-                spine->commit(spine->lane(s), positions[s], std::uint32_t(column), kept[j], stream);
+        if (spine) {
+            std::vector<dspine::Runtime::Kept> rows;
+            for (std::size_t j = 0, column = 0; j < sequences.size();
+                 column += verify_widths[j++]) {
+                rows.push_back({spine->lane(sequences[j]), positions[sequences[j]],
+                                std::uint32_t(column), kept[j]});
             }
+            spine->commit_round(rows, stream);
+        }
+        for (std::size_t j = 0; j < sequences.size(); ++j) {
+            const std::uint32_t s = sequences[j];
             seal_rows(s, positions[s], positions[s] + kept[j]);
             positions[s] += kept[j];
         }
