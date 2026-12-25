@@ -23,6 +23,9 @@ struct ExpertPinning {
     // What the run pins after the weights at a size somebody asked for, which the experts leave
     // free (artifact::MaterializeOptions::later_pins_bytes).
     std::uint64_t later_pins_bytes = 0;
+    // What the run cannot start without pinning after the weights, at a size known before them
+    // (artifact::MaterializeOptions::required_pins_bytes).
+    std::uint64_t required_pins_bytes = 0;
 
     bool operator==(const ExpertPinning&) const = default;
 };

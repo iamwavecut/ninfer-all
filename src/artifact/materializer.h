@@ -117,9 +117,12 @@ struct MaterializationPlan {
 // MaterializeOptions::later_pins_bytes), where the platform reports it (pinnable_host_memory_bytes).
 inline constexpr std::uint64_t kPinnedHeadroomBytes = 4ULL << 30;
 
+// Kept free beside MaterializeOptions::required_pins_bytes: the step's staging and result buffers.
+inline constexpr std::uint64_t kRequiredPinMarginBytes = 512ULL << 20;
+
 // Kept free of the host's available memory by the locked block of host experts the pinned block
 // does not hold (MaterializeOptions::locked_after_bytes), for what startup and requests allocate
-// after the weights.
+// after the weights; required_pins_bytes with their margin where that is more.
 inline constexpr std::uint64_t kLockedHeadroomBytes = 4ULL << 30;
 
 // What ended the pinned block of Residency::PinnedOrFiles objects.
@@ -163,7 +166,9 @@ struct MaterializationStats {
     bool locked_pageable                = false;
     PinnedBlockEnd pinned_block_end     = PinnedBlockEnd::Complete;
     std::uint64_t pinned_block_limit_bytes = 0; // the memory figure that ended it, if any
-    // Left free for later pins: kPinnedHeadroomBytes and MaterializeOptions::later_pins_bytes.
+    // Left free for other pins (pinned_headroom, or block_headroom under an explicit cap): the
+    // mapped block with them where the plan ended the block, the required pins alone where the
+    // memory left before the pinning ended it under an explicit cap.
     std::uint64_t pinned_headroom_bytes    = 0;
     std::size_t mapped_object_count     = 0;
     std::size_t host_object_count       = 0;
@@ -179,13 +184,17 @@ struct MaterializeOptions {
     std::shared_ptr<const Reader> retained_reader;
     // At most this many bytes of Residency::PinnedOrFiles objects are pinned; the rest stay in the
     // artifact's files (--expert-host-mib). It replaces the estimate of what the process may still
-    // pin (pinnable_host_memory_bytes): the host's available memory and its first refusal still end
-    // the block. Unset: as many as the host can pin, within that estimate less kPinnedHeadroomBytes
-    // and later_pins_bytes.
+    // pin (pinnable_host_memory_bytes) but for required_pins_bytes: the host's available memory and
+    // its first refusal still end the block. Unset: as many as the host can pin, within that
+    // estimate less kPinnedHeadroomBytes and later_pins_bytes.
     std::optional<std::uint64_t> files_after_bytes;
     // What the run pins after the weights at a size somebody asked for, such as the context cache's
     // host tier (--host-cache-mib N): the block leaves it free.
     std::uint64_t later_pins_bytes = 0;
+    // What the run pins after the weights and cannot start without, such as a KV cache that streams
+    // from host memory. Where the platform reports what the process may still pin, the block leaves
+    // it free with kRequiredPinMarginBytes, an explicit files_after_bytes included.
+    std::uint64_t required_pins_bytes = 0;
     // Of the Residency::PinnedOrFiles objects (or MaterializationPlan::pinned_pieces) the pinned
     // block leaves, the next ones in the same order are read into a block of ordinary pages, locked
     // in physical memory where the host allows (MaterializedArtifact::locked_bytes), while they fit
@@ -197,6 +206,16 @@ struct MaterializeOptions {
     // caller's options could keep off that device (its routed experts, for example).
     std::string device_shortage_hint;
 };
+
+// What startup pins after the weights, as far as `options` tell: kPinnedHeadroomBytes or, where
+// that is more, the required pins with their margin, and later_pins_bytes.
+[[nodiscard]] std::uint64_t pinned_headroom(const MaterializeOptions& options);
+
+// What the pinned block leaves of the memory the process may still pin
+// (pinnable_host_memory_bytes): pinned_headroom, or under an explicit files_after_bytes the
+// required pins with their margin alone. Empty where that memory does not limit the block: an
+// explicit cap whose run requires no later pin.
+[[nodiscard]] std::optional<std::uint64_t> block_headroom(const MaterializeOptions& options);
 
 class MaterializedArtifact {
 public:
