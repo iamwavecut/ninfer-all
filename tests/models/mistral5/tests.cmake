@@ -10,6 +10,10 @@ ninfer_add_test(ninfer_mistral5_pipeline_cache_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_cache.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_mistral5_pipeline_experts_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_experts.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_op_test(ninfer_mistral5_kernels_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp" "${CMAKE_CURRENT_LIST_DIR}/test_fp8_rows.cu"
   LIBRARIES ninfer_model_runtime)

@@ -7,6 +7,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -116,6 +117,56 @@ void check_stage_views() {
     check_throws([&] { (void)model.stage_view(2); }, "a rank past the plan is rejected");
 }
 
+void check_stage_expert_banks() {
+    using namespace ninfer;
+    using namespace ninfer::models::mistral5;
+    Model model;
+    model.placement = ExpertResidency::Host;
+    const std::array<std::uint32_t, 2> counts{2, 2};
+    model.stages    = plan_stages(4, 2, std::span<const std::uint32_t>(counts));
+    model.routed    = 4;
+    model.banks.resize(4);
+    for (std::size_t i = 0; i < model.banks.size(); ++i) {
+        auto& experts = model.banks[i].delivery.experts;
+        experts.resize(2);
+        for (auto& blobs : experts) { blobs.resize(2); }
+        experts[0][0].bytes = 100 + i;
+        experts[0][1].bytes = 200 + i;
+    }
+    const std::array<int, 4> banks{0, -1, 1, 2};
+    for (std::size_t i = 0; i < banks.size(); ++i) {
+        Layer layer;
+        layer.kind = '-';
+        layer.bank = banks[i];
+        model.layers.push_back(layer);
+    }
+    model.mtp.emplace();
+    model.mtp->layer.kind = '*';
+    model.mtp->layer.state = 0;
+    model.mtp->layer.bank  = 3;
+
+    auto first  = model.stage_view(0);
+    auto second = model.stage_view(1);
+    check(first.banks.size() == 2 && second.banks.size() == 2,
+          "each stage view owns only its target and rank-zero MTP banks");
+    check(first.bank_sources == std::vector<std::size_t>{0, 3} &&
+              second.bank_sources == std::vector<std::size_t>{1, 2},
+          "stage bank maps retain global profile and statistics positions");
+    check(first.banks[0].delivery.experts[0][0].bytes == 100 &&
+              first.banks[1].delivery.experts[0][0].bytes == 103 &&
+              second.banks[0].delivery.experts[0][0].bytes == 101 &&
+              second.banks[1].delivery.experts[0][0].bytes == 102,
+          "stage delivery sources are the selected global banks");
+    check(first.layers[0].bank == 0 && first.layers[1].bank == -1 &&
+              first.mtp->layer.bank == 1 && second.layers[0].bank == 0 &&
+              second.layers[1].bank == 1,
+          "stage delivery layer indices are contiguous after bank selection");
+
+    model.banks.pop_back();
+    check_throws([&] { (void)model.stage_view(0); },
+                 "a stage view rejects incomplete global bank metadata");
+}
+
 } // namespace
 
 int main() {
@@ -178,6 +229,7 @@ int main() {
     }
 
     check_stage_views();
+    check_stage_expert_banks();
     if (failures) { return 1; }
     std::cout << "Mistral 5 PP2 stage-plan and rank-view checks passed\n";
     return 0;

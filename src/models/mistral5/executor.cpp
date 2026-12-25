@@ -19,6 +19,7 @@
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
 #include "models/mistral5/pipeline_cache.h"
+#include "models/mistral5/pipeline_experts.h"
 #include "models/mistral5/pipeline_graph.h"
 
 #include "ninfer/ops/argmax.h"
@@ -196,6 +197,7 @@ struct Core {
     static constexpr std::size_t state_stride = stride_of<G>;
     std::unique_ptr<Model> local_model;
     const Model& model;
+    const Model& global_model;
     DeviceContext& device;
     Options options;
     std::size_t rank = 0, stage_begin = 0, stage_end = 0;
@@ -212,9 +214,9 @@ struct Core {
     bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
     std::unique_ptr<Blas> blas;
-    // Beside an automatic cache of host or disk experts the attention caches grow with their
-    // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
-    // back when a sequence needs more rows and takes it again when one is reset.
+    // Beside an automatic cache of host or disk experts on one rank the attention caches grow with
+    // their sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic). A pipeline
+    // keeps fixed rank-local caches: its two deliveries have independent memory and workspace loans.
     bool growing = false;
     // Where the sequences' caches cannot all reach max_context, the device bytes they share
     // (Options::share_context); 0 otherwise.
@@ -556,12 +558,13 @@ struct Core {
     Core(const Model& m, DeviceContext& context, Options opt, std::size_t rank = 0,
          bool pipeline = false)
         : local_model(pipeline ? std::make_unique<Model>(m.stage_view(rank)) : nullptr),
-          model(local_model ? *local_model : m), device(context), options(std::move(opt)), rank(rank),
-          stage_begin(0), stage_end(model.layers.size()), pipeline(pipeline),
-          stream(context.rank(rank).stream),
+          model(local_model ? *local_model : m), global_model(m), device(context),
+          options(std::move(opt)), rank(rank), stage_begin(0), stage_end(model.layers.size()),
+          pipeline(pipeline), stream(context.rank(rank).stream),
           tensor_cores(context.rank(rank).compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()),
-          growing(!m.banks.empty() && !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
+          growing(!pipeline && !model.banks.empty() && !options.expert_cache_bytes &&
+                  !options.kv_page_budget_bytes &&
                   vmm::granularity(context.rank(rank).device) != 0),
           sequences(options.sequences) {
         RankBinding bind(context, rank);
@@ -714,33 +717,33 @@ struct Core {
                               : std::uint32_t(n);
         reserve(scratch, scratch_bytes(kept_tokens));
         reserve(routing, kernels::expert_workspace_bytes<G>(int(n), routes));
-        if (m.vision) {
+        if (model.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
             reserve(pixels, 4 * cells * 8 * 2048 * sizeof(B));
-            if (m.mtp) { reserve(image_input, n * hidden * sizeof(B)); }
+            if (model.mtp) { reserve(image_input, n * hidden * sizeof(B)); }
             memory.vision_encode_bytes = pixels.bytes;
             for (auto& seq : sequences) {
                 reserve(seq.image, cells * hidden * sizeof(B));
                 seq.vision_timer.emplace(device, stream);
             }
-            if (m.vision->streamed) {
+            if (model.vision->streamed) {
                 window = std::make_unique<Window>();
-                for (const Matrix* w : block_matrices(m.vision->blocks[0])) {
+                for (const Matrix* w : block_matrices(model.vision->blocks[0])) {
                     window->bytes += slot_bytes(*w);
                 }
-                memory.vision_pinned_bytes = window->bytes * std::size(m.vision->blocks);
+                memory.vision_pinned_bytes = window->bytes * std::size(model.vision->blocks);
                 for (auto& slot : window->slot) { reserve(slot, window->bytes); }
                 memory.vision_window_bytes = 2 * window->bytes;
                 CUDA_CHECK(cudaStreamCreateWithFlags(&window->copy, cudaStreamNonBlocking));
             }
         }
-        if (m.mtp) {
+        if (model.mtp) {
             draft_ids   = DeviceBuffer((1 + options.mtp_tokens) * sizeof(int));
             draft_probs = DeviceBuffer(options.mtp_tokens * sizeof(float));
             draft_state = DeviceBuffer(hidden * sizeof(B));
             auto bytes  = ops::argmax_logprobs_workspace_bytes(vocab, 1);
-            if (const auto& head = m.mtp->head) {
+            if (const auto& head = model.mtp->head) {
                 bytes = std::max(
                     bytes, ops::linear_workspace_capacity_bytes(head->qtype, vocab, hidden,
                                                                 ops::LinearPolicy::AllowA8, 1, 1));
@@ -751,7 +754,7 @@ struct Core {
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
         if (ahead && !ahead->active()) { ahead.reset(); }
-        if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
+        if (model.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
         if (const auto& lora = options.lora) {
@@ -799,7 +802,7 @@ struct Core {
             // keeping the chunk fixed also bounds every StageLink slot.
             reserve(stage_input, span_tokens * span_row);
         }
-        if (m.coded) {
+        if (model.coded) {
             std::int64_t coded_values = 0;
             for (std::size_t i = stage_begin; i < stage_end; ++i) {
                 const Layer& layer = model.layers[i];
@@ -814,7 +817,7 @@ struct Core {
                 coded_values = std::max(coded_values, model.head.values);
             }
             const std::int64_t band =
-                rank == 0 && m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
+                rank == 0 && model.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({coded_values, band, span}) * sizeof(B));
         }
@@ -874,7 +877,7 @@ struct Core {
                                             "beside the workspace; lower --prefill-chunk");
             }
         }
-        if (!m.banks.empty()) {
+        if (!model.banks.empty()) {
             const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
             std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, held);
             ExpertDeliveryOptions transport;
@@ -890,8 +893,8 @@ struct Core {
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
             transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
-            transport.residents =
-                expert_residents(m.storage_stats().device_bytes(0), kv_fixed, memory.workspace_bytes);
+            transport.residents = expert_residents(m.storage_stats().device_bytes(rank), kv_fixed,
+                                                   memory.workspace_bytes);
             transport.elastic = growing;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
@@ -900,15 +903,16 @@ struct Core {
                 throw std::invalid_argument(
                     "Mistral 5: the DMA share must be 0..1 and CPU threads 0..256");
             }
-            // Under expert parallelism every device leaves a share of a narrow call's misses to
-            // CPU threads too, each with a pool of its own on cores of its own: the pools divide
-            // the threads one device's pool takes alone (shared_pool_threads()), and a device
-            // past them copies all its misses.
-            const std::uint32_t pools = std::uint32_t(std::max<std::size_t>(peers.size(), 1));
+            // Every delivery leaves a share of a narrow call's misses to CPU threads when it has a
+            // pool. Pipeline ranks and expert-parallel peers divide one pool's threads side by side;
+            // a rank past them copies all its misses. Zero threads means the default only for one pool.
+            const std::uint32_t pools =
+                pipeline ? 2U : std::uint32_t(std::max<std::size_t>(peers.size(), 1));
             const std::vector<std::uint32_t> threads =
                 pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
-            if (dma_share < 1) {
+            const bool has_cpu_pool = pools == 1 || threads[rank] != 0;
+            if (dma_share < 1 && has_cpu_pool) {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
                 cpu_experts = std::make_unique<CpuExperts>(latent, width, routes, model.tiled);
                 transport.cpu.products      = cpu_experts.get();
@@ -916,7 +920,9 @@ struct Core {
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
                 transport.cpu.share         = 1.0 - double(dma_share);
                 transport.cpu.balance       = !options.expert_dma_share;
-                transport.cpu.threads       = threads[0];
+                transport.cpu.threads       = threads[rank];
+                transport.cpu.first_core =
+                    std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(rank), 0U);
             }
             delivery = std::make_unique<ExpertDelivery>(device.rank(rank), m.files, std::move(sources),
                                                         transport);
@@ -992,6 +998,9 @@ struct Core {
                                                       std::uint32_t last) const {
         std::vector<ExpertDeliveryLayer> sources;
         for (const auto& bank : model.banks) {
+            if (first > last || last > bank.delivery.experts.size()) {
+                throw std::invalid_argument("Mistral 5 expert delivery range is outside its bank");
+            }
             ExpertDeliveryLayer layer;
             layer.aliases = bank.delivery.aliases;
             layer.experts.assign(bank.delivery.experts.begin() + first,
@@ -999,6 +1008,26 @@ struct Core {
             sources.push_back(std::move(layer));
         }
         return sources;
+    }
+
+    // A pipeline delivery sees only its stage's banks. Translate the global routing profile through
+    // the stage view's map before prime(), whose profile must describe exactly its local layers.
+    std::optional<ExpertRouteCounts> stage_profile() const {
+        if (!options.profile) { return std::nullopt; }
+        if (model.bank_sources.size() != model.banks.size()) {
+            throw std::logic_error("Mistral 5 pipeline stage has no expert bank map");
+        }
+        if (options.profile->size() != global_model.banks.size()) {
+            throw std::invalid_argument("Mistral 5 routing profile describes other global banks");
+        }
+        return pipeline_expert_profile(*options.profile, model.bank_sources);
+    }
+
+    void prime_stage_delivery() {
+        if (!delivery) { return; }
+        RankBinding bind(device, rank);
+        const auto profile = stage_profile();
+        delivery->prime(profile ? &*profile : nullptr);
     }
 
     // ---- Growing caches -----------------------------------------------------------------------
@@ -3006,13 +3035,11 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
     const bool pipeline = m.stages.stages() > 1;
     if (pipeline &&
         (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
-         m.placement != ExpertResidency::Device || !m.banks.empty() ||
          options.kv_form == KvForm::Index || options.kv_page_budget_bytes ||
          options.expert_parallel || options.holds || options.lookup_tokens ||
-         options.share_context || options.expert_cache_bytes || options.lora || options.fast_prefill)) {
+         options.share_context || options.lora || options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 currently requires device experts and unpaged KV without lookup, LoRA "
-            "or fast prefill");
+            "Mistral 5 PP2 requires unpaged non-sealed KV without lookup, LoRA or fast prefill");
     }
     if (m.flash) {
         impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
@@ -3081,6 +3108,17 @@ Memory Executor::rank_memory(std::size_t rank) const {
 Memory Executor::memory() const {
     return (*impl_)([this](auto& p) {
         auto out = rank_memory(0);
+        const auto add_experts = [&](const Memory& peer) {
+            const auto& m = peer.experts;
+            out.experts.cache_bytes += m.cache_bytes;
+            out.experts.bank_bytes += m.bank_bytes;
+            out.experts.metadata_bytes += m.metadata_bytes;
+            out.experts.pinned_bytes += m.pinned_bytes;
+            out.experts.cache_slots += m.cache_slots;
+            out.experts.experts += m.experts;
+            out.experts.banks += m.banks;
+            out.experts.lent_slots += m.lent_slots;
+        };
         if (p.next) {
             const auto peer = rank_memory(1);
             out.kv_bytes            += peer.kv_bytes;
@@ -3092,20 +3130,13 @@ Memory Executor::memory() const {
             out.vision_window_bytes += peer.vision_window_bytes;
             out.vision_pinned_bytes += peer.vision_pinned_bytes;
             out.kv_grows             = out.kv_grows || peer.kv_grows;
+            add_experts(peer);
             return out;
         }
         for (std::size_t r = 1; r < p.peers.size(); ++r) {
             const auto peer = rank_memory(r);
             out.workspace_bytes += peer.workspace_bytes;
-            const auto& m = peer.experts;
-            out.experts.cache_bytes += m.cache_bytes;
-            out.experts.bank_bytes += m.bank_bytes;
-            out.experts.metadata_bytes += m.metadata_bytes;
-            out.experts.pinned_bytes += m.pinned_bytes;
-            out.experts.cache_slots += m.cache_slots;
-            out.experts.experts += m.experts;
-            out.experts.banks += m.banks;
-            out.experts.lent_slots += m.lent_slots;
+            add_experts(peer);
         }
         return out;
     });
@@ -3117,29 +3148,60 @@ cudaStream_t Executor::head_stream() const {
 
 void Executor::check_experts() const {
     (*impl_)([](auto& p) {
-        if (p.delivery) { p.delivery->check(); }
-        for (std::size_t r = 1; r < p.peers.size(); ++r) {
-            if (p.peers[r].delivery) { p.peers[r].delivery->check(); }
-        }
+        const auto check = [](const auto& self, const auto& core) -> void {
+            if (core.delivery) { core.delivery->check(); }
+            if (core.next) { self(self, *core.next); }
+            for (std::size_t r = 1; r < core.peers.size(); ++r) {
+                if (core.peers[r].delivery) { core.peers[r].delivery->check(); }
+            }
+        };
+        check(check, p);
     });
 }
 
 ExpertDeliveryStats Executor::expert_stats() const {
     return (*impl_)([](auto& p) {
-        auto out = p.delivery ? p.delivery->stats() : ExpertDeliveryStats{};
-        for (std::size_t r = 1; r < p.peers.size(); ++r) {
-            if (p.peers[r].delivery) { out = out + p.peers[r].delivery->stats(); }
-        }
+        ExpertDeliveryStats out;
+        const auto add = [&](const auto& self, const auto& core) -> void {
+            if (core.delivery) { out = out + core.delivery->stats(); }
+            if (core.next) { self(self, *core.next); }
+            for (std::size_t r = 1; r < core.peers.size(); ++r) {
+                if (core.peers[r].delivery) { out = out + core.peers[r].delivery->stats(); }
+            }
+        };
+        add(add, p);
         return out;
     });
 }
 
 ExpertRouteCounts Executor::expert_totals() const {
     return (*impl_)([](auto& p) {
+        if (p.next) {
+            ExpertRouteCounts out(p.global_model.banks.size());
+            std::vector<unsigned char> seen(out.size(), 0);
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                out[i].assign(p.global_model.banks[i].delivery.experts.size(), 0);
+            }
+            const auto merge = [&](const auto& core) {
+                if (!core.delivery) { return; }
+                if (core.model.bank_sources.size() != core.model.banks.size()) {
+                    throw std::logic_error("Mistral 5 pipeline stage has no expert bank map");
+                }
+                const auto counts = core.delivery->totals();
+                if (counts.size() != core.model.banks.size()) {
+                    throw std::logic_error("Mistral 5 pipeline delivery returned the wrong layers");
+                }
+                merge_pipeline_expert_totals(out, core.model.bank_sources, counts, seen);
+            };
+            merge(p);
+            merge(*p.next);
+            return out;
+        }
         if (!p.delivery) { return ExpertRouteCounts{}; }
         auto out = p.delivery->totals();
         // Under expert parallelism every device's counts at its experts' places.
         for (std::size_t r = 1; r < p.peers.size(); ++r) {
+            if (!p.peers[r].delivery) { continue; }
             const auto first  = p.ranges[r].first;
             const auto counts = p.peers[r].delivery->totals();
             for (std::size_t layer = 0; layer < counts.size(); ++layer) {
@@ -3159,8 +3221,22 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> Executor::expert_ranges() c
 }
 
 std::string Executor::expert_cpu_description() const {
-    return (*impl_)(
-        [](auto& p) { return p.delivery ? p.delivery->cpu_description() : std::string{}; });
+    return (*impl_)([](auto& p) {
+        if (p.next) {
+            std::string out;
+            const auto add = [&](const auto& core) {
+                if (!core.delivery) { return; }
+                const auto description = core.delivery->cpu_description();
+                if (description.empty()) { return; }
+                if (!out.empty()) { out += "; "; }
+                out += "rank " + std::to_string(core.rank) + ": " + description;
+            };
+            add(p);
+            add(*p.next);
+            return out;
+        }
+        return p.delivery ? p.delivery->cpu_description() : std::string{};
+    });
 }
 
 void Executor::warm_up() {
@@ -3237,6 +3313,11 @@ void Executor::warm_up() {
                 RankBinding child(p.device, p.next->rank);
                 CUDA_CHECK(ninfer::wait_for_stream(p.next->stream));
             }
+        }
+        if (p.next) {
+            p.prime_stage_delivery();
+            p.next->prime_stage_delivery();
+            return;
         }
         if (!p.delivery) { return; }
         const auto& profile = options().profile;

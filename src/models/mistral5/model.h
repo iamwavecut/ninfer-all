@@ -69,6 +69,9 @@ struct Model {
     // Contiguous text-layer ranges, one per pipeline rank.
     StagePlan stages{1};
     std::vector<ExpertBanks> banks;
+    // A rank-local view's bank i comes from global bank bank_sources[i]. Empty for the global
+    // model and for device-expert views, whose banks live in the layers instead.
+    std::vector<std::size_t> bank_sources;
     bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
     int recurrent = 0, attention = 0, routed = 0;
 
@@ -96,7 +99,7 @@ struct Model {
 
     ExpertResidency expert_residency() const { return placement; }
 
-    // Rank-local immutable weights and rebased state indices for the device-expert pipeline.
+    // Rank-local immutable weights, expert banks and rebased state indices for the pipeline.
     // The global model keeps the artifact backing; the view borrows its weight pointers and frontend.
     [[nodiscard]] Model stage_view(std::size_t rank) const;
 };

@@ -63,10 +63,11 @@ pages; a start that cannot keep it reports the memory it lacks. The cache starts
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes; Nano's halves every expert's count each
 four decode passes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
-`--expert-route-bias B` (lossy, one GPU) adds `B` to the sigmoid score of each expert the GPU holds
+`--expert-route-bias B` (lossy) adds `B` to the sigmoid score of each expert the GPU holds
 when a decode or verification call picks a layer's ten experts
-([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)). Pipeline
-stages are unavailable for this model.
+([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
+Pipeline stages use device, host or disk experts, with a separate expert delivery and cache on each
+rank; PP2 still requires unpaged non-sealed KV and no lookup, LoRA, structured output or fast prefill.
 A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. After decode borrows the two layer
