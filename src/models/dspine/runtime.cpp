@@ -22,6 +22,8 @@ namespace {
 constexpr std::size_t kAlign            = 256;
 constexpr std::size_t kMaxRows          = 8;
 constexpr std::uint32_t kCommitGraphMax = 16;
+// The widest row a round's context call takes.
+constexpr std::uint32_t kRoundColumns = 16;
 
 std::size_t aligned(std::size_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
 
@@ -89,7 +91,7 @@ std::size_t staging_bytes(std::uint32_t k, std::uint32_t rows) {
 
 // The commit widths and proposal shape these options reach.
 struct Shapes {
-    std::uint32_t piece = 0;
+    std::uint32_t piece = 0, round = 0;
     std::int32_t width = 0, rows = 0;
 };
 
@@ -102,11 +104,29 @@ void require_options(const RuntimeOptions& o, std::uint32_t block_size) {
             "commit, and a feature column a committed row and a column a piece at least");
 }
 
-// A store or a commit goes in pieces of at most piece_columns columns, a commit within the window.
-Shapes shapes(const RuntimeOptions& o, std::uint32_t window) {
-    return {std::min({o.piece_columns, o.feature_columns, window}),
-            static_cast<std::int32_t>(o.draft_tokens + 1),
-            static_cast<std::int32_t>(o.draft_rows)};
+// A store or a commit goes in pieces of at most piece_columns columns, a commit within the window
+// of every ring.
+Shapes shapes(const RuntimeOptions& o, std::uint32_t window, std::uint32_t narrowest) {
+    const std::uint32_t piece = std::min({o.piece_columns, o.feature_columns, window});
+    return {piece, o.commit_rows > 1 ? std::min({piece, narrowest, kRoundColumns}) : 0,
+            static_cast<std::int32_t>(o.draft_tokens + 1), static_cast<std::int32_t>(o.draft_rows)};
+}
+
+// The capacity of the narrowest ring.
+std::uint32_t narrowest(const Runtime::Plan& plan) {
+    return plan.layer_window.empty()
+               ? plan.window
+               : *std::min_element(plan.layer_window.begin(), plan.layer_window.end());
+}
+
+// The device bytes of a round's columns and of their positions, counts and lanes.
+std::size_t round_feature_bytes(std::size_t taps, std::size_t hidden, std::uint32_t columns,
+                                std::uint32_t rows) {
+    return aligned(taps * hidden * columns * rows * 2);
+}
+
+std::size_t round_operand_words(std::uint32_t columns, std::uint32_t rows) {
+    return (std::size_t(columns) + 2) * rows;
 }
 
 Runtime::Plan dspine_plan(const Model& model, DType logits, const RuntimeOptions& o) {
@@ -122,12 +142,15 @@ Runtime::Plan dspine_plan(const Model& model, DType logits, const RuntimeOptions
                      .head_dim          = static_cast<std::int32_t>(c.head_dim),
                      .target_layer_ids  = c.target_layer_ids};
     plan.window         = ring_capacity(c, o.max_context);
-    const Shapes shape  = shapes(o, plan.window);
+    const Shapes shape  = shapes(o, plan.window, plan.window);
     plan.table          = aligned(head_write_bytes(c));
     plan.context_piece  = Drafter::context_workspace_bytes(model, plan.window,
                                                           static_cast<std::int32_t>(shape.piece), 1);
     plan.context_rows   = Drafter::context_workspace_bytes(
         model, plan.window, 1, static_cast<std::int32_t>(o.commit_rows));
+    plan.context_round =
+        Drafter::context_workspace_bytes(model, plan.window, static_cast<std::int32_t>(shape.round),
+                                         static_cast<std::int32_t>(o.commit_rows));
     plan.proposal = Drafter::proposal_workspace_bytes(model, logits, plan.window, o.max_context,
                                                       shape.width, shape.rows, o.head_bytes);
     plan.prepare =
@@ -148,11 +171,13 @@ Runtime::Plan dflash2_plan(const dflash2::Config& c, const dflash2::Operands& p,
                      .head_dim          = static_cast<std::int32_t>(c.head_dim),
                      .target_layer_ids  = c.target_layer_ids};
     plan.window        = c.sliding_window;
-    const Shapes shape = shapes(o, plan.window);
+    const Shapes shape = shapes(o, plan.window, plan.window);
     plan.context_piece =
         dflash2::Drafter::context_workspace_bytes(c, p, static_cast<std::int32_t>(shape.piece), 1);
     plan.context_rows = dflash2::Drafter::context_workspace_bytes(
         c, p, 1, static_cast<std::int32_t>(o.commit_rows));
+    plan.context_round = dflash2::Drafter::context_workspace_bytes(
+        c, p, static_cast<std::int32_t>(shape.round), static_cast<std::int32_t>(o.commit_rows));
     plan.proposal = dflash2::Drafter::proposal_workspace_bytes(c, p, logits, o.max_context,
                                                                shape.width, shape.rows,
                                                                o.head_bytes, o.head_rows);
@@ -176,11 +201,14 @@ Runtime::Plan dflash_plan(const dflash::Config& c, const dflash::Operands& p, DT
         plan.layer_window.push_back(dflash::layer_capacity(c, l, full));
     }
     plan.window = *std::max_element(plan.layer_window.begin(), plan.layer_window.end());
-    const Shapes shape = shapes(o, plan.window);
+    const Shapes shape = shapes(o, plan.window, narrowest(plan));
     plan.context_piece = dflash::Drafter::context_workspace_bytes(
         c, p, full, static_cast<std::int32_t>(shape.piece), 1);
     plan.context_rows = dflash::Drafter::context_workspace_bytes(
         c, p, full, 1, static_cast<std::int32_t>(o.commit_rows));
+    plan.context_round =
+        dflash::Drafter::context_workspace_bytes(c, p, full, static_cast<std::int32_t>(shape.round),
+                                                 static_cast<std::int32_t>(o.commit_rows));
     plan.proposal = dflash::Drafter::proposal_workspace_bytes(c, p, logits, full, o.max_context,
                                                               shape.width, shape.rows,
                                                               o.head_bytes);
@@ -230,12 +258,18 @@ Sizes sizes(const Runtime::Plan& plan, const RuntimeOptions& o) {
     s.features = aligned(g.target_layer_ids.size() * std::size_t(g.hidden) * o.feature_columns * 2);
     s.operands = operand_layout(o.draft_tokens, o.draft_rows).bytes;
     if (o.tree) { s.operands += 256 * o.draft_tokens * sizeof(float); }
-    const std::uint32_t piece = shapes(o, plan.window).piece;
+    const Shapes shape        = shapes(o, plan.window, narrowest(plan));
+    const std::uint32_t piece = shape.piece;
     const std::size_t store =
         aligned(std::size_t(g.hidden) * std::min(o.piece_columns, o.feature_columns) * 2);
     const std::size_t commit =
         std::max(aligned(std::size_t(piece) * 4) + plan.context_piece, plan.context_rows);
-    s.workspace = std::max({store, commit, plan.proposal, plan.prepare}) + (1U << 20);
+    const std::size_t round =
+        shape.round == 0
+            ? 0
+            : round_feature_bytes(g.target_layer_ids.size(), g.hidden, shape.round, o.commit_rows) +
+                  aligned(round_operand_words(shape.round, o.commit_rows) * 4) + plan.context_round;
+    s.workspace = std::max({store, commit, round, plan.proposal, plan.prepare}) + (1U << 20);
     return s;
 }
 
@@ -309,6 +343,11 @@ void Runtime::allocate(const Plan& plan) {
     }
     staging_ = std::make_unique<PinnedHostBuffer>(
         staging_bytes(options_.draft_tokens, options_.draft_rows));
+    round_columns_ = shapes(options_, window_, narrowest(plan)).round;
+    if (round_columns_ != 0) {
+        round_staging_ = std::make_unique<PinnedHostBuffer>(
+            round_operand_words(round_columns_, options_.commit_rows) * 4);
+    }
 }
 
 Runtime::Runtime(const dflash::Config& config, dflash::Operands operands, Target target,
@@ -323,7 +362,9 @@ Runtime::Runtime(const dflash::Config& config, dflash::Operands operands, Target
         static_cast<std::int32_t>(options_.draft_tokens + 1));
 }
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+    if (round_staged_ != nullptr) { (void)cudaEventDestroy(round_staged_); }
+}
 
 int Runtime::tap_of(std::uint32_t layer) const noexcept {
     return layer < tap_of_.size() ? tap_of_[layer] : -1;
@@ -457,6 +498,68 @@ void Runtime::commit(std::uint32_t lane, std::uint32_t position, std::uint32_t c
                      .max_count = m},
                     stream);
     }
+    work_->reset();
+}
+
+void Runtime::commit_round(std::span<const Kept> rows, cudaStream_t stream) {
+    std::array<Kept, kMaxRows> batch{};
+    std::uint32_t b = 0, width = 0, least = round_columns_;
+    for (const Kept& row : rows) {
+        if (row.count == 0) { continue; }
+        if (row.count > round_columns_ || b == options_.commit_rows) {
+            commit(row.lane, row.position, row.column, row.count, stream);
+            continue;
+        }
+        require(row.lane < std::uint32_t(rings_.front()->lane_capacity()) &&
+                    std::uint64_t(row.column) + row.count <= options_.feature_columns &&
+                    std::uint64_t(row.position) + row.count <= options_.max_context,
+                "a round names lanes, feature columns and positions in range");
+        batch[b++] = row;
+        width      = std::max(width, row.count);
+        least      = std::min(least, row.count);
+    }
+    if (b == 0) { return; }
+    if (b == 1) {
+        commit(batch[0].lane, batch[0].position, batch[0].column, batch[0].count, stream);
+        return;
+    }
+    const auto n = static_cast<std::int32_t>(b), w = static_cast<std::int32_t>(width);
+    if (round_staged_ == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&round_staged_, cudaEventDisableTiming));
+    } else {
+        CUDA_CHECK(wait_for_event(round_staged_));
+    }
+    auto* host = static_cast<std::int32_t*>(round_staging_->data());
+    for (std::uint32_t j = 0; j < b; ++j) {
+        for (std::uint32_t i = 0; i < width; ++i) {
+            host[j * width + i] = static_cast<std::int32_t>(batch[j].position + i);
+        }
+        host[b * width + j]     = static_cast<std::int32_t>(batch[j].count);
+        host[b * width + b + j] = static_cast<std::int32_t>(batch[j].lane);
+    }
+    work_->reset();
+    Tensor operands = work_->alloc(DType::I32, {n * w + 2 * n});
+    CUDA_CHECK(
+        cudaMemcpyAsync(operands.data, host, operands.bytes(), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaEventRecord(round_staged_, stream));
+    const auto taps_rows   = static_cast<std::int32_t>(std::size_t(taps()) * geometry_.hidden);
+    const std::size_t line = std::size_t(taps_rows) * 2;
+    // Each row's kept columns at the head of `width` ones, whose others stay inert.
+    Tensor features = work_->alloc(DType::BF16, {taps_rows, w, n});
+    for (std::uint32_t j = 0; j < b; ++j) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<std::uint8_t*>(features.data) + std::size_t(j) * width * line,
+            static_cast<const std::uint8_t*>(features_.p) + batch[j].column * line,
+            batch[j].count * line, cudaMemcpyDeviceToDevice, stream));
+    }
+    auto* words = static_cast<std::int32_t*>(operands.data);
+    materialize({.features  = features,
+                 .positions = Tensor(words, DType::I32, {w, n}),
+                 .counts    = Tensor(words + b * width, DType::I32, {n}),
+                 .lanes     = Tensor(words + b * width + b, DType::I32, {n}),
+                 .min_count = least,
+                 .max_count = width},
+                stream);
     work_->reset();
 }
 

@@ -5498,11 +5498,13 @@ struct Executor::Impl {
         }
         if (spine) {
             // The kept rows' taps (each sequence's from its first row) into its lane.
+            std::vector<dspine::Runtime::Kept> rows;
             for (std::size_t j = 0; j < sequences.size(); ++j) {
                 const std::uint32_t s = sequences[j];
-                spine->commit(spine->lane(s), positions[s] - kept[j],
-                              std::uint32_t(verify_starts[j]), kept[j], stream);
+                rows.push_back({spine->lane(s), positions[s] - kept[j],
+                                std::uint32_t(verify_starts[j]), kept[j]});
             }
+            spine->commit_round(rows, stream);
         }
         if (drafter) {
             // The kept rows' taps into the drafter's rings, at the positions and sequences the
