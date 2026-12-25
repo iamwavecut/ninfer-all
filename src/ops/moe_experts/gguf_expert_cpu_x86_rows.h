@@ -771,6 +771,134 @@ void trellis_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_be
     rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
 
+// TernaryNet's blocks. A group's activation codes stand in dword order (CodeOrder::SliceDwords): vector i
+// holds values 4 i .. 4 i + 3 of the eight slices, so a lane of the eight products' sum is a slice's
+// dot. The codes are the stored digits, 0 .. 2 or 0 .. 4: each slice's sum of activation codes comes
+// off its dot once or twice. A P5_1 row may end after a group's first block.
+
+// T3_2: the two groups of 128 values from `group` on. Digit n of a byte x is the whole part of
+// 3 x_n / 256 with x_n = 3^n x mod 256. x + 128 keeps its 128 under the factor 3, so signed compares
+// with 86 and 171 give every digit.
+inline void ternary_codes_t3_2(const std::uint8_t* block, int group, __m256i* codes) {
+    const auto digit = [](__m256i x) {
+        return _mm256_abs_epi8(_mm256_add_epi8(_mm256_cmpgt_epi8(x, _mm256_set1_epi8(-43)),
+                                               _mm256_cmpgt_epi8(x, _mm256_set1_epi8(42))));
+    };
+    const auto triple  = [](__m256i x) { return _mm256_add_epi8(x, _mm256_add_epi8(x, x)); };
+    const __m256i bias = _mm256_set1_epi8(-128);
+    const std::uint8_t* qs = block + 12 + 24 * group;
+    const auto at = [](const std::uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); };
+    // Five digits of 16 bytes a group, four bytes a slice.
+    __m256i x = _mm256_xor_si256(_mm256_set_m128i(at(qs + 24), at(qs)), bias);
+    for (int n = 0; n < 5; ++n) {
+        codes[n] = digit(x);
+        x        = triple(x);
+    }
+    // Eight bytes a group, two a slice, then the two that hold four digits of two slices each.
+    const auto rest = [&](int g) {
+        std::uint16_t last;
+        std::memcpy(&last, block + 4 + 2 * (group + g), 2);
+        return _mm_insert_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24 * g + 16)), last, 4);
+    };
+    __m256i t[5];
+    x = _mm256_xor_si256(_mm256_set_m128i(rest(1), rest(0)), bias);
+    for (__m256i& d : t) {
+        d = digit(x);
+        x = triple(x);
+    }
+    const __m256i t01 = _mm256_unpacklo_epi8(t[0], t[1]), t23 = _mm256_unpacklo_epi8(t[2], t[3]);
+    const __m256 low  = _mm256_castsi256_ps(_mm256_unpacklo_epi16(t01, t23)); // slices 0, 0, 1, 1
+    const __m256 high = _mm256_castsi256_ps(_mm256_unpackhi_epi16(t01, t23)); // slices 2, 2, 3, 3
+    codes[5] = _mm256_castps_si256(_mm256_shuffle_ps(low, high, _MM_SHUFFLE(2, 0, 2, 0)));
+    codes[6] = _mm256_castps_si256(_mm256_shuffle_ps(low, high, _MM_SHUFFLE(3, 1, 3, 1)));
+    codes[7] = _mm256_unpacklo_epi16(
+        t[4], _mm256_unpacklo_epi16(_mm256_unpackhi_epi8(t[0], t[1]), _mm256_unpackhi_epi8(t[2], t[3])));
+}
+
+// P5_1: two blocks of 128 values. Digit n of a fraction f of 256 is the whole part of 5 f_n / 256
+// with f_n = 5^n f mod 256. Every f is even: h = f / 2 < 128 has 5 f / 256 = (h + h / 4) / 32.
+inline void ternary_codes_p5_1(const std::uint8_t* blocks, __m256i* codes) {
+    const auto digits = [](__m256i h, int count, __m256i* out) {
+        for (int n = 0; n < count; ++n) {
+            const __m256i q = _mm256_add_epi8(
+                h, _mm256_and_si256(_mm256_srli_epi16(h, 2), _mm256_set1_epi8(0x1F)));
+            out[n]          = _mm256_and_si256(_mm256_srli_epi16(q, 5), _mm256_set1_epi8(7));
+            const __m256i h2 = _mm256_add_epi8(h, h);
+            h = _mm256_and_si256(_mm256_add_epi8(h, _mm256_add_epi8(h2, h2)), _mm256_set1_epi8(0x7F));
+        }
+    };
+    const auto pair = [&](int offset) {
+        return _mm256_castsi256_ps(_mm256_set_m128i(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(blocks + 40 + offset)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(blocks + offset))));
+    };
+    const __m256 a = pair(0), b = pair(16);
+    const __m256i first  = _mm256_castps_si256(_mm256_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0)));
+    const __m256i second = _mm256_castps_si256(_mm256_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m256i half   = _mm256_set1_epi8(0x7F);
+    digits(_mm256_and_si256(_mm256_srli_epi16(first, 1), half), 3, codes);
+    digits(_mm256_and_si256(_mm256_srli_epi16(second, 1), half), 3, codes + 3);
+    // The last eight values of a slice: both bytes' lowest bits and three of the block's 48 high bits
+    // (field m at bit 3 m), here at bits 4 .. 6 of a byte.
+    const auto fields = [&](const std::uint8_t* high) {
+        const __m256i bytes = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 1, 2, 1, 2, 1, 2, 2, 3, 2, 3, // m = 0 .. 7
+                                               3, 4, 3, 4, 3, 4, 4, 5, 4, 5, 4, 5, 5, 6, 5, 6);
+        const __m256i shift = _mm256_setr_epi16(1 << 12, 1 << 9, 1 << 6, 1 << 11, 1 << 8, 1 << 5, 1 << 10, 1 << 7,
+                                                1 << 12, 1 << 9, 1 << 6, 1 << 11, 1 << 8, 1 << 5, 1 << 10, 1 << 7);
+        const __m256i all = _mm256_broadcastsi128_si256(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(high)));
+        return _mm256_srli_epi16(_mm256_mullo_epi16(_mm256_shuffle_epi8(all, bytes), shift), 8);
+    };
+    const __m256i three = _mm256_permute4x64_epi64(
+        _mm256_packus_epi16(fields(blocks + 32), fields(blocks + 72)), 0xD8);
+    const __m256i one = _mm256_set1_epi8(1);
+    __m256i h = _mm256_and_si256(three, _mm256_set1_epi8(0x70));
+    h = _mm256_or_si256(h, _mm256_slli_epi16(_mm256_and_si256(first, one), 2));
+    h = _mm256_or_si256(h, _mm256_slli_epi16(_mm256_and_si256(second, one), 3));
+    digits(h, 2, codes + 6);
+}
+
+template <QType F>
+void ternary_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
+                  float* y, std::size_t y_stride) {
+    constexpr bool three = F == QType::GGUF_T3_2;
+    const auto decode    = [](const std::uint8_t* row, int g, int live, Group& group) {
+        float first, second;
+        if constexpr (three) {
+            const std::uint8_t* block = row + std::size_t(g / 2) * 108;
+            first                     = t3_2_grid[block[2 * (g % 2)]];
+            second                    = t3_2_grid[block[2 * (g % 2) + 1]];
+            ternary_codes_t3_2(block, 2 * (g % 2), group.magnitude);
+        } else {
+            const std::uint8_t* blocks = row + std::size_t(g) * 80;
+            std::uint8_t last[80]{};
+            if (live == 4) {
+                std::memcpy(last, blocks, 40);
+                blocks = last;
+            }
+            first                      = half_at(blocks + 38);
+            second                     = half_at(blocks + 78);
+            ternary_codes_p5_1(blocks, group.magnitude);
+        }
+        group.factor[0] = _mm256_set_m128(_mm_set1_ps(second), _mm_set1_ps(first));
+    };
+    const auto dot = [&x](int t, int g, int live, const Group& group) {
+        const std::int8_t* a = x.codes(t) + g * 256;
+        const auto at        = [a](int i) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i)); };
+#if defined(NINFER_GGUF_CPU_AVX_VNNI) || defined(NINFER_GGUF_CPU_AVX512_VNNI)
+        __m256i dots = dot_u8s8(group.magnitude[0], at(0));
+        for (int i = 1; i < 8; ++i) { dots = dot_add_u8s8(dots, group.magnitude[i], at(i)); }
+#else
+        // Sixteen products of at most 4 x 127 a lane fit in 16 bits.
+        __m256i words = _mm256_maddubs_epi16(group.magnitude[0], at(0));
+        for (int i = 1; i < 8; ++i) { words = _mm256_add_epi16(words, _mm256_maddubs_epi16(group.magnitude[i], at(i))); }
+        const __m256i dots = _mm256_madd_epi16(words, _mm256_set1_epi16(1));
+#endif
+        const __m256i sums = live_ints(x.sums(t) + 8 * g, live);
+        return _mm256_sub_epi32(dots, three ? sums : _mm256_slli_epi32(sums, 1));
+    };
+    rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
+}
+
 // Q4_K, Q5_K and Q6_K: a group is one 256-value block, decoded as decode_slice does. The K-quants
 // with a minimum store unsigned codes (no signs); Q6_K's are signed, with a factor per half.
 template <QType F>
@@ -1008,6 +1136,8 @@ inline void rows_x86(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row
     case QType::GGUF_TQP5: return trellis_rows<QType::GGUF_TQP5>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_TQP6: return trellis_rows<QType::GGUF_TQP6>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_TQP7: return trellis_rows<QType::GGUF_TQP7>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_T3_2: return ternary_rows<QType::GGUF_T3_2>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_P5_1: return ternary_rows<QType::GGUF_P5_1>(w, x, row_begin, row_end, y, y_stride);
     default: return rows_scalar(w, x, row_begin, row_end, y, y_stride);
     }
 }

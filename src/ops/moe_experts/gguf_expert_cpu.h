@@ -93,7 +93,7 @@ public:
     [[nodiscard]] int k() const noexcept { return k_; }
     [[nodiscard]] QType format() const noexcept { return format_; }
     [[nodiscard]] const std::int8_t* codes(int token) const noexcept {
-        return codes_.data() + std::size_t(token) * k_;
+        return codes_.data() + std::size_t(token) * stride_;
     }
     // One scale per 32 values: q8_1's d, rounded to binary16.
     [[nodiscard]] const float* scales(int token) const noexcept {
@@ -118,6 +118,7 @@ public:
 private:
     void quantize_group(int token, int group, const float* values);
     int capacity_ = 0, k_ = 0, groups_ = 0, tokens_ = 0;
+    int stride_   = 0; // the codes of a token: k in whole repeats of any order
     QType format_ = QType::GGUF_Q2_0;
     std::vector<std::int8_t> codes_;
     std::vector<float> scales_, value_sums_;
@@ -165,6 +166,28 @@ void clamped_swiglu_avx2(const float*, const float*, std::size_t, float, float, 
 // block, position L * 16 + i holds value 4 * i + L, so a lane's first 8 positions belong to the
 // block's first 32-value slice and its last 8 to the second.
 inline int q2_lane_position(int j) noexcept { return (j % 4) * 16 + j / 4; }
+// The order of an activation's codes: that of its values; Q2_0's lanes; or, for T3_2 and P5_1, the
+// dwords of eight 32-value slices side by side: value 4 i + n of slice s stands at 32 i + 4 s + n of
+// its 256 values.
+enum class CodeOrder { Values, Q2Lanes, SliceDwords };
+inline CodeOrder code_order(QType format) noexcept {
+    return format == QType::GGUF_Q2_0 ? CodeOrder::Q2Lanes
+           : format == QType::GGUF_T3_2 || format == QType::GGUF_P5_1 ? CodeOrder::SliceDwords
+                                                                      : CodeOrder::Values;
+}
+// The values that one repeat of an order covers. k holds whole ones of Q2_0's; the slices past k in
+// the last repeat of SliceDwords have zero codes.
+inline int code_order_values(CodeOrder order) noexcept {
+    return order == CodeOrder::Q2Lanes ? 64 : order == CodeOrder::SliceDwords ? 256 : 32;
+}
+// Where the code of value j stands.
+inline int code_position(CodeOrder order, int j) noexcept {
+    switch (order) {
+    case CodeOrder::Q2Lanes: return j / 64 * 64 + q2_lane_position(j % 64);
+    case CodeOrder::SliceDwords: return j / 256 * 256 + 32 * (j % 32 / 4) + 4 * (j / 32 % 8) + j % 4;
+    default: return j;
+    }
+}
 float half_to_float(std::uint16_t bits) noexcept;
 // Half the value of an NVFP4 scale byte (UE4M3, bit 7 ignored, 0x7F zero), as ggml-quants.c
 // decodes it.

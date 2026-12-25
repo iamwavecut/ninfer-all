@@ -512,10 +512,10 @@ operations only, and the middle is rounded to BF16 before it is quantized for th
 compiler fuses these steps on either side: the GPU kernels spell them with `_rn` intrinsics and the
 CPU sources build without floating-point contraction. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
 Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4
-and the trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 have CPU products. TernaryNet's T3_2 and
-P5_1 have portable ones alone, and the engine keeps their experts in device memory. The CPU selects AVX2 with FMA and F16C when available. On x86 machines with AVX
-and SSE4.1 but without that combination, including Ivy Bridge, it uses 128-bit integer operations.
-Each half of a 32-value slice widens signed bytes to 16 bits before the dot product.
+and the trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 have CPU products, as have
+TernaryNet's T3_2 and P5_1. The CPU selects AVX2 with FMA and F16C when available. On x86 machines
+with AVX and SSE4.1 but without that combination, including Ivy Bridge, it uses 128-bit integer
+operations. Each half of a 32-value slice widens signed bytes to 16 bits before the dot product.
 This route shares the portable scale arithmetic, explicit fused operations, reduction and
 activations. Other CPUs use portable C++ throughout. All routes produce the same bits.
 

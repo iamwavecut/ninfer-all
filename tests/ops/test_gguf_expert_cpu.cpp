@@ -784,7 +784,7 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
             const int c = tokens - 1 - t;
             for (int i = 0; i < m.k; ++i) {
                 planar[std::size_t(c) * m.k + i] =
-                    a.codes(t)[m.format == QType::GGUF_Q2_0 ? i / 64 * 64 + gguf_cpu_detail::q2_lane_position(i % 64) : i];
+                    a.codes(t)[gguf_cpu_detail::code_position(gguf_cpu_detail::code_order(m.format), i)];
             }
             for (int g = 0; g < groups; ++g) {
                 ds[(std::size_t(c) * groups + g) * 2]     = exact_half_bits(a.scales(t)[g]);

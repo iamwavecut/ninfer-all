@@ -73,6 +73,12 @@ struct MissLayer {
         // Empty keeps the existing behavior for cudaHostAlloc buffers and test fixtures.
         std::vector<const void*> device;
         std::span<const ExpertLocation> located; // disk experts: where each expert's bytes are
+        // The down matrices with longer rows; `host` and `device` hold plain addresses.
+        P51Experts p51;
+
+        [[nodiscard]] std::int64_t bytes_of(std::int32_t expert) const {
+            return p51.bytes_of(std::size_t(expert), expert_bytes);
+        }
     };
     std::array<Projection, 3> projections;   // gate, up, down
     std::vector<float> expert_scales;        // optional FP32 [experts, 3], ordinary MoE products
