@@ -474,9 +474,8 @@ Three greedy requests at each width and two sampled requests slowed down. The la
 were 0.6%, 0.4% and 0.8% respectively.
 
 The target then runs the anchor and the drafts of every speculating request as decode rows of one
-pass: a request decoding alone takes the configured drafts, two or three decoding at once take one
-draft each, and four or more decode plainly (see the measurements below). The
-rows' logits are bit for bit those of decoding the same tokens one at a time, and the acceptance
+pass: a request decoding alone takes the configured drafts, several share the pass's eight rows
+([Drafts with several slots](#drafts-with-several-slots)). The rows' logits are bit for bit those of decoding the same tokens one at a time, and the acceptance
 draws each position as the request samples (greedy or the request's seeded sampler, penalties and
 grammars included), keeping drafts while they equal the draw; the first difference, or the token
 after the last draft, is the target's own draw. The output is therefore the one plain decoding
@@ -634,15 +633,8 @@ context: the verification pass 8.0 ms against 4.7 ms for one token, the three dr
 Most of the verification's extra time is the routed experts: four tokens touch about three times
 as many experts as one, and their weights are read once per pass.
 
-With several requests decoding the verification's extra rows route to ever more experts, so the
-round drafts shrink as requests join (same streams as above, `--spec mtp`, tok/s together):
-
-| Streams | plain | with the assistant |
-|---|---:|---:|
-| 1 | 208.4 | 295.5 with three drafts, 291.8 with two |
-| 2 | 310.1 | 370.0 with one draft each (332.5 with two, 330.0 with three) |
-| 3 | 354.7 | 365.7 with one draft each |
-| 4 | 397.2 | 387.6 with one draft each, so four or more decode plainly |
+With several requests decoding the verification's extra rows route to ever more experts, so drafts
+gain less as requests join ([measurements](#drafts-with-several-slots)).
 
 ## Structured output
 
@@ -931,21 +923,29 @@ byte for byte the plain one. llama.cpp was not measured on the 31B.
 
 ### Drafts with several slots
 
-One decoding request takes the full width of its drafts, two or three take at most one draft each,
-and more run plain steps. A server of eight slots, `--spec none` / default, decode tok/s of all
-clients. Each client sends prompt after prompt and takes up to 300 greedy tokens an answer; the edits
-ask for a file of 45 lines back with one change. RTX 3090 (400 W), the QAT artifact with its experts
-on the GPU, a context of 4,096 tokens, two runs each, December 25, 2026:
+One decoding request takes the full width of its drafts. Several share a verification of at most
+eight rows, the token each request reads among them: before every round the Engine gives each request
+the drafts that commit the most tokens a second ([how it weighs them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)),
+up to three to each of two requests, two of three and one of four to seven. Eight requests and more
+run plain steps, and so do fewer while plain steps are faster.
 
-| Text | 1 client | 2 | 3 | 4 | 8 |
-|---|---:|---:|---:|---:|---:|
-| Chat | 232 / 333 | 352 / 433 | 427 / 527 | 508 / 506 | 676 / 673 |
-| Code | 232 / 413 | 363 / 479 | 456 / 593 | 543 / 540 | 744 / 743 |
-| Edits | 225 / 685 | 344 / 517 | 432 / 628 | 519 / 520 | 694 / 688 |
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. RTX 3090 (400 W), the QAT artifact with its experts on the GPU, a context of
+4,096 tokens, the mean of two runs, December 25, 2026:
 
-Every prompt had the same answer in all rows. At temperature 1 one client decoded 306-683 tok/s
-against 223-231, two 427-508 against 343-361 and three 515-616 against 423-453; four and eight lost
-up to 1.6% (one run).
+| Text | 1 client | 2 | 3 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Chat | 232 / 333 | 352 / 453 | 426 / 540 | 508 / 589 | 607 / 631 | 676 / 672 |
+| Code | 233 / 413 | 363 / 536 | 456 / 626 | 543 / 668 | 671 / 705 | 744 / 740 |
+| Edits | 225 / 684 | 350 / 680 | 442 / 685 | 520 / 701 | 641 / 669 | 701 / 681 |
+
+Every prompt had the same answer in all rows. At temperature 1 one client decoded 309-685 tok/s
+against 224-231, two 431-669 against 349-361, three 521-666 against 423-454, four 578-694 against
+504-538 and six 623-696 against 601-665; eight lost up to 0.4% (one run).
+
+With the experts in host memory (`--expert-residency host`) two clients decoded chat at 407 tok/s and
+code at 490 against 311 and 324 without drafts, and three 498 and 582 against 390 and 414.
 
 ### Drafting by default
 

@@ -503,16 +503,17 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_inkling2_artifact(options.artifact_path)) {
         // Inkling 2 drafts with the DSpark drafter its artifact carries, on one device or over its
         // expert parallelism, a lone round's width adapting to how far the drafts survive. A
-        // context lookup beside it proposes the rows of tables. On a server of several slots
-        // the drafter works while one request decodes: an RTX 3090 with eight slots and device
-        // experts, greedy answers of up to 300 tokens, decoded 143, 180 and 238 tok/s for one
-        // client (chat, code, file edits) against 129, 134 and 130 without drafts, and for two to
-        // eight clients between 2.8% less and 1.4% more. GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy
-        // tokens of a numbered JSON array: 650 tok/s with a lookup against 459 with device experts
-        // and 596 against 417 with host experts, the same texts. Its copies gained nothing on the
-        // drafter: a chat, an essay, code, Russian and a proof changed by -2.4 to +2.1% with device
-        // experts and -2.9 to +1.8% with host experts, a document's summary and quotes by -1.8 and
-        // +0.5%.
+        // context lookup beside it proposes the rows of tables. On a server of several slots two or
+        // three requests that decode together divide a round of eight rows (SharedRoundPlanner): an
+        // RTX 3090 with eight slots and device experts, greedy answers of up to 300 tokens, decoded
+        // 143, 182 and 231 tok/s for one client (chat, code, file edits) against 129, 134 and 130
+        // without drafts, 201, 248 and 296 against 196, 207 and 205 for two, 230, 274 and 316
+        // against 245, 263 and 254 for three, and up to 4% less for four to eight, which run plain
+        // steps. GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy tokens of a numbered JSON array: 650
+        // tok/s with a lookup against 459 with device experts and 596 against 417 with host
+        // experts, the same texts. Its copies gained nothing on the drafter: a chat, an essay,
+        // code, Russian and a proof changed by -2.4 to +2.1% with device experts and -2.9 to +1.8%
+        // with host experts, a document's summary and quotes by -1.8 and +0.5%.
         const bool device     = options.expert_residency == ExpertResidency::Device;
         const bool one_device = options.devices.size() <= 1;
         if (options.max_concurrency > (device && one_device ? kMaximumSpeculativeRows : 1) ||
@@ -702,11 +703,12 @@ EngineOptions with_family_speculation(EngineOptions options) {
     // Qwen4-35B-A3B drafts with up to kMaximumMtpRows requests on one device: the Engine's batch
     // gate runs plain steps for the counts of requests whose plain steps commit faster.
     const bool few    = options.max_concurrency <= kMaximumMtpRows && options.devices.size() <= 1;
-    // Gemma 4 26B-A4B with device experts drafts with several slots too: a round of two or three
-    // requests takes a draft each, a step of more none. On an RTX 3090 a server of eight slots,
-    // greedy answers of up to 300 tokens, decoded 332, 412 and 683 tok/s for one client (chat,
-    // code, file edits) against 232, 232 and 225 without drafts, 433-527 against 345-362 for two,
-    // 527-632 against 426-456 for three, and within 2% of plain steps for four and eight.
+    // Gemma 4 26B-A4B with device experts drafts with several slots too: requests that decode
+    // together divide a round of eight rows (SharedRoundPlanner). On an RTX 3090 a server of eight
+    // slots, greedy answers of up to 300 tokens, decoded 333, 413 and 684 tok/s for one client
+    // (chat, code, file edits) against 232, 233 and 225 without drafts, 453-680 against 350-363 for
+    // two, 540-685 against 426-456 for three, 589-701 against 508-543 for four, 631-705 against
+    // 607-671 for six, and up to 3% less for eight, which run plain steps.
     const bool gemma_slots = gemma_moe && options.devices.size() <= 1 &&
                              options.max_concurrency <= kMaximumSpeculativeRows;
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;

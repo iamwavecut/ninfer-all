@@ -24,6 +24,7 @@
 #include "models/inkling2/kv_planes.h"
 #include "models/inkling2/vision.h"
 #include "models/sealed_sequences.h"
+#include "models/shared_rounds.h"
 #include "models/weight_read_ahead.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear.h"
@@ -393,6 +394,7 @@ struct Executor::Impl {
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::map<std::uint32_t, GraphEntry> graphs;
     std::vector<std::uint32_t> verify_widths;
+    std::vector<std::pair<std::uint32_t, double>> shared_round_seconds; // Executor's
     std::unique_ptr<dspine::Runtime> spine;
     // The spine drafter's tap of each visit's output state (-1: none), and of the final norm's
     // rows (DFlash2's last tap; -1 for DSpine).
@@ -417,6 +419,9 @@ struct Executor::Impl {
         if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
             options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("inkling2 executor: at most 7 drafts a round");
+        }
+        if (options.shared_rows > std::uint32_t(gguf::kMaxVectorColumns)) {
+            throw std::invalid_argument("inkling2 executor: at most 8 rows a shared round");
         }
         verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
         if (options.dspark &&
@@ -2259,10 +2264,12 @@ struct Executor::Impl {
     static constexpr int kHeadRows = 64; // LM-head columns per FP32 plane pass
 
     // Rows of a decode or verification call: a decode step of every sequence (up to
-    // ops::kMaximumDecodeRows), a verification of up to kMaxVectorColumns.
+    // ops::kMaximumDecodeRows), a verification of up to kMaxVectorColumns, of one sequence or
+    // several.
     [[nodiscard]] int decode_rows() const {
         return std::max<int>(std::min<int>(int(options.sequences), ops::kMaximumDecodeRows),
-                             std::min<int>(gguf::kMaxVectorColumns, int(verify_drafts) + 1));
+                             std::min<int>(gguf::kMaxVectorColumns,
+                                           int(options.sequences) * (int(verify_drafts) + 1)));
     }
 
     // Proposals of a block drafter for up to eight sequences at once; a decode step of more rows
@@ -4698,6 +4705,7 @@ struct Executor::Impl {
             }
             if (k == verify_drafts) { break; }
         }
+        time_shared_rounds(warm_lanes);
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         if (delivery) {
             delivery->drain();
@@ -4705,6 +4713,24 @@ struct Executor::Impl {
             std::lock_guard lock(expert_stats_mutex);
             expert_startup_stats = delivery->stats();
         }
+    }
+
+    // The plan's first times, where `lanes` sequences hold positions at once. Host and disk experts
+    // are timed as rounds run: here their device cache is empty.
+    void time_shared_rounds(std::uint32_t lanes) {
+        if (options.shared_rows == 0 || lanes < 2 || delivery) { return; }
+        const std::array<std::uint32_t, 2> sequences{0, 1}, kept{1, 1};
+        shared_round_seconds = models::time_shared_rounds(
+            std::min(options.shared_rows, 2 * (verify_drafts + 1)), stream,
+            [](std::span<const std::uint32_t>) { return true; },
+            [&](std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {
+                verify(sequences, tokens, widths);
+            },
+            [&] {
+                commit(sequences, kept);
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                for (const std::uint32_t s : sequences) { stand(s, 0); }
+            });
     }
 
     // ---- Checkpoints and images ------------------------------------------------------------------
@@ -5147,6 +5173,10 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
 void Executor::commit(std::span<const std::uint32_t> sequences,
                       std::span<const std::uint32_t> kept) {
     impl_->commit(sequences, kept);
+}
+
+std::span<const std::pair<std::uint32_t, double>> Executor::shared_round_seconds() const noexcept {
+    return impl_->shared_round_seconds;
 }
 
 void Executor::draft(std::span<const std::uint32_t> sequences,
