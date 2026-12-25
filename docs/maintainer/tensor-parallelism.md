@@ -715,6 +715,9 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
 - **Numerics.** A rank's partial is its own heads' or rows' FP32 sum; the exchange adds the
   partials in rank order, so the result differs from one device's sum in the last bits and the
   greedy text can differ from one card's. One device keeps its own path, bit for bit as before.
+  Under Muse Glimmer's `--fast-prefill` each rank also rounds its own rows of a matrix and its own
+  part of a split input to int8, with scales of its own, so a team rounds a prompt differently from
+  one card.
 
 ### Expert parallelism of the other MoE families
 

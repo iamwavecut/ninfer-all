@@ -43,4 +43,13 @@ kv_capacity_spare(const KvCapacityPolicy& policy, const SequenceCapacityCurve& c
                   std::uint32_t automatic_page_groups, std::size_t available_runtime_bytes,
                   std::span<const std::size_t> extra_rank_available_bytes = {});
 
+// Whether drafts that the Engine chose without --spec for several requests may stay: the KV pool
+// beside them holds every request's whole context (`context_tokens` together), or at least half of
+// the tokens it would hold without drafts.
+[[nodiscard]] constexpr bool drafts_leave_kv(std::uint64_t drafted_tokens,
+                                             std::uint64_t plain_tokens,
+                                             std::uint64_t context_tokens) noexcept {
+    return drafted_tokens >= context_tokens || 2U * drafted_tokens >= plain_tokens;
+}
+
 } // namespace ninfer::runtime

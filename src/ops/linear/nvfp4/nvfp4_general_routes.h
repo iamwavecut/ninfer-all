@@ -9,7 +9,8 @@
 // the wide tile with one activation stage and three blocks an SM. Both keep the compiled route's
 // reduction order. `nvfp4_cublas/<rows>x<k>`, more than 128 columns of exactly that shape: `bf16`
 // widens the matrix to BF16 slab by slab for cuBLAS (linear_swiglu/q4cublas/w4_cublas_prefill.h),
-// whose FP32 sums have an order of their own.
+// whose FP32 sums have an order of their own. `nvfp4_cublas_int8/<rows>x<k>`, the same columns under
+// --fast-prefill: `on` or `off` for the matrix's int8 form there (nvfp4_cublas_int8_takes).
 
 #include <array>
 #include <cmath>
@@ -20,23 +21,30 @@ namespace ninfer::ops::detail {
 
 struct Nvfp4GeneralShape {
     std::int32_t rows, k;
-    std::string_view mid, prefill, cublas; // cublas: empty where that route is not measured
+    std::string_view mid, prefill;
+    std::string_view cublas, int8; // empty where cuBLAS is not measured
 };
 
-#define NINFER_NVFP4_GENERAL_SHAPE(rows, k, cublas) \
-    { rows, k, "nvfp4_general_mid/" #rows "x" #k, "nvfp4_general_prefill/" #rows "x" #k, cublas }
+#define NINFER_NVFP4_GENERAL_SHAPE(rows, k) \
+    { rows, k, "nvfp4_general_mid/" #rows "x" #k, "nvfp4_general_prefill/" #rows "x" #k, "", "" }
+#define NINFER_NVFP4_CUBLAS_SHAPE(rows, k)                                                       \
+    {                                                                                            \
+        rows, k, "nvfp4_general_mid/" #rows "x" #k, "nvfp4_general_prefill/" #rows "x" #k,       \
+            "nvfp4_cublas/" #rows "x" #k, "nvfp4_cublas_int8/" #rows "x" #k                      \
+    }
 // Muse Glimmer's projections and head, then a rank's half of a 27B's attention input and down
 // projections. The head's rows run a round at a time, too few for cuBLAS, and two RTX 3090 read a
 // 27B's prompts no faster with their halves there.
 inline constexpr std::array<Nvfp4GeneralShape, 7> kNvfp4GeneralShapes = {{
-    NINFER_NVFP4_GENERAL_SHAPE(8704, 6656, "nvfp4_cublas/8704x6656"),
-    NINFER_NVFP4_GENERAL_SHAPE(39936, 6656, "nvfp4_cublas/39936x6656"),
-    NINFER_NVFP4_GENERAL_SHAPE(202112, 6656, ""),
-    NINFER_NVFP4_GENERAL_SHAPE(6656, 4096, "nvfp4_cublas/6656x4096"),
-    NINFER_NVFP4_GENERAL_SHAPE(6656, 19968, "nvfp4_cublas/6656x19968"),
-    NINFER_NVFP4_GENERAL_SHAPE(7168, 5120, ""),
-    NINFER_NVFP4_GENERAL_SHAPE(5120, 8704, ""),
+    NINFER_NVFP4_CUBLAS_SHAPE(8704, 6656),
+    NINFER_NVFP4_CUBLAS_SHAPE(39936, 6656),
+    NINFER_NVFP4_GENERAL_SHAPE(202112, 6656),
+    NINFER_NVFP4_CUBLAS_SHAPE(6656, 4096),
+    NINFER_NVFP4_CUBLAS_SHAPE(6656, 19968),
+    NINFER_NVFP4_GENERAL_SHAPE(7168, 5120),
+    NINFER_NVFP4_GENERAL_SHAPE(5120, 8704),
 }};
+#undef NINFER_NVFP4_CUBLAS_SHAPE
 #undef NINFER_NVFP4_GENERAL_SHAPE
 
 // The head's rows run a token at a time or a round's worth; no prompt product has its shape.

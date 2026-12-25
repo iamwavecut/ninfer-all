@@ -278,6 +278,10 @@ EngineOptions with_family_attention(EngineOptions options) {
                                     "DeepseekV41ForCausalLM artifacts with a loop adapter, the "
                                     "LoopCD flags also to Inkling2ForCausalLM");
     }
+    if (options.first_token_expert_guard &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--bos-expert-guard is for DeepSeek-V4.1-Flash-1214");
+    }
     // Only DeepSeek-V4.1's adapters have a halting head.
     if (options.loop_depth.halt_threshold &&
         !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
@@ -607,8 +611,11 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (!own_family_artifact(options.artifact_path)) {
-        // A Qwen3.5-core artifact drafts while it serves one request on one Volta or newer device,
-        // with the copy proposals --spec mtp and dflash2 give. 512 tokens each of code, prose,
+        // A Qwen3.5-core artifact drafts on one Volta or newer device with up to
+        // kMaximumSpeculativeRows slots, with the copy proposals --spec mtp and dflash2 give. With
+        // several slots it drafts with the MTP block, whose rounds of several requests stay ahead
+        // of plain steps up to eight clients (docs/performance-qwen.md, "Drafts with several
+        // slots"); the choice below is for one slot. 512 tokens each of code, prose,
         // arithmetic and a file edit, thinking off, on an RTX 3090 at its stock 350 W: the 27B
         // GSQ-RCO IQ3_S decoded 139.0, 134.8, 165.7 and 171.4 tok/s greedy with five DFlash2
         // drafts against 59.8 each without drafts, 128.3, 103.0, 138.8 and 162.2 with three MTP
@@ -633,7 +640,11 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // 327.2, 358.6 and 399.1 sampled against 191.6-192.7; with disk experts, the file in the
         // page cache, 184.2, 294.1, 334.6 and 401.7, then 182.2, 305.2, 346.0 and 386.4 against
         // 190.1-192.0.
-        const int capability = options.max_concurrency == 1 && options.devices.size() <= 1
+        const bool single = options.max_concurrency == 1;
+        // --max-concurrency auto fits as many requests as the memory holds, which drafts would lower.
+        if (!single && options.max_concurrency_auto) { return options; }
+        const int capability = options.max_concurrency <= kMaximumSpeculativeRows &&
+                                       options.devices.size() <= 1
                                    ? head_compute_capability(options)
                                    : 0;
         if (capability < 70) { return options; }
@@ -650,7 +661,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
                                          models::qwen3_5::kOfficialVocabularyRows;
         const bool volta =
             capability < 75 && !models::qwen3_5::stored_as_gguf(reader, "text/layers/0/mlp/down");
-        if (dense && official_vocabulary && (volta || capability >= 80) &&
+        if (single && dense && official_vocabulary && (volta || capability >= 80) &&
             components.contains("dflash2")) {
             speculative.backend      = SpeculativeBackend::DFlash2;
             speculative.draft_tokens = volta ? SpeculativeOptions::kAutomaticVoltaDenseDFlash2Tokens
@@ -658,6 +669,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
         } else if (components.contains("mtp")) {
             speculative.backend      = SpeculativeBackend::Mtp;
             speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+            // A round of several requests drafts one to three tokens a request, whichever commits
+            // tokens fastest.
+            if (!single) { speculative.mtp_policy = MtpDraftPolicy::Adaptive; }
         } else {
             return options;
         }
