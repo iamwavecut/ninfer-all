@@ -70,23 +70,24 @@ PinnedRange group_range(std::span<const WeightId> group, std::span<const BoundWe
 void apply_vision_overlay_placement(Bindings& bindings, const ModelWeights& weights,
                                     std::pair<std::size_t, std::size_t> mtp_parameters,
                                     std::pair<std::size_t, std::size_t> draft_parameters) {
+    // A window borrows device memory only: DFlash2's selector codebooks, disk experts and a host
+    // embedding hold none.
+    const auto evict = [&](WeightId id, std::uint32_t rank) {
+        if (bindings.at(id).reference.residency == artifact::Residency::Device) {
+            bindings.evict(id, rank);
+        }
+    };
     for (std::size_t index = draft_parameters.first; index < draft_parameters.second; ++index) {
-        bindings.evict(WeightId{index}, kEvictRankDraft);
+        evict(WeightId{index}, kEvictRankDraft);
     }
     for (std::size_t index = mtp_parameters.first; index < mtp_parameters.second; ++index) {
-        if (bindings.at(WeightId{index}).reference.residency == artifact::Residency::Device) {
-            bindings.evict(WeightId{index}, kEvictRankMtp);
-        }
+        evict(WeightId{index}, kEvictRankMtp);
     }
     // A proposal read from the head's rows goes with the head.
     if (weights.proposal && !weights.proposal->head_rows) {
         bindings.evict(weights.proposal->head, kEvictRankProposalHead);
     }
-    // A host embedding holds no device memory for a window to borrow.
-    if (bindings.at(weights.text.token_embedding).reference.residency ==
-        artifact::Residency::Device) {
-        bindings.evict(weights.text.token_embedding, kEvictRankEmbedding);
-    }
+    evict(weights.text.token_embedding, kEvictRankEmbedding);
     bindings.evict(weights.text.output_head, kEvictRankOutputHead);
 }
 
