@@ -345,6 +345,24 @@ void gemm_case(int m, int n, int k_, std::int64_t x_stride, std::int64_t out_str
                                num(e.rel()));
 }
 
+// The rows of a product of at most eight tokens have the same bits however many blocks run beside
+// theirs: more rows than multiprocessors load fewer steps ahead than a few rows do.
+void gemm_rows_case(int m, int n, int k_, int part, std::mt19937& rng) {
+    DeviceBuffer w = upload(normal(std::size_t(m) * k_, 0.05f, rng));
+    DeviceBuffer x = upload(normal(std::size_t(n) * k_, 1.0f, rng));
+    DeviceBuffer whole(std::size_t(n) * m * 4), parts(std::size_t(n) * m * 4);
+    k::gemm_f32(m, n, k_, as<float>(w), as<float>(x), as<float>(whole), nullptr, nullptr);
+    for (int r = 0; r < m; r += part) {
+        k::gemm_f32(std::min(part, m - r), n, k_, as<float>(w) + std::size_t(r) * k_, as<float>(x),
+                    as<float>(parts) + r, nullptr, nullptr, 0, m);
+    }
+    sync("gemm_f32 by parts");
+    report(same_bits(download<float>(whole, std::size_t(n) * m),
+                     download<float>(parts, std::size_t(n) * m)),
+           "gemm_f32 " + std::to_string(m) + "x" + std::to_string(k_) + " over " +
+               std::to_string(n) + " row(s) against its rows by " + std::to_string(part));
+}
+
 // control_down: the down products of 64 rows from the inputs' rows and control_inputs' scales,
 // the bits of gemm_f32_batch over the concat rows control_inputs writes in the same launch.
 void control_down_case(int count, int tokens, std::mt19937& rng) {
@@ -2088,6 +2106,12 @@ int main() {
         }
         for (const int n : {1, 3, 8}) { gemm_case(320, n, kHidden, 0, 0, rng); }
         gemm_case(192, 5, 2 * kHidden, 2 * kHidden + 8, 200, rng);
+        {
+            std::mt19937 own(128); // beside the other inputs
+            for (const int rows : {128, 320}) {
+                for (int n = 1; n <= 8; ++n) { gemm_rows_case(rows, n, kHidden, 8, own); }
+            }
+        }
         gemm_case(256, 24, kHidden, 0, 0, rng);
         // Past eight rows: the sinks (24 of 32 outputs), the router, a whole chunk of the taps'
         // 32, the controllers' down and up, and strided rows.
