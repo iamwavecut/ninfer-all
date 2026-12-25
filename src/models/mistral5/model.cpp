@@ -93,9 +93,9 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         std::size_t(count) - std::size_t(std::count(pattern, pattern + count, 'E'));
     if (pipeline_ranks > 1 &&
         (pipeline_ranks != device.size() || placement != ExpertResidency::Device ||
-         !expert_split.empty() || mtp || vision || host_embedding)) {
+         !expert_split.empty() || host_embedding)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 text/device-expert loading requires two devices, text embeddings and no MTP or Vision");
+            "Mistral 5 PP2 loading requires two devices, device experts and device text embeddings");
     }
     out.stages = plan_stages(static_cast<std::uint32_t>(stored_layers), pipeline_ranks, stage_layers);
     out.identity.name = reader.directory().metadata.value("name", std::string(G::name));
@@ -442,8 +442,8 @@ StagePlan plan_stages(std::uint32_t layer_count, std::size_t pipeline_ranks,
 
 Model Model::stage_view(std::size_t rank) const {
     if (rank >= stages.stages()) { throw std::out_of_range("Mistral 5 stage rank out of range"); }
-    if (placement != ExpertResidency::Device || mtp || vision || !banks.empty()) {
-        throw std::invalid_argument("Mistral 5 rank-local views currently require text device experts");
+    if (placement != ExpertResidency::Device || !banks.empty()) {
+        throw std::invalid_argument("Mistral 5 rank-local views currently require device experts");
     }
     Model out;
     out.frontend  = frontend;
@@ -482,6 +482,34 @@ Model Model::stage_view(std::size_t rank) const {
             account(*matrix);
         }
         out.layers.push_back(std::move(layer));
+    }
+    if (rank == 0 && mtp) {
+        out.mtp = mtp;
+        auto& draft = out.mtp->layer;
+        if (draft.state >= 0) { draft.state = out.attention; }
+        if (draft.bank >= 0) { draft.bank = out.routed; }
+        ++out.attention;
+        ++out.routed;
+        account(out.mtp->linear);
+        for (const Matrix* matrix : {&draft.q, &draft.k, &draft.v, &draft.out, &draft.decay,
+                                     &draft.beta, &draft.gate, &draft.idx_q, &draft.idx_k,
+                                     &draft.idx_w, &draft.up, &draft.down, &draft.router,
+                                     &draft.compress, &draft.expand}) {
+            account(*matrix);
+        }
+    }
+    if (rank == 0 && vision) {
+        out.vision = vision;
+        account(vision->patch);
+        account(vision->merge);
+        account(vision->input);
+        account(vision->output);
+        for (const auto& block : vision->blocks) {
+            for (const Matrix* matrix : {&block.q, &block.k, &block.v, &block.out, &block.gate,
+                                         &block.up, &block.down}) {
+                account(*matrix);
+            }
+        }
     }
     return out;
 }

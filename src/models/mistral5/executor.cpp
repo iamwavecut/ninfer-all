@@ -2076,9 +2076,9 @@ struct Core {
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
-    void run(Parts parts, int n, int limit, int rows, int first,
+    bool run(Parts parts, int n, int limit, int rows, int first,
              const float* input = nullptr, bool embed = true, bool head = true,
-             bool layers = true) {
+             bool layers = true, bool image_ready = false) {
         const int chunk = std::min(n, int(options.prefill_chunk));
         const float* selected = input ? input
                                       : (span_rows ? span_rows : static_cast<float*>(streams.p));
@@ -2091,9 +2091,11 @@ struct Core {
         B* down         = routed + chunk * hidden;
         B* tmp          = down + chunk * latent;
         if (embed) { kernels::embed<G>(ids, model.embedding, residual, n, stream); }
-        const bool image = embed && model.vision && parts.size() == 1 && n == chunk &&
-                           inject(*parts.front().sequence, n, residual);
-        if (image && model.mtp) {
+        const bool image = embed
+                               ? (model.vision && parts.size() == 1 && n == chunk &&
+                                  inject(*parts.front().sequence, n, residual))
+                               : image_ready;
+        if (embed && image && model.mtp) {
             kernels::save_embeddings<G>(residual, static_cast<B*>(image_input.p), n, stream);
         }
         const bool forked   = forks(n);
@@ -2216,15 +2218,16 @@ struct Core {
         if (pending.connection) { connect(residual, {}, n); }
         if (reads_ahead) { ahead->join(stream); }
         reads_ahead = false;
+        return image;
     }
 
     // Run the two rank-local layer ranges and return the residual to rank zero for the head.
     // The caller has already backed and uploaded the rank-zero parts. Rank one gets the same
-    // positions, but no token ids: this pipeline has neither Vision nor MTP, so its input is the residual.
+    // positions, but no token ids: only rank zero owns Vision and MTP, so its input is the residual.
     void run_pipeline(Parts parts, int n, int limit, int rows, int first) {
         if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
         RankBinding bind(device, rank);
-        run(parts, n, limit, 0, 0, nullptr, true, false, true);
+        const bool image = run(parts, n, limit, 0, 0, nullptr, true, false, true);
         const std::size_t bytes = std::size_t(n) * span_row;
         forward_link->send(streams.p, bytes, 0, stream);
 
@@ -2238,8 +2241,9 @@ struct Core {
                 throw std::invalid_argument("Mistral 5 pipeline part is outside the rank state");
             }
             child_at[i] = int(part.sequence->position);
+            const auto child_trail = part.trail.p ? next->trail(slot) : kernels::Trail{};
             child_parts.push_back(
-                Part{&next->sequences.at(slot), part.first, part.n, kernels::Trail{}});
+                Part{&next->sequences.at(slot), part.first, part.n, child_trail});
         }
         {
             RankBinding child(device, next->rank);
@@ -2256,7 +2260,8 @@ struct Core {
             backward_link->send(next->stage_input.p, bytes, 0, next->stream);
         }
         backward_link->recv(stage_input.p, bytes, 0, stream);
-        run(parts, n, limit, rows, first, static_cast<float*>(stage_input.p), false, true, false);
+        run(parts, n, limit, rows, first, static_cast<float*>(stage_input.p), false, true, false,
+            image);
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         {
             RankBinding child(device, next->rank);
@@ -2311,6 +2316,20 @@ struct Core {
         auto& s = sequences.at(slot);
         if (!verification_trail.p || s.proposed == 1) { return {}; }
         return trail_at(s.trail_offset);
+    }
+
+    void prepare_verification(Indices slots, Indices widths) {
+        std::size_t rows = 0;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            auto& sequence = sequences.at(slots[i]);
+            if (!widths[i] || rows > options.trail_rows ||
+                widths[i] - 1 > options.trail_rows - rows) {
+                throw std::logic_error("Mistral 5 verification exceeds the round capacity");
+            }
+            sequence.proposed     = widths[i];
+            sequence.trail_offset = rows * sequence.recurrence.bytes;
+            rows += widths[i] - 1;
+        }
     }
 
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
@@ -2468,6 +2487,113 @@ struct Core {
                                    cudaMemcpyDeviceToDevice, stream));
     }
 
+    void commit_sequence(std::uint32_t slot, std::uint32_t kept) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        const auto width = sequence.proposed;
+        const std::uint32_t base = sequence.position - width, end = base + kept;
+        const auto at = std::exchange(sequence.hold_wanted, std::nullopt);
+        const bool inside = at && *at > base && *at <= end;
+        const bool midround = inside && *at < end;
+        if (midround) {
+            copy(verification_trail, sequence.held, sequence.held.bytes,
+                 sequence.trail_offset + (*at - base - 1) * sequence.recurrence.bytes);
+            if (sealed_kv) { copy(sequence.edges, sequence.held_edges); }
+            sequence.held_at = *at;
+        }
+        if (kept < width) {
+            if (!kept) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
+            sequence.position = end;
+            copy(verification_trail, sequence.recurrence, sequence.recurrence.bytes,
+                 sequence.trail_offset + (kept - 1) * sequence.recurrence.bytes);
+        }
+        if (inside && !midround) { keep(sequence); }
+        sequence.proposed = 0;
+        if (next) { next->commit_sequence(slot, kept); }
+    }
+
+    void hold_sequence(std::uint32_t slot, std::uint32_t at) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        sequence.held_at.reset();
+        sequence.hold_wanted.reset();
+        if (sequence.held.p) {
+            if (!sequence.proposed) {
+                if (at == sequence.position) { keep(sequence); }
+            } else if (at > sequence.position - sequence.proposed && at <= sequence.position) {
+                sequence.hold_wanted = at;
+            }
+        }
+        if (next) { next->hold_sequence(slot, at); }
+    }
+
+    bool rewind_sequence(std::uint32_t slot, std::uint32_t n) {
+        if (n == 0) { return true; }
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        if (!sequence.held_at || n > sequence.position ||
+            sequence.position - n != *sequence.held_at) {
+            return false;
+        }
+        copy(sequence.held, sequence.recurrence);
+        if (sealed_kv) {
+            copy(sequence.held_edges, sequence.edges);
+            sequence.sealed = std::min(sequence.sealed,
+                                       *sequence.held_at / std::uint32_t(kPagedKVPageSize));
+        }
+        sequence.position = *sequence.held_at;
+        sequence.proposed = 0;
+        return !next || next->rewind_sequence(slot, n);
+    }
+
+    void snapshot_state(std::uint32_t slot) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        copy(sequence.recurrence, sequence.checkpoint);
+        if (sealed_kv) {
+            copy(sequence.edges, sequence.checkpoint_edges);
+            sequence.checkpoint_sealed = sequence.sealed;
+        }
+        if (next) { next->snapshot_state(slot); }
+    }
+
+    void restore_state(std::uint32_t slot, const Snapshot& at) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        copy(sequence.checkpoint, sequence.recurrence);
+        if (sealed_kv) {
+            copy(sequence.checkpoint_edges, sequence.edges);
+            sequence.sealed = std::max(
+                sequence.checkpoint_sealed,
+                std::min(sequence.sealed, at.position / std::uint32_t(kPagedKVPageSize)));
+        }
+        sequence.position = at.position;
+        sequence.lora = at.lora;
+        image_floors.lower(slot, at.position);
+        if (next) { next->restore_state(slot, at); }
+    }
+
+    void branch_save(std::uint32_t slot) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        copy(sequence.recurrence, branch);
+        if (sealed_kv) {
+            seal(sequence);
+            copy(sequence.edges, branch_edges, sequence.edges.bytes);
+        }
+        if (next) { next->branch_save(slot); }
+    }
+
+    void branch_restore(std::uint32_t slot, std::uint32_t at, std::uint32_t sealed) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        copy(branch, sequence.recurrence);
+        if (sealed_kv) { copy(branch_edges, sequence.edges, sequence.edges.bytes); }
+        sequence.position = at;
+        sequence.sealed = sealed;
+        if (next) { next->branch_restore(slot, at, sealed); }
+    }
+
     // Copies a sequence's image between the device and the host pages from page `first_page` on.
     void image(Sequence& seq, std::uint32_t at, bool saved, std::span<std::byte* const> pages,
                std::size_t page_bytes, bool load, std::size_t first_page = 0) {
@@ -2539,13 +2665,14 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
     const bool pipeline = m.stages.stages() > 1;
     if (pipeline &&
         (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
-         m.placement != ExpertResidency::Device || m.mtp || m.vision || !m.banks.empty() ||
+         m.placement != ExpertResidency::Device || !m.banks.empty() ||
          options.cuda_graphs || options.kv_form == KvForm::Index || options.kv_page_budget_bytes ||
          options.expert_parallel || options.checkpoints || options.holds || options.lookup_tokens ||
-         options.mtp_tokens || options.trail_rows || options.image_cells || options.image_blocks ||
+         options.image_blocks ||
          options.share_context || options.expert_cache_bytes || options.lora || options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 currently supports only text, device experts, unpaged KV and eager execution");
+            "Mistral 5 PP2 currently requires device experts, unpaged KV and eager execution without "
+            "context cache, lookup, LoRA or fast prefill");
     }
     if (m.flash) {
         impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
@@ -2616,9 +2743,15 @@ Memory Executor::memory() const {
         auto out = rank_memory(0);
         if (p.next) {
             const auto peer = rank_memory(1);
-            out.kv_bytes          += peer.kv_bytes;
-            out.kv_backed_bytes   += peer.kv_backed_bytes;
-            out.workspace_bytes   += peer.workspace_bytes;
+            out.kv_bytes            += peer.kv_bytes;
+            out.kv_backed_bytes     += peer.kv_backed_bytes;
+            out.workspace_bytes     += peer.workspace_bytes;
+            out.drafter_bytes       += peer.drafter_bytes;
+            out.trail_bytes         += peer.trail_bytes;
+            out.vision_encode_bytes += peer.vision_encode_bytes;
+            out.vision_window_bytes += peer.vision_window_bytes;
+            out.vision_pinned_bytes += peer.vision_pinned_bytes;
+            out.kv_grows             = out.kv_grows || peer.kv_grows;
             return out;
         }
         for (std::size_t r = 1; r < p.peers.size(); ++r) {
@@ -2866,23 +2999,14 @@ void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const 
 
 void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices lengths) {
     (*impl_)([&](auto& p) {
-        auto& s       = p.sequences.at(slot);
-        const auto at = s.position;
-        p.copy(s.recurrence, p.branch);
-        // A sealed cache's kept pages, and its edge store, which each branch finds as it was.
-        if (p.sealed_kv) {
-            p.seal(s);
-            p.copy(s.edges, p.branch_edges, s.edges.bytes);
-        }
-        const auto sealed = s.sealed;
+        const auto at = p.sequences.at(slot).position;
+        p.branch_save(slot);
+        const auto sealed = p.sequences.at(slot).sealed;
         std::uint32_t row = 0;
         for (auto n : lengths) {
             p.step(slot, input.first(n), 1, row++);
-            p.copy(p.branch, s.recurrence);
-            if (p.sealed_kv) { p.copy(p.branch_edges, s.edges, s.edges.bytes); }
-            s.position = at;
-            s.sealed   = sealed;
-            input      = input.subspan(n);
+            p.branch_restore(slot, at, sealed);
+            input = input.subspan(n);
         }
     });
 }
@@ -2931,16 +3055,8 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {
     (*impl_)([&](auto& p) {
-        std::size_t rows = 0;
-        for (std::size_t i = 0; i < slots.size(); ++i) {
-            auto& s = p.sequences.at(slots[i]);
-            if (!widths[i] || widths[i] - 1 > p.options.trail_rows - rows) {
-                throw std::logic_error("Mistral 5 verification exceeds the round capacity");
-            }
-            s.proposed     = widths[i];
-            s.trail_offset = rows * s.recurrence.bytes;
-            rows += widths[i] - 1;
-        }
+        p.prepare_verification(slots, widths);
+        if (p.next) { p.next->prepare_verification(slots, widths); }
         p.together(slots, input, widths, true);
     });
 }
@@ -2948,63 +3064,18 @@ void Executor::verify(Indices slots, Tokens input, Indices widths) {
 void Executor::commit(Indices slots, Indices kept) {
     (*impl_)([&](auto& p) {
         for (std::size_t i = 0; i < slots.size(); ++i) {
-            auto& s                  = p.sequences.at(slots[i]);
-            const auto width         = s.proposed;
-            const std::uint32_t base = s.position - width, end = base + kept[i];
-            // A banned word's hold that begins inside the kept tokens: the state after its first
-            // `*at - base` of them.
-            const auto at       = std::exchange(s.hold_wanted, std::nullopt);
-            const bool inside   = at && *at > base && *at <= end;
-            const bool midround = inside && *at < end;
-            if (midround) {
-                p.copy(p.verification_trail, s.held, s.held.bytes,
-                       s.trail_offset + (*at - base - 1) * s.recurrence.bytes);
-                // The edge store's rows before the hold are those it has now.
-                if (p.sealed_kv) { p.copy(s.edges, s.held_edges); }
-                s.held_at = *at;
-            }
-            if (kept[i] < width) {
-                if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
-                s.position = end;
-                p.copy(p.verification_trail, s.recurrence, s.recurrence.bytes,
-                       s.trail_offset + (kept[i] - 1) * s.recurrence.bytes);
-            }
-            if (inside && !midround) { p.keep(s); }
-            s.proposed = 0;
+            p.commit_sequence(slots[i], kept[i]);
         }
     });
 }
 
 void Executor::hold(std::uint32_t slot, std::uint32_t at) {
-    (*impl_)([&](auto& p) {
-        auto& s = p.sequences.at(slot);
-        s.held_at.reset();
-        s.hold_wanted.reset();
-        if (!s.held.p) { return; }
-        if (!s.proposed) {
-            if (at == s.position) { p.keep(s); }
-        } else if (at > s.position - s.proposed && at <= s.position) {
-            s.hold_wanted = at;
-        }
-    });
+    (*impl_)([&](auto& p) { p.hold_sequence(slot, at); });
 }
 
 bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
     if (n == 0) { return true; }
-    return (*impl_)([&](auto& p) {
-        auto& s = p.sequences.at(slot);
-        if (!s.held_at || n > s.position || s.position - n != *s.held_at) { return false; }
-        p.copy(s.held, s.recurrence);
-        if (p.sealed_kv) {
-            // Pages below the hold's hold only rows before it; the hold's page is in the edge
-            // store it began with.
-            p.copy(s.held_edges, s.edges);
-            s.sealed = std::min(s.sealed, *s.held_at / std::uint32_t(kPagedKVPageSize));
-        }
-        s.position = *s.held_at;
-        s.proposed = 0;
-        return true;
-    });
+    return (*impl_)([&](auto& p) { return p.rewind_sequence(slot, n); });
 }
 
 std::uint32_t Executor::rewind_reach(std::uint32_t slot, std::uint32_t position) const {
@@ -3021,32 +3092,15 @@ std::uint32_t Executor::rewind_reach(std::uint32_t slot, std::uint32_t position)
 
 void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
     (*impl_)([&](auto& p) {
-        auto& s     = p.sequences.at(slot);
-        at.position = s.position;
-        at.lora     = s.lora;
-        p.copy(s.recurrence, s.checkpoint);
-        if (p.sealed_kv) {
-            p.copy(s.edges, s.checkpoint_edges);
-            s.checkpoint_sealed = s.sealed;
-        }
+        const auto& sequence = p.sequences.at(slot);
+        at.position = sequence.position;
+        at.lora = sequence.lora;
+        p.snapshot_state(slot);
     });
 }
 
 void Executor::restore(std::uint32_t slot, const Snapshot& at) {
-    (*impl_)([&](auto& p) {
-        auto& s = p.sequences.at(slot);
-        p.copy(s.checkpoint, s.recurrence);
-        if (p.sealed_kv) {
-            // Pages below the checkpoint's position hold its rows: those it had sealed, and those
-            // the sequence sealed since.
-            p.copy(s.checkpoint_edges, s.edges);
-            s.sealed = std::max(s.checkpoint_sealed,
-                                std::min(s.sealed, at.position / std::uint32_t(kPagedKVPageSize)));
-        }
-        s.position = at.position;
-        s.lora     = at.lora;
-        p.image_floors.lower(slot, at.position);
-    });
+    (*impl_)([&](auto& p) { p.restore_state(slot, at); });
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t at) const {

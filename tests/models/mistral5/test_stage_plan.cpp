@@ -85,6 +85,34 @@ void check_stage_views() {
           "coded workspace metadata is rank-local and excludes the remote head");
     check(first.stages == model.stages && second.stages == model.stages,
           "rank-local views retain the global stage plan");
+    model.mtp.emplace();
+    model.mtp->layer.kind = '*';
+    model.mtp->layer.state = 2;
+    model.mtp->layer.bank = 4;
+    model.mtp->linear.data = reinterpret_cast<const void*>(0x555);
+    model.mtp->linear.coded = true;
+    model.mtp->linear.values = 500;
+    model.mtp->head.emplace();
+    model.mtp->head->payload = reinterpret_cast<const void*>(0x888);
+    model.vision.emplace();
+    model.vision->patch.data = reinterpret_cast<const void*>(0x777);
+    model.vision->patch.coded = true;
+    model.vision->patch.values = 700;
+    auto featured_first = model.stage_view(0);
+    auto featured_second = model.stage_view(1);
+    check(featured_first.mtp && featured_first.vision && !featured_second.mtp &&
+              !featured_second.vision,
+          "rank zero owns MTP and Vision while rank one omits them");
+    check(featured_first.mtp->layer.state == 1 && featured_first.mtp->layer.bank == 2 &&
+              featured_first.attention == 2 && featured_first.routed == 3 &&
+              featured_second.attention == 1 && featured_second.routed == 2,
+          "MTP cache and bank indices follow the rank-local target layers");
+    check(featured_first.mtp->head && featured_first.mtp->head->payload ==
+                  model.mtp->head->payload &&
+              featured_first.vision->patch.data == model.vision->patch.data,
+          "MTP and Vision weight pointers are preserved on rank zero");
+    check(featured_first.coded_values == 700 && !featured_second.coded,
+          "feature workspace metadata is rank-local");
     check_throws([&] { (void)model.stage_view(2); }, "a rank past the plan is rejected");
 }
 

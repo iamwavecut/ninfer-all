@@ -96,7 +96,7 @@ struct Model {
 
     ExpertResidency expert_residency() const { return placement; }
 
-    // Rank-local immutable weights and rebased state indices for the text/device-expert pipeline.
+    // Rank-local immutable weights and rebased state indices for the device-expert pipeline.
     // The global model keeps the artifact backing; the view borrows its weight pointers and frontend.
     [[nodiscard]] Model stage_view(std::size_t rank) const;
 };
