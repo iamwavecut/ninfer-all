@@ -191,10 +191,12 @@ public:
     // sequence's position or a later one); 0 elsewhere and without Options::holds.
     std::uint32_t rewind_reach(std::uint32_t seq, std::uint32_t position) const;
 
+    // Bytes of the complete state image. PP2 includes every rank's KV rows, edge stores and
+    // recurrent state, not just rank zero's.
     std::uint64_t image_bytes(std::uint32_t position) const;
 
     // The leading bytes of an image at `position` that every later image of the same state
-    // repeats: its whole blocks of positions.
+    // repeats: every rank's whole blocks of positions, in the shared cross-rank layout.
     std::uint64_t image_stable_bytes(std::uint32_t position) const;
 
     // The lowest position the sequence went back to since the last take or loaded image

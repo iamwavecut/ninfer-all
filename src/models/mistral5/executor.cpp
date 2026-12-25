@@ -18,6 +18,7 @@
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/pipeline_cache.h"
 #include "models/mistral5/pipeline_graph.h"
 
 #include "ninfer/ops/argmax.h"
@@ -455,6 +456,22 @@ struct Core {
     // The whole blocks of positions an image at `position` starts with.
     std::uint32_t image_blocks(std::uint32_t position) const {
         return options.image_blocks ? whole_image_blocks(position) : 0;
+    }
+
+    // The aggregate image layout of this rank and, for PP2, the next rank. Keeping the rank-local
+    // position and fixed parts separate lets the host layout helper account for their order.
+    PipelineImageLayout image_layout(std::uint32_t position) const {
+        std::array<PipelineImageRank, 2> ranks{{
+            {position_bytes(), recurrent_bytes() + edge_bytes()},
+            {0, 0},
+        }};
+        std::size_t count = 1;
+        if (next) {
+            ranks[1] = {next->position_bytes(), next->recurrent_bytes() + next->edge_bytes()};
+            count    = 2;
+        }
+        return pipeline_image_layout(std::span<const PipelineImageRank>(ranks).first(count),
+                                     position, options.image_blocks);
     }
 
     void* layer_cache(const Sequence& s, int state) const {
@@ -2800,6 +2817,46 @@ struct Core {
         if (next) { next->restore_state(slot, at); }
     }
 
+    // Prepare the live or checkpoint state of every rank before an image is copied. PP2 keeps
+    // sealed pages out for now, but the checkpoint path is shared with the single-rank executor.
+    void prepare_image(std::uint32_t slot, std::uint32_t position, bool saved) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        if (!saved) {
+            seal(sequence);
+        } else if (sealed_kv) {
+            seal(sequence, std::max(sequence.sealed, sequence.checkpoint_sealed), position,
+                 sequence.checkpoint_edges);
+            sequence.checkpoint_sealed =
+                std::max(sequence.checkpoint_sealed, position / std::uint32_t(kPagedKVPageSize));
+        }
+        if (next) { next->prepare_image(slot, position, saved); }
+    }
+
+    void back_sequence(std::uint32_t slot, std::uint32_t end) {
+        RankBinding bind(device, rank);
+        back(sequences.at(slot), end);
+        if (next) { next->back_sequence(slot, end); }
+    }
+
+    void finish_load(std::uint32_t slot, const Snapshot& at) {
+        RankBinding bind(device, rank);
+        auto& sequence = sequences.at(slot);
+        sequence.position = at.position;
+        sequence.sealed   = at.position / std::uint32_t(kPagedKVPageSize);
+        sequence.lora     = at.lora;
+        image_floors.loaded(slot);
+        sequence.held_at.reset();
+        sequence.hold_wanted.reset();
+        if (next) { next->finish_load(slot, at); }
+    }
+
+    std::uint32_t take_image_floor(std::uint32_t slot) {
+        const std::uint32_t out = image_floors.take(slot);
+        if (next) { (void)next->take_image_floor(slot); }
+        return out;
+    }
+
     void branch_save(std::uint32_t slot) {
         RankBinding bind(device, rank);
         auto& sequence = sequences.at(slot);
@@ -2821,11 +2878,14 @@ struct Core {
         if (next) { next->branch_restore(slot, at, sealed); }
     }
 
-    // Copies a sequence's image between the device and the host pages from page `first_page` on.
-    void image(Sequence& seq, std::uint32_t at, bool saved, std::span<std::byte* const> pages,
-               std::size_t page_bytes, bool load, std::size_t first_page = 0) {
-        std::size_t off = 0;
-        auto transfer   = [&](void* p, std::size_t bytes) {
+    // Copy one part of a sequence's image. `off` is the byte offset in the shared host image;
+    // a block copies only that block's rows, while `std::nullopt` copies the rank's remaining rows,
+    // edge stores and recurrent state. The caller supplies pages from `first_page` onward.
+    void image_part(Sequence& seq, std::uint32_t at, bool saved,
+                    std::span<std::byte* const> pages, std::size_t page_bytes, bool load,
+                    std::size_t first_page, std::size_t& off,
+                    std::optional<std::uint32_t> block) {
+        auto transfer = [&](void* p, std::size_t bytes) {
             auto* data = static_cast<std::byte*>(p);
             while (bytes) {
                 if (!page_bytes || off / page_bytes >= pages.size()) {
@@ -2843,11 +2903,7 @@ struct Core {
                 bytes -= n;
             }
         };
-        // The caches' whole blocks, block after block, then their rows past them, a sealed
-        // cache's edge stores and the recurrent state: an image's leading bytes are those of every
-        // later image of the same state. A sealed layer's rows are those of each of its planes.
-        const std::size_t whole = std::size_t(image_blocks(at)) * kImageBlockTokens;
-        const auto rows         = [&](std::size_t begin, std::size_t count) {
+        const auto rows = [&](std::size_t begin, std::size_t count) {
             for (int i = 0; i < model.attention; ++i) {
                 auto* base = static_cast<std::byte*>(layer_cache(seq, i));
                 each_plane(i, [&](std::size_t plane, std::size_t row) {
@@ -2855,9 +2911,16 @@ struct Core {
                 });
             }
         };
-        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
-            rows(begin, kImageBlockTokens);
+        if (block) {
+            if (*block >= image_blocks(at)) {
+                throw std::invalid_argument("Mistral 5 context image block is out of range");
+            }
+            rows(std::size_t(*block) * kImageBlockTokens, kImageBlockTokens);
+            return;
         }
+        // The caches' rows past the whole blocks, a sealed cache's edge stores and the recurrent
+        // state. A sealed layer's rows are those of each of its planes.
+        const std::size_t whole = std::size_t(image_blocks(at)) * kImageBlockTokens;
         rows(whole, at - whole);
         if (sealed_kv) {
             auto* edges = static_cast<std::byte*>((saved ? seq.checkpoint_edges : seq.edges).p);
@@ -2868,6 +2931,57 @@ struct Core {
         transfer(saved ? seq.checkpoint.p : seq.recurrence.p, seq.recurrence.bytes);
     }
 };
+
+void check_image_pages(std::uint64_t bytes, std::span<std::byte* const> pages,
+                       std::size_t page_bytes) {
+    if (bytes == 0) { return; }
+    if (page_bytes == 0) { throw std::invalid_argument("Truncated Mistral 5 context image"); }
+    const std::uint64_t needed = bytes / page_bytes + (bytes % page_bytes != 0);
+    if (needed > pages.size()) { throw std::invalid_argument("Truncated Mistral 5 context image"); }
+}
+
+// Copy one shared image through every rank. Whole blocks are emitted rank by rank first, then each
+// rank's rest, so the stable prefix and the first-page optimization have the same layout on save
+// and load. PP2 waits for both streams before returning: the store may immediately reuse or write
+// the pinned pages, and rank 0's stream alone cannot order rank 1's copies.
+template <class G>
+void copy_image(Core<G>& first, std::uint32_t slot, std::uint32_t position, bool saved,
+                std::span<std::byte* const> pages, std::size_t page_bytes, bool load,
+                std::size_t first_page = 0) {
+    check_image_pages(first.image_layout(position).bytes, pages, page_bytes);
+    if (first_page > pages.size()) { throw std::invalid_argument("Truncated Mistral 5 context image"); }
+    const std::size_t ranks = first.next ? 2 : 1;
+    std::size_t off         = 0;
+    const auto wait         = [&] {
+        if (!first.next) { return; }
+        {
+            RankBinding bind(first.next->device, first.next->rank);
+            CUDA_CHECK(ninfer::wait_for_stream(first.next->stream));
+        }
+        RankBinding bind(first.device, first.rank);
+        CUDA_CHECK(ninfer::wait_for_stream(first.stream));
+    };
+    try {
+        for_each_pipeline_image_part(
+            ranks, position, first.options.image_blocks,
+            [&](std::size_t rank, std::optional<std::uint32_t> block) {
+                Core<G>& core = rank == 0 ? first : *first.next;
+                RankBinding bind(core.device, core.rank);
+                core.image_part(core.sequences.at(slot), position, saved, pages, page_bytes, load,
+                                first_page, off, block);
+            });
+        wait();
+    } catch (...) {
+        if (first.next) {
+            try {
+                wait();
+            } catch (...) {
+                // Preserve the copy error; CUDA's own error path remains the fatal one.
+            }
+        }
+        throw;
+    }
+}
 
 } // namespace
 
@@ -2894,12 +3008,11 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
         (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
          m.placement != ExpertResidency::Device || !m.banks.empty() ||
          options.kv_form == KvForm::Index || options.kv_page_budget_bytes ||
-         options.expert_parallel || options.checkpoints || options.holds || options.lookup_tokens ||
-         options.image_blocks || options.share_context || options.expert_cache_bytes || options.lora ||
-         options.fast_prefill)) {
+         options.expert_parallel || options.holds || options.lookup_tokens ||
+         options.share_context || options.expert_cache_bytes || options.lora || options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 currently requires device experts and unpaged KV without context cache, "
-            "lookup, LoRA or fast prefill");
+            "Mistral 5 PP2 currently requires device experts and unpaged KV without lookup, LoRA "
+            "or fast prefill");
     }
     if (m.flash) {
         impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
@@ -3350,19 +3463,17 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t at) const {
-    return (*impl_)([&](auto& p) -> std::uint64_t {
-        return p.recurrent_bytes() + p.position_bytes() * at + p.edge_bytes();
-    });
+    return (*impl_)([&](auto& p) -> std::uint64_t { return p.image_layout(at).bytes; });
 }
 
 std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
     return (*impl_)([&](auto& p) -> std::uint64_t {
-        return p.position_bytes() * p.image_blocks(position) * kImageBlockTokens;
+        return p.image_layout(position).stable_bytes;
     });
 }
 
 std::uint32_t Executor::take_image_floor(std::uint32_t slot) {
-    return (*impl_)([&](auto& p) { return p.image_floors.take(slot); });
+    return (*impl_)([&](auto& p) { return p.take_image_floor(slot); });
 }
 
 Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
@@ -3370,15 +3481,12 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
                               std::size_t first) {
     return (*impl_)([&](auto& p) {
         auto& s = p.sequences.at(slot);
-        auto n  = at ? at->position : s.position;
-        // An image holds a sealed cache's pages below its position sealed.
-        if (!at) {
-            p.seal(s);
-        } else if (p.sealed_kv) {
-            p.seal(s, std::max(s.sealed, s.checkpoint_sealed), n, s.checkpoint_edges);
-            s.checkpoint_sealed = std::max(s.checkpoint_sealed, n / std::uint32_t(kPagedKVPageSize));
+        const auto n = at ? at->position : s.position;
+        if (n > p.options.max_context) {
+            throw std::invalid_argument("Mistral 5 context image position is out of range");
         }
-        p.image(s, n, at != nullptr, pages, page_bytes, false, first);
+        p.prepare_image(slot, n, at != nullptr);
+        copy_image(p, slot, n, at != nullptr, pages, page_bytes, false, first);
         return Snapshot{n, at ? at->lora : s.lora};
     });
 }
@@ -3386,15 +3494,12 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
 void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std::byte* const> pages,
                           std::size_t page_bytes) {
     (*impl_)([&](auto& p) {
-        auto& s = p.sequences.at(slot);
-        p.back(s, at.position);
-        p.image(s, at.position, false, pages, page_bytes, true);
-        s.position = at.position;
-        s.sealed   = at.position / std::uint32_t(kPagedKVPageSize);
-        s.lora     = at.lora;
-        p.image_floors.loaded(slot);
-        s.held_at.reset();
-        s.hold_wanted.reset();
+        if (at.position > p.options.max_context) {
+            throw std::invalid_argument("Mistral 5 context image position is out of range");
+        }
+        p.back_sequence(slot, at.position);
+        copy_image(p, slot, at.position, false, pages, page_bytes, true);
+        p.finish_load(slot, at);
     });
 }
 

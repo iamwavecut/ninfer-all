@@ -109,11 +109,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
          (spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::Mtp) ||
          spec.ngram_draft_tokens != 0 || spec.lookup_ngram != 0 ||
          spec.lookup_draft_tokens != 0 || spec.automatic || options.kv_page_budget_mib != 0 ||
-         form == models::mistral5::KvForm::Index || options.context_cache.enabled ||
-         options.structured_output || !options.lora_adapters.empty() || options.fast_prefill)) {
+         form == models::mistral5::KvForm::Index || options.structured_output ||
+         !options.lora_adapters.empty() || options.fast_prefill)) {
         throw std::invalid_argument(
             "Mistral 5 PP2 currently requires device experts and unpaged non-sealed KV without "
-            "context cache, lookup, adapter or fast-prefill options");
+            "lookup, adapter or fast-prefill options");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
@@ -239,7 +239,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                             .rows;
     run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
-    run.image_blocks = !pipeline && options.context_cache.host_cache_sharing.value();
+    run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
     run.holds = options.structured_output;
