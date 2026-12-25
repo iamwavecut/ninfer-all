@@ -199,7 +199,7 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged) {
                                            cudaMemcpyDeviceToDevice, stream));
                 exchange.reply(rank, bytes, slot, stream);
             }
-            const auto replies = exchange.collect(bytes, slot, root);
+            const auto replies = exchange.collect(root);
             for (std::size_t peer = 0; peer < replies.size(); ++peer) {
                 CUDA_CHECK(cudaMemcpyAsync(
                     static_cast<std::byte*>(outputs[call]->get()) + peer * bytes,

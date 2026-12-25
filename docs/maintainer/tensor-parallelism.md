@@ -739,14 +739,15 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
 
 - **A MoE call** (`ExpertParallelExchange`, `core/expert_parallel.h`). Rank 0 routes the call, then
   sends what the experts read (the q8_1 activation of a call of up to eight tokens, or the BF16 rows
-  of a wider one; DeepSeek also the guard's factors)
+  of a wider one; Hy4-Flash the BF16 rows of every call; DeepSeek and Hy4-Flash also the guard's factors)
   with the ids and weights to every other rank over a stage link. Each rank keeps the pairs routed to
   its own experts (`moe_keep_experts` over the rank's flags of the experts it holds; ids of other
   ranks' experts become -1, which `moe_sort_routes` leaves out), runs them on its own stream and workspace, and sends back their
   weighted sum as a 2^-32 fixed-point part (I64 [T][H]). Rank 0 runs its own part meanwhile, then
   the block's work that reads only the block's input (Gemma 4's dense MLP, Flint's and DeepSeek's
   shared expert), adds the parts as integers and hands the sum to the block's combine: the
-  exchange's round trip to the other ranks and their experts take place behind that work. The
+  exchange's round trip to the other ranks and their experts take place behind that work, the
+  replies' copies to rank 0 included, which run on a stream of the exchange's own. The
   exchange is a pair of StageLinks
   per peer (pinned host memory between cards, a copy inside the card between two ranks of one),
   legal eagerly and inside the decode graphs, whose capture the peers' streams join. Two or more

@@ -291,12 +291,28 @@ struct Executor::Impl {
     DeviceBuffer d_moe_lat_bf16;// [max_t][exp_lat] BF16
     DeviceBuffer d_moe_up_f32;  // [max_t][H] F32
     DeviceBuffer d_shared_f32;  // [max_t][H] F32
-    // Expert-parallel scratch on all ranks (rank_ids[0] holds filtered rank-0 ids; rank_fixed_recv
-    // lives on rank 0 so non-P2P cards still sum cleanly without peer memory reads)
-    std::vector<DeviceBuffer> rank_ids, rank_wt, rank_x, rank_guard;
-    std::vector<DeviceBuffer> rank_act, rank_route, rank_gu, rank_mid, rank_dn, rank_fixed;
-    std::vector<DeviceBuffer> rank_fixed_recv;
-    std::vector<const unsigned long long*> ep_parts; // rank_fixed_recv of the ranks past 0
+    // Expert parallelism: the exchange, rank 0's packed input of a call and its filtered ids, and
+    // every other rank's scratch.
+    std::unique_ptr<ExpertParallelExchange> expert_exchange;
+
+    // Offsets behind the latent rows [T][exp_lat] BF16: the routes, their weights and the guard's
+    // factors.
+    struct ExpertInput {
+        std::size_t ids = 0, weights = 0, guard = 0, bytes = 0;
+    };
+
+    [[nodiscard]] ExpertInput expert_input(int t) const {
+        const std::size_t pairs = std::size_t(t) * cfg.top_k_experts * 4;
+        ExpertInput out;
+        out.ids     = round_up(std::size_t(t) * cfg.expert_latent_size * 2, kAlign);
+        out.weights = out.ids + round_up(pairs, kAlign);
+        out.guard   = out.weights + round_up(pairs, kAlign);
+        out.bytes   = out.guard + std::size_t(t) * 4;
+        return out;
+    }
+
+    DeviceBuffer expert_pack, own_ids;
+    std::vector<DeviceBuffer> rank_act, rank_route, rank_gu, rank_mid, rank_dn;
     // Output logits
     static constexpr int kLogitTmpChunk = 32;
     DeviceBuffer d_head_in;     // [kMaxLogitRows][H] BF16
@@ -309,7 +325,8 @@ struct Executor::Impl {
     // synchronized).
     std::unique_ptr<CudaCompletionEvent> staged;
 
-    // CUDA graphs for single-GPU device-resident decode (keyed by T in 1..8)
+    // CUDA graphs of decode with device-resident experts, divided ones included (keyed by T
+    // in 1..8)
     struct GraphEntry {
         DecodeGraphDefinition def;
         DecodeGraphExecutable exec;
@@ -668,32 +685,23 @@ struct Executor::Impl {
         // Expert-parallel per-rank scratch (zero dynamic allocations during execution)
         if (model.expert_parallel()) {
             const std::size_t nr = device.size();
-            rank_ids.resize(nr);
-            rank_wt.resize(nr);
-            rank_x.resize(nr);
-            rank_guard.resize(nr);
+            expert_pack          = alloc(expert_input(max_t).bytes);
+            own_ids              = alloc(std::size_t(max_pairs) * 4);
+            expert_exchange      = std::make_unique<ExpertParallelExchange>(
+                device, expert_input(max_t).bytes, std::size_t(max_t) * cfg.expert_latent_size * 8);
+            workspace_bytes_total += expert_exchange->device_bytes(0);
             rank_act.resize(nr);
             rank_route.resize(nr);
             rank_gu.resize(nr);
             rank_mid.resize(nr);
             rank_dn.resize(nr);
-            rank_fixed.resize(nr);
-            rank_fixed_recv.resize(nr);
-            rank_ids[0] = alloc(std::size_t(max_pairs) * 4);
             for (std::size_t r = 1; r < nr; ++r) {
-                rank_fixed_recv[r] = alloc(std::size_t(max_t) * cfg.expert_latent_size * 8);
-                ep_parts.push_back(static_cast<const unsigned long long*>(rank_fixed_recv[r].p));
                 device.activate_rank(r);
-                rank_ids[r]   = DeviceBuffer(std::size_t(max_pairs) * 4);
-                rank_wt[r]    = DeviceBuffer(std::size_t(max_pairs) * 4);
-                rank_x[r]     = DeviceBuffer(std::size_t(max_t) * cfg.expert_latent_size * 2);
-                rank_guard[r] = DeviceBuffer(std::size_t(max_t) * 4);
                 rank_act[r]   = DeviceBuffer(act_b);
                 rank_route[r] = DeviceBuffer(gguf::moe_routing_bytes(int(cfg.num_experts), max_pairs));
                 rank_gu[r]    = DeviceBuffer(std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4);
                 rank_mid[r]   = DeviceBuffer(std::size_t(max_pairs) * cfg.moe_intermediate * 2);
                 rank_dn[r]    = DeviceBuffer(std::size_t(max_pairs) * cfg.expert_latent_size * 4);
-                rank_fixed[r] = DeviceBuffer(std::size_t(max_t) * cfg.expert_latent_size * 8);
             }
             device.activate_rank(0);
         }
@@ -1209,66 +1217,55 @@ struct Executor::Impl {
                                            std::int64_t(T) * lat, stream);
                     }
                 } else if (model.expert_parallel()) {
-                    const std::size_t nr = device.size();
-                    const int pairs      = T * top_k;
-                    // Sync rank 0 once so peer ranks read ready d_exp_ids / d_exp_wt / d_routed_bf16
-                    check_cuda(cudaStreamSynchronize(stream), "ep sync rank0");
-                    const int dev0 = device.rank(0).device;
-                    for (std::size_t r = 1; r < nr; ++r) {
-                        device.activate_rank(r);
-                        const int devr   = device.rank(r).device;
+                    const int pairs         = T * top_k;
+                    const ExpertInput input = expert_input(T);
+                    auto* pack              = static_cast<std::byte*>(expert_pack.p);
+                    const auto put = [&](std::size_t at, const void* from, std::size_t bytes) {
+                        check_cuda(cudaMemcpyAsync(pack + at, from, bytes, cudaMemcpyDeviceToDevice,
+                                                   stream),
+                                   "expert input");
+                    };
+                    put(0, d_routed_bf16.p, std::size_t(T) * lat * 2);
+                    put(input.ids, d_exp_ids.p, std::size_t(pairs) * 4);
+                    put(input.weights, d_exp_wt.p, std::size_t(pairs) * 4);
+                    if (exp_guard != nullptr) { put(input.guard, exp_guard, std::size_t(T) * 4); }
+                    const std::size_t part = std::size_t(T) * lat * 8;
+                    const std::size_t slot = expert_exchange->send(pack, input.bytes, stream);
+                    for (std::size_t r = 1; r < device.size(); ++r) {
+                        RankBinding bind(device, r);
                         cudaStream_t rst = device.rank(r).stream;
-                        check_cuda(cudaMemcpyPeerAsync(rank_ids[r].p, devr, d_exp_ids.p, dev0,
-                                                       std::size_t(pairs) * 4, rst),
-                                   "ep ids");
-                        check_cuda(cudaMemcpyPeerAsync(rank_wt[r].p, devr, d_exp_wt.p, dev0,
-                                                       std::size_t(pairs) * 4, rst),
-                                   "ep wt");
-                        check_cuda(cudaMemcpyPeerAsync(rank_x[r].p, devr, d_routed_bf16.p, dev0,
-                                                       std::size_t(T) * lat * 2, rst),
-                                   "ep x");
-                        if (exp_guard != nullptr) {
-                            check_cuda(cudaMemcpyPeerAsync(rank_guard[r].p, devr, exp_guard, dev0,
-                                                           std::size_t(T) * 4, rst),
-                                       "ep guard");
-                        }
-                        check_cuda(cudaMemsetAsync(rank_fixed[r].p, 0,
-                                                   std::size_t(T) * lat * 8, rst),
-                                   "ep zero");
-                        gguf::moe_keep_experts(
-                            static_cast<const std::int32_t*>(rank_ids[r].p), pairs,
-                            static_cast<const std::int32_t*>(pl.rank_held[r].p),
-                            static_cast<std::int32_t*>(rank_ids[r].p), rst);
-                        run_experts_gpu(
-                            pl, static_cast<const void* const*>(pl.rank_tables[r].p),
-                            static_cast<const std::int32_t*>(rank_ids[r].p),
-                            static_cast<const float*>(rank_wt[r].p),
-                            static_cast<const __nv_bfloat16*>(rank_x[r].p),
-                            exp_guard != nullptr ? static_cast<const float*>(rank_guard[r].p)
-                                                 : nullptr,
-                            T, wide, rank_route[r], rank_act[r], rank_gu[r], rank_mid[r],
-                            rank_dn[r], static_cast<unsigned long long*>(rank_fixed[r].p), rst);
-                        check_cuda(cudaMemcpyPeerAsync(rank_fixed_recv[r].p, dev0, rank_fixed[r].p,
-                                                       devr, std::size_t(T) * lat * 8, rst),
-                                   "ep recv");
+                        auto* in         = static_cast<std::byte*>(
+                            expert_exchange->receive(r, input.bytes, slot, rst));
+                        auto* ids   = reinterpret_cast<std::int32_t*>(in + input.ids);
+                        auto* fixed = static_cast<unsigned long long*>(expert_exchange->part(r));
+                        check_cuda(cudaMemsetAsync(fixed, 0, part, rst), "zero a rank's sums");
+                        gguf::moe_keep_experts(ids, pairs,
+                                               static_cast<const std::int32_t*>(pl.rank_held[r].p),
+                                               ids, rst);
+                        run_experts_gpu(pl, static_cast<const void* const*>(pl.rank_tables[r].p),
+                                        ids, reinterpret_cast<const float*>(in + input.weights),
+                                        reinterpret_cast<const __nv_bfloat16*>(in),
+                                        exp_guard != nullptr
+                                            ? reinterpret_cast<const float*>(in + input.guard)
+                                            : nullptr,
+                                        T, wide, rank_route[r], rank_act[r], rank_gu[r],
+                                        rank_mid[r], rank_dn[r], fixed, rst);
+                        expert_exchange->reply(r, part, slot, rst);
                     }
-                    // Run rank 0 concurrently with peers using filtered rank_ids[0]
-                    device.activate_rank(0);
-                    gguf::moe_keep_experts(
-                        static_cast<const std::int32_t*>(d_exp_ids.p), pairs,
-                        static_cast<const std::int32_t*>(pl.rank_held[0].p),
-                        static_cast<std::int32_t*>(rank_ids[0].p), stream);
-                    run_experts_gpu(
-                        pl, static_cast<const void* const*>(pl.rank_tables[0].p),
-                        static_cast<const std::int32_t*>(rank_ids[0].p),
-                        static_cast<const float*>(d_exp_wt.p),
-                        static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard, T, wide,
-                        d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16, d_moe_dn_out,
-                        fixed_sums, stream);
-                    for (std::size_t r = 1; r < nr; ++r) {
-                        check_cuda(cudaStreamSynchronize(device.rank(r).stream), "ep peer sync");
+                    auto* ids = static_cast<std::int32_t*>(own_ids.p);
+                    gguf::moe_keep_experts(static_cast<const std::int32_t*>(d_exp_ids.p), pairs,
+                                           static_cast<const std::int32_t*>(pl.rank_held[0].p), ids,
+                                           stream);
+                    run_experts_gpu(pl, static_cast<const void* const*>(pl.rank_tables[0].p), ids,
+                                    static_cast<const float*>(d_exp_wt.p),
+                                    static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard,
+                                    T, wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
+                                    d_moe_dn_out, fixed_sums, stream);
+                    std::vector<const unsigned long long*> parts;
+                    for (void* received : expert_exchange->collect(stream)) {
+                        parts.push_back(static_cast<const unsigned long long*>(received));
                     }
-                    gguf::add_fixed_parts(fixed_sums, ep_parts.data(), int(ep_parts.size()),
+                    gguf::add_fixed_parts(fixed_sums, parts.data(), int(parts.size()),
                                           std::int64_t(T) * lat, stream);
                 } else {
                     run_experts_gpu(pl, static_cast<const void* const*>(pl.exp_tables.p),
@@ -1647,8 +1644,8 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     impl_->prepare_engram(sequences, tokens, true);
     impl_->staged->record(impl_->stream);
 
-    const bool can_graph = impl_->options.cuda_graphs && impl_->delivery == nullptr &&
-                           !impl_->model.expert_parallel() && T <= kMaxDecodeGraphT;
+    const bool can_graph =
+        impl_->options.cuda_graphs && impl_->delivery == nullptr && T <= kMaxDecodeGraphT;
     if (can_graph) {
         auto it = impl_->decode_graphs.find(T);
         if (it == impl_->decode_graphs.end()) {

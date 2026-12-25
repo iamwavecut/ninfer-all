@@ -2253,7 +2253,7 @@ struct Executor::Impl {
                     if (mapped) {
                         fast_exchange->collect_fixed(dst, count, peers, stream);
                     } else {
-                        (void)expert_exchange->collect(count * 8, slot, stream);
+                        (void)expert_exchange->collect(stream);
                     }
                 }
                 if (mapped) { fast_exchange->end_pass(stream, streams, peers); }
@@ -4102,7 +4102,7 @@ struct Executor::Impl {
             }
             fast_exchange->collect_fixed(dst, std::size_t(t) * hidden, fast_peer_mask, stream);
         } else {
-            for (void* received : expert_exchange->collect(part, slot, stream)) {
+            for (void* received : expert_exchange->collect(stream)) {
                 append(static_cast<unsigned long long*>(received));
             }
         }
