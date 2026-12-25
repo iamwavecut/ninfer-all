@@ -8,7 +8,7 @@ namespace ninfer::runtime {
 
 // What ended the pinned block of host experts, for the startup line that names the pinned and the
 // file amounts: " (pinned up to --expert-host-mib)", up to the host's available memory, up to what
-// the process may pin for all its GPUs, less the headroom kept for later pins, or until the host
+// the process may pin for all its GPUs, less what other pins need, or until the host
 // refused a part, less what went back for later pins; then how much of the file amount the locked
 // block holds. Empty when the block holds every expert.
 [[nodiscard]] inline std::string pinned_block_end_note(const artifact::MaterializationStats& stats) {
@@ -24,7 +24,7 @@ namespace ninfer::runtime {
     case artifact::PinnedBlockEnd::Pinnable:
         note = " (pinned up to what Windows lets this process pin for each GPU, " +
                mib(stats.pinned_block_limit_bytes) + ", less " + mib(stats.pinned_headroom_bytes) +
-               " for later pins)";
+               " for other pins)";
         break;
     case artifact::PinnedBlockEnd::Refused:
         note = " (pinned until the host refused a part, less up to " +

@@ -303,17 +303,21 @@ The engine pins host experts within available RAM. On Windows and WSL2 each phys
 the same pages, and all the mappings share one WDDM budget, the smallest a GPU reports. The engine
 subtracts what every GPU has mapped already, divides the rest by the number of physical GPUs in the
 group, then reserves 4 GiB and the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for.
+Where a KV cache that streams from RAM (`--kv-resident`) needs more than 3.5 GiB, the reserve is
+its size and 512 MiB instead of 4 GiB. Requests that may share one context on one GPU count as one.
 Repeated ranks on one card count once. This allowance can move more experts to ordinary RAM or
 files, which can increase transfer time. The engine checks the allowance again after uploading
 device weights. Required blocks such as streamed Vision weights take priority.
 
 `--expert-host-mib N` replaces the automatic allowance with a ceiling of `N` MiB of expert data.
-Available RAM and registration failures still limit the block. If registration fails, the engine
-releases up to 4 GiB of earlier parts for later allocations. The startup log separates the pinned
+Available RAM and registration failures still limit the block, and on Windows and WSL2 a streamed KV
+cache with 512 MiB beside it. If registration fails, the engine releases earlier parts for later
+allocations, up to the reserve above. The startup log separates the pinned
 expert payload from the total pinned weights, which can also include Vision and mapped embeddings.
 
 The experts the pinned block leaves go, in the same order, to a second block of ordinary host
-memory while the available memory past the pinned block, less 4 GiB, holds them
+memory while the available memory past the pinned block, less 4 GiB (or a larger streamed KV cache
+and 512 MiB), holds them
 (`--expert-locked-mib N` caps it, `0` leaves them all in the files). The engine locks it (`mlock`,
 `VirtualLock`) where the host allows, so it is not paged out; WDDM does not charge it. A miss on
 such an expert is copied from that memory into the staging buffers instead of read from the files,

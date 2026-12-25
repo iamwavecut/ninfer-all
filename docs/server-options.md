@@ -356,8 +356,10 @@ determines the order when available. Otherwise the engine uses artifact order.
 
 On Windows and WSL2 every GPU in use maps the pinned memory, and all these mappings share one
 budget. The automatic allowance is what remains of it divided by the number of physical GPUs, less
-4 GiB and the sizes that `--host-cache-mib N` and `--kv-host-mib N` ask for. An explicit `N`
-overrides this allowance. Available RAM and the first failed registration still limit the block.
+4 GiB (or a [KV cache streamed from RAM](#--kv-resident) with 512 MiB, where that is more) and the
+sizes that `--host-cache-mib N` and `--kv-host-mib N` ask for. An explicit `N` overrides this
+allowance, but still leaves the streamed KV cache its size and 512 MiB. Available RAM and the first
+failed registration also limit the block.
 Requires `--expert-residency host`.
 
 #### `--expert-locked-mib`
