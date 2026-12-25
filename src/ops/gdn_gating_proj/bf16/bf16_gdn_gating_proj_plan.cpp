@@ -671,16 +671,15 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
                                    bool transposed) {
     const Bf16GdnGatingProblem problem{g.ne[0], x.ne[0], x.ne[1]};
     const Bf16GdnNormGatingPlan plan = bf16_gdn_norm_gating_resolve_plan(problem);
-    // The other routes quantize the h they wrote, in its final basis.
-    const auto quantize = [&] {
-        if (vector_input != nullptr) {
+    // The other routes rotate the h they wrote and quantize it in its final basis.
+    const auto rotate_quantize = [&] {
+        if (signs != nullptr) {
+            hadamard_transform(h, *signs, false, h, execution.stream, vector_input, transposed);
+        } else if (vector_input != nullptr) {
             gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(h.data), h.ne[0],
                                              h.ne[1], nullptr, vector_input, execution.stream,
                                              transposed);
         }
-    };
-    const auto rotate = [&] {
-        if (signs != nullptr) { hadamard_transform(h, *signs, false, h, execution.stream); }
     };
     if (plan.schedule != Bf16GdnNormGatingScheduleId::Composed) {
         const bool runtime = plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimtRuntime;
@@ -701,18 +700,14 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
             launch(x, norm_weight, eps, h, a_weight, b_weight, A_log, dt_bias, g, beta, inner,
                    execution.stream, q8, transposed);
         }
-        if (behind) {
-            rotate();
-            quantize();
-        }
+        if (behind) { rotate_quantize(); }
         return;
     }
     // The composed route finishes the control projection from the primal h first.
     rmsnorm(x, norm_weight, eps, true, h, execution.stream);
     execute_resolved(plan.control, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
                      execution);
-    rotate();
-    quantize();
+    rotate_quantize();
 }
 
 } // namespace ninfer::ops::detail

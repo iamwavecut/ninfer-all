@@ -124,16 +124,19 @@ IQ4_NL n-gram table (2026-12-25); beside it TernaryNet's llama.cpp (tag `t-qwen4
 
 | Card | Program | Prompt, tok/s | Decode, tok/s |
 |---|---|---:|---:|
-| RTX 3090, 350 W | NInfer, the default drafts | 6,560 / 6,190 | 245.6 / 252.5 |
-| | NInfer, `--spec none` | 6,660 / 6,400 | 155.2 / 162.9 |
+| RTX 3090, 350 W | NInfer, the default drafts | 6,680 / 6,290 | 261.5 / 265.8 |
+| | NInfer, `--spec none` | 6,770 / 6,490 | 170.0 / 177.3 |
 | | TernaryNet's llama.cpp | 3,725 / 3,439 | 188.3 / 166.4 |
-| RTX 3060, 170 W | NInfer | 2,370 / 2,190 | 83.8 / 86.7 |
+| RTX 5070 Ti, 300 W | NInfer, the default drafts | 8,660 / 8,050 | 280.6 / 272.2 |
+| | NInfer, `--spec none` | 8,690 / 8,610 | 208.0 / 213.0 |
+| RTX 3060, 170 W | NInfer | 2,410 / 2,150 | 88.8 / 91.4 |
 | | TernaryNet's llama.cpp | 1,727 / 1,474 | 106.1 / 93.3 |
 
-Without drafts NInfer decodes this file slower than TernaryNet's program, by 18% after 4,068 tokens on
-the RTX 3090 and by 21% on the RTX 3060, and slower than its own UD-IQ1_S artifact (199.4 tok/s on the
-RTX 3090): the rotations take about 0.9 ms of a token there. On the RTX 3060 this context leaves no
-room for the drafting state, so the default runs without drafts there.
+Without drafts NInfer decodes this file slower than TernaryNet's program after 4,068 tokens, by 10%
+on the RTX 3090 and by 16% on the RTX 3060. After 64,019 tokens it is 7% faster on the first and 2%
+slower on the second. NInfer's own UD-IQ1_S artifact, which has no rotations, decodes 202.4 tok/s
+without drafts on the RTX 3090. On the RTX 3060 this context leaves no room for the drafting state,
+so the default runs without drafts there.
 
 Perplexity over the first 40 KB of WikiText in windows of 4,096 tokens agrees with that program: a mean
 window NLL of 1.9011 against its 1.8987. Two RTX 3060 as pipeline stages gave the same text as one.

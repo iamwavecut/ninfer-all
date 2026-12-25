@@ -6,6 +6,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 namespace ninfer::ops {
 
 /**
@@ -39,11 +41,14 @@ namespace ninfer::ops {
  *   Writes all of out. out may alias x exactly (in place); otherwise the two must not overlap.
  *   x (when not aliased) and signs are preserved.
  *
+ * A non-null `vector_input`, of the forward form only, also receives out as the GGUF vector
+ * products' q8_1 activation (the producers below); it overlaps none of x, signs and out.
+ *
  * Workspace:
  *   None. No persistent state side effect.
  */
 void hadamard_transform(const Tensor& x, const HadamardSigns& signs, bool inverse, Tensor& out,
-                        cudaStream_t stream);
+                        cudaStream_t stream, void* vector_input = nullptr, bool transposed = false);
 
 /**
  * Op: silu_mul_hadamard
@@ -99,15 +104,25 @@ void silu_mul_hadamard(const Tensor& plane, const HadamardSigns& signs, Tensor& 
  *
  * A non-null `vector_input` (here and in silu_mul_hadamard) also receives out as the GGUF vector
  * products' q8_1 activation of [K, columns] (gguf::vector_activation_bytes, 16-byte aligned, not
- * overlapping out), transposed where `transposed` says so (ops::gguf_vector_input): byte for byte
- * what gguf::quantize_vector_activation writes from the stored out.
+ * overlapping out or an input), transposed where `transposed` says so (ops::gguf_vector_input):
+ * byte for byte what gguf::quantize_vector_activation writes from the stored out.
+ *
+ * A non-null `order` of gated_rmsnorm_hadamard is the order a matrix stores its input columns in
+ * (Weight::input_columns, INT32 [K] on the device): the transform takes element order[c] of the
+ * op's output as its input c. It moves whole rows of D, order[h*D+i] = order[h*D] + i with
+ * order[h*D] a multiple of D, which the caller ensures, and needs the fused route
+ * (gated_rmsnorm_hadamard_fused).
  */
 void rmsnorm_hadamard(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                       const HadamardSigns& signs, Tensor& out, cudaStream_t stream,
                       void* vector_input = nullptr, bool transposed = false);
 void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
                             const HadamardSigns& signs, Tensor& out, cudaStream_t stream,
-                            void* vector_input = nullptr, bool transposed = false);
+                            void* vector_input = nullptr, bool transposed = false,
+                            const std::int32_t* order = nullptr);
+// Whether the op has a fused route for K / D = `heads` rows of `d` a column and these blocks.
+[[nodiscard]] bool gated_rmsnorm_hadamard_fused(std::int32_t d, std::int32_t heads,
+                                                std::int32_t block);
 void sigmoid_mul_hadamard(const Tensor& gate, const Tensor& x, const HadamardSigns& signs,
                           Tensor& out, cudaStream_t stream, void* vector_input = nullptr,
                           bool transposed = false);
