@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -15,16 +16,25 @@ namespace ninfer::models {
 [[nodiscard]] std::uint64_t stored_bytes(const artifact::Reader& reader,
                                          const std::function<bool(std::string_view)>& picked);
 
+// The fraction of the routed experts' `divided` bytes each rank has room for in its free memory:
+// rank 0 beside `first` bytes of other weights and `reserve` bytes for the requests' state, KV and
+// workspace, a peer beside 1 GiB. Without `reserve` rank 0 keeps 3 GiB. Rank 0's fraction is never
+// zero, and with `reserve` at least what the peers leave, so the largest reserve gives rank 0 as
+// few experts as the peers' memory allows.
+[[nodiscard]] std::vector<double> expert_capacities(std::span<const std::uint64_t> free_bytes,
+                                                    std::uint64_t first, std::uint64_t divided,
+                                                    std::optional<std::uint64_t> reserve);
+
 // Expert parallelism's split when --tensor-split gives none: each rank's share of the routed
 // experts in proportion to its speed, except that a rank takes no more experts than fit in its free
 // memory beside what it holds anyway (rank 0 every other parameter the load binds) and a margin for
-// state, workspace and the exchange. `loaded` picks the logical parameters a load binds to the
-// device and `expert` those of the routed experts, by the artifact's parameter names.
-[[nodiscard]] std::vector<double>
-default_expert_split(const artifact::Reader& reader,
-                     const std::function<bool(std::string_view)>& loaded,
-                     const std::function<bool(std::string_view)>& expert,
-                     std::span<const std::uint64_t> free_bytes, std::span<const double> speed);
+// state, workspace and the exchange (expert_capacities). `loaded` picks the logical parameters a
+// load binds to the device and `expert` those of the routed experts, by the artifact's parameter
+// names.
+[[nodiscard]] std::vector<double> default_expert_split(
+    const artifact::Reader& reader, const std::function<bool(std::string_view)>& loaded,
+    const std::function<bool(std::string_view)>& expert, std::span<const std::uint64_t> free_bytes,
+    std::span<const double> speed, std::optional<std::uint64_t> reserve = {});
 
 // The routed experts each rank holds in each MoE layer: owners[layer][rank], ascending expert ids.
 using ExpertOwners = std::vector<std::vector<std::vector<std::uint32_t>>>;

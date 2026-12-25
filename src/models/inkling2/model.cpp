@@ -87,22 +87,27 @@ ops::WeightInput Model::input(WeightId id) const {
     return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
 }
 
-std::vector<double> default_expert_split(const artifact::Reader& reader,
+std::vector<double> default_expert_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed,
-                                         const std::filesystem::path& dspine) {
+                                         std::optional<std::uint64_t> reserve) {
     std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
-    if (!dspine.empty() && !rank_free.empty()) {
-        const std::uint64_t drafter = dspine::weight_bytes(dspine) +
-                                      dspine::head_write_bytes(dspine::read_config(dspine));
+    if (!options.dspine.empty() && !rank_free.empty()) {
+        const std::uint64_t drafter = dspine::weight_bytes(options.dspine) +
+                                      dspine::head_write_bytes(dspine::read_config(options.dspine));
         rank_free.front() -= std::min(rank_free.front(), drafter);
     }
     return models::default_expert_split(
-        reader, [](std::string_view name) { return name.starts_with("text/"); },
+        reader,
+        [&](std::string_view name) {
+            return name.starts_with("text/") || (options.dspark && name.starts_with("dspark/")) ||
+                   (options.dflash2 && name.starts_with("dflash2/")) ||
+                   (options.vision == VisionPlacement::Device && name.starts_with("vision/"));
+        },
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/down");
         },
-        rank_free, speed);
+        rank_free, speed, reserve);
 }
 
 bool is_inkling2(const artifact::Reader& reader) {

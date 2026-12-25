@@ -265,11 +265,12 @@ private:
                                                 const StartupObserver* observer = nullptr);
 
 // Expert parallelism's split of the routed experts when none is given: by `speed`, within each
-// rank's `free_bytes` beside what the load puts on it (models::default_expert_split), a DSpine
-// drafter at `dspine` (empty for none) on rank 0 included.
+// rank's `free_bytes` beside what the load of `options` puts on it (models::default_expert_split),
+// the vision tower and a drafter on rank 0 included.
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
+                                                       const LoadOptions& options,
                                                        std::span<const std::uint64_t> free_bytes,
                                                        std::span<const double> speed,
-                                                       const std::filesystem::path& dspine = {});
+                                                       std::optional<std::uint64_t> reserve = {});
 
 } // namespace ninfer::models::inkling2

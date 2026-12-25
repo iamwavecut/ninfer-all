@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -122,9 +123,35 @@ void builtin_cases() {
         "no built-in profile of that geometry");
 }
 
+// Rooms in units of 1 GiB: free memory less 3 GiB on the first rank (or what a start measured) and
+// 1 GiB on the others, over the experts' bytes.
+void capacity_cases() {
+    constexpr std::uint64_t gib = 1ULL << 30;
+    const std::vector<std::uint64_t> free{23 * gib, 23 * gib, 23 * gib};
+    const auto near = [](double a, double b) { return a > b - 1e-9 && a < b + 1e-5; };
+
+    const auto fixed = expert_capacities(free, 8 * gib, 40 * gib, {});
+    check(near(fixed[0], 12.0 / 40) && near(fixed[1], 22.0 / 40) && near(fixed[2], 22.0 / 40),
+          "the fixed reservation");
+    const auto measured = expert_capacities(free, 8 * gib, 40 * gib, 10 * gib);
+    check(near(measured[0], 5.0 / 40) && measured[1] == fixed[1], "a measured reservation");
+
+    // The largest reserve leaves the first rank what the others cannot hold, or next to nothing,
+    // and the rooms still add up to all experts.
+    constexpr std::uint64_t all = std::numeric_limits<std::uint64_t>::max();
+    const auto rest             = expert_capacities(free, 8 * gib, 50 * gib, all);
+    check(near(rest[0], 6.0 / 50) && rest[0] + rest[1] + rest[2] > 1.0, "the peers' remainder");
+    const auto least = expert_capacities(free, 8 * gib, 40 * gib, all);
+    check(least[0] > 0.0 && near(least[0], 0.0), "a first rank with next to nothing");
+    const auto full =
+        expert_capacities(std::vector<std::uint64_t>{gib, 2 * gib}, 8 * gib, 4 * gib, {});
+    check(full[0] > 0.0 && near(full[0], 0.0) && near(full[1], 0.25), "no room on the first rank");
+}
+
 } // namespace
 
 int main() {
+    capacity_cases();
     try {
         contiguous_cases();
         hot_cases();

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -142,7 +143,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
             split = models::default_expert_split(
                 reader,
                 [&](std::string_view name) {
-                    if (name.starts_with("vision/")) { return options.enable_vision && !stream_vision; }
+                    if (name.starts_with("vision/")) {
+                        return options.enable_vision && !stream_vision;
+                    }
                     if (name.starts_with("mtp/")) { return mtp; }
                     return name.starts_with("text/") &&
                            !(host_embedding && name == "text/tok_embeddings/weight");
@@ -150,7 +153,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                 [](std::string_view name) {
                     return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
                 },
-                rank_free_bytes(device), rank_copy_bandwidth(device));
+                rank_free_bytes(device), rank_copy_bandwidth(device),
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const std::string layout =
@@ -237,6 +241,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    // The start that measures what the first device needs (Engine::Impl::first_device_need) counts
+    // no memory that a prompt call takes only where it is free.
+    run.wide_spans =
+        options.first_device_reserve_bytes != std::numeric_limits<std::uint64_t>::max();
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
     run.holds = options.structured_output;
     run.expert_cache_bytes = options.expert_cache_bytes;

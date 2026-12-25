@@ -711,6 +711,10 @@ struct EngineOptions {
     // entry of `devices` ({3, 2}: the first takes three fifths). Empty sizes the shares from each
     // card's measured copy bandwidth, capped by its free memory.
     std::vector<double> tensor_split;
+    // With an empty tensor_split over Gemma 4, Flint, Hy4-Flash, Inkling 2 or Mistral 5 experts:
+    // the bytes the first device keeps for the requests' state, KV and workspace. The Engine sets
+    // it when a start with its fixed reservation does not fit or narrows the prompt chunk.
+    std::optional<std::uint64_t> first_device_reserve_bytes;
     // With expert parallelism over Gemma 4, Flint or Inkling 2, which routed experts each device
     // holds (ExpertPlacement).
     ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
