@@ -112,14 +112,14 @@ int main() {
             return 77;
         }
         const Run plain = runs(false);
-        const auto near = [&](const Rows& a, const Rows& b, const std::string& what) {
+        const auto compare = [&](const Rows& a, const Rows& b, const std::string& what) {
             const double d = distance(a, b);
             std::cout << ranks << " device(s), " << what << ": logits " << d
                       << " from the default's (relative L2)\n";
             if (!(d > 0.0 && d < 0.2)) { ++failures; }
         };
-        near(fast.wide, plain.wide, "two passes of 2048 rows");
-        near(fast.shared, plain.shared, "a pass of two sequences");
+        compare(fast.wide, plain.wide, "two passes of 2048 rows");
+        compare(fast.shared, plain.shared, "a pass of two sequences");
         if (fast.narrow != plain.narrow) {
             std::cerr << "FAIL a pass of 128 rows changed\n";
             ++failures;

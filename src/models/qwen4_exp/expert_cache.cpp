@@ -469,8 +469,8 @@ void ExpertCache::adapt() {
         queued_                 = std::move(round);
         const std::size_t every = std::max<std::uint32_t>(tier_->options().every, 1);
         // A small round goes at the pace of the smallest full one (expert_tier.h).
-        const std::size_t small = (std::size_t(tier_->options().swaps) + 3) / 4;
-        share_                  = (std::max(queued_.size(), small) + every - 1) / every;
+        const std::size_t least = (std::size_t(tier_->options().swaps) + 3) / 4;
+        share_                  = (std::max(queued_.size(), least) + every - 1) / every;
     }
     const std::size_t take = std::min(share_, queued_.size());
     const std::vector<ExpertTier::Swap> swaps(queued_.begin(),
