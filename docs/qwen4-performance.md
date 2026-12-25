@@ -164,6 +164,33 @@ perplexity over 65,304 targets is 6.629401 in both forms:
 | MTP, 3 drafts, floor 0.5 | 653.5 / 616.3 | 565.9 / 553.9 | 689.3 / 653.2 |
 | DFlash2, 6 drafts, floor 0.6 | 642.8 / 624.0 | 561.9 / 538.1 | 681.8 / 647.4 |
 
+### Experts of 9 to 32 columns
+
+A pass of 9 to 64 columns gives the GGUF experts up to 32 columns in one call instead of eight. The
+call groups the columns' routes by expert, so an expert that several groups of eight route to is
+read and decoded once, and each output keeps the bits of the calls of eight. A layer's experts with
+the shared one, in µs, on an RTX 3090 (370 W, 2026-12-25), random routes with a skew like a model's:
+
+| Columns | Qwen4-35B-A3B's shape, IQ3_S: calls of eight | One call | Flash-Next's shape, Q2_0: calls of eight | One call |
+|---:|---:|---:|---:|---:|
+| 9 | 225 | 160 | 302 | 234 |
+| 16 | 314 | 237 | 456 | 385 |
+| 32 | 646 | 383 | 919 | 684 |
+| 64 | 1,222 | 755 | 1,788 | 1,329 |
+
+Qwen4-35B-A3B GSQ-RCO IQ3_XXS on the same card, INT8 KV, greedy, the n-gram table in RAM, two runs
+each, decode tok/s; every text is the same before and after:
+
+| Workload | Before | One call |
+|---|---:|---:|
+| 1,024 tokens of a Python file, a variable renamed, default drafts | 645-647 | 756-757 |
+| The same with `--lookup-ngram 3 --lookup-draft-tokens 63` | 608-609 | 716 |
+| 32 stories at once | 511-518 | 591-602 |
+| 16 stories at once | 500-510 | 494-560 |
+| 8 stories at once | 496-507 | 495-507 |
+| 4 stories at once | 396-400 | 392-396 |
+| One story, default drafts | 215 | 215 |
+
 ### Expert kernels by width
 
 One layer's routed experts (gate and up + down, µs) at the widths of decode and verification calls,
@@ -312,10 +339,11 @@ copied unchanged (698.3 and 707.2 against 696.4 and 685.3), with one word replac
 #### Wide verifications
 
 On one device with device-resident GGUF experts and no loop adapter, a round verifies up to 64
-columns, of one request or of several, with decoding's bits: the mixture of experts, its router, the
-hyper-connections and the sparse attention take the columns in groups of eight on the kernels a
-decode step runs, and the GGUF projections run every column with the vector kernel's arithmetic, so
-each column of a round equals the decode step at its position. With NVFP4 experts this holds for one
+columns, of one request or of several, with decoding's bits: the router, the hyper-connections and
+the sparse attention take the columns in groups of eight on the kernels a decode step runs, the
+experts up to 32 columns in one call ([below](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#experts-of-9-to-32-columns)), and the GGUF projections run every
+column with the vector kernel's arithmetic, so each column of a round equals the decode step at its
+position. A decode step of 9 to 64 requests runs the same way. With NVFP4 experts this holds for one
 request, and a round of several stays within eight columns. The lookup there proposes up to 31
 tokens by default, and the requests of a round share its 64 columns.
 

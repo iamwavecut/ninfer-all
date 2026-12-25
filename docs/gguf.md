@@ -139,6 +139,9 @@ dense products of more than 64 columns.
   `staged` schedule copies single-column weights into shared memory with `cp.async`. Tensor
   cores use a register ring for one tile and shared memory for two or three. Both schedules
   keep the same reduction order. The RTX 3060 profile uses this schedule through 16 columns.
+- **Routed experts of 9 to 32 tokens.** A verification or decode pass of Flash-Next-family models
+  with device experts runs them in one call with the bits of calls of eight tokens
+  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#experts-of-9-to-32-columns)).
 - **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
   its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
   multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows
