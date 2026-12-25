@@ -20,7 +20,8 @@ struct WeightInput {
     std::optional<float> activation_input_divisor;
     // The rotation of the matrix's input, if it has one. A prepared weight carries HadamardSigns
     // beside it for the caller, which rotates the activation (see the model's execution layer), and
-    // RpbhInput in Weight::rpbh for the Op.
+    // RpbhInput in Weight::rpbh for the Op. ScaledHadamard stays beside a single matrix
+    // for the scaled projection Op, which applies the rotation and factors together.
     MatrixBasis basis{};
     // INT32 [K] input gather of a GGUF matrix stored over permuted input columns (see
     // Weight::input_columns). Empty for every other matrix.
@@ -31,6 +32,7 @@ struct SingleProjectionWeight {
     Weight weight;
     LinearPolicy policy = LinearPolicy::A16Only;
     HadamardSigns hadamard_signs{};
+    ScaledHadamard scaled_hadamard{};
 };
 
 struct PairedProjectionWeights {

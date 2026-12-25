@@ -98,6 +98,8 @@ HadamardSigns caller_signs(const MatrixBasis& basis) {
 HadamardSigns common_signs(std::span<const WeightInput> inputs) {
     const HadamardSigns signs = caller_signs(inputs.front().basis);
     for (const auto& input : inputs) {
+        require(!std::holds_alternative<ScaledHadamard>(input.basis),
+                "scaled Hadamard projections take one matrix at a time");
         require(caller_signs(input.basis) == signs,
                 "the parts of a projection must share one Hadamard rotation");
     }
@@ -150,6 +152,19 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
         require(columns.dtype == DType::I32 && columns.numel() == result.weight.k,
                 "an input gather must be INT32 [K]");
         result.weight.input_columns = static_cast<const std::int32_t*>(columns.data);
+    }
+    const auto* scaled = std::get_if<ScaledHadamard>(&basis);
+    require(result.weight.qtype != QType::GGUF_TQ1_G || scaled != nullptr,
+            "TQ1_G requires a scaled Hadamard basis");
+    if (scaled) {
+        const auto type = result.weight.qtype;
+        require(inputs.size() == 1 && !columns.data && policy == LinearPolicy::A16Only &&
+                    (type == QType::GGUF_TQ1_G || type == QType::GGUF_Q4_1 ||
+                     type == QType::GGUF_Q4_0 || type == QType::GGUF_Q8_0),
+                "scaled Hadamard requires one unpermuted A16 matrix");
+        require(scaled->input && (type == QType::GGUF_TQ1_G) == (scaled->output != nullptr),
+                "invalid scaled Hadamard channel factors");
+        result.scaled_hadamard = *scaled;
     }
     const auto* rpbh = std::get_if<RpbhInput>(&basis);
     require(is_stq(result.weight.qtype) == (rpbh != nullptr),

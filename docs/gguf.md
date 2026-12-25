@@ -63,7 +63,11 @@ be of a [supported model](https://iamwavecut.github.io/ninfer-all/docs/models.ht
 
 ## Products
 
-Every product quantizes its BF16 activation to ggml's `q8_1` numbers, one scale and one sum per 32
+The [scaled Hadamard path](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#scaled-hadamard-projections)
+takes Muse Glimmer's `TQ1_G` blocks (256 trits, sixteen gains and two logarithmic scales
+in 58 bytes), `Q8_0`, `Q4_0` and `Q4_1`. Its transformed activations and products are FP32.
+
+Each ordinary GGUF product quantizes its BF16 activation to ggml's `q8_1` numbers, one scale and one sum per 32
 values, as llama.cpp does, and accumulates in FP32; the weights' represented values are exactly
 those of `ggml-quants.c`. The vector kernel stores both in binary16, as does the matrix kernel for
 the types whose products read the sum (Q4_K, Q5_K, Q4_1, Q5_1 and IQ1_S among them): a 32-value block whose

@@ -30,6 +30,7 @@
 #include "ops/kv_cache/row128_rotate.h"
 #include "ops/linear/gguf/ggml_fattn.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/gguf/scaled_hadamard.h"
 #include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 #include "runtime/contract/mtp_adaptive.h"
@@ -327,6 +328,7 @@ struct Executor::Impl {
     // divide it (Model::head_divided()), the first head_valid of them scored rows. Zero rows: rank
     // 0 runs the head alone.
     ops::SingleProjectionWeight head;
+    ScaledHadamard table_scales;
     int head_first = 0, head_rows = 0, head_valid = 0;
     const float* final_norm = nullptr;
     DeviceBuffer inv_freq;
@@ -498,7 +500,10 @@ struct Executor::Impl {
             embedding.fractional = fractional;
             embedding.bf16            = bf16;
             if (nvfp4) { embedding.inverse_divisor = 1.0f / table.weight_scale_divisor; }
-            if (blocks) { gguf_table = table; }
+            if (blocks) {
+                gguf_table   = table;
+                table_scales = model.scaled_basis(rw.token_embedding, rank);
+            }
         }
         final_norm = fp32(model, rw.final_norm, hidden);
         head_first = int(share.head_begin);
@@ -1041,7 +1046,10 @@ struct Executor::Impl {
         target.embed  = [this](const Tensor& ids, Tensor& rows, cudaStream_t on) {
             const auto* tokens = static_cast<const std::int32_t*>(ids.data);
             auto* raw          = static_cast<__nv_bfloat16*>(rows.data);
-            if (gguf_table) {
+            if (table_scales.input) {
+                ops::detail::scaled_embed(*gguf_table, table_scales, tokens, ids.ne[0], nullptr,
+                                          raw, on);
+            } else if (gguf_table) {
                 ops::detail::table_rows(*gguf_table, tokens, ids.ne[0], raw, hidden, on);
             } else {
                 kernels::embed(embedding, tokens, ids.ne[0], eps, nullptr, raw, on);
@@ -1050,7 +1058,7 @@ struct Executor::Impl {
         target.head = [this](const Tensor& x, Tensor& logits, WorkspaceArena& work,
                              cudaStream_t on) {
             // Select directly from the padded head. The public domain excludes every pad row.
-            ops::linear(x, head.weight, logits, head.policy, work, on);
+            draft_head(x, logits, work, on);
         };
         const RankDrafter& own = *drafter();
         spine = std::make_unique<dspine::Runtime>(own.config, own.operands, std::move(target),
@@ -1095,7 +1103,7 @@ struct Executor::Impl {
             {
                 auto scope    = work.scope();
                 Tensor logits = work.alloc(DType::FP32, {head_rows, columns});
-                ops::linear(x, head.weight, logits, head.policy, work, on);
+                draft_head(x, logits, work, on);
                 Tensor own(lists.data, DType::I64, {16, columns});
                 ops::candidate_topk_shard(logits, head_first,
                                           std::clamp(domain - head_first, 0, head_rows), own, work,
@@ -1189,6 +1197,9 @@ struct Executor::Impl {
 
     [[nodiscard]] std::size_t linear_bytes(const ops::SingleProjectionWeight& w,
                                            int columns) const {
+        if (w.scaled_hadamard.input) {
+            return ops::detail::scaled_project_bytes(w.weight, columns);
+        }
         // Without its BF16 rows an A16 product of these shapes takes no workspace.
         if (takes_exact_cublas(w, 1, columns) && !exact_rows(w, 1, columns)) { return 0; }
         return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
@@ -1197,6 +1208,13 @@ struct Executor::Impl {
 
     [[nodiscard]] std::size_t linear_bytes(const JointProjection& w, int columns) const {
         if (w.parts.size() == 1) { return linear_bytes(w.parts.front(), columns); }
+        if (w.parts.front().scaled_hadamard.input) {
+            std::size_t bytes = 0;
+            for (const auto& part : w.parts) {
+                bytes = std::max(bytes, linear_bytes(part, columns));
+            }
+            return bytes;
+        }
         std::vector<ops::detail::GgufShape> shapes;
         for (const auto& part : w.parts) {
             shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
@@ -1212,6 +1230,9 @@ struct Executor::Impl {
     // Its workspace in a pass of `columns` rows on that route.
     [[nodiscard]] static std::size_t int8_core_bytes(const ops::SingleProjectionWeight& w,
                                                      int columns) {
+        if (w.scaled_hadamard.input) {
+            return ops::detail::scaled_project_bytes(w.weight, columns);
+        }
         return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
                                                     int8_core_policy(w), 1, std::max(columns, 1));
     }
@@ -1439,16 +1460,35 @@ struct Executor::Impl {
     void embed(int tokens, float* h) {
         const auto* ids = static_cast<const std::int32_t*>(d_tokens.p);
         if (gguf_table) {
-            ops::detail::table_rows(*gguf_table, ids, tokens, h, hidden, stream);
+            if (table_scales.input) {
+                ops::detail::scaled_embed(*gguf_table, table_scales, ids, tokens, h, nullptr,
+                                          stream);
+            } else {
+                ops::detail::table_rows(*gguf_table, ids, tokens, h, hidden, stream);
+            }
             kernels::rms_norm(h, nullptr, hidden, tokens, eps, nullptr, h, stream);
         } else {
             kernels::embed(embedding, ids, tokens, eps, h, nullptr, stream);
         }
     }
 
+    void draft_head(const Tensor& x, Tensor& logits, WorkspaceArena& work, cudaStream_t on) {
+        if (head.scaled_hadamard.input) {
+            ops::detail::scaled_project(head.weight, head.scaled_hadamard,
+                                        static_cast<const __nv_bfloat16*>(x.data), x.ne[1],
+                                        static_cast<float*>(logits.data), logits.ne[0], work, on);
+        } else {
+            ops::linear(x, head.weight, logits, head.policy, work, on);
+        }
+    }
+
     // out FP32 [T][N] = w x for BF16 rows x [T][K].
     void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t,
                  bool gemv_order = false) {
+        if (w.scaled_hadamard.input) {
+            return ops::detail::scaled_project(w.weight, w.scaled_hadamard, x, t, out, w.weight.n,
+                                               *workspace, stream);
+        }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
         Tensor o(out, DType::FP32, {w.weight.n, t});
         if (gemv_order && t > 1) {
@@ -1464,6 +1504,15 @@ struct Executor::Impl {
     void project(const __nv_bfloat16* x, const JointProjection& w, float* out, int t,
                  bool gemv_order = false) {
         if (w.parts.size() == 1) { return project(x, w.parts.front(), out, t, gemv_order); }
+        if (w.parts.front().scaled_hadamard.input) {
+            // Even Q, K, V and gate use different channel vectors. Each reads the original x.
+            for (const auto& part : w.parts) {
+                ops::detail::scaled_project(part.weight, part.scaled_hadamard, x, t, out, w.rows,
+                                            *workspace, stream);
+                out += part.weight.n;
+            }
+            return;
+        }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
         std::vector<ops::detail::GgufProduct> products(w.parts.size());
         std::int32_t row = 0;

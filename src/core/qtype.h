@@ -108,6 +108,9 @@ enum class QType : std::uint16_t {
     STQ4_ROW_BF16 = 51,
     // Signed bytes (Contiguous): the signs of an RPBH rotation and the codes of its activations.
     INT8 = 52,
+    // TQ1_G: 48 five-trit bytes, four four-trit bytes, sixteen two-bit gains and two
+    // logarithmic scales. Its GGUF wire id overlaps TQ2_T, resolved during conversion.
+    GGUF_TQ1_G = 53,
 };
 
 // Bits a weight of an STQ format; 0 for every other one.
@@ -126,7 +129,7 @@ enum class QType : std::uint16_t {
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
            format == QType::GGUF_MXFP4 || format == QType::GGUF_NVFP4 ||
-           format == QType::GGUF_PTQ1_0 ||
+           format == QType::GGUF_PTQ1_0 || format == QType::GGUF_TQ1_G ||
            (format >= QType::GGUF_Q1_0 && format <= QType::GGUF_TQP7);
 }
 
@@ -167,6 +170,7 @@ struct GgufBlockShape {
     case QType::GGUF_MXFP4: return {32, 17};
     case QType::GGUF_NVFP4: return {64, 36};
     case QType::GGUF_PTQ1_0: return {128, 28};
+    case QType::GGUF_TQ1_G: return {256, 58};
     case QType::GGUF_Q1_0: return {128, 18};
     case QType::GGUF_Q4_1: return {32, 20};
     case QType::GGUF_Q5_1: return {32, 24};

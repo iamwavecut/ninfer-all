@@ -38,6 +38,7 @@ GGML_BLOCKS = {
     42: (64, 18),
     143: (128, 28),
     144: (128, 34),
+    -144: (256, 58),
     145: (128, 26),
     146: (128, 30),
     147: (128, 42),
@@ -913,3 +914,35 @@ def test_the_block_recipe_names_what_differs_from_the_model(tmp_path):
         path.write_text(json.dumps(config | {"tie_word_embeddings": True} | change))
         with pytest.raises(ValueError, match=message):
             _convert_small(tmp_path / "small")
+
+
+def test_muse_trits_preserve_two_log_scales_and_all_subgroup_gains(tmp_path):
+    from tools.convert.sources.gguf import TYPE_TQ1_G
+
+    # Encode ordinary base-three integers. The first 48 bytes carry five
+    # digits each, the final four carry four, all most significant first.
+    rng = np.random.default_rng(413)
+    trits = rng.integers(0, 3, (6, 256), dtype=np.int32)
+    parts = []
+    for lo, hi, count in ((0, 160, 5), (160, 240, 5), (240, 256, 4)):
+        words = trits[:, lo:hi].reshape(6, count, -1)
+        code = sum(words[:, i] * 3 ** (count - i - 1) for i in range(count))
+        parts.append((code * 256 + 3**count - 1) // 3**count)
+    parts += [np.full((6, 4), 0xe4), np.array([[0, 255], [128, 104], [23, 45]] * 2)]
+    raw = np.concatenate(parts, axis=1).astype(np.uint8).reshape(3, 116)
+    path = tmp_path / "blocks.gguf"
+    write_gguf(path, {"general.architecture": "muse-glimmer"}, [("w", (3, 512), 144, raw.tobytes())])
+    with GGUFFile(path) as gguf:
+        assert gguf.info("w").type_id == TYPE_TQ1_G
+        rows = gguf_blocks.block_source(gguf, "w", (3, 512), lambda b, e: np.arange(b, e))
+        assert rows.read_encoded(0, 3).format == "gguf_tq1_g"
+        assert gguf.tensor_bytes("w").tobytes() == raw.tobytes()
+        expected = (trits - 1).astype(np.float32)
+        for i in range(256):
+            gain = np.float32((.62, .86, 1.12, 1.48)[i // 16 % 4])
+            scale = np.float32(2. ** ((parts[-1][:, i // 128] - 128) / 24))
+            expected[:, i] *= gain * scale
+        np.testing.assert_array_equal(rows.values().numpy(), expected.ravel())
+    write_gguf(path, {"general.architecture": "qwen35moe"}, [("w", (3, 512), 144, bytes(408))])
+    with GGUFFile(path) as gguf:
+        assert gguf.info("w").type_name == "TQ2_T"

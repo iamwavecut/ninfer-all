@@ -91,4 +91,5 @@ if(NOT NINFER_WINDOWS_KERNEL_DLL)
   # objects never reach it still links (a link-only cycle the static archives resolve).
   target_link_libraries(ninfer_ggml_quants PRIVATE $<LINK_ONLY:ninfer_ops>)
 endif()
-target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/gguf_linear.cpp")
+target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/gguf_linear.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/scaled_hadamard.cu")

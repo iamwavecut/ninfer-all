@@ -384,13 +384,13 @@ bool linear_writes_fp32(QType format) noexcept {
     case QType::FRACTIONAL_Q4_G256_MMA:
         return true;
     default:
-        return is_gguf(format) || is_stq(format);
+        return (is_gguf(format) && format != QType::GGUF_TQ1_G) || is_stq(format);
     }
 }
 
 GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
-    if (!is_gguf(w.qtype) || tokens <= 0 || w.input_columns != nullptr ||
-        (current_device_volta() && detail::sm70::takes(tokens))) {
+    if (!is_gguf(w.qtype) || w.qtype == QType::GGUF_TQ1_G || tokens <= 0 ||
+        w.input_columns != nullptr || (current_device_volta() && detail::sm70::takes(tokens))) {
         return GgufVectorInput::None;
     }
     const gguf::GgmlType type = detail::gguf_type(w.qtype);

@@ -144,3 +144,7 @@ ninfer_add_op_test(ninfer_linear_orbit_test
 ninfer_add_op_test(ninfer_linear_stq_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stq.cpp"
   LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_scaled_hadamard_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_scaled_hadamard.cpp"
+  LIBRARIES ninfer_ops)
