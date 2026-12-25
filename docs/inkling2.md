@@ -269,8 +269,8 @@ Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `-
 rotation scaling (the attention has no rotation), video and
 pipeline stages; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
 `--kv-dtype` formats, all but `bf16p` are built ([KV cache](#kv-cache)): its packing keeps BF16
-values, and the cache holds F16 ones. DSpark drafts for one request at a
-time; with several requests decoding, each decodes a token a step.
+values, and the cache holds F16 ones. DSpark drafts while one request decodes; when several do, each
+decodes a token a step ([speeds](#drafts-with-several-slots)).
 
 ## Converting
 
@@ -373,7 +373,8 @@ selector settings and refuses a tensor stored other than BF16.
 
 ## Running
 
-With one request the server selects DSpark automatically when it fits. To reproduce the
+The server selects DSpark automatically when it fits: with one slot, and with up to eight where the
+experts are on one GPU. To reproduce the
 [INT8 KV measurements](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini), select `--spec dspark --draft-tokens 3`
 or `--spec none` and use the [comparison settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
 
@@ -381,7 +382,7 @@ To change the number of routed experts per token, see
 [experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).
 
 ```bash
-# A chat server over 64K-token contexts; one request at a time drafts with DSpark.
+# A chat server over 64K-token contexts, which drafts with DSpark.
 ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling-2-mini \
   --max-context 65536
 
@@ -405,6 +406,23 @@ including 972 MiB of workspace and 352 MiB of sequence storage. With
 `--expert-residency host` the GPU keeps 1.57 GiB of weights (2.04 GiB with the drafter), two
 whole-layer banks of 1,337 MiB and a cache of as many experts as fit, and the host pins 13.1 GiB
 for the routed experts; `disk` reads them from the artifact through the OS page cache.
+
+### Drafts with several slots
+
+DSpark drafts while one request decodes; with more, every request decodes a token a step. A server
+of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends prompt after
+prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines back with one
+change. RTX 3090 (400 W), UD-IQ4_XS with its experts on the GPU, a context of 4,096 tokens, the mean
+of two runs, December 25, 2026:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 129 / 143 | 195 / 194 | 245 / 242 | 285 / 282 | 389 / 386 |
+| Code | 134 / 180 | 207 / 207 | 266 / 265 | 312 / 304 | 417 / 412 |
+| Edits | 130 / 238 | 203 / 201 | 251 / 252 | 293 / 297 | 382 / 371 |
+
+With several clients the drafter costs up to 2.8%. At temperature 1 one client decoded 136-208 tok/s
+against 128-134, and two to eight lost up to 3.3% (one run).
 
 ### Expert workspace
 

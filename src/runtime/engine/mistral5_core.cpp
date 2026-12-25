@@ -221,7 +221,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.lookup_tokens = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                       "Mistral 5")
                             .rows;
-    run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
+    // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
+    // many each request's drafts are worth.
+    const std::uint32_t widest = std::max(run.lookup_tokens, run.mtp_tokens);
+    run.trail_rows             = verification_rows(run.sequences, widest);
+    if (run.sequences > 1 && widest != 0) {
+        run.shared_rows = Executor::kMaxSharedRows;
+        run.trail_rows  = std::max(run.trail_rows, run.shared_rows - 2);
+    }
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
