@@ -768,7 +768,11 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   pinned host memory or the artifact's files, give every rank an `ExpertDelivery` of its own over
   its experts (tables of those alone, local ids from `moe_local_experts`): its own layer banks and
   device cache, filled over its own bus. Without `--tensor-split` the device families size the
-  shares by each card's copy bandwidth within its free memory (`models::default_expert_split`).
+  shares by each card's copy bandwidth within its free memory (`models::default_expert_split`),
+  which leaves the first device 3 GiB for the requests' state, KV and workspace. When a start then
+  runs out of memory, or prompt chunks shrink while the other devices have room, the Engine measures
+  what the first device needs with a start that reads no weights and loads the model again with fewer
+  experts there (`Engine::construct`).
   DeepSeek and Nano size them once the deliveries are about to start, so that every rank's misses take the
   same time over its bus (`delivery_shares`): rank r's cache holds `room_r` bytes of its share
   (its free memory beside the delivery's tables and the launch reserve, DeepSeek's 320 MiB with CUDA

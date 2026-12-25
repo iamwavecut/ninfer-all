@@ -157,7 +157,8 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::flint::default_expert_split(
-                reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine);
+                reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine,
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const auto config = models::flint::parse_text_config(
@@ -199,6 +200,11 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
     executor.lookup_tokens = lookups.rows;
+    // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
+    // many each request's drafts are worth.
+    executor.shared_rows               = executor.sequences > 1 && (dspine || lookups.rows != 0)
+                                             ? models::flint::Executor::kMaxSharedRows
+                                             : 0;
     executor.dspine        = dspine;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_dma_share   = hybrid.dma_share;

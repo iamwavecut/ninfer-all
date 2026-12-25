@@ -94,14 +94,15 @@ ops::WeightInput Model::input(WeightId id) const {
 
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed,
+                                         std::optional<std::uint64_t> reserve) {
     return models::default_expert_split(
         reader, [](std::string_view name) { return name.starts_with("text/"); },
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/gate") ||
                    name.ends_with("/moe/up") || name.ends_with("/moe/down");
         },
-        free_bytes, speed);
+        free_bytes, speed, reserve);
 }
 
 bool is_hy4_flash(const artifact::Reader& reader) {

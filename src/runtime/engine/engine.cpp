@@ -16,6 +16,7 @@
 #include "core/io_priority.h"
 #include "core/nvtx.h"
 #include "core/startup.h"
+#include "core/tensor_parallel.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
@@ -44,6 +45,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <limits>
 #include <span>
@@ -447,9 +449,30 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_flint_artifact(options.artifact_path)) {
-        // Flint has no drafter: serving one request at a time it drafts by context lookup, which
-        // proposes only where the sequence repeats itself.
-        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+        // Flint has no drafter: it drafts by context lookup, which proposes only where the
+        // sequence repeats itself. Requests that decode together divide a round of eight rows
+        // (SharedRoundPlanner). With device experts on two RTX 3090 a server of eight slots, greedy
+        // answers of up to 300 tokens, decoded file edits at 531 tok/s for one client against 147
+        // without drafts, 596 against 268 for two, 633 against 370 for three, 652 against 465 for
+        // four and as fast for eight; chat and code stayed within 0.8%. With host experts on an RTX
+        // PRO 4000 Blackwell edits decoded at 470, 514, 529 and 542 tok/s against 165, 272, 371 and
+        // 439, chat and code within 0.9%; with disk experts there at 444, 481, 465 and 506 against
+        // 157, 252, 334 and 385, chat 0.8% slower to 5.7% faster.
+        if (options.max_concurrency <= kMaximumSpeculativeRows && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        return options;
+    }
+    if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
+        // Hy4-Flash's DFly2 drafter is not read, so it drafts by context lookup as Flint does. A
+        // server of eight slots, greedy answers of up to 300 tokens, with device experts on four
+        // RTX 3090 decoded file edits at 98.7 tok/s for one client against 45.1 without drafts, 152
+        // against 82 for two and 224 against 221 for eight, chat and code as fast to 4% faster.
+        // With host experts on one RTX 3090 edits decoded at 40.7 against 22.9 for one client, 51.1
+        // against 37.6 for two and 57.1 against 53.4 for four, chat 4% faster for one and 3% slower
+        // for two and four. Disk experts are not measured.
+        if (options.max_concurrency <= kMaximumSpeculativeRows && speculative.lookup_ngram == 0 &&
+            options.expert_residency != ExpertResidency::Disk) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
         return options;
@@ -1167,9 +1190,124 @@ public:
         construct(std::move(engine_options));
     }
 
+    // Whether the experts' division over the devices is the Engine's own (no --tensor-split) and
+    // can leave the first device more room (EngineOptions::first_device_reserve_bytes).
+    [[nodiscard]] static bool divides_experts(const EngineOptions& options) {
+        return options.tensor_parallel && options.tensor_split.empty() &&
+               options.expert_residency == ExpertResidency::Device &&
+               (runtime::is_gemma4_artifact(options.artifact_path) ||
+                runtime::is_flint_artifact(options.artifact_path) ||
+                runtime::is_hy4_flash_artifact(options.artifact_path) ||
+                runtime::is_inkling2_artifact(options.artifact_path) ||
+                runtime::is_mistral5_artifact(options.artifact_path));
+    }
+
+    // The family's prompt chunk where the device's memory does not narrow it.
+    template <typename Instance>
+    [[nodiscard]] static std::uint32_t whole_chunk(const EngineOptions& options) {
+        if constexpr (std::is_same_v<Instance, runtime::Mistral5Instance>) {
+            return std::min({8192U, options.prefill_chunk != 0 ? options.prefill_chunk : 8192U,
+                             std::max(256U, options.max_context)});
+        }
+        return 2048;
+    }
+
+    // A start with narrower prompt chunks than another division of the experts may give.
+    struct NarrowedChunk : DeviceMemoryExhausted {
+        using DeviceMemoryExhausted::DeviceMemoryExhausted;
+    };
+
+    // Before its core is built, refuses an instance whose prompt chunks the first device's memory
+    // narrowed where its experts could make the room for whole ones: what the other devices can
+    // take of them, by the memory their own took, against the workspace grown with the chunk and
+    // 1 GiB.
+    template <typename Instance>
+    void require_whole_chunks(const Instance& instance) const {
+        const std::uint32_t chunk = instance.executor->options().prefill_chunk,
+                            whole = whole_chunk<Instance>(options);
+        if (free_at_start.empty() || chunk >= whole) { return; }
+        const auto& layers = [&]() -> const auto& {
+            if constexpr (std::is_same_v<Instance, runtime::Mistral5Instance>) {
+                return instance.model->owners;
+            } else {
+                return instance.model->expert_owners();
+            }
+        }();
+        if (layers.empty()) { return; }
+        const auto& held                      = layers.front(); // each device's experts of a layer
+        constexpr double kept                 = double(1ULL << 30);
+        const std::vector<std::uint64_t> free = rank_free_bytes(device);
+        double room = 0.0, expert = std::numeric_limits<double>::max();
+        for (std::size_t rank = 1; rank < free.size(); ++rank) {
+            room += std::max(0.0, double(free[rank]) - kept);
+            expert = std::min(expert, (double(free_at_start[rank]) - double(free[rank])) /
+                                          double(std::max<std::size_t>(held[rank].size(), 1)));
+        }
+        const double movable = std::min(room, expert * (double(held[0].size()) - 1.0));
+        const double missing = double(instance.executor->memory().workspace_bytes) *
+                               (double(whole) / double(chunk) - 1.0);
+        if (movable > missing + kept) {
+            throw NarrowedChunk("its memory narrowed the prompt chunks to " +
+                                std::to_string(chunk) + " tokens");
+        }
+    }
+
+    // What the first device needs beside its weights for whole prompt chunks: a start without
+    // reading the weights (EngineOptions::memory_plan), with as few experts there as the other
+    // devices' memory allows, and 1 GiB for the kernels' code and the buffers of a request. Empty
+    // when even that start does not fit or narrows its chunks.
+    [[nodiscard]] std::optional<std::uint64_t> first_device_need(EngineOptions plan) {
+        plan.memory_plan                  = true;
+        plan.first_device_reserve_bytes   = std::numeric_limits<std::uint64_t>::max();
+        plan.startup_observer             = {};
+        plan.diagnostic_observer.callback = [](const Diagnostic&) {};
+        plan                              = prepared_engine_options(std::move(plan));
+        const auto need = [&](const auto& constructed) -> std::optional<std::uint64_t> {
+            const auto& instance = *constructed.instance;
+            using Instance       = std::remove_cvref_t<decltype(instance)>;
+            if (instance.executor->options().prefill_chunk < whole_chunk<Instance>(plan)) {
+                return std::nullopt;
+            }
+            return instance.free_after_weights -
+                   std::min(instance.free_after_weights, instance.free_after_startup) +
+                   (std::uint64_t{1} << 30);
+        };
+        std::optional<std::uint64_t> bytes;
+        try {
+            bytes = runtime::is_gemma4_artifact(plan.artifact_path)
+                        ? need(runtime::construct_gemma4(plan, device))
+                    : runtime::is_flint_artifact(plan.artifact_path)
+                        ? need(runtime::construct_flint(plan, device))
+                    : runtime::is_hy4_flash_artifact(plan.artifact_path)
+                        ? need(runtime::construct_hy4_flash(plan, device))
+                    : runtime::is_inkling2_artifact(plan.artifact_path)
+                        ? need(runtime::construct_inkling2(plan, device))
+                        : need(runtime::construct_mistral5(plan, device));
+        } catch (const std::exception&) {}
+        return settled() ? bytes : std::nullopt;
+    }
+
+    // Measures what the first device needs and asks for it. False when no division gives it.
+    [[nodiscard]] bool divide_again(EngineOptions& requested, const char* reason) {
+        const auto need = first_device_need(requested);
+        if (!need) { return false; }
+        requested.first_device_reserve_bytes = need;
+        runtime::publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "expert parallelism: the first device needs %.1f GiB beside its weights (%s); loading "
+            "again with fewer experts on it",
+            double(*need) / double(1ULL << 30), reason);
+        return true;
+    }
+
     // The family's instance and core. Where the device refuses the weights, the requests' state,
     // KV, workspace or graphs, the Engine frees the attempt and loads again without what it put
     // there by itself:
+    // - Routed experts it divided over the devices by itself move from the first device to the
+    //   others, by a measurement of what the first needs. So they do where the first device's
+    //   memory narrowed the prompt chunks. The fixed reservation of default_expert_split suits a
+    //   few short sequences: Hy4-Flash with eight slots of 4,096 tokens needs 4.4 GiB on the first
+    //   of four RTX 3090, and did not start while the others had 10 GiB free.
     // - The Vision tower (--vision-residency auto) of a family with a core of its own goes to
     //   pinned host memory.
     // - The drafter (no --spec, with_family_speculation) goes, with its rounds' buffers.
@@ -1181,14 +1319,17 @@ public:
     //   without drafts (10.9 GiB), so a 131,072-token window drafts with the block.
     void construct(EngineOptions requested) {
         const SpeculativeOptions asked = requested.speculative;
+        bool divides                   = divides_experts(options);
+        bool worked                    = false; // a division that starts, with narrower chunks
         for (;;) {
+            free_at_start    = divides ? rank_free_bytes(device) : std::vector<std::uint64_t>{};
             const bool tower = options.enable_vision &&
                                requested.vision_residency == VisionResidency::Auto &&
                                options.vision_residency != VisionResidency::Overlay &&
                                own_family_artifact(options.artifact_path);
             const bool drafts = options.speculative.automatic &&
                                 options.speculative.backend != SpeculativeBackend::None;
-            if (!tower && !drafts) {
+            if (!tower && !drafts && !divides) {
                 attempt_family();
                 return;
             }
@@ -1221,13 +1362,30 @@ public:
             } catch (const DeviceMemoryExhausted& error) {
                 // The load itself may have streamed the tower (construct_qwen4_exp).
                 const bool resident = options.vision_residency != VisionResidency::Overlay;
-                if (!(tower && resident) && !drafts) {
+                const bool gives_way = (tower && resident) || drafts;
+                if (!gives_way && !divides && !worked) {
                     replay();
                     throw;
                 }
                 // CUDA keeps some errors for the rest of the process, so no other attempt can
                 // start: the first one's error is the report.
                 if (!release_family()) {
+                    replay();
+                    throw;
+                }
+                if (std::exchange(divides, false)) {
+                    worked = dynamic_cast<const NarrowedChunk*>(&error) != nullptr;
+                    if (divide_again(requested, error.what()) || worked) {
+                        options = prepared_engine_options(requested);
+                        continue;
+                    }
+                } else if (std::exchange(worked, false) && requested.first_device_reserve_bytes) {
+                    // Back to the division that started with narrower chunks.
+                    requested.first_device_reserve_bytes.reset();
+                    options = prepared_engine_options(requested);
+                    continue;
+                }
+                if (!gives_way) {
                     replay();
                     throw;
                 }
@@ -1266,6 +1424,10 @@ public:
                     // The floor applies only to drafts.
                     requested.speculative.draft_min_p.reset();
                 }
+                // The first device needs less now.
+                worked = false;
+                requested.first_device_reserve_bytes.reset();
+                divides = divides_experts(options);
             } catch (...) {
                 replay();
                 throw;
@@ -1279,7 +1441,7 @@ public:
     void attempt_family() {
         try {
             construct_family();
-        } catch (...) {
+        } catch (const NarrowedChunk&) { throw; } catch (...) {
             if (const std::string memory = video_memory_report(device); !memory.empty()) {
                 runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                             "WDDM memory when the start failed: %s",
@@ -1306,6 +1468,15 @@ public:
         deepseek.reset();
         hy4.reset();
         inkling.reset();
+        return settled();
+    }
+
+    // Makes the first device active again (a failed allocation on another leaves that one active)
+    // and waits for the devices' work. False when a GPU refuses to wait.
+    [[nodiscard]] bool settled() {
+        try {
+            device.activate_rank(0);
+        } catch (const std::exception&) { return false; }
         return device.try_synchronize() == cudaSuccess;
     }
 
@@ -1314,6 +1485,7 @@ public:
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
+            require_whole_chunks(*constructed.instance);
             gemma               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1334,6 +1506,7 @@ public:
         if (runtime::is_flint_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Flint", kMaximumConcurrency);
             auto constructed    = runtime::construct_flint(options, device);
+            require_whole_chunks(*constructed.instance);
             flint               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1351,6 +1524,7 @@ public:
         if (runtime::is_mistral5_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Mistral5", kMaximumConcurrency);
             auto constructed    = runtime::construct_mistral5(options, device);
+            require_whole_chunks(*constructed.instance);
             mistral5               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1385,6 +1559,7 @@ public:
         if (runtime::is_inkling2_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Inkling 2", kMaximumConcurrency);
             auto constructed    = runtime::construct_inkling2(options, device);
+            require_whole_chunks(*constructed.instance);
             inkling             = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1402,6 +1577,7 @@ public:
         if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Hy4-Flash", kMaximumConcurrency);
             auto constructed    = runtime::construct_hy4_flash(options, device);
+            require_whole_chunks(*constructed.instance);
             hy4                 = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1685,6 +1861,9 @@ public:
     std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
     std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
+    // Each device's free memory before a start whose division of the experts may be measured and
+    // drawn again (require_whole_chunks); empty for the others.
+    std::vector<std::uint64_t> free_at_start;
     LoadSummary load;
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;

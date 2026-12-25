@@ -227,7 +227,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::gemma4::default_expert_split(
-                reader, load, rank_free_bytes(device), rank_copy_bandwidth(device));
+                reader, load, rank_free_bytes(device), rank_copy_bandwidth(device),
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const auto config = models::gemma4::parse_text_config(

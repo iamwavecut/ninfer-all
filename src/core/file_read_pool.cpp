@@ -2,6 +2,7 @@
 
 #include "core/file_read_error.h"
 #include "core/stream_copy.h"
+#include "core/windows_read.h"
 
 #include <algorithm>
 #include <limits>
@@ -9,12 +10,7 @@
 #include <string>
 #include <utility>
 
-#ifdef _WIN32
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
-#else
+#ifndef _WIN32
 #    include <cerrno>
 #    include <cstring>
 #    include <fcntl.h>
@@ -34,7 +30,6 @@ struct FileReadPool::File {
     HANDLE handle = INVALID_HANDLE_VALUE;
 
     explicit File(std::filesystem::path name) : path(std::move(name)) {
-        // Overlapped: reads of a synchronous handle run one after another.
         handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
                              nullptr);
@@ -73,35 +68,12 @@ private:
     [[nodiscard]] std::size_t some(std::uint64_t offset, std::uint8_t* out,
                                    std::size_t bytes) const {
 #ifdef _WIN32
-        struct Event {
-            HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            ~Event() {
-                if (handle != nullptr) { CloseHandle(handle); }
-            }
-        };
-        static thread_local const Event event;
-        OVERLAPPED position{};
-        position.Offset     = static_cast<DWORD>(offset);
-        position.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-        position.hEvent     = event.handle;
-        DWORD got           = 0;
-        if (event.handle == nullptr) { fail(GetLastError()); }
-        if (!ReadFile(handle, out, static_cast<DWORD>(bytes), nullptr, &position)) {
-            const DWORD error = GetLastError();
-            if (error == ERROR_HANDLE_EOF) { return 0; }
-            if (error != ERROR_IO_PENDING) { fail(error); }
+        const auto got = read_overlapped(handle, offset, out, bytes);
+        if (!got) {
+            throw FileReadError("file read pool: " + path.string() + " read failed (error " +
+                                std::to_string(GetLastError()) + ")");
         }
-        if (!GetOverlappedResult(handle, &position, &got, TRUE)) {
-            const DWORD error = GetLastError();
-            if (error == ERROR_HANDLE_EOF) { return 0; }
-            fail(error);
-        }
-        return got;
-    }
-
-    [[noreturn]] void fail(DWORD error) const {
-        throw FileReadError("file read pool: " + path.string() + " read failed (error " +
-                            std::to_string(error) + ")");
+        return *got;
     }
 #else
         for (;;) {

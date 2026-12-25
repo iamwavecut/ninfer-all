@@ -2,6 +2,7 @@
 
 #include "artifact/framing.h"
 #include "artifact/schema.h"
+#include "core/windows_read.h"
 
 #include <algorithm>
 #include <array>
@@ -11,13 +12,8 @@
 #include <string>
 #include <utility>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <fcntl.h>
+#ifndef _WIN32
+#    include <fcntl.h>
 #    ifdef __linux__
 #        include <sys/mman.h>
 #    endif
@@ -46,50 +42,11 @@ HANDLE handle(void* value) noexcept { return static_cast<HANDLE>(value); }
 // file; share every access so a Reader behaves the same way on Windows.
 constexpr DWORD kShareMode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-struct EventHandle {
-    HANDLE value = nullptr;
-    ~EventHandle() {
-        if (value != nullptr) { ::CloseHandle(value); }
-    }
-};
-
-// One manual-reset event per calling thread so overlapped reads never pay CreateEventW/CloseHandle
-// per call while still isolating each thread's in-flight request from every other thread's.
-HANDLE thread_read_event(const std::filesystem::path& path) {
-    thread_local EventHandle event;
-    if (event.value == nullptr) {
-        event.value = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (event.value == nullptr) { fail(path, "CreateEventW", ::GetLastError()); }
-    } else if (!::ResetEvent(event.value)) {
-        fail(path, "ResetEvent", ::GetLastError());
-    }
-    return event.value;
-}
-
-// One positional overlapped read. Overlapped I/O carries the offset and does not take the kernel
-// file-object lock, so concurrent reads on the same handle run in parallel like POSIX pread().
-// Each call waits on its calling thread's own event: without one GetOverlappedResult waits on the
-// file handle, which any completed request on it signals, so a thread whose read was still in
-// flight while another thread's finished would take 0 bytes and leave the read writing into a dead
-// OVERLAPPED.
 DWORD positional_read(HANDLE file, std::uint64_t offset, std::byte* destination, DWORD count,
                       const std::filesystem::path& path, const char* operation) {
-    OVERLAPPED request{};
-    request.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-    request.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-    request.hEvent     = thread_read_event(path);
-    DWORD read         = 0;
-    if (!::ReadFile(file, destination, count, &read, &request)) {
-        const DWORD error = ::GetLastError();
-        if (error == ERROR_HANDLE_EOF) { return 0; }
-        if (error != ERROR_IO_PENDING) { fail(path, operation, error); }
-        if (!::GetOverlappedResult(file, &request, &read, TRUE)) {
-            const DWORD final_error = ::GetLastError();
-            if (final_error == ERROR_HANDLE_EOF) { return 0; }
-            fail(path, operation, final_error);
-        }
-    }
-    return read;
+    const auto read = read_overlapped(file, offset, destination, count);
+    if (!read) { fail(path, operation, ::GetLastError()); }
+    return static_cast<DWORD>(*read);
 }
 
 #else

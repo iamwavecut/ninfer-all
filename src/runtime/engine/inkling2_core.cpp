@@ -235,7 +235,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::inkling2::default_expert_split(
-                reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine);
+                reader, load, rank_free_bytes(device), rank_copy_bandwidth(device),
+                options.first_device_reserve_bytes);
         }
         if (hot) {
             const auto config = models::inkling2::parse_text_config(

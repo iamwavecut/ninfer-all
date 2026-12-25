@@ -23,6 +23,8 @@ struct Options {
     // Engine plans each request's drafts (runtime::SharedRoundPlanner); 0: at most one draft each.
     std::uint32_t shared_rows{};
     bool checkpoints{}, cuda_graphs{};
+    // Without it a prompt call takes one chunk, whatever memory is free (coded_span()).
+    bool wide_spans = true;
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
     std::uint32_t experts_per_token{};
     // Banned words (--structured-output): each sequence keeps its recurrent state where a banned
