@@ -435,7 +435,8 @@ SparseMoeWeights prepare_sparse_moe_banks(const WeightInput& router,
         require(std::all_of(expert_gate_up.begin(), expert_gate_up.end(), permits) &&
                     std::all_of(expert_down.begin(), expert_down.end(), permits) &&
                     permits(*shared_gate) && permits(*shared_up) && permits(*shared_down),
-                "SparseMoe NVFP4 requires AllowA4 on every expert input");
+                "SparseMoe: NVFP4 experts need an sm_120a GPU (RTX 50 series or RTX PRO "
+                "Blackwell) and AllowA4 on every expert input");
     }
     return {router_bank.weight, gate_up_bank.weight, down_bank.weight, shared.weight, down.weight};
 }
