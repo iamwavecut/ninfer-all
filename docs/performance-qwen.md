@@ -542,6 +542,15 @@ GGUFs these nats a token: 1.9471 and 1.9533 (9B), 2.1305 and 2.1261 (4B), 2.2895
 2.6015 and 2.6042 (0.8B). The largest difference of one window is 0.030, 0.010, 0.006 and 0.007.
 Each size named the shape and the colors of a test picture.
 
+Unsloth's IQ4_NL and IQ4_XS files of the 9B (5.24 and 5.08 GiB converted) on the same card with an
+8,192-token context, tok/s. One request reads 4,066 tokens first; four and eight requests answer short
+questions, and their columns count all of them together:
+
+| File | No drafts | Three MTP drafts | Four requests, no drafts | Eight requests, no drafts |
+|---|---:|---:|---:|---:|
+| IQ4_NL | 44.5 | 89.2 | 156.6 | 259.3 |
+| IQ4_XS | 48.1 | 85.9 | 148.0 | 245.5 |
+
 ## Looped Qwen3.8-27B
 
 Jason Titus's [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html) (three passes over layers 24-39 with LoopCD) on each base,

@@ -279,6 +279,17 @@ __device__ __forceinline__ int iq4_dot(const int* w, const int* h, const int* a)
     return dot4(h + 4, a + 4, dot4(w + 4, a + 4, dot4(h, a, dot4(w, a, 0))));
 }
 
+// The eight E2M1 codes of a word (MXFP4, NVFP4) in the same way, in halves: a code c < 8 selects
+// its magnitude in w and 0 in h (the sign copies of a positive byte), a code c >= 8 the reverse, so
+// a dot is the difference of two.
+__device__ __forceinline__ void e2m1_terms(std::uint32_t q, int* w, int* h) {
+    const std::uint32_t n = q ^ 0x88888888u;
+    w[0]                  = int(prmt(0x03020100u, 0x0C080604u, q));
+    h[0]                  = int(prmt(0x03020100u, 0x0C080604u, n));
+    w[1]                  = int(prmt(0x03020100u, 0x0C080604u, q >> 16));
+    h[1]                  = int(prmt(0x03020100u, 0x0C080604u, n >> 16));
+}
+
 // dot() is the contribution of one slice to one column: d and sum are the column's slice scale and
 // the sum of its unquantized values.
 template <ggml_type type>
@@ -522,9 +533,24 @@ struct transposed : std::false_type {};
 template <class D>
 struct transposed<D, std::void_t<decltype(D::kTransposed)>> : std::bool_constant<D::kTransposed> {};
 
-// Decoders with a code-order form (decode_o / dot_o over inputs_o activations).
+// Decoders with a code-order form (decode_o / dot_o over inputs_o activations). sm_60 has no byte
+// dot instruction and the form takes two dots a word, so the E2M1 types keep value order there.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
 template <class D>
-concept code_ordered = requires(int* a) { D::inputs_o(a); };
+inline constexpr bool kSlowPairedDots =
+    std::is_same_v<D, Decoder<GGML_TYPE_MXFP4>> || std::is_same_v<D, Decoder<GGML_TYPE_NVFP4>>;
+#else
+template <class D>
+inline constexpr bool kSlowPairedDots = false;
+#endif
+// A decoder whose products keep value order.
+template <class D>
+struct ValueOrder : D {
+    static constexpr bool kValueOrder = true;
+};
+template <class D>
+concept code_ordered =
+    requires(int* a) { D::inputs_o(a); } && !kSlowPairedDots<D> && !requires { D::kValueOrder; };
 
 // Puts a slice's eight input words, loaded in value order, into the order dot_slice reads them.
 template <class D>
@@ -662,6 +688,29 @@ struct Decoder<GGML_TYPE_MXFP4> {
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
         return cpu_product(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)));
     }
+
+    // The code-order form (e2m1_terms) over iq4_inputs activations: the same integer dot.
+    __device__ __forceinline__ static void decode_o(const std::uint8_t* b, int, Slice& s) {
+        s.f[0]              = ggml_cuda_e8m0_to_fp32(b[0]) * 0.5f;
+        const auto at       = reinterpret_cast<std::uintptr_t>(b + 1);
+        const auto* w       = reinterpret_cast<const std::uint32_t*>(at & ~std::uintptr_t(3));
+        const unsigned skew = unsigned(at & 3) * 8;
+        std::uint32_t word[5];
+#pragma unroll
+        for (int i = 0; i < 5; ++i) { word[i] = w[i]; }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            e2m1_terms(__funnelshift_r(word[j], word[j + 1], skew), s.w + 2 * j, s.h + 2 * j);
+        }
+    }
+
+    __device__ __forceinline__ static void inputs_o(int* a) { iq4_inputs(a); }
+
+    __device__ __forceinline__ static float dot_o(const Slice& s, const int* a, float d) {
+        return cpu_product(s.f[0], d,
+                           dot4(s.w + 4, a + 4, dot4(s.w, a, 0)) -
+                               dot4(s.h + 4, a + 4, dot4(s.h, a, 0)));
+    }
 };
 
 // NVFP4: four UE4M3 scale bytes (one per 16 values) and 32 bytes of E2M1 codes; value j of
@@ -690,6 +739,36 @@ struct Decoder<GGML_TYPE_NVFP4> {
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
         return __fmul_rn(d, __fadd_rn(__fmul_rn(s.f[0], float(dot4(s.w, a, 0))),
                                       __fmul_rn(s.f[1], float(dot4(s.w + 4, a + 4, 0)))));
+    }
+
+    // The code-order form (e2m1_terms): the same two integer dots. A code byte holds values j and
+    // j + 8 of its sub-block, so the inputs interleave the words of each eight.
+    __device__ __forceinline__ static void decode_o(const std::uint8_t* b, int u, Slice& s) {
+        const std::uint32_t d = u32_a4(b);
+        s.f[0]                = ue4m3_half(d >> (16 * u));
+        s.f[1]                = ue4m3_half(d >> (16 * u + 8));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            e2m1_terms(u32_a4(b + 4 + 16 * u + 4 * k), s.w + 2 * k, s.h + 2 * k);
+        }
+    }
+
+    __device__ __forceinline__ static void inputs_o(int* a) {
+        int r[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k  = 4 * (j / 2) + j % 2;
+            r[2 * j]     = int(prmt(a[k], a[k + 2], 0x5140));
+            r[2 * j + 1] = int(prmt(a[k], a[k + 2], 0x7362));
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { a[j] = r[j]; }
+    }
+
+    __device__ __forceinline__ static float dot_o(const Slice& s, const int* a, float d) {
+        return __fmul_rn(d, __fadd_rn(__fmul_rn(s.f[0], float(dot4(s.w, a, 0) - dot4(s.h, a, 0))),
+                                      __fmul_rn(s.f[1], float(dot4(s.w + 4, a + 4, 0) -
+                                                              dot4(s.h + 4, a + 4, 0)))));
     }
 };
 
@@ -1198,6 +1277,36 @@ struct Decoder<GGML_TYPE_IQ1_M> {
 template <ggml_type type>
 inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ2_XS;
 
+// The dense products of T columns that read 4-bit codes in their own order (decode_o, dot_o), the
+// same integer dots. It takes two dots a word instead of a reordering, so it wins where few columns
+// share a decoded slice. Measured at one to eight columns of 17408 x 5120 to 2048 x 4096 on an
+// RTX 2060 SUPER, an RTX 3090 and an RTX 5070 Ti, IQ4_NL also on an RTX 3060: IQ4_XS gains up to
+// three columns (at eight the RTX 3090 loses up to 79%), IQ4_NL from two on before Blackwell, NVFP4
+// at one, and MXFP4 below eight. Before Ampere the fused pairs of IQ4_NL and MXFP4 lose from three
+// columns on, by up to 13%, and so does a large IQ4_XS matrix at one.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+inline constexpr bool kBeforeAmpere = true;
+#else
+inline constexpr bool kBeforeAmpere = false;
+#endif
+template <class D, int T, bool Fused>
+inline constexpr bool kOrderedRows = false;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610 // sm_60 has no byte dot instruction
+template <int T, bool Fused>
+inline constexpr bool kOrderedRows<Decoder<GGML_TYPE_IQ4_XS>, T, Fused> =
+    T <= 3 && (!kBeforeAmpere || Fused || T > 1);
+template <int T, bool Fused>
+inline constexpr bool kOrderedRows<Decoder<GGML_TYPE_NVFP4>, T, Fused> = T == 1;
+template <int T, bool Fused>
+inline constexpr bool kOrderedRows<Decoder<GGML_TYPE_MXFP4>, T, Fused> =
+    T < (kBeforeAmpere && Fused ? 3 : 8);
+#endif
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 1200)
+template <int T, bool Fused>
+inline constexpr bool kOrderedRows<Decoder<GGML_TYPE_IQ4_NL>, T, Fused> =
+    T >= 2 && !(kBeforeAmpere && Fused && T > 2);
+#endif
+
 // The rows of one product that block `block` of `blocks` takes: each warp kRows of them (one
 // fused pair) at a time. KS: the static K the slice loop unrolls over, or 0 for the runtime K.
 // Fused: the weight is one [gate; up] parent and each output row is silu(gate row) * up row.
@@ -1228,6 +1337,14 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
     const int step   = Fused ? 1 : kRows;
     const std::int64_t lane_offset = std::int64_t(lane / kPerBlock) * D::kBlockBytes;
     const int sub                  = lane % kPerBlock;
+    constexpr bool kOrdered        = kOrderedRows<D, T, Fused>;
+    const auto product             = [](const Slice& s, const int* a, float d, float sum) {
+        if constexpr (kOrdered) {
+            return D::dot_o(s, a, d);
+        } else {
+            return D::dot(s, a, d, sum);
+        }
+    };
 
     for (int row0 = (block * Warps + warp) * step; row0 < p.rows; row0 += blocks * Warps * step) {
         const std::uint8_t* rowb[kRows];
@@ -1265,6 +1382,7 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                 const int4 v0 = q[0], v1 = q[1];
                 a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
                 a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
+                if constexpr (kOrdered) { D::inputs_o(a[j]); }
             }
         };
         const auto slice = [&](int it) {
@@ -1276,9 +1394,13 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                 Slice sl;
                 const auto* block =
                     rowb[r] + lane_offset + std::int64_t(32 / kPerBlock) * it * D::kBlockBytes;
-                decode_words<D, Cooperative>(block, sub, table, sl);
+                if constexpr (kOrdered) {
+                    D::decode_o(block, sub, sl);
+                } else {
+                    decode_words<D, Cooperative>(block, sub, table, sl);
+                }
 #pragma unroll
-                for (int j = 0; j < T; ++j) { acc[r][j] += D::dot(sl, a[j], d[j], sum[j]); }
+                for (int j = 0; j < T; ++j) { acc[r][j] += product(sl, a[j], d[j], sum[j]); }
             }
         };
         if constexpr (KS != 0) {
@@ -1306,10 +1428,15 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                     for (int r = 1; r < kRows; ++r) {
                         if (item >= r * rem) { tail_row = rowb[r]; }
                     }
-                    decode_words<D, false>(tail_row + std::int64_t(s / kPerBlock) * D::kBlockBytes,
-                                           s % kPerBlock, table, sl);
+                    const auto* tail_block =
+                        tail_row + std::int64_t(s / kPerBlock) * D::kBlockBytes;
+                    if constexpr (kOrdered) {
+                        D::decode_o(tail_block, s % kPerBlock, sl);
+                    } else {
+                        decode_words<D, false>(tail_block, s % kPerBlock, table, sl);
+                    }
 #pragma unroll
-                    for (int j = 0; j < T; ++j) { tail[j] = D::dot(sl, a[j], d[j], sum[j]); }
+                    for (int j = 0; j < T; ++j) { tail[j] = product(sl, a[j], d[j], sum[j]); }
                 }
 #pragma unroll
                 for (int r = 0; r < kRows; ++r) {
@@ -3050,13 +3177,25 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
 template <int Slices>
 inline constexpr int kDownHalves = Slices <= 16 ? 2 : 1;
 
+// The per-slot down kernel's decoder. Before sm_80 the E2M1 types' two dots a word cost more at
+// eight columns than the reordering they save (2560 x 640, Quadro RTX 6000 at 200 W: 12% slower).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+template <ggml_type type, int T>
+using DownDecoder =
+    std::conditional_t<T >= 8 && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4),
+                       ValueOrder<Decoder<type>>, Decoder<type>>;
+#else
+template <ggml_type type, int T>
+using DownDecoder = Decoder<type>;
+#endif
+
 // Block (x, y) takes Passes passes of kVecWarps row pairs (row quadruples with half warps) of
 // slot y's down rows; every pass and slice is unrolled with unconditional loads as in
 // moe_decode_up, and a lane's two rows share each input load.
 template <ggml_type type, int T, int W, int Passes>
 __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
-    using D                 = Decoder<type>;
+    using D                 = DownDecoder<type, T>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kRows     = 2; // a lane's
     constexpr int kWidth    = W;

@@ -59,10 +59,10 @@ and on disk alike.
   before the decode form changed.
 - The down kernel of a decode or verification call runs one block a multiprocessor. Its warps share
   the call's experts and rows evenly, load an expert's rows while they compute the one before, and
-  decode a row once for all the expert's tokens, over as many columns as it has. IQ4 codes select
-  their values in the codes' order, two tables and four byte permutations a word, and the sums of
-  several columns share their lane exchanges. [Expert kernels by width](#expert-kernels-by-width)
-  has the numbers.
+  decode a row once for all the expert's tokens, over as many columns as it has. 4-bit codes
+  (IQ4, NVFP4, MXFP4) select their values in the codes' order, two tables and four byte
+  permutations a word, and the sums of several columns share their lane exchanges.
+  [Expert kernels by width](#expert-kernels-by-width) has the numbers.
 - Without a high floor two drafts a round decoded faster than three at this step cost
   ([with one](#mtp-with-a-confidence-floor-on-one-gpu) six do). Through the whole head with the
   floor 0.5, UD-IQ4_XS decoded 227.8 tok/s with two drafts and 211.8 with three on code, 185.1 and
