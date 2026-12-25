@@ -11,11 +11,11 @@
 #include "core/read_pool.h"
 #include "core/stream_copy.h"
 #include "core/weight.h"
+#include "core/windows_read.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -24,12 +24,7 @@
 #include <string>
 #include <utility>
 
-#ifdef _WIN32
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
-#else
+#ifndef _WIN32
 #    include <cerrno>
 #    include <fcntl.h>
 #    include <sys/stat.h>
@@ -88,8 +83,9 @@ class File {
 public:
     explicit File(const std::filesystem::path& path) {
 #ifdef _WIN32
-        handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        handle_ = CreateFileW(
+            path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (handle_ == INVALID_HANDLE_VALUE) {
             throw std::runtime_error("expert stream: cannot open " + path.string());
         }
@@ -119,15 +115,13 @@ public:
     void read(std::uint64_t offset, std::byte* destination, std::size_t bytes) const {
         while (bytes > 0) {
 #ifdef _WIN32
-            OVERLAPPED position{};
-            position.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-            position.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-            const DWORD request = static_cast<DWORD>(
-                std::min<std::size_t>(bytes, std::numeric_limits<DWORD>::max() / 2));
-            DWORD done = 0;
-            if (!ReadFile(handle_, destination, request, &done, &position) || done == 0) {
-                throw FileReadError("expert stream: read failed");
+            const auto read = read_overlapped(handle_, offset, destination, bytes);
+            if (!read) {
+                throw FileReadError("expert stream: read failed (error " +
+                                    std::to_string(GetLastError()) + ")");
             }
+            if (*read == 0) { throw FileReadError("expert stream: read failed: end of file"); }
+            const std::size_t done = *read;
 #else
             const ssize_t done =
                 ::pread(descriptor_, destination, bytes, static_cast<off_t>(offset));
