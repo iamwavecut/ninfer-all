@@ -1281,6 +1281,63 @@ each result, beside the selector or output in a UI, and in each unattended run's
 Include it in API documentation and each inference response header or metadata, once per stream.
 `ninfer-serve` does not add it. Link Loyal where supported. Loyal does not endorse either conversion.
 
+### TQ1_G on the RTX 4090
+
+One stock RTX 4090 (24 GB), Linux, CUDA 12.9.2, [NInfer-all test build 1d91cce197](https://github.com/iamwavecut/ninfer-all/pull/1383),
+the built-in device profile, F16 KV and one request at a time. Run
+`ninfer-serve --config configs/loyal-puli-tq1-g.ini --max-context 131072 --no-prefix-reuse`.
+For the second pair of rows, add `--spec none`. Each row is one summary of NInfer-all documentation
+with temperature 0, reasoning off and 128 generated tokens. Prompt counts include the template.
+The first token time includes prefill. Decode speed counts the remaining 127 tokens.
+
+| File | Drafting | Input tokens | First token, s | Prompt tok/s | Decode tok/s | Drafts accepted/proposed |
+|---|---|---:|---:|---:|---:|---:|
+| TQ1_G | DFlash2 + lookup | 4,096 | 6.833 | 599.4 | 43.7 | 92/149 |
+| TQ1_G | DFlash2 + lookup | 64,000 | 107.293 | 596.5 | 38.4 | 79/168 |
+| TQ1_G | `--spec none` | 4,096 | 6.957 | 588.8 | 42.5 | — |
+| TQ1_G | `--spec none` | 64,000 | 108.216 | 591.4 | 41.1 | — |
+
+Both modes produced one `get_weather` call with `city` set to `Oslo`. Both filled
+131,072 tokens with a separate 131,071-token repeated-word prompt and one generated token.
+The single generated token produced no visible text. This checks capacity only.
+
+#### With 12 GiB available
+
+RunPod did not list an RTX 3060. For a memory check on the RTX 4090, a second CUDA
+process held enough memory to leave 12,276 MiB free before startup. With `--max-context 131072`,
+the server used 512-token prompt chunks and reported 493 MiB free with DFlash2.
+With `--spec none`, it used 2,048-token chunks and reported 1.46 GiB free.
+Both modes answered “Warsaw” and called `get_weather` for Oslo under this limit.
+With DFlash2, the 131,071-token capacity prompt and one generated token also fit under
+this memory limit. Speed and maximum context on a physical RTX 3060 remain unmeasured.
+
+### TQ1_G perplexity
+
+The CPU reference uses [llama.cpp b13449](https://github.com/ggml-org/llama.cpp/tree/b13449)
+with [Loyal's patch](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF/blob/1942c4667ec1ac4ba2c64513739f3b99390ab983/llama.cpp-puli-tq1g.patch).
+Both runs use F16 KV and six disjoint windows of 1,025 input tokens from NInfer-all documentation.
+The input IDs match at all 6,150 positions. Each window scores 1,024 next-token predictions.
+
+The CPU run used `llama-perplexity -ngl 0 -c 1025 -b 1025 -ub 512 -t 10 --chunks 6`.
+The scorer omitted BOS, started at the first next-token prediction and recorded cumulative
+negative log likelihood. A literal `<|eom|>` in the last window required special-token parsing.
+We discarded that window's original score and scored it again with the matching IDs.
+The RTX 4090 run used `ninfer-perplexity --context 1025 --disjoint` with the same text.
+The table gives mean negative log likelihood in nats per target and the difference
+(NInfer-all minus llama.cpp) before rounding.
+
+Perplexity was 8.4811 in llama.cpp and 8.4827 in NInfer-all.
+
+| Window | llama.cpp | NInfer-all | Difference |
+|---:|---:|---:|---:|
+| 1 | 2.140248 | 2.139260 | -0.000988 |
+| 2 | 1.618130 | 1.619083 | +0.000953 |
+| 3 | 2.061522 | 2.062004 | +0.000483 |
+| 4 | 2.191642 | 2.191645 | +0.000003 |
+| 5 | 1.994895 | 1.995240 | +0.000345 |
+| 6 | 2.820601 | 2.820953 | +0.000352 |
+| Mean | 2.137839 | 2.138031 | +0.000191 |
+
 ### Q4_K_M on the RTX 4090
 
 One RTX 4090 (24 GB), Linux, [NInfer-all 2026-12-25.4](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-25.4),
