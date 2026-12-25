@@ -44,6 +44,12 @@ the smaller ones are for machines short of disk space.
 | [PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-all) | 6.17 | ternary PTQ1_0, 1.75 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head; the longest windows |
 | [PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all) | 7.37 | ternary, 2.125 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head, [faster prefill in the two-format test](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#prompt-time-by-depth-1) |
 
+## Loyal 6GB
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [Loyal 6GB](https://huggingface.co/WaveCut/Loyal-6GB-NInfer-all) | 8.95 | ternary PTQ1_0, 1.75 bits | ✓ | MTP<br>DFlash2<br>Proposal head | Loyal AI's ternary Qwen3.8-27B for assistants and tool calls, with Qwen3.8-27B's MTP head and vision tower and z-lab's DFlash2 drafter ([recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#loyal-6gb)) |
+
 ## Qwen3.8-27B
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |

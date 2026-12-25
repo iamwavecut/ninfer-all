@@ -200,7 +200,9 @@ output instead of its input (`explicit-post`), the converter moves the signs int
 changes the sign of its ternary values and rounds nothing. The token table and the output head, which these
 releases leave unrotated, keep their blocks.
 
-Loyal 6GB has no MTP head, drafter or Vision tower of its own, and Qwen3.8-27B's fit it:
+Loyal 6GB has no MTP head, drafter or Vision tower of its own, and Qwen3.8-27B's fit it. The
+[published artifact](https://huggingface.co/WaveCut/Loyal-6GB-NInfer-all) also holds the tower and a proposal head
+(`--components text,vision,mtp,dflash2 --proposal`):
 
 ```bash
 python3 -m tools.convert \

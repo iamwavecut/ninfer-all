@@ -16,6 +16,7 @@
 24|gemma4-26b-a4b|-|0
 16|gemma4-26b-a4b|gemma4-26b-a4b-16gb|0
 12|bonsai2-27b|bonsai2-27b-12gb|0
+12|loyal-6gb|-|0
 11|bonsai2-27b|bonsai2-27b-11gb|0
 8|bonsai2-27b|bonsai2-27b-8gb|0
 8|inkling2-mini-ud-iq4_xs|inkling2-mini-host|14
