@@ -21,6 +21,7 @@
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
 #include "models/expert_bank_formats.h"
+#include "models/shared_rounds.h"
 #include "models/weight_read_ahead.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/mtp_round.h"
@@ -353,7 +354,8 @@ struct Executor::Impl {
     // A chain's drafts [steps][rows] (the device feeds each step the last one) and the host copy.
     DeviceBuffer d_drafts;
     std::unique_ptr<PinnedHostBuffer> h_drafts;
-    // Log probabilities of the proposed tokens that can have a successor, [steps - 1][rows].
+    // Log probabilities of the proposed tokens, [steps][rows]: of those that can have a successor,
+    // or of all of them where the caller takes their probabilities.
     DeviceBuffer draft_logprobs;
     std::unique_ptr<PinnedHostBuffer> host_draft_logprobs;
     // A sampled chain's configs [rows] and keys [steps][rows], and their host staging.
@@ -362,6 +364,7 @@ struct Executor::Impl {
     // Rows per sequence of the last verify() and each sequence's first row.
     std::vector<std::uint32_t> verify_widths;
     std::vector<int> verify_starts;
+    std::vector<std::pair<std::uint32_t, double>> shared_round_seconds; // Executor's
     std::map<std::uint32_t, GraphEntry> draft_graphs; // by rows << 8 | steps
     // A standalone DSpine drafter (ExecutorOptions::dspine): its ring, table and features, and the
     // FP32 rows its token embeddings pass through to be scaled as the target's are.
@@ -398,6 +401,9 @@ struct Executor::Impl {
         if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
             options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("gemma4 executor: at most 7 drafts a round");
+        }
+        if (options.shared_rows > std::uint32_t(gguf::kMaxVectorColumns)) {
+            throw std::invalid_argument("gemma4 executor: at most 8 rows a shared round");
         }
         if (!(options.draft_min_p >= 0.0F && options.draft_min_p <= 1.0F)) {
             throw std::invalid_argument("gemma4 executor: draft_min_p must be in [0,1]");
@@ -1381,9 +1387,9 @@ struct Executor::Impl {
         d_drafts = DeviceBuffer(std::size_t(options.draft_tokens) * gguf::kMaxVectorColumns * 4);
         h_drafts = std::make_unique<PinnedHostBuffer>(std::size_t(options.draft_tokens) *
                                                       gguf::kMaxVectorColumns * 4);
-        if (options.draft_min_p > 0 && options.draft_tokens > 1) {
+        if (scores_drafts()) {
             const std::size_t bytes =
-                (options.draft_tokens - 1) * gguf::kMaxVectorColumns * sizeof(float);
+                std::size_t(options.draft_tokens) * gguf::kMaxVectorColumns * sizeof(float);
             draft_logprobs      = DeviceBuffer(bytes);
             host_draft_logprobs = std::make_unique<PinnedHostBuffer>(bytes);
         }
@@ -1603,7 +1609,7 @@ struct Executor::Impl {
             kernels::decode_attention_workspace_floats(int(options.sequences), query_heads, 256,
                                                        decode_splits_sliding) * 4;
         std::size_t total = bytes + moe + round_up(decode, kAlign) + gguf_scratch + (16u << 20);
-        if (options.draft_min_p > 0 && options.draft_tokens > 1) {
+        if (scores_drafts()) {
             total += round_up(ops::argmax_logprobs_workspace_bytes(
                                   int(model.resources().public_token_count), gguf::kMaxVectorColumns),
                               kAlign);
@@ -3209,6 +3215,13 @@ struct Executor::Impl {
         return options.draft_tokens > 0 && !options.dspine;
     }
 
+    // Whether its chains leave their drafts' probabilities: for the floor that ends them, or for
+    // the plan of a round that several sequences share.
+    [[nodiscard]] bool scores_drafts() const noexcept {
+        return drafting() &&
+               (options.shared_rows != 0 || (options.draft_min_p > 0 && options.draft_tokens > 1));
+    }
+
     // One token per row; tokens, positions and sequences already staged on the device. With the
     // assistant, the rows' final hidden states land in row_hidden, and a decode step (not a
     // verification, whose kept row commit() picks) makes them its sequences' anchors.
@@ -3561,14 +3574,17 @@ struct Executor::Impl {
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::span<std::int32_t> out, std::uint32_t steps,
                std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths = {}, std::span<std::uint32_t> extents = {}) {
+               std::span<const std::int32_t> lengths = {}, std::span<std::uint32_t> extents = {},
+               std::span<float> probabilities = {}) {
         const int n = int(sequences.size());
         if (!drafting() || n <= 0 || n > gguf::kMaxVectorColumns ||
             anchors.size() != sequences.size() || steps < 1 || steps > options.draft_tokens ||
             out.size() < std::size_t(n) * steps ||
             (!extents.empty() && extents.size() != sequences.size()) ||
-            (!configs.empty() && (configs.size() != sequences.size() ||
-                                  lengths.size() != sequences.size()))) {
+            (!probabilities.empty() && (options.shared_rows == 0 || extents.empty() ||
+                                        probabilities.size() < std::size_t(n) * steps)) ||
+            (!configs.empty() &&
+             (configs.size() != sequences.size() || lengths.size() != sequences.size()))) {
             throw std::invalid_argument("gemma4 draft: invalid call");
         }
         // Sampled only when a row samples: an all-greedy chain keeps the argmax graphs.
@@ -3613,28 +3629,32 @@ struct Executor::Impl {
             seq[j]  = std::int32_t(s);
         }
         stage(anchors, pos, seq, keys);
-        const bool score = draft_logprobs.p && !extents.empty() && steps > 1;
-        const float floor = score ? std::log(options.draft_min_p) : 0.0F;
-        const std::uint32_t key = std::uint32_t(score) << 17 | std::uint32_t(sampled) << 16 |
+        // The chain's first `scored` drafts are scored: all of them for their probabilities, else
+        // those the floor may end the chain at.
+        const bool floored = options.draft_min_p > 0 && !extents.empty() && steps > 1;
+        const int scored   = !probabilities.empty() ? int(steps) : floored ? int(steps) - 1 : 0;
+        const float floor  = floored ? std::log(options.draft_min_p) : 0.0F;
+        const std::uint32_t key = std::uint32_t(!probabilities.empty()) << 18 |
+                                  std::uint32_t(floored) << 17 | std::uint32_t(sampled) << 16 |
                                   std::uint32_t(n) << 8 | steps;
         // A single-device chain for one row can skip each successor without a host round trip.
         // Capture each successor before the parent capture begins. Eager, multi-row and divided
         // heads score the same drafts and cut each row when the result reaches the host.
         std::vector<DecodeGraphDefinition> tails;
-        if (score && n == 1 && !divided_draft_head && options.cuda_graphs) {
+        if (floored && n == 1 && !divided_draft_head && options.cuda_graphs) {
             GraphEntry& entry = draft_graphs[key];
             if (entry.warmed && !entry.executable.ready()) {
                 tails.resize(steps - 1);
                 for (std::uint32_t i = 1; i < steps; ++i) {
                     tails[i - 1].capture(stream, [&] {
                         const pdl::ArchScope dependents;
-                        draft_body(n, steps, sampled, score, i, i + 1);
+                        draft_body(n, steps, sampled, scored, i, i + 1);
                     });
                 }
             }
         }
         run_graph(draft_graphs, key, [&] {
-            draft_body(n, steps, sampled, score, 0, tails.empty() ? steps : 1);
+            draft_body(n, steps, sampled, scored, 0, tails.empty() ? steps : 1);
             for (std::size_t i = 0; i < tails.size(); ++i) {
                 tails[i].append_if(stream, [&](cudaGraphConditionalHandle handle) {
                     ops::mtp_continue_if(Tensor(draft_logprobs.p, DType::FP32, {int(i + 1)}),
@@ -3646,16 +3666,16 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(host, d_drafts.p, std::size_t(n) * steps * 4,
                                    cudaMemcpyDeviceToHost, stream));
         const float* confidence = nullptr;
-        if (score) {
+        if (scored != 0) {
             CUDA_CHECK(cudaMemcpyAsync(host_draft_logprobs->data(), draft_logprobs.p,
-                                       std::size_t(n) * (steps - 1) * sizeof(float),
+                                       std::size_t(n) * scored * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream));
             confidence = static_cast<const float*>(host_draft_logprobs->data());
         }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         for (int j = 0; j < n; ++j) {
             std::uint32_t length = steps;
-            if (confidence) {
+            if (floored) {
                 for (std::uint32_t i = 0; i + 1 < steps; ++i) {
                     const float p = confidence[i * n + j];
                     if (!std::isfinite(p) || p <= floor) {
@@ -3667,13 +3687,18 @@ struct Executor::Impl {
             if (!extents.empty()) { extents[j] = length; }
             for (std::uint32_t i = 0; i < steps; ++i) {
                 out[j * steps + i] = i < length ? host[i * n + j] : 0;
+                if (!probabilities.empty()) {
+                    const float p = i < length ? std::exp(confidence[i * n + j]) : 0.0F;
+                    probabilities[j * steps + i] = std::isfinite(p) ? p : 0.0F;
+                }
             }
         }
     }
 
     // The assistant's chain over n rows: anchors, positions, sequences and key limits staged, and
-    // for a `sampled` chain its configs and keys.
-    void draft_body(int n, int steps, bool sampled, bool score, int first_step, int past_step) {
+    // for a `sampled` chain its configs and keys. The first `scored` drafts leave their log
+    // probabilities.
+    void draft_body(int n, int steps, bool sampled, int scored, int first_step, int past_step) {
         workspace->reset();
         auto scope        = workspace->scope();
         const int a       = draft_hidden;
@@ -3725,7 +3750,7 @@ struct Executor::Impl {
             const Tensor logits(draft_logits, DType::BF16, {vocab, n});
             Tensor tokens(drafted, DType::I32, {n});
             Tensor logprobs;
-            if (score && step + 1 < steps) {
+            if (step < scored) {
                 logprobs = Tensor(static_cast<float*>(draft_logprobs.p) + step * n, DType::FP32, {n});
             }
             if (sampled) {
@@ -3936,6 +3961,7 @@ struct Executor::Impl {
                 for (const std::uint32_t s : sequences) { positions[s] = 0; }
             }
         }
+        time_shared_rounds();
         std::fill(anchored.begin(), anchored.end(), 0);
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         if (pages) {
@@ -3950,6 +3976,26 @@ struct Executor::Impl {
             std::lock_guard lock(expert_stats_mutex);
             expert_startup_stats = delivery->stats();
         }
+    }
+
+    // The plan's first times. Host and disk experts are timed as rounds run: here their device
+    // cache is empty.
+    void time_shared_rounds() {
+        if (options.shared_rows == 0 || options.sequences < 2 || delivery) { return; }
+        const std::array<std::uint32_t, 2> sequences{0, 1}, kept{1, 1};
+        shared_round_seconds = models::time_shared_rounds(
+            std::min(options.shared_rows, 2 * (verify_drafts + 1)), stream,
+            [&](std::span<const std::uint32_t> widths) {
+                return !pages || (pages->reserve(0, widths[0], stream) &&
+                                  pages->reserve(1, widths[1], stream));
+            },
+            [&](std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {
+                verify(sequences, tokens, widths);
+            },
+            [&] {
+                commit(sequences, kept);
+                for (const std::uint32_t s : sequences) { positions[s] = 0; }
+            });
     }
 
     // A sliding block's ring buffers of one sequence, (start, bytes): F16 K and V, or a quantized
@@ -4376,8 +4422,9 @@ bool Executor::can_draft(std::uint32_t sequence) const {
 void Executor::draft(std::span<const std::uint32_t> sequences,
                      std::span<const std::int32_t> anchors, std::span<std::int32_t> drafts,
                      std::uint32_t steps, std::span<const ops::SamplingConfig> configs,
-                     std::span<const std::int32_t> lengths, std::span<std::uint32_t> extents) {
-    impl_->draft(sequences, anchors, drafts, steps, configs, lengths, extents);
+                     std::span<const std::int32_t> lengths, std::span<std::uint32_t> extents,
+                     std::span<float> probabilities) {
+    impl_->draft(sequences, anchors, drafts, steps, configs, lengths, extents, probabilities);
 }
 
 void Executor::draft(std::span<const std::uint32_t> sequences,
@@ -4395,6 +4442,10 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
 void Executor::commit(std::span<const std::uint32_t> sequences,
                       std::span<const std::uint32_t> kept) {
     impl_->commit(sequences, kept);
+}
+
+std::span<const std::pair<std::uint32_t, double>> Executor::shared_round_seconds() const noexcept {
+    return impl_->shared_round_seconds;
 }
 
 void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {

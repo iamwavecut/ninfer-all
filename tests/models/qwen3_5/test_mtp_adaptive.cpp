@@ -523,6 +523,16 @@ void a_shared_round_takes_the_likeliest_drafts() {
     require(with_lookup(2.0F) == 4, "a lookup that holds did not take its rows");
     require(with_lookup(0.25F) == 0, "a lookup that keeps failing took rows from likelier drafts");
 
+    // An executor that verifies eight rows at most: a plan ends there, also where more would pay,
+    // and its rows go to the likeliest drafts.
+    auto narrow =
+        measured_rounds(3, 5, [](std::uint32_t r) { return 0.010 * (1.0 + 0.001 * r); }, drafter);
+    narrow.limit(8);
+    const std::array<SharedRoundPlanner::Row, 3> three{{{sure}, {even}, {even}}};
+    narrow.plan(three, 4, extents);
+    require(std::accumulate(extents.begin(), extents.end(), 0U) == 5, "a plan passed the limit");
+    require(extents[0] >= 3, "a limited plan did not take the likeliest drafts");
+
     // Rows as dear as a round each: no draft repays its own.
     auto dear = measured_rounds(3, 5, [](std::uint32_t r) { return 0.01 * r; }, drafter);
     dear.plan(rows, 4, extents);
@@ -558,6 +568,44 @@ void a_request_without_drafts_tries_them_again() {
     const float before = good.ratio();
     good.skip();
     require(good.ratio() == before, "a round without drafts lowered a good yield");
+}
+
+// Where a copy whose half survives pays no row, its request's next copies are tried as certain
+// ones.
+void copies_left_out_are_tried_again() {
+    SharedRoundPlanner planner;
+    planner.limit(8);
+    // Of four requests, a row that adds 12.5% to the tokens adds 16% to the time.
+    for (const std::uint32_t rows : {4U, 5U, 6U, 7U, 8U}) {
+        planner.seed(rows, 0.010 + 0.0016 * (rows - 4));
+    }
+    DraftYield yield;
+    const auto taken = [&] {
+        const std::array<SharedRoundPlanner::Row, 4> rows{
+            {{.yield = yield.copy_yield(), .copied = 1}, {}, {}, {}}};
+        std::array<std::uint32_t, 4> extents{};
+        planner.plan(rows, 0, extents);
+        if (extents[0] == 0) { yield.leave_out(); }
+        return extents[0] != 0;
+    };
+    require(!yield.rests() && !taken(), "a copy took a row it does not pay");
+    require(yield.rests(), "the drafter did not get the rows of a request whose copy pays none");
+    int out = 1;
+    while (yield.rests() && ++out < 100) { yield.rest(); }
+    require(out > 2 && out < 32, "a request whose copies were left out did not try them again");
+    require(taken(), "a copy tried again took no row");
+    yield.observe_copy(1.0F, 0);
+    require(!yield.rests() && !taken(), "a copy that failed was tried as a certain one again");
+
+    // Without a drafter every match asks the plan.
+    out = 0;
+    while (!taken() && ++out < 100) {}
+    require(out < 32, "a request without a drafter did not try its copies again");
+    for (int i = 0; i < 100; ++i) {
+        yield.observe_copy(0.5F, 1);
+        require(taken(), "copies that survive lost their rows");
+    }
+    require(yield.ratio() > 1.8F, "copies that survive did not raise their yield");
 }
 
 void a_shared_round_starts_from_the_startup_times() {
@@ -906,6 +954,7 @@ int main() {
         a_cut_row_probes_its_first_draft();
         a_shared_round_takes_the_likeliest_drafts();
         a_request_without_drafts_tries_them_again();
+        copies_left_out_are_tried_again();
         a_shared_round_starts_from_the_startup_times();
         a_total_is_priced_by_its_replays();
         a_shared_round_asks_for_drafts_that_repay_the_pass();

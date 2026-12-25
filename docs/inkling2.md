@@ -269,8 +269,8 @@ Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `-
 rotation scaling (the attention has no rotation), video and
 pipeline stages; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
 `--kv-dtype` formats, all but `bf16p` are built ([KV cache](#kv-cache)): its packing keeps BF16
-values, and the cache holds F16 ones. DSpark drafts while one request decodes; when several do, each
-decodes a token a step ([speeds](#drafts-with-several-slots)).
+values, and the cache holds F16 ones. Several requests that decode together share the rows of one
+DSpark round ([speeds](#drafts-with-several-slots)).
 
 ## Converting
 
@@ -409,20 +409,26 @@ for the routed experts; `disk` reads them from the artifact through the OS page 
 
 ### Drafts with several slots
 
-DSpark drafts while one request decodes; with more, every request decodes a token a step. A server
-of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends prompt after
-prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines back with one
-change. RTX 3090 (400 W), UD-IQ4_XS with its experts on the GPU, a context of 4,096 tokens, the mean
-of two runs, December 25, 2026:
+One decoding request takes the full width of its drafts. Two or three share a verification of at most
+eight rows, the token each request reads among them: before every round the Engine gives each request
+the drafts that commit the most tokens a second ([how it weighs them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)),
+up to three to each of two requests and two of three. Four requests and more run plain steps, and so
+do fewer while plain steps are faster.
 
-| Text | 1 client | 2 | 3 | 4 | 8 |
-|---|---:|---:|---:|---:|---:|
-| Chat | 129 / 143 | 195 / 194 | 245 / 242 | 285 / 282 | 389 / 386 |
-| Code | 134 / 180 | 207 / 207 | 266 / 265 | 312 / 304 | 417 / 412 |
-| Edits | 130 / 238 | 203 / 201 | 251 / 252 | 293 / 297 | 382 / 371 |
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. RTX 3090 (400 W), UD-IQ4_XS with its experts on the GPU, a context of 4,096
+tokens, the mean of two runs (one for four clients and more), December 25, 2026:
 
-With several clients the drafter costs up to 2.8%. At temperature 1 one client decoded 136-208 tok/s
-against 128-134, and two to eight lost up to 3.3% (one run).
+| Text | 1 client | 2 | 3 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Chat | 129 / 143 | 196 / 201 | 245 / 230 | 285 / 275 | 350 / 346 | 390 / 383 |
+| Code | 134 / 182 | 207 / 248 | 263 / 274 | 304 / 303 | 369 / 370 | 417 / 410 |
+| Edits | 131 / 231 | 205 / 296 | 254 / 316 | 289 / 290 | 349 / 347 | 382 / 371 |
+
+At temperature 1 one client decoded 136-203 tok/s against 128-134, two 197-272 against 196-203 and
+three 229-297 against 241-259 (one run). Chat of three clients is 5-6% slower with drafts, their code
+and edits 4-25% faster.
 
 ### Expert workspace
 
