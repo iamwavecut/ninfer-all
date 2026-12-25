@@ -30,7 +30,8 @@ struct ActivationTables {
 // Whether the current device rotates rows of `dim` values with this Hadamard block; 0 stands for the
 // largest power of two that divides `dim`. One Hadamard block has to fit into the shared memory of a
 // CUDA block, 4 * block + 1344 bytes: up to 16384 values on GeForce cards since Ampere, 8192 on
-// older ones. A row that does not fit as a whole is rotated in parts, which is slower.
+// older ones. A row that does not fit as a whole is rotated in parts, which is slower. So is a row
+// where x or the permutation is not aligned to 16 bytes, or the signs are not aligned to 8.
 bool rotation_supported(std::int64_t dim, std::int64_t block = 0);
 
 // out = x R, both [rows][dim] of `type`. They must not overlap.
