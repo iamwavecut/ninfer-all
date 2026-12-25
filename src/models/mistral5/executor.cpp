@@ -18,6 +18,7 @@
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/pipeline_graph.h"
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/kv_cache_seal.h"
@@ -33,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
@@ -101,6 +103,79 @@ struct Sequence {
     bool timed             = false;
     bool steered           = false; // a nonzero scale of Executor::set_lora
     std::array<std::uint64_t, 2> lora{};
+};
+
+// The three capture halves of one PP2 pass. The middle graph belongs to rank one; the other two
+// belong to rank zero. Payload copies are nodes of these graphs, while StageLink fences are issued
+// by launch_pipeline_graphs() between the launches.
+struct PipelineGraph {
+    DecodeGraphExecutable forward, middle, head;
+    // A graph executable belongs to the device that instantiated it. Keep that information with
+    // the three halves so vector moves, replacement and destruction never destroy rank one's graph
+    // while rank zero is current.
+    DeviceContext* device = nullptr;
+    std::size_t owner_rank = 0, middle_rank = 0;
+
+    PipelineGraph() = default;
+    PipelineGraph(PipelineGraph&& other) noexcept
+        : forward(std::move(other.forward)), middle(std::move(other.middle)),
+          head(std::move(other.head)), device(other.device), owner_rank(other.owner_rank),
+          middle_rank(other.middle_rank) {
+        other.device      = nullptr;
+        other.owner_rank  = 0;
+        other.middle_rank = 0;
+    }
+    PipelineGraph& operator=(PipelineGraph&& other) noexcept {
+        if (this == &other) { return *this; }
+        reset();
+        forward     = std::move(other.forward);
+        middle      = std::move(other.middle);
+        head        = std::move(other.head);
+        device      = other.device;
+        owner_rank  = other.owner_rank;
+        middle_rank = other.middle_rank;
+        other.device      = nullptr;
+        other.owner_rank  = 0;
+        other.middle_rank = 0;
+        return *this;
+    }
+    ~PipelineGraph() { reset(); }
+
+    void reset() noexcept {
+        const auto log_binding_error = [](const std::exception& error) {
+            std::fprintf(stderr, "CUDA cleanup failed during PipelineGraph device binding: %s\n",
+                         error.what());
+        };
+        if (device == nullptr) {
+            forward.reset();
+            middle.reset();
+            head.reset();
+        } else {
+            try {
+                RankBinding owner(*device, owner_rank);
+                forward.reset();
+                head.reset();
+                if (middle_rank == owner_rank) { middle.reset(); }
+            } catch (const std::exception& error) {
+                log_binding_error(error);
+            }
+            if (middle_rank != owner_rank) {
+                try {
+                    RankBinding middle_bind(*device, middle_rank);
+                    middle.reset();
+                } catch (const std::exception& error) {
+                    log_binding_error(error);
+                }
+            }
+        }
+        device      = nullptr;
+        owner_rank  = 0;
+        middle_rank = 0;
+    }
+
+    [[nodiscard]] bool ready() const noexcept {
+        return forward.ready() && middle.ready() && head.ready();
+    }
 };
 
 // A recurrent layer's state and convolution history in a sequence's recurrence buffer.
@@ -233,6 +308,10 @@ struct Core {
     struct SlotGraphs {
         std::vector<DecodeGraphExecutable> plain, steered, draft;
         DecodeGraphExecutable pair_decode, pair_verify; // this slot first, its peer second
+        // PP2 needs a separate graph for each rank and for the return/head half. These families
+        // are populated only for a pipeline; the single-rank families above remain unchanged.
+        std::vector<PipelineGraph> pipeline_plain, pipeline_steered;
+        PipelineGraph pipeline_pair_decode, pipeline_pair_verify;
     };
     std::array<SlotGraphs, 2> graphs;
     // The LoRA adapters (Options::lora, kernels::Directions): their directions, factors and
@@ -324,6 +403,14 @@ struct Core {
     };
 
     using Parts = std::span<const Part>;
+
+    // Host-side description of the rank-one half of a call. It is built outside capture and is
+    // shared by eager execution, graph capture and graph replay; no device pointer is recomputed
+    // while a stream is being captured.
+    struct PipelineCall {
+        std::vector<Part> child;
+        std::array<int, kSpanChunks> at{};
+    };
 
     std::size_t recurrent_bytes() const {
         return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
@@ -691,8 +778,8 @@ struct Core {
         span_tokens = pipeline ? n : plan_span();
         borrows     = !pipeline && growing && (span_tokens > n || kept_tokens < n);
         if (pipeline) {
-            // The text pipeline exchanges one prompt chunk at a time. Span borrowing and graph capture are
-            // later phases; keeping the chunk fixed also bounds every StageLink slot.
+            // The text pipeline exchanges one prompt chunk at a time. Span borrowing remains disabled;
+            // keeping the chunk fixed also bounds every StageLink slot.
             reserve(stage_input, span_tokens * span_row);
         }
         if (m.coded) {
@@ -2221,55 +2308,168 @@ struct Core {
         return image;
     }
 
+    // Rebase a rank-zero verification trail into rank one's recurrent-state layout. The number of
+    // rollback rows is the same on both ranks, but their recurrent_bytes() values need not be.
+    kernels::Trail pipeline_trail(const Part& part) {
+        if (!part.trail.p) { return {}; }
+        if (!next || !verification_trail.p || !next->verification_trail.p) {
+            throw std::logic_error("Mistral 5 pipeline trail has no rank-local storage");
+        }
+        const auto offset = part.trail.p - static_cast<std::byte*>(verification_trail.p);
+        const auto stride = static_cast<std::ptrdiff_t>(recurrent_bytes());
+        if (stride <= 0) { throw std::logic_error("Mistral 5 pipeline trail has zero stride"); }
+        if (offset < 0 || offset % stride != 0) {
+            throw std::logic_error("Mistral 5 pipeline trail is not row-aligned");
+        }
+        const auto rows         = static_cast<std::size_t>(offset / stride);
+        const auto child_offset = rows * next->recurrent_bytes();
+        if (child_offset > next->verification_trail.bytes ||
+            next->recurrent_bytes() > next->verification_trail.bytes - child_offset) {
+            throw std::logic_error("Mistral 5 pipeline trail exceeds the rank-local capacity");
+        }
+        return next->trail_at(child_offset);
+    }
+
+    PipelineCall make_pipeline_call(Parts parts) {
+        if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
+        if (parts.empty() || parts.size() > kSpanChunks) {
+            throw std::invalid_argument("Mistral 5 pipeline part count is outside the rank state");
+        }
+        PipelineCall call;
+        call.child.reserve(parts.size());
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Part& part = parts[i];
+            if (!part.sequence) {
+                throw std::invalid_argument("Mistral 5 pipeline part has no sequence");
+            }
+            const auto slot = static_cast<std::uint32_t>(part.sequence - sequences.data());
+            if (slot >= next->sequences.size() || part.n <= 0 || part.first < 0) {
+                throw std::invalid_argument("Mistral 5 pipeline part is outside the rank state");
+            }
+            call.at[i] = int(part.sequence->position);
+            call.child.push_back(
+                Part{&next->sequences.at(slot), part.first, part.n, pipeline_trail(part)});
+        }
+        return call;
+    }
+
+    // Back the rank-one caches and upload the positions before any graph is launched. These are
+    // host-side preparations, never operations inside a capture.
+    void prepare_pipeline_call(const PipelineCall& call) {
+        RankBinding child(device, next->rank);
+        for (const Part& part : call.child) {
+            auto& sequence = *part.sequence;
+            next->back(sequence, sequence.position + std::uint32_t(part.n));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(next->position.p, call.at.data(),
+                                   call.child.size() * sizeof(int), cudaMemcpyHostToDevice,
+                                   next->stream));
+    }
+
+    void finish_pipeline_call(const PipelineCall& call) {
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        RankBinding child(device, next->rank);
+        CUDA_CHECK(ninfer::wait_for_stream(next->stream));
+        for (const Part& part : call.child) {
+            part.sequence->position += std::uint32_t(part.n);
+        }
+    }
+
     // Run the two rank-local layer ranges and return the residual to rank zero for the head.
     // The caller has already backed and uploaded the rank-zero parts. Rank one gets the same
     // positions, but no token ids: only rank zero owns Vision and MTP, so its input is the residual.
     void run_pipeline(Parts parts, int n, int limit, int rows, int first) {
         if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
+        auto call = make_pipeline_call(parts);
         RankBinding bind(device, rank);
         const bool image = run(parts, n, limit, 0, 0, nullptr, true, false, true);
         const std::size_t bytes = std::size_t(n) * span_row;
         forward_link->send(streams.p, bytes, 0, stream);
 
-        std::vector<Part> child_parts;
-        child_parts.reserve(parts.size());
-        std::array<int, kSpanChunks> child_at{};
-        for (std::size_t i = 0; i < parts.size(); ++i) {
-            const Part& part = parts[i];
-            const auto slot = static_cast<std::uint32_t>(part.sequence - sequences.data());
-            if (slot >= next->sequences.size() || i >= child_at.size()) {
-                throw std::invalid_argument("Mistral 5 pipeline part is outside the rank state");
-            }
-            child_at[i] = int(part.sequence->position);
-            const auto child_trail = part.trail.p ? next->trail(slot) : kernels::Trail{};
-            child_parts.push_back(
-                Part{&next->sequences.at(slot), part.first, part.n, child_trail});
-        }
+        prepare_pipeline_call(call);
         {
             RankBinding child(device, next->rank);
-            for (const Part& part : child_parts) {
-                auto& sequence = *part.sequence;
-                next->back(sequence, sequence.position + std::uint32_t(part.n));
-            }
-            CUDA_CHECK(cudaMemcpyAsync(next->position.p, child_at.data(),
-                                       parts.size() * sizeof(int), cudaMemcpyHostToDevice,
-                                       next->stream));
             forward_link->recv(next->stage_input.p, bytes, 0, next->stream);
-            next->run(Parts(child_parts), n, limit, 0, 0,
+            next->run(Parts(call.child), n, limit, 0, 0,
                       static_cast<float*>(next->stage_input.p), false, false, true);
             backward_link->send(next->stage_input.p, bytes, 0, next->stream);
         }
         backward_link->recv(stage_input.p, bytes, 0, stream);
         run(parts, n, limit, rows, first, static_cast<float*>(stage_input.p), false, true, false,
             image);
+        finish_pipeline_call(call);
+    }
+
+    // Capture one pass as rank-zero forward, rank-one middle and rank-zero head graphs. StageLink
+    // payload halves are capture-safe; its events are not touched here and are used by the replay
+    // launcher between graph launches.
+    PipelineGraph capture_pipeline(Parts parts, int n, int limit, int rows, int first) {
+        if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
+        PipelineGraph out;
+        out.device      = &device;
+        out.owner_rank  = rank;
+        out.middle_rank = next->rank;
+        RankBinding bind(device, rank);
+        auto call = make_pipeline_call(parts);
+        prepare_pipeline_call(call);
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         {
             RankBinding child(device, next->rank);
             CUDA_CHECK(ninfer::wait_for_stream(next->stream));
-            for (const Part& part : child_parts) {
-                part.sequence->position += std::uint32_t(part.n);
-            }
         }
+        const std::size_t bytes = std::size_t(n) * span_row;
+
+        // Keep each definition's destruction on its instantiation device, including error paths.
+        const auto record = [](Core& owner, auto&& body) {
+            RankBinding bind(owner.device, owner.rank);
+            DecodeGraphDefinition definition;
+            definition.capture(owner.stream, body);
+            DecodeGraphExecutable out;
+            out.instantiate(definition);
+            out.upload(owner.stream);
+            return out;
+        };
+        out.forward = record(*this, [&] {
+            run(parts, n, limit, 0, 0, nullptr, true, false, true);
+            forward_link->send_payload(streams.p, bytes, 0, stream);
+        });
+        out.middle = record(*next, [&] {
+            forward_link->recv_payload(next->stage_input.p, bytes, 0, next->stream);
+            next->run(Parts(call.child), n, limit, 0, 0,
+                      static_cast<float*>(next->stage_input.p), false, false, true);
+            backward_link->send_payload(next->stage_input.p, bytes, 0, next->stream);
+        });
+        out.head = record(*this, [&] {
+            backward_link->recv_payload(stage_input.p, bytes, 0, stream);
+            run(parts, n, limit, rows, first, static_cast<float*>(stage_input.p), false, true, false,
+                false);
+        });
+        return out;
+    }
+
+    void run_pipeline_graph(PipelineGraph& graph, Parts parts, int n, int limit, int rows,
+                            int first) {
+        if (!next || !graph.ready()) {
+            throw std::logic_error("Mistral 5 pipeline graph is not prepared");
+        }
+        RankBinding bind(device, rank);
+        auto call = make_pipeline_call(parts);
+        prepare_pipeline_call(call);
+        launch_pipeline_graphs(
+            *forward_link, *backward_link, stream, next->stream, 0,
+            [&] {
+                RankBinding bind(device, rank);
+                graph.forward.launch(stream);
+            },
+            [&] {
+                RankBinding child(device, next->rank);
+                graph.middle.launch(next->stream);
+            },
+            [&] {
+                RankBinding bind(device, rank);
+                graph.head.launch(stream);
+            });
+        finish_pipeline_call(call);
     }
 
     // A first prompt would load the prompt's kernels, cuBLAS's among them, as it reaches them:
@@ -2379,18 +2579,34 @@ struct Core {
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         const int n = int(input.size());
+        const auto call =
+            std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}};
+        bool graphed = false;
         if (slot < graphs.size() && !first && rows == input.size() &&
-            input.size() <= graphs[slot].plain.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) &&
             seq.next_image == seq.items.size()) {
-            (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
-        } else {
+            if (next) {
+                auto& family = seq.steered ? graphs[slot].pipeline_steered
+                                           : graphs[slot].pipeline_plain;
+                if (std::size_t(n) <= family.size() && family[n - 1].ready()) {
+                    run_pipeline_graph(family[n - 1], Parts(call), n, int(seq.position) + n,
+                                       int(rows), int(first));
+                    graphed = true;
+                }
+            } else {
+                auto& family = seq.steered ? graphs[slot].steered : graphs[slot].plain;
+                if (std::size_t(n) <= family.size() && family[n - 1].ready()) {
+                    family[n - 1].launch(stream);
+                    graphed = true;
+                }
+            }
+        }
+        if (!graphed) {
             span_rows = static_cast<float*>(borrowed.p);
             if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
                                                       std::size_t(n) * span_row);
             }
-            const auto call = std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}};
             if (next) {
                 run_pipeline(call, n, int(seq.position) + n, int(rows), int(first));
             } else {
@@ -2446,17 +2662,28 @@ struct Core {
                                        cudaMemcpyHostToDevice, stream));
             // Only the first group starts at both logit row zero and trail row zero.
             // A mixed width, another slot or a call with adapter scales runs as usual.
-            DecodeGraphExecutable* pair = nullptr;
+            DecodeGraphExecutable* pair  = nullptr;
+            PipelineGraph* pipeline_pair = nullptr;
             if (count == 2 && !row && slots[0] < graphs.size() && slots[1] == (slots[0] ^ 1U) &&
                 !parts[0].sequence->steered && !parts[1].sequence->steered) {
                 auto& g = graphs[slots[0]];
                 if (!verifies) {
-                    pair = &g.pair_decode;
+                    if (next) {
+                        pipeline_pair = &g.pipeline_pair_decode;
+                    } else {
+                        pair = &g.pair_decode;
+                    }
                 } else if (widths[0] == 2 && widths[1] == 2) {
-                    pair = &g.pair_verify;
+                    if (next) {
+                        pipeline_pair = &g.pipeline_pair_verify;
+                    } else {
+                        pair = &g.pair_verify;
+                    }
                 }
             }
-            if (pair && pair->ready()) {
+            if (pipeline_pair && pipeline_pair->ready()) {
+                run_pipeline_graph(*pipeline_pair, Parts(parts).first(count), n, limit, n, int(row));
+            } else if (pair && pair->ready()) {
                 pair->launch(stream);
             } else {
                 if (next) {
@@ -2666,13 +2893,13 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
     if (pipeline &&
         (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
          m.placement != ExpertResidency::Device || !m.banks.empty() ||
-         options.cuda_graphs || options.kv_form == KvForm::Index || options.kv_page_budget_bytes ||
+         options.kv_form == KvForm::Index || options.kv_page_budget_bytes ||
          options.expert_parallel || options.checkpoints || options.holds || options.lookup_tokens ||
-         options.image_blocks ||
-         options.share_context || options.expert_cache_bytes || options.lora || options.fast_prefill)) {
+         options.image_blocks || options.share_context || options.expert_cache_bytes || options.lora ||
+         options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 currently requires device experts, unpaged KV and eager execution without "
-            "context cache, lookup, LoRA or fast prefill");
+            "Mistral 5 PP2 currently requires device experts and unpaged KV without context cache, "
+            "lookup, LoRA or fast prefill");
     }
     if (m.flash) {
         impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
@@ -2830,6 +3057,10 @@ void Executor::warm_up() {
         for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
         if (options().cuda_graphs) {
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            if (p.next) {
+                RankBinding child(p.device, p.next->rank);
+                CUDA_CHECK(ninfer::wait_for_stream(p.next->stream));
+            }
             const auto record = [&](auto&& body) {
                 DecodeGraphDefinition definition;
                 definition.capture(p.stream, body);
@@ -2852,9 +3083,15 @@ void Executor::warm_up() {
                     for (std::uint32_t n = 1; n <= most; ++n) {
                         const typename Run::Part part{&seq, 0, int(n),
                                                       n == 1 ? kernels::Trail{} : p.trail_at(0)};
-                        (steered ? g.steered : g.plain).push_back(record([&] {
-                            p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0);
-                        }));
+                        if (p.next) {
+                            (steered ? g.pipeline_steered : g.pipeline_plain).push_back(
+                                p.capture_pipeline(typename Run::Parts(&part, 1), int(n), limit, int(n),
+                                                   0));
+                        } else {
+                            (steered ? g.steered : g.plain).push_back(record([&] {
+                                p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0);
+                            }));
+                        }
                     }
                 }
                 seq.steered = false;
@@ -2872,12 +3109,21 @@ void Executor::warm_up() {
                         {&peer, width, width, verify ? p.trail_at(seq.recurrence.bytes)
                                                     : kernels::Trail{}},
                     }};
-                    (verify ? g.pair_verify : g.pair_decode) = record([&] {
-                        p.run(parts, 2 * width, limit, 2 * width, 0);
-                    });
+                    if (p.next) {
+                        (verify ? g.pipeline_pair_verify : g.pipeline_pair_decode) =
+                            p.capture_pipeline(parts, 2 * width, limit, 2 * width, 0);
+                    } else {
+                        (verify ? g.pair_verify : g.pair_decode) = record([&] {
+                            p.run(parts, 2 * width, limit, 2 * width, 0);
+                        });
+                    }
                 }
             }
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            if (p.next) {
+                RankBinding child(p.device, p.next->rank);
+                CUDA_CHECK(ninfer::wait_for_stream(p.next->stream));
+            }
         }
         if (!p.delivery) { return; }
         const auto& profile = options().profile;

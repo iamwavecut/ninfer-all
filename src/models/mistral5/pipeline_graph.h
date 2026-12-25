@@ -1,0 +1,31 @@
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <utility>
+
+namespace ninfer::models::mistral5 {
+
+// Launch the three graphs of one PP2 pass. Payload copies are already nodes of those graphs;
+// StageLink events are deliberately recorded and waited here, between launches, never in capture.
+// Each callback binds the rank that owns its graph and stream before launching it.
+template <class Link, class Forward, class Middle, class Head>
+void launch_pipeline_graphs(Link& forward_link, Link& backward_link, cudaStream_t from,
+                            cudaStream_t to, std::size_t slot, Forward&& forward,
+                            Middle&& middle, Head&& head) {
+    forward_link.wait_drained(slot, from);
+    std::forward<Forward>(forward)();
+    forward_link.mark_filled(slot, from);
+
+    forward_link.wait_filled(slot, to);
+    std::forward<Middle>(middle)();
+    forward_link.mark_drained(slot, to);
+    backward_link.mark_filled(slot, to);
+
+    backward_link.wait_filled(slot, from);
+    std::forward<Head>(head)();
+    backward_link.mark_drained(slot, from);
+}
+
+} // namespace ninfer::models::mistral5

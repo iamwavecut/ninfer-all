@@ -2,6 +2,10 @@ ninfer_add_test(ninfer_mistral5_stage_plan_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stage_plan.cpp"
   LIBRARIES ninfer_model_loading)
 
+ninfer_add_test(ninfer_mistral5_pipeline_graph_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_graph.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_op_test(ninfer_mistral5_kernels_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp" "${CMAKE_CURRENT_LIST_DIR}/test_fp8_rows.cu"
   LIBRARIES ninfer_model_runtime)
