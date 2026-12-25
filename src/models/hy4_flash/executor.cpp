@@ -41,6 +41,10 @@ namespace gguf = ops::gguf;
 
 constexpr std::size_t kAlign = 256;
 constexpr int kMaxDecodeGraphT = 8;
+// The widest call whose attention splits each head's keys over several blocks.
+constexpr int kSplitTokens = 8;
+
+constexpr int attention_splits(bool sliding) { return sliding ? 8 : 16; }
 
 std::size_t round_up(std::size_t value, std::size_t to) { return (value + to - 1) / to * to; }
 
@@ -352,6 +356,10 @@ struct Executor::Impl {
         swa_ring  = static_cast<int>(cfg.sliding_window +
                                      std::max<std::uint32_t>(options.prefill_chunk,
                                                              options.draft_tokens + 16));
+        if (cfg.num_experts > std::uint32_t(kernels::kMaxRoutedExperts) ||
+            cfg.top_k_experts > std::uint32_t(kernels::kMaxExpertsPerToken)) {
+            throw std::invalid_argument("Hy4-Flash routes among at most 1024 experts, 32 a token");
+        }
         tail_ring = static_cast<int>(std::max<std::uint32_t>(32, cfg.index_kpool * 4));
         max_pools = static_cast<int>((options.max_context + cfg.index_kpool - 1) / cfg.index_kpool);
 
@@ -633,8 +641,21 @@ struct Executor::Impl {
         d_q_packed     = alloc(std::size_t(max_t) * max_nh * lat_dim * 2);
         d_kv_pe        = alloc(std::size_t(max_t) * lat_dim * 4);
         d_attn_lat     = alloc(std::size_t(max_t) * max_nh * kv_l * 2);
-        d_attn_partial = alloc(kernels::mla_attention_workspace_floats(8, max_nh, kv_l, 8) * 4);
-        d_attn_v       = alloc(std::size_t(max_t) * max_nh * v_dim * 4);
+        d_attn_partial = alloc(4 * std::max(kernels::mla_attention_workspace_floats(
+                                                kSplitTokens, int(cfg.swa_num_attention_heads),
+                                                kv_l, attention_splits(true)),
+                                            kernels::mla_attention_workspace_floats(
+                                                kSplitTokens, int(cfg.num_attention_heads), kv_l,
+                                                attention_splits(false))));
+        // A prompt's indexer scores and attention run in the memory of the values the attention is
+        // projected to afterwards.
+        d_attn_v       = alloc(std::max(
+            {std::size_t(max_t) * max_nh * v_dim * 4,
+             kernels::mla_prompt_attention_bytes(int(cfg.swa_num_attention_heads), kv_l, qk_r,
+                                                 int(cfg.sliding_window)),
+             kernels::mla_prompt_attention_bytes(int(cfg.num_attention_heads), kv_l, qk_r,
+                                                 std::max(int(cfg.index_topk), dense_below())),
+             kernels::indexer_prompt_scores_bytes(int(cfg.index_heads), int(cfg.index_dim))}));
         d_attn_gate    = alloc(std::size_t(max_t) * max_nh * v_dim * 4);
         d_attn_gated   = alloc(std::size_t(max_t) * max_nh * v_dim * 2);
         d_sub_out      = alloc(std::size_t(max_t) * H * 4);
@@ -951,9 +972,17 @@ struct Executor::Impl {
         }
     }
 
+    // The position below which a sparse layer's token attends to every key: the indexer has no more
+    // pools than it selects.
+    int dense_below() const {
+        const int kpool = int(cfg.index_kpool);
+        return (int(cfg.index_topk) / kpool - (cfg.index_select_tail ? 1 : 0) + 1) * kpool;
+    }
+
     // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*)
     void execute_body(int T, int single_seq, bool multi_seq, int logit_rows,
-                      const std::int32_t* slots_override, bool is_prefill, int logit_dst_row = 0) {
+                      const std::int32_t* slots_override, bool is_prefill, int logit_dst_row = 0,
+                      int first_position = -1) {
         const int H       = int(cfg.hidden_size);
         const int S       = int(cfg.hc_mult);
         const int kv_l    = int(cfg.kv_lora_rank);
@@ -968,6 +997,8 @@ struct Executor::Impl {
         const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
         const auto* d_seq = multi_seq ? static_cast<const std::int32_t*>(d_sequences.p) : nullptr;
         auto* h_ptr       = static_cast<float*>(d_h.p);
+        // A prompt's run of one sequence, whose attention and indexer run as matrix products.
+        const bool prompt_run = T > kSplitTokens && first_position >= 0;
 
         // 1. Token embeddings -> stream 0, then replicate across S streams
         ops::detail::table_rows(token_embedding.w, static_cast<const std::int32_t*>(d_tokens.p), T,
@@ -1084,12 +1115,27 @@ struct Executor::Impl {
                 kernels::gemm_f32(idx_h, T, H, pl.idx_proj, cur_f32, static_cast<float*>(d_idx_w.p),
                                   stream);
                 const float w_scale = 1.0F / std::sqrt(float(idx_d * idx_h));
-                kernels::indexer_scores(
-                    {static_cast<const float*>(d_idx_q.p), static_cast<const float*>(d_idx_w.p),
-                     w_scale, T, idx_h, idx_d, kpool, max_pools, d_pos, d_seq, single_seq,
-                     static_cast<const __half*>(pool_caches[si].p),
-                     std::int64_t(max_pools) * idx_d, static_cast<float*>(d_idx_scores.p)},
-                    stream);
+                const kernels::IndexerScoreArgs score{static_cast<const float*>(d_idx_q.p),
+                                                      static_cast<const float*>(d_idx_w.p),
+                                                      w_scale,
+                                                      T,
+                                                      idx_h,
+                                                      idx_d,
+                                                      kpool,
+                                                      max_pools,
+                                                      d_pos,
+                                                      d_seq,
+                                                      single_seq,
+                                                      static_cast<const __half*>(pool_caches[si].p),
+                                                      std::int64_t(max_pools) * idx_d,
+                                                      static_cast<float*>(d_idx_scores.p)};
+                if (prompt_run) {
+                    kernels::indexer_prompt_scores(score, first_position,
+                                                   std::clamp(dense_below() - first_position, 0, T),
+                                                   d_attn_v.p, d_attn_v.bytes, stream);
+                } else {
+                    kernels::indexer_scores(score, stream);
+                }
                 kernels::indexer_select_pools(
                     static_cast<const float*>(d_idx_scores.p), max_pools, T, d_pos, kpool,
                     int(cfg.index_topk), cfg.index_select_tail,
@@ -1098,16 +1144,50 @@ struct Executor::Impl {
             }
 
             // Absorbed MLA attention
-            const int splits = (T <= 8) ? 4 : 1;
-            kernels::mla_attention(
-                {static_cast<const __half*>(d_q_packed.p), T, pl.heads, kv_l, qk_r, d_pos, d_seq,
-                 single_seq, kv_cache, kv_seq_stride, pl.is_swa ? swa_ring : 0,
-                 pl.is_swa ? int(cfg.sliding_window) : 0,
-                 pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
-                 pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
-                 int(cfg.index_topk), pl.sinks, 1.0F / std::sqrt(float(cfg.qk_head_dim())), splits,
-                 static_cast<float*>(d_attn_partial.p), static_cast<__nv_bfloat16*>(d_attn_lat.p)},
-                stream);
+            if (prompt_run) {
+                kernels::mla_prompt_attention(
+                    {.q              = static_cast<const __half*>(d_q_packed.p),
+                     .tokens         = T,
+                     .heads          = pl.heads,
+                     .kv_lora        = kv_l,
+                     .qk_rope        = qk_r,
+                     .first_position = first_position,
+                     .cache          = kv_cache + std::int64_t(single_seq) * kv_seq_stride,
+                     .ring           = pl.is_swa ? swa_ring : 0,
+                     .window_size    = pl.is_swa ? int(cfg.sliding_window) : 0,
+                     .dense_below    = pl.is_swa ? 0 : dense_below(),
+                     .vis_pos = pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
+                     .vis_count =
+                         pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
+                     .top_k = pl.is_swa ? 0 : int(cfg.index_topk),
+                     .sinks = pl.sinks,
+                     .scale = 1.0F / std::sqrt(float(cfg.qk_head_dim())),
+                     .out   = static_cast<__nv_bfloat16*>(d_attn_lat.p)},
+                    d_attn_v.p, d_attn_v.bytes, stream);
+            } else {
+                kernels::mla_attention(
+                    {static_cast<const __half*>(d_q_packed.p),
+                     T,
+                     pl.heads,
+                     kv_l,
+                     qk_r,
+                     d_pos,
+                     d_seq,
+                     single_seq,
+                     kv_cache,
+                     kv_seq_stride,
+                     pl.is_swa ? swa_ring : 0,
+                     pl.is_swa ? int(cfg.sliding_window) : 0,
+                     pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
+                     pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
+                     int(cfg.index_topk),
+                     pl.sinks,
+                     1.0F / std::sqrt(float(cfg.qk_head_dim())),
+                     T <= kSplitTokens ? attention_splits(pl.is_swa) : 1,
+                     static_cast<float*>(d_attn_partial.p),
+                     static_cast<__nv_bfloat16*>(d_attn_lat.p)},
+                    stream);
+            }
 
             // Project latent value output: [T][heads][kv_l] @ v_b[heads][v_dim][kv_l].T -> [T][heads][v_dim]
             const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.v_b);
@@ -1401,7 +1481,8 @@ struct Executor::Impl {
         std::uint32_t seq_arr[1] = {sequence};
         prepare_engram(seq_arr, tokens, true);
         staged->record(stream);
-        execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row);
+        execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row,
+                     int(pos0));
         positions[sequence]     = pos0 + std::uint32_t(T);
         rewind_floors[sequence] = positions[sequence];
     }
