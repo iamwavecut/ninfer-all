@@ -306,12 +306,12 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   record and fold keep the whole-layer geometries as template constants and take any other share's
   rows and heads at run time (`CausalConvSplitGeometry`, `ProjectedConvRows`, `FoldGeometryDynamic`);
   the op tests qualify halves, quarters and uneven shares (three key heads with nine value heads,
-  five with ten). Causal attention keeps the query heads per KV head of its two model geometries
-  (24 query heads over 4 KV heads, 16 over 2) as template constants and reads how many KV heads a
-  call holds from its launch grid, so a share (18/3, 12/2 and 6/1; 8/1) runs the model's kernels
+  five with ten). Causal attention keeps the query heads per KV head of its three model geometries
+  (24 query heads over 4 KV heads, 16 over 2, 16 over 4) as template constants and reads how many KV
+  heads a call holds from its launch grid, so a share (18/3, 12/2 and 6/1; 8/1; 12/3, 8/2 and 4/1) runs the model's kernels
   without instantiations of its own and takes the routes of its model's device-profile entry
   (`ModelQHeads`, `geometry.cuh`); KV append takes one to four heads. The op tests
-  (`--tensor-shares-only`) qualify the four shares against the oracle at decode, verification and
+  (`--tensor-shares-only`) qualify every share against the oracle at decode, verification and
   prompt widths, single and batched, over every storage.
 
 Measured on Qwen3.8-27B GSQ-RCO IQ3_S (2026-10-25, `scripts/pods/serve_ab.py`, greedy, four short

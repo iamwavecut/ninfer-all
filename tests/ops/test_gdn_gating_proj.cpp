@@ -38,6 +38,12 @@ struct Geometry {
 constexpr Geometry kQwen27{"qwen3_6_27b", 5120, 48, false};
 constexpr Geometry kQwen38Parent{"qwen3_8_27b_parent", 5120, 48, true};
 constexpr Geometry kQwen35{"qwen3_6_35b_a3b", 2048, 32, true};
+// The shapes of Qwen3.5's smaller releases, on the kernels that read their geometry at run time.
+constexpr Geometry kQwen9{"qwen3_5_9b", 4096, 32, false};
+constexpr Geometry kQwen4Parent{"qwen3_5_4b_parent", 2560, 32, true};
+constexpr Geometry kQwen2{"qwen3_5_2b", 2048, 16, false};
+constexpr Geometry kQwen08Parent{"qwen3_5_0_8b_parent", 1024, 16, true};
+constexpr std::array kRuntimeGeometries{&kQwen9, &kQwen4Parent, &kQwen2, &kQwen08Parent};
 
 #if defined(NINFER_SFU_SOFTPLUS) && NINFER_SFU_SOFTPLUS
 // The SFU softplus carries lg2.approx's error, about 2e-6 of the result.
@@ -548,6 +554,10 @@ struct Geometry {
 
 constexpr Geometry k27{"27B", 48, 5120, 128, 3};
 constexpr Geometry k35{"35B-A3B", 32, 2048, 64, 2};
+constexpr Geometry kRuntime[] = {{"9B", 32, 4096, 64, 2},
+                                 {"4B", 32, 2560, 64, 2},
+                                 {"2B", 16, 2048, 64, 1},
+                                 {"0.8B", 16, 1024, 64, 1}};
 
 // The tuned table on 82 SMs, restated from the tuning notes rather than read back from the code.
 Id tuned(const Geometry& g, std::int32_t cols) {
@@ -581,7 +591,11 @@ std::int32_t split_of(Id schedule) {
 // occupancy, which the plan reads too (two 27B CTAs and two to four 35B ones on sm_86, fewer on a
 // Turing SM's 64 KiB of shared memory).
 std::int32_t ctas_per_sm(const Geometry& g, Id schedule) {
-    return ninfer::ops::detail::bf16_gdn_gating_proj_mma_resident_ctas_per_sm(g.heads == 32,
+    using Kernels         = ninfer::ops::detail::Bf16GdnGatingGeometry;
+    const Kernels kernels = g.rows == k27.rows                           ? Kernels::Dense27
+                            : g.rows == k35.rows && g.heads == k35.heads ? Kernels::Moe35
+                                                                         : Kernels::Runtime;
+    return ninfer::ops::detail::bf16_gdn_gating_proj_mma_resident_ctas_per_sm(kernels,
                                                                               split_of(schedule));
 }
 
@@ -645,6 +659,27 @@ int verify_plan_across_sm_counts() {
         }
         check(threw, std::string(g.label) + ": an over-large candidate was accepted");
     }
+    // The other shapes split K the most of 8, 4, 2 and 1 whose grid the device holds.
+    for (const Geometry& g : kRuntime) {
+        for (const std::int32_t sms : kSmCounts) {
+            for (std::int32_t cols = 1; cols <= kWidths; ++cols) {
+                Id expected = Id::MmaUnsplit;
+                for (const Id schedule : {Id::MmaCooperativeSplit2, Id::MmaCooperativeSplit4,
+                                          Id::MmaCooperativeSplit8}) {
+                    if (grid_fits(g, schedule, cols, sms)) { expected = schedule; }
+                }
+                const Bf16GdnGatingPlan plan =
+                    ninfer::ops::detail::bf16_gdn_gating_resolve_plan({g.heads, g.rows, cols}, sms);
+                check(plan.schedule == expected, std::string(g.label) + ": " + std::to_string(sms) +
+                                                     " SMs, " + std::to_string(cols) +
+                                                     " columns took another split");
+            }
+        }
+    }
+    for (const auto& [heads, rows] : {std::pair{24, 4096}, {32, 4000}, {0, 1024}, {16, 0}}) {
+        check(!ninfer::ops::detail::bf16_gdn_gating_admits({heads, rows, 1}),
+              "a shape no kernel takes was admitted");
+    }
     // The 35B's decode and verification calls take the fused SIMT route (one CTA a head) on every
     // device; wider ones run the norm first and keep the gating's resident plan.
     using NormId = ninfer::ops::detail::Bf16GdnNormGatingScheduleId;
@@ -659,6 +694,16 @@ int verify_plan_across_sm_counts() {
                   where + " chose the wrong route");
             check(grid_fits(k35, plan.control.schedule, cols, sms),
                   where + " got a control grid that is not resident");
+        }
+    }
+    for (const Geometry& g : kRuntime) {
+        for (const std::int32_t cols : {1, 16, 17}) {
+            const auto plan =
+                ninfer::ops::detail::bf16_gdn_norm_gating_resolve_plan({g.heads, g.rows, cols}, 82);
+            check(plan.schedule == (cols <= ninfer::ops::detail::kFusedSimt35Columns
+                                        ? NormId::FusedSimtRuntime
+                                        : NormId::Composed),
+                  std::string(g.label) + " norm gating: the wrong route");
         }
     }
     if (failures != 0) { std::cerr << failures << " gating plan failures\n"; }
@@ -861,6 +906,24 @@ int main() {
     failures += verify_workspace_capacity_contract(
         kQwen35, plan_endpoints(kQwen35, device.multiprocessor_count(), 3905));
 
+    for (const Geometry* geometry : kRuntimeGeometries) {
+        failures += verify_workspace_capacity_contract(
+            *geometry, plan_endpoints(*geometry, device.multiprocessor_count(), 8193));
+        // Every split of K this device's plan takes, over whole and partial token tiles.
+        for (const std::int32_t tokens : {1, 63, 64, 65, 1024, 1025, 2049, 4097, 8193}) {
+            failures += run_projection_case(
+                *geometry, tokens, 0x2800u + static_cast<std::uint32_t>(tokens), execution);
+        }
+        for (const int tokens : {1, 2, 3, 8, 15, 16, 17, 64, 128, 1024, 2049}) {
+            failures += run_norm_projection_case(*geometry, tokens, 0x8800u + tokens,
+                                                 norm_execution, tokens == 3);
+        }
+        for (const int mode : {1, 2, 3, 4}) {
+            failures += run_norm_projection_case(*geometry, 16, 0x8c00u + mode, norm_execution,
+                                                 false, mode);
+        }
+    }
+
     // Every registered 27B projection route, including predicated and full token tiles, and both
     // sides of each sm_86 residency boundary (768/769, 1664/1665, 3456/3457).
     for (const std::int32_t tokens :
@@ -906,11 +969,13 @@ int main() {
     for (int tokens : {1, 2, 3, 8, 14, 15, 28, 29, 64, 200, 1024})
         failures += run_rotated_norm_case(tokens, 0x9000u + tokens, norm_execution);
     // T 1 and 2 take the fused routes' one- and two-token tiles, 3 and 8 their two-token tile with
-    // a partial last one, 64 a route that quantizes the h it wrote; the 35B has no rotated form.
-    for (const Geometry* geometry : {&kQwen27, &kQwen35}) {
+    // a partial last one, 64 a route that quantizes the h it wrote; only the 27B has a rotated
+    // form.
+    for (const Geometry* geometry :
+         {&kQwen27, &kQwen35, &kQwen9, &kQwen4Parent, &kQwen2, &kQwen08Parent}) {
         for (int tokens : {1, 2, 3, 8, 64}) {
             for (const bool rotated : {false, true}) {
-                if (rotated && geometry->parent_weight) continue;
+                if (rotated && geometry != &kQwen27) continue;
                 for (const bool transposed : {false, true}) {
                     failures += run_vector_input_case(*geometry, tokens, 0x9400u + tokens,
                                                       norm_execution, rotated, transposed);

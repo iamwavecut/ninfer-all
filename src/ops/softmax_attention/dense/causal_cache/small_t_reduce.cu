@@ -29,7 +29,7 @@ __global__ void causal_small_t_tile_metadata_kernel(const std::int32_t* valid_co
 } // namespace
 
 void launch_small_t_reduce(const SmallTReduceLaunch& launch, bool int8) {
-    with_causal_query_geometry(launch.q_heads, [&]<typename Geometry>() {
+    with_causal_geometry(launch.q_heads, launch.kv_heads, [&]<typename Geometry>() {
         constexpr int kBlock  = 256;
         constexpr int kDChunk = Geometry::GroupSize == 6 ? 256 : 64;
         const dim3 grid(launch.q_heads, div_up(kCausalHeadDim, kDChunk),

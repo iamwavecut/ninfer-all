@@ -41,10 +41,12 @@ struct Bf16GdnGatingPlan {
 enum class Bf16GdnNormGatingScheduleId {
     FusedSimt27,
     FusedSimt35,
+    FusedSimtRuntime,
     Composed,
 };
 
-// The widest call of the 35B-A3B (2048 rows, 32 heads) that takes FusedSimt35.
+// The widest call of the 35B-A3B (2048 rows, 32 heads) that takes FusedSimt35, and of the shapes
+// that take FusedSimtRuntime.
 inline constexpr std::int32_t kFusedSimt35Columns = 16;
 
 struct Bf16GdnNormGatingPlan {

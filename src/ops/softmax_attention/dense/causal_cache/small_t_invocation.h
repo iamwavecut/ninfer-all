@@ -75,13 +75,13 @@ small_t_partial_launch(const Tensor& q, const Tensor& positions, float scale,
     return launch;
 }
 
-// The reduction of those partials of `q_heads` query heads into `out`, or into the invocation's
-// partial_out.
+// The reduction of those partials of `q_heads` query heads over `kv_heads` into `out`, or into the
+// invocation's partial_out.
 [[nodiscard]] inline SmallTReduceLaunch
 small_t_reduce_launch(const Tensor& positions, const CausalSmallTInvocation& invocation,
-                      std::int32_t q_heads, std::int32_t logical_capacity, std::int32_t splits,
-                      const Tensor& partial_acc, const Tensor& partial_m, const Tensor& partial_l,
-                      Tensor& out, cudaStream_t stream) {
+                      std::int32_t q_heads, std::int32_t kv_heads, std::int32_t logical_capacity,
+                      std::int32_t splits, const Tensor& partial_acc, const Tensor& partial_m,
+                      const Tensor& partial_l, Tensor& out, cudaStream_t stream) {
     SmallTReduceLaunch launch{};
     launch.partial_acc   = static_cast<const float*>(partial_acc.data);
     launch.partial_m     = static_cast<const float*>(partial_m.data);
@@ -91,6 +91,7 @@ small_t_reduce_launch(const Tensor& positions, const CausalSmallTInvocation& inv
                                ? nullptr
                                : static_cast<const std::int32_t*>(invocation.valid_columns->data);
     launch.q_heads          = q_heads;
+    launch.kv_heads         = kv_heads;
     launch.width            = invocation.width;
     launch.full_width       = invocation.full_width;
     launch.column_begin     = invocation.column_begin;
