@@ -73,21 +73,6 @@ orbit::cuda::RotationTables rotation(const RpbhInput& basis, std::int32_t round,
             basis.block};
 }
 
-// Quantizes `columns` columns of x in the basis into buffers.codes and buffers.scales.
-void quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::int32_t columns,
-              const Buffers& buffers, cudaStream_t stream) {
-    for (std::int32_t round = 0; round + 1 < basis.rounds; ++round) {
-        orbit::cuda::rotate(x, orbit::ValueType::kBfloat16, columns, rotation(basis, round, k),
-                            buffers.rotated, stream);
-        x = buffers.rotated;
-    }
-    const orbit::cuda::ActivationTables codebook{basis.boundaries, basis.codes, basis.levels,
-                                                 basis.eps};
-    orbit::cuda::quantize_activations(
-        x, orbit::ValueType::kBfloat16, columns, rotation(basis, basis.rounds - 1, k),
-        basis.levels > 0 ? &codebook : nullptr, buffers.codes, buffers.scales, stream);
-}
-
 // out [columns, w.n] = the product of the quantized columns.
 void multiply(const Weight& w, std::int32_t columns, const Buffers& buffers, void* out,
               orbit::ValueType type, cudaStream_t stream) {
@@ -100,8 +85,7 @@ void multiply(const Weight& w, std::int32_t columns, const Buffers& buffers, voi
     product.order              = orbit::TileOrder::kOutputMajor;
     product.output_scales      = w.scales;
     product.output_scales_type = orbit::ValueType::kBfloat16;
-    product.scale   = static_cast<float>(double(orbit::int8_scale(bits)) / std::sqrt(double(w.k)) *
-                                         double(w.rpbh.code_scale));
+    product.scale   = orbit_factor(w.qtype, w.k, w.rpbh.code_scale);
     product.out     = out;
     product.type    = type;
     product.rows    = columns;
@@ -111,6 +95,25 @@ void multiply(const Weight& w, std::int32_t columns, const Buffers& buffers, voi
 }
 
 } // namespace
+
+float orbit_factor(QType format, std::int32_t k, float code_scale) {
+    return static_cast<float>(double(orbit::int8_scale(stq_bits(format))) / std::sqrt(double(k)) *
+                              double(code_scale));
+}
+
+void orbit_quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::int32_t columns,
+                    void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream) {
+    for (std::int32_t round = 0; round + 1 < basis.rounds; ++round) {
+        orbit::cuda::rotate(x, orbit::ValueType::kBfloat16, columns, rotation(basis, round, k),
+                            rotated, stream);
+        x = rotated;
+    }
+    const orbit::cuda::ActivationTables codebook{basis.boundaries, basis.codes, basis.levels,
+                                                 basis.eps};
+    orbit::cuda::quantize_activations(
+        x, orbit::ValueType::kBfloat16, columns, rotation(basis, basis.rounds - 1, k),
+        basis.levels > 0 ? &codebook : nullptr, codes, scales, stream);
+}
 
 std::size_t orbit_workspace_bytes(std::int32_t rows, std::int32_t k, std::int32_t max_tokens) {
     require(rows >= 0 && k > 0 && max_tokens > 0, "invalid workspace query");
@@ -151,7 +154,8 @@ void orbit_project(const Tensor& x, std::span<const OrbitProduct> products,
         for (const OrbitProduct& p : products) {
             if (quantized == nullptr || p.weight->rpbh != *quantized) {
                 quantized = &p.weight->rpbh;
-                quantize(input, *quantized, k, columns, buffers, stream);
+                orbit_quantize(input, *quantized, k, columns, buffers.rotated, buffers.codes,
+                               buffers.scales, stream);
             }
             gguf::VectorOutput out = p.out;
             const auto offset      = std::int64_t(first) * out.column_stride;
@@ -212,8 +216,9 @@ void orbit_swiglu(const Tensor& x, const Weight& gate_up, Tensor& out, Workspace
     product.gate_column_stride = gate_up.n;
     for (std::int32_t first = 0; first < tokens; first += kOrbitColumns) {
         const std::int32_t columns = std::min(kOrbitColumns, tokens - first);
-        quantize(static_cast<const std::uint16_t*>(x.data) + std::int64_t(first) * k, gate_up.rpbh,
-                 k, columns, buffers, stream);
+        orbit_quantize(static_cast<const std::uint16_t*>(x.data) + std::int64_t(first) * k,
+                       gate_up.rpbh, k, columns, buffers.rotated, buffers.codes, buffers.scales,
+                       stream);
         multiply(gate_up, columns, buffers, buffers.plane, orbit::ValueType::kFloat32, stream);
         product.bf16 = static_cast<__nv_bfloat16*>(out.data) + std::int64_t(first) * rows;
         gguf::store_plane(buffers.plane + rows, gate_up.n, rows, columns, product, stream);

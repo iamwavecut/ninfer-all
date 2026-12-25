@@ -397,3 +397,89 @@ def test_gate_and_up_in_different_formats_are_banks_of_their_own(tmp_path: Path)
             assert stored.format == ("gguf_q4_0" if "up" in name else "gguf_q8_0")
             assert (bytes(reader.read_object(stored.id))
                     == bytes(gguf.tensor_bytes(f"blk.1.{tensor}.weight")))
+
+
+def test_orbitquant_experts_replace_the_ggufs(tmp_path: Path):
+    """Files of OrbitQuant's calibration become the banks byte for byte; the Uses of both banks carry
+    the tables of their input's basis, and every other matrix is the GGUF's."""
+
+    pytest.importorskip("orbitquant")
+    torch = pytest.importorskip("torch")
+    from orbitquant.rotations import get_rpbh_rotation
+    from safetensors.torch import save_file
+
+    hf, shard1, _ = _build_synthetic_release(tmp_path)
+    pack = tmp_path / "experts"
+    rotation = get_rpbh_rotation(EXP_LAT, 0, "paper")
+
+    def digest(table, dtype):
+        return hashlib.sha256(table.numpy().astype(dtype).tobytes()).hexdigest()
+
+    pack.mkdir()
+    metadata = {"format": "orbitquant-stq", "bits": "2", "activation_bits": "8", "rotation": "rpbh",
+                "rotation_seed": "0", "block_size": "paper", "rotation_rounds": "auto",
+                "tile_order": "output_major", "activation": "absmax_int8", "rounds": "1",
+                "hadamard_block": str(EXP_LAT),
+                "permutation_sha256": digest(rotation.permutation, "<i4"),
+                "signs_sha256": digest(rotation.signs, "i1")}
+    generator = torch.Generator().manual_seed(7)
+    layers = {}
+    for layer in (1, 2):
+        def codes(rows, k):
+            return torch.randint(0, 256, (EXPERTS, rows // 16, k * 16 * 2 // 8), dtype=torch.uint8,
+                                 generator=generator)
+
+        def norms(rows):
+            return (torch.rand(EXPERTS, rows, generator=generator) + 0.5).to(torch.bfloat16)
+
+        layers[layer] = {"gate_up_codes": codes(2 * EXP_FF, EXP_LAT), "gate_up_norms": norms(2 * EXP_FF),
+                         "down_codes": codes(EXP_LAT, EXP_FF), "down_norms": norms(EXP_LAT)}
+        save_file({f"layers.{layer}.{name}": value for name, value in layers[layer].items()},
+                  pack / f"experts-layer-{layer:02d}.safetensors", metadata)
+
+    out = tmp_path / "hy4.ninfer"
+    cmd = [sys.executable, "-m", "tools.convert", "--model", str(hf), "--recipe", "hy4_flash_gguf",
+           "--source", f"gguf={shard1}", "--source", f"experts={pack}", "--components",
+           "text,engram", "--out", str(out), "--device", "cpu"]
+    root = Path(__file__).resolve().parents[2]
+    subprocess.run(cmd, cwd=root, check=True)
+    with Artifact(out) as reader:
+        directory = reader.directory
+        for layer, values in layers.items():
+            for name, used, columns in (("gate_up", "routed_in", EXP_LAT), ("down", "product", EXP_FF)):
+                parameter = f"text/layers/{layer}/moe/{name}"
+                stored = reader.object(binding_parts(directory.bindings[parameter], reader.by_id)[0][0])
+                assert (stored.format, stored.layout) == ("stq2_row_bf16", "trellis_tiles_m16_v1")
+                payload = bytes(reader.read_object(stored.id))
+                tiles = values[f"{name}_codes"].numpy().tobytes()
+                rows = values[f"{name}_norms"].reshape(-1).view(torch.uint8).numpy().tobytes()
+                assert payload.startswith(tiles) and payload.endswith(rows)
+                use = next(use for use in directory.uses
+                           if (use["parameter"], use["input"]) ==
+                           (parameter, f"text/layers/{layer}/moe/{used}"))
+                assert set(use["auxiliaries"]) == {"rpbh_permutation", "rpbh_signs"}
+        shared = reader.object(binding_parts(directory.bindings["text/layers/1/moe/shared_gate"],
+                                             reader.by_id)[0][0])
+        assert shared.format == "gguf_q8_0"
+
+    # A tensor the engine has no form for.
+    kept = pack / "experts-layer-02.safetensors"
+    save_file({f"layers.2.{name}": value for name, value in layers[2].items()}
+              | {"layers.2.outlier_channels": torch.zeros(4, dtype=torch.int32)}, kept, metadata)
+    outliers = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    assert outliers.returncode != 0 and "layers.2.outlier_channels" in outliers.stderr
+
+    # The calibration's rules for "auto" and "paper", or its draw of the seed, are not the installed
+    # packages'.
+    for change, message in (({"rounds": "2"}, "calibrated with 2 rounds"),
+                            ({"permutation_sha256": "0" * 64}, "the permutation table"),
+                            ({"signs_sha256": "0" * 64}, "the signs table")):
+        for layer in (1, 2):
+            save_file({f"layers.{layer}.{name}": value for name, value in layers[layer].items()},
+                      pack / f"experts-layer-{layer:02d}.safetensors", metadata | change)
+        other = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        assert other.returncode != 0 and message in other.stderr
+
+    (pack / "experts-layer-02.safetensors").unlink()
+    missing = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    assert missing.returncode != 0 and "no experts of layer 2" in missing.stderr

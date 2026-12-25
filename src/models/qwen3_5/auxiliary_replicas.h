@@ -10,6 +10,7 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/tensor.h"
+#include "core/weight.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/weights.h"
 
@@ -29,6 +30,10 @@ public:
     // The auxiliary `id` of `bound`, as a 1-D tensor in the memory of device `rank`.
     [[nodiscard]] Tensor on_rank(std::span<const BoundWeight> bound, WeightId id,
                                  std::size_t rank) const;
+
+    // The input basis `basis` of an STQ matrix on device `rank`, its tables from the same place.
+    [[nodiscard]] RpbhInput rpbh_input(std::span<const BoundWeight> bound, const RpbhUse& basis,
+                                       std::size_t rank) const;
 
     [[nodiscard]] std::size_t copies() const noexcept { return copies_.size(); }
 

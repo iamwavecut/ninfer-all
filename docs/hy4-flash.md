@@ -93,6 +93,77 @@ accepts the tensors of these files:
 This was checked on the files' tensor directories. No Hy4.1-flash artifact has been run yet, so the
 measurements below are Hy4-Flash's.
 
+### STQ experts
+
+The routed experts can come from an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration
+of the checkpoint in place of the GGUF's: rows of
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 2, 3 or 4 bits, whose
+inputs are rotated (RPBH) and quantized to INT8. All other matrices stay the GGUF's. The 20,992
+experts take 37.3 GB at 2 bits, 55.9 GB at 3 and 74.5 GB at 4; `IQ2_S` gate and up rows with `IQ3_S`
+down rows take 53.0 GB.
+
+Name the folder with the calibration's `experts-layer-NN.safetensors` files as the source `experts`.
+Install `orbitquant` in the converter's environment: it draws the rotation from the seed that the
+files name. The conversion compares its rounds, Hadamard block, permutation and signs with the
+calibration's, whose digests the files hold, and stops if they differ.
+
+```bash
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
+  --source gguf="$weights" --source engram="$table" \
+  --source experts=/path/to/Hy4.1-flash-experts \
+  --components text,engram --device cpu --out models/hy4.1-flash-stq2.ninfer
+```
+
+The files must hold every expert layer in one bit width per matrix, with INT8 activations of one scale
+a row (`absmax_int8`). The artifact runs with every placement below: experts on the GPU, in host
+memory or in the artifact's files, a CPU share of the decode misses, and `--tensor-parallel`. On
+random three-layer models at 2, 3 and 4 bits all of them returned the same logits bit for bit.
+`src/ops/moe_experts/stq_expert_cpu.h` computes the products of `stq_rows.h`; a change to either keeps
+their bits equal. CPUs with AVX-512 run the AVX2 code.
+
+STQ rows decode more slowly than IQ blocks on the CPU and take fewer bytes over the bus. One expert's
+4,608 rows on a Ryzen 5 5600G (AVX2, random weights, microseconds). Each value is the lower of two
+runs. The host ran other services, and the runs differed by up to 28 %:
+
+| Tokens | Threads | STQ 2 bits | STQ 3 bits | STQ 4 bits | IQ2_S |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 1,663 | 1,625 | 1,585 | 558 |
+| 1 | 6 | 288 | 286 | 284 | 104 |
+| 1 | 12 | 244 | 263 | 259 | 97 |
+| 4 | 1 | 1,995 | 2,021 | 1,965 | 977 |
+| 4 | 6 | 398 | 412 | 370 | 205 |
+| 4 | 12 | 305 | 335 | 320 | 171 |
+
+A layer's expert products on an RTX 4060 Ti (165 W), sixteen experts a token, with the rotation of
+their inputs, in microseconds:
+
+| Tokens | STQ 2 bits | IQ2_S and IQ3_S |
+|---:|---:|---:|
+| 1 | 151 | 156 |
+| 2 | 333 | 303 |
+| 4 | 661 | 597 |
+| 8 | 1,259 | 1,111 |
+| 64 | 5,712 | 4,419 |
+| 128 | 6,913 | 5,450 |
+| 512 | 8,375 | 8,294 |
+| 2,048 | 13,347 | 18,022 |
+
+A decode step of a random three-layer model with two MoE layers of 128 experts, none of them cached,
+on the same RTX 4060 Ti (PCIe 3.0 x4) and Ryzen 5 5600G, in milliseconds (the median of five runs of
+400 steps, two series):
+
+| `--expert-dma-share` | STQ 2 bits | IQ2_S and IQ3_S |
+|---:|---:|---:|
+| `1` | 21.2, 21.3 | 29.3, 29.6 |
+| `0.7` | 14.9, 14.9 | 20.4, 20.7 |
+| `0.4` | 8.6, 8.6 | 11.5, 11.7 |
+| `0` | 7.7, 7.7 | 4.4, 4.6 |
+| `auto` | 8.4, 8.9 | 5.0, 5.3 |
+
+So STQ experts are the faster ones where the bus carries most misses, and the slower ones where the
+CPU does. No calibrated Hy4.1-flash has been run yet: these numbers say nothing about its quality or
+whole-model speed.
+
 ## Serving and Placements
 
 To change the number of routed experts per token, see

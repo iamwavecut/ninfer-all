@@ -273,6 +273,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             tail(b, moe.shared_gate);
             tail(b, moe.shared_up);
             tail(b, moe.shared_down);
+            // STQ banks share one form: joined [gate; up] rows, each bank with its input's basis.
+            if (!split_expert_banks(binder, m)) {
+                moe.gate_up_basis = b.input_basis(m + "gate_up", m + "routed_in", lat);
+            }
+            moe.down_basis = b.input_basis(m + "down", m + "product", w);
             if (offload) {
                 const auto residency = options.experts == ExpertResidency::Host
                                            ? artifact::Residency::PinnedOrFiles
@@ -329,7 +334,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         reader, expert_references,
         {.experts = config.num_experts,
          .width   = config.moe_intermediate,
-         .input   = config.expert_latent_size});
+         .input   = config.expert_latent_size,
+         .stq_rows = true});
     if (options.experts == ExpertResidency::Host) {
         order_pinned_experts(materialization, device, reader, "hy4-flash", stored_experts.pieces(),
                              options.expert_pinning);
@@ -346,6 +352,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
+    model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);

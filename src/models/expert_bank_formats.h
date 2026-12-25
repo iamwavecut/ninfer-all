@@ -2,9 +2,10 @@
 
 // The storage of one MoE block's routed experts: every expert's [gate; up] rows in one bank and its
 // down rows in another, or, where a GGUF stores gate and up rows in different formats, a bank of
-// each (`split`). A bank is in a GGUF block format or in BF16. The blocks run on the integer
-// kernels of their ggml type, BF16 rows through ops::bf16_expert_rows. The members are named as the
-// families' layer plans use them.
+// each (`split`). A bank is in a GGUF block format or in BF16, or, for a family that sets
+// `takes_stq`, both banks in OrbitQuant's STQ. The blocks run on the integer kernels of their ggml
+// type, BF16 rows through ops::bf16_expert_rows, STQ rows through ops::stq_expert_rows. The members
+// are named as the families' layer plans use them.
 
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -28,13 +29,16 @@ struct ExpertBankFormats {
     QType gate_up_format{}, up_format{}, down_format{};
     ops::gguf::GgmlType gate_up_type{}, up_type{}, down_type{}; // of the banks in blocks
     std::int64_t gate_up_row_bytes = 0, up_row_bytes = 0, down_row_bytes = 0;
-    bool split = false;
+    bool split     = false;
+    bool takes_stq = false; // the family's products take STQ rows
 
-    // Throws for a format that is neither blocks nor BF16.
+    // Throws for a format that is neither blocks nor BF16, nor STQ in both banks of a family that
+    // takes it.
     void set_formats(QType gate_up_bank, QType up_bank, QType down_bank) {
         gate_up_format = gate_up_bank;
         up_format      = up_bank;
         down_format    = down_bank;
+        if (takes_stq && is_stq(gate_up_bank) && is_stq(up_bank) && is_stq(down_bank)) { return; }
         if (gate_up_bank != QType::BF16) { gate_up_type = ops::detail::gguf_type(gate_up_bank); }
         if (up_bank != QType::BF16) { up_type = ops::detail::gguf_type(up_bank); }
         if (down_bank != QType::BF16) { down_type = ops::detail::gguf_type(down_bank); }
@@ -58,6 +62,7 @@ struct ExpertBankFormats {
     void set_banks(const Weight& gate_up, const Weight* up, const Weight& down) {
         const auto row_bytes = [](const Weight& w) {
             if (w.qtype == QType::BF16) { return std::int64_t(w.k) * 2; }
+            if (is_stq(w.qtype)) { return std::int64_t(w.k) * stq_bits(w.qtype) / 8; }
             const auto block = gguf_block_shape(w.qtype);
             return std::int64_t(w.k / block.elements) * block.bytes;
         };
@@ -78,6 +83,10 @@ struct ExpertBankFormats {
         return gate_up_format == QType::BF16 || up_format == QType::BF16 ||
                down_format == QType::BF16;
     }
+
+    // Both banks in STQ: the pointer table then holds the [gate; up] norms, the down norms, the
+    // [gate; up] tiles and the down tiles.
+    [[nodiscard]] bool stq_experts() const { return is_stq(gate_up_format); }
 
     [[nodiscard]] std::size_t expert_bytes(int width, int hidden) const {
         return std::size_t(width) * std::size_t(gate_up_row_bytes + up_row_bytes) +
@@ -152,6 +161,26 @@ inline std::vector<const void*> expert_table(const ExpertBankFormats& f, const v
         table[2 * e + x] = gate;
         table[3 * e + x] =
             static_cast<const std::byte*>(down) + std::int64_t(i) * hidden * f.down_row_bytes;
+    }
+    return table;
+}
+
+// The pointer table of resident STQ banks, in the order of ExpertBankFormats::stq_experts.
+inline std::vector<const void*> stq_expert_table(const ExpertBankFormats& f, const Weight& gate_up,
+                                                 const Weight& down, int experts, int width,
+                                                 int hidden, std::span<const std::uint32_t> held) {
+    std::vector<const void*> table(4 * std::size_t(experts), nullptr);
+    const auto at = [](const void* bank, std::int64_t bytes) {
+        return static_cast<const std::byte*>(bank) + bytes;
+    };
+    const std::size_t e = std::size_t(experts);
+    for (std::size_t i = 0; i < held.size(); ++i) {
+        const std::uint32_t x   = held[i];
+        const std::int64_t gate = std::int64_t(i) * 2 * width, row = std::int64_t(i) * hidden;
+        table[x]         = at(gate_up.scales, gate * 2);
+        table[e + x]     = at(down.scales, row * 2);
+        table[2 * e + x] = at(gate_up.qdata, gate * f.gate_up_row_bytes);
+        table[3 * e + x] = at(down.qdata, row * f.down_row_bytes);
     }
     return table;
 }

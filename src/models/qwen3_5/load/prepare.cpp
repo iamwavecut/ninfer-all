@@ -781,6 +781,13 @@ WeightId Bindings::rpbh_table(const artifact::Binding& binding, QType format,
     return id;
 }
 
+std::optional<RpbhUse> Bindings::input_basis(const std::string& name, const std::string& input,
+                                             std::uint64_t width) {
+    const auto& use = binder.use(name, input);
+    if (!use.auxiliaries.contains(kRpbhPermutation)) { return std::nullopt; }
+    return rpbh(use, width, name + "@" + input);
+}
+
 RpbhUse Bindings::rpbh(const artifact::Use& stored, std::uint64_t width, const std::string& use) {
     const auto refuse = [&](const std::string& what) {
         throw artifact::ArtifactError(use + ": " + what);
