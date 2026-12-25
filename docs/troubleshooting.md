@@ -62,5 +62,10 @@ Use the [memory guide](https://iamwavecut.github.io/ninfer-all/docs/memory.html)
 
 Separate [prompt processing from decode](https://iamwavecut.github.io/ninfer-all/docs/performance.html). Compare the same artifact, context, batch size and draft settings.
 Check [device calibration](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html), [expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html) and [request timing](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html).
+
+With [experts in RAM](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#where-to-keep-moe-experts), a decode speed that falls within minutes and returns after a pause can mean hot memory modules.
+Read their temperature (`sudo sensors` on Linux where the board reports it, HWiNFO on Windows) and give them airflow.
+A [server with DDR4 LRDIMMs and no airflow](https://github.com/alesha-pro/inference-optimization-playbook/blob/main/playbook/06-cpu-and-ram.md) fell from 22.7 to 6.6 tok/s.
+
 For [an issue report](https://github.com/iamwavecut/ninfer-all/issues), include the GPU, OS, driver, build and a minimal request.
 Remove keys, credentials and private prompts.
