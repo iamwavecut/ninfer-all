@@ -259,13 +259,14 @@ hadamard_unit_store(float (&v)[8], const __nv_bfloat16* __restrict__ unit_signs,
     if constexpr (Quantize) { q8.pairs(stored, at, columns); }
 }
 
-// One CTA per (column, unit): the transform of blocks the one-warp kernel does not take. out may
+// One CTA per (column, unit): the transform of blocks the one-warp kernel does not take, and with
+// Quantize of every block, whose q8_1 activation it writes beside out. out may
 // alias x exactly: every warp reads its quarter before the first barrier, and stores come after it.
-template <int Block, bool SignsAfter>
+template <int Block, bool SignsAfter, bool Quantize>
 __launch_bounds__(HadamardUnit<Block>::kWarps* kWarpSize) __global__
     void hadamard_transform_unit_kernel(const __nv_bfloat16* x,
                                         const __nv_bfloat16* __restrict__ signs, __nv_bfloat16* out,
-                                        std::int64_t items, std::int32_t width) {
+                                        std::int64_t items, std::int32_t width, gguf::Q8Sink q8) {
     using Unit = HadamardUnit<Block>;
     __shared__ HadamardUnitShared<Block> shared;
     const int lane          = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
@@ -280,9 +281,9 @@ __launch_bounds__(HadamardUnit<Block>::kWarps* kWarpSize) __global__
     hadamard_unpack8(*reinterpret_cast<const uint4*>(
                          x + begin + (warp & (quarters - 1)) * kWarpSize * 8 + lane * 8),
                      v);
-    hadamard_unit_store<false, Block, SignsAfter>(
-        v, signs + base, out + begin, shared, warp, lane, [] { __syncthreads(); }, gguf::Q8Sink{},
-        0, 0, quarters);
+    hadamard_unit_store<Quantize, Block, SignsAfter>(
+        v, signs + base, out + begin, shared, warp, lane, [] { __syncthreads(); }, q8,
+        static_cast<int>(column), base, quarters);
 }
 
 template <bool SignsAfter, int WarpsPerCta>

@@ -23,7 +23,8 @@ constexpr std::int32_t gated_rmsnorm_hadamard_fused_rows(std::int32_t block) noe
 }
 
 void hadamard_transform_launch(const Tensor& x, const HadamardSigns& signs, bool inverse,
-                               Tensor& out, cudaStream_t stream);
+                               Tensor& out, cudaStream_t stream, void* vector_input,
+                               bool transposed);
 // The producers' vector_input (null: none) also receives out as the GGUF vector products' q8_1
 // activation of [signs width, columns], transposed where `transposed` says so.
 void silu_mul_hadamard_launch(const Tensor& plane, const HadamardSigns& signs, Tensor& out,
@@ -34,7 +35,8 @@ void rmsnorm_hadamard_5120_launch(const Tensor& x, const Tensor& weight, float e
 void gated_rmsnorm_hadamard_d128_launch(const Tensor& x, const Tensor& weight, const Tensor& z,
                                         float eps, const HadamardSigns& signs,
                                         std::int32_t heads_per_column, Tensor& out,
-                                        cudaStream_t stream, void* vector_input, bool transposed);
+                                        cudaStream_t stream, void* vector_input, bool transposed,
+                                        const std::int32_t* columns);
 void sigmoid_mul_hadamard_launch(const Tensor& gate, const Tensor& x, const HadamardSigns& signs,
                                  Tensor& out, cudaStream_t stream, void* vector_input,
                                  bool transposed);

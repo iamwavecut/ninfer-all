@@ -180,16 +180,16 @@ inline constexpr int kGatedRmsnormHadamardRowsPerCta = Block == 4096 ? 32 : 16;
 
 // rmsnorm_warp_bf16x2_kernel<Gated, 512, *> over 128-wide head rows (one warp per row), then the
 // forward transform over each token's heads laid end to end. A CTA's rows belong to one token, so
-// the launcher requires the per-token head count to be a multiple of them.
+// the launcher requires the per-token head count to be a multiple of them. With `columns` (the
+// stored order of the K input columns, whole head rows) row h of a token takes head
+// columns[h * 128] / 128.
 template <int Block, bool Quantize = false>
 __launch_bounds__(kGatedRmsnormHadamardRowsPerCta<Block>* kWarpSize) __global__
-    void gated_rmsnorm_hadamard_d128_kernel(const __nv_bfloat162* __restrict__ x,
-                                            const __nv_bfloat162* __restrict__ weight,
-                                            const __nv_bfloat162* __restrict__ z,
-                                            const __nv_bfloat16* __restrict__ signs,
-                                            __nv_bfloat16* __restrict__ out,
-                                            std::int32_t heads_per_column, std::int64_t rows,
-                                            float eps, gguf::Q8Sink q8) {
+    void gated_rmsnorm_hadamard_d128_kernel(
+        const __nv_bfloat162* __restrict__ x, const __nv_bfloat162* __restrict__ weight,
+        const __nv_bfloat162* __restrict__ z, const __nv_bfloat16* __restrict__ signs,
+        __nv_bfloat16* __restrict__ out, const std::int32_t* __restrict__ columns,
+        std::int32_t heads_per_column, std::int64_t rows, float eps, gguf::Q8Sink q8) {
     constexpr int kD               = kGatedRmsnormHadamardHeadDim;
     constexpr int kPairs           = kD / 2;
     constexpr int kMaxPairsPerLane = 4;
@@ -201,7 +201,12 @@ __launch_bounds__(kGatedRmsnormHadamardRowsPerCta<Block>* kWarpSize) __global__
 
     __shared__ alignas(16) __nv_bfloat162 staged[kRows * kPairs];
     if (row < rows) {
-        const std::int64_t row_base = row * kPairs;
+        std::int64_t source = row;
+        if (columns != nullptr) {
+            const std::int64_t token = row - row % heads_per_column;
+            source                   = token + columns[(row - token) * kD] / kD;
+        }
+        const std::int64_t row_base = source * kPairs;
         __nv_bfloat162 values[kMaxPairsPerLane];
         float sum = 0.0f;
 #pragma unroll
