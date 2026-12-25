@@ -571,7 +571,7 @@ void ExpertCache::adapt() {
     }
 }
 
-void ExpertCache::seed(const std::vector<std::vector<std::uint64_t>>& counts, float per_pass) {
+void ExpertCache::seed(const std::vector<std::vector<std::uint64_t>>& counts) {
     std::lock_guard lock(mutex_);
     if (counts.size() != layers_.size()) {
         throw std::invalid_argument("expert cache: the profile describes other layers");
@@ -608,7 +608,6 @@ void ExpertCache::seed(const std::vector<std::vector<std::uint64_t>>& counts, fl
         if (layer.dirty) { upload(layer, layer.banks.stream); }
         CUDA_CHECK(ninfer::wait_for_stream(layer.banks.stream));
         tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
-        tier_->seed(index, counts[index], per_pass);
     }
 }
 

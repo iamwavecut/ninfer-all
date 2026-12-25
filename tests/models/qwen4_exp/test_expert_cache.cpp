@@ -698,13 +698,13 @@ void located(DeviceContext& device) {
     for (int e = 0; e < 32; ++e) { counts[1][std::size_t(e)] = 50; }
     ExpertCache seeded(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400},
                        &counts, false, ExpertTierOptions{}, &files);
-    seeded.seed(counts, 4);
+    seeded.seed(counts);
     require(model.cached(0, "seeded from the files").size() == 8 &&
                 model.cached(1, "seeded from the files").size() == 20,
             "a profile fills the slots from the files");
     std::vector<float> routed(kExperts, 0);
     seeded.counts(0, std::vector<std::int32_t>{0, 8}, routed);
-    require(routed[0] > 0 && routed[8] == 0, "and seeds the tier's counts");
+    require(routed[0] == 0 && routed[8] == 0, "and leaves the tier's counts to the conversation");
 }
 
 void admissions(DeviceContext& device) {
@@ -781,7 +781,7 @@ void profile(DeviceContext& device) {
     ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400}, &counts);
     require(cache.stats().slots == 8 + 20,
             "a profile sizes each layer's share: " + std::to_string(cache.stats().slots));
-    cache.seed(counts, 4);
+    cache.seed(counts);
     const auto zero = model.cached(0, "seeded 0");
     const auto one  = model.cached(1, "seeded 1");
     require(zero.size() == 8 && holds(zero, 0) && holds(zero, 7), "seeding fills layer 0 by its counts");

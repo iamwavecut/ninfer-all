@@ -116,9 +116,9 @@ public:
     [[nodiscard]] const void* cached(std::size_t layer, int k, std::int32_t expert) const;
     [[nodiscard]] ExpertCacheStats stats() const noexcept;
     // Fills every layer's slots with its most routed experts of `counts` (a recorded profile of
-    // the same layers) and seeds the tier with them, before the first pass. A pass routes
-    // `per_pass` pairs through a layer.
-    void seed(const std::vector<std::vector<std::uint64_t>>& counts, float per_pass);
+    // the same layers), before the first pass. The tier does not count them: seeded with them it
+    // kept the profile's experts too long (docs/flash-experts.md#the-expert-cache).
+    void seed(const std::vector<std::vector<std::uint64_t>>& counts);
     // Every route each layer's experts took since startup.
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
     // The device memory of `layer`'s slots: its own block, grow's and its share of up to four
