@@ -76,6 +76,19 @@ Both use `rms_norm_eps=1e-6`, `rope_theta=1e7`, `partial_rotary_factor=0.25` and
 stored in config. Both have untied embedding and output matrices. Qwen3.6-27B and Qwen3.8-27B share
 this Dense geometry, while training results, representations and frontend semantics can differ.
 
+The smaller dense Qwen3.5 releases share every row that this table leaves out, run from
+[GGUF blocks](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen3-5-9b-4b-2b-and-0-8b) and tie their
+output head to the embedding, except 9B:
+
+| Quantity | 9B | 4B | 2B | 0.8B |
+|---|---:|---:|---:|---:|
+| Hidden width H | 4096 | 2560 | 2048 | 1024 |
+| Text layers | 32 | 32 | 24 | 24 |
+| Q heads / KV heads | 16 / 4 | 16 / 4 | 8 / 2 | 8 / 2 |
+| GDN key heads / value heads | 16 / 32 | 16 / 32 | 16 / 16 | 16 / 16 |
+| Dense intermediate width | 12288 | 9216 | 6144 | 3584 |
+| Vision depth / width / heads | 27 / 1152 / 16 | 24 / 1024 / 16 | 24 / 1024 / 16 | 12 / 768 / 12 |
+
 Config parsing accepts structural variation. Actual execution remains bounded by implemented
 Ops: the current fused input projections have explicit Dense/MoE shapes, GDN uses the implemented
 128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing by default.
@@ -568,7 +581,7 @@ frame to supply the temporal pair. Each merged image token covers a 32×32 cell.
 `--vision-max-merged 64`, a 4096×32 image resizes to 2048×32, one row of 64 cells.
 
 The official Vision towers have depth 27, hidden width 1152, intermediate width 4304 and 16 heads
-of dimension 72. The learned position table is a 48×48 grid. Patch projection and interpolated
+of dimension 72; those of Qwen3.5 4B, 2B and 0.8B have heads of dimension 64. The learned position table is a 48×48 grid. Patch projection and interpolated
 position addition precede the transformer stack. Each block performs:
 
 ```text

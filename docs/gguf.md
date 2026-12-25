@@ -3,8 +3,9 @@
 NInfer serves GGUF releases that give every tensor its own ggml quantization type, such as
 ISTA-DASLab's [GSQ-RCO models](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF),
 without converting their weights to another format. The converter recipe `qwen3_8_27b_gguf` copies
-each quantized tensor's blocks of a Qwen3.8-27B release into the artifact unchanged (see
-[weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf)), and the runtime
+each quantized tensor's blocks of a dense Qwen3.5, 3.6 or 3.8 release into the artifact unchanged (see
+[weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf)), from 27B down to
+[0.8B](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen3-5-9b-4b-2b-and-0-8b), and the runtime
 multiplies them in place. The Qwen3.8-Flash-Next releases convert the same way with
 `qwen3_8_flash_next_gguf`, their routed experts kept as expert-major banks
 ([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)), a Muse Glimmer 1.5 GGUF with

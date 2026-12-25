@@ -111,7 +111,7 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
         }
         return true;
     }
-    if (rotary_dim == 64 && theta == 1.0e7F &&
+    if (rotary_dim == 64 && theta == 1.0e7F && axes != 2 &&
         (launch_text_pair<24, 4>(positions, axes, q, k, stream) ||
          launch_text_pair<24, 2>(positions, axes, q, k, stream) ||
          launch_text_pair<16, 4>(positions, axes, q, k, stream) ||
@@ -119,9 +119,19 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
          launch_text_pair<8, 2>(positions, axes, q, k, stream))) {
         return true;
     }
-    if (axes == 2 && rotary_dim == 72 && theta == 10'000.0F && q.ne[1] == 16 && k.ne[1] == 16) {
-        launch_fixed<RopeKernelMode::Vision2D, 16, 16>(positions, &q, &k, stream);
-        return true;
+    if (axes == 2 && theta == 10'000.0F && q.ne[1] == k.ne[1]) {
+        if (rotary_dim == 72 && q.ne[1] == 16) {
+            launch_fixed<RopeKernelMode::Vision2D, 16, 16>(positions, &q, &k, stream);
+            return true;
+        }
+        if (rotary_dim == 64 && q.ne[1] == 16) {
+            launch_fixed<RopeKernelMode::Vision2DHead64, 16, 16>(positions, &q, &k, stream);
+            return true;
+        }
+        if (rotary_dim == 64 && q.ne[1] == 12) {
+            launch_fixed<RopeKernelMode::Vision2DHead64, 12, 12>(positions, &q, &k, stream);
+            return true;
+        }
     }
     return false;
 }

@@ -27,7 +27,8 @@ using ninfer::ops::detail::causal_attention_route_name;
 using ninfer::ops::detail::CausalAttentionRoute;
 // Both registered attention geometries: the 27B models (Qwen3.6/3.8-27B, Ternary Bonsai 2) and
 // Qwen3.6-35B-A3B. Their route tables differ, and the 27B one turns on the storage below a cutoff.
-constexpr AttentionHeadGeometry kGeometries[] = {{256, 24, 4}, {256, 16, 2}};
+constexpr AttentionHeadGeometry kGeometries[] = {
+    {256, 24, 4}, {256, 16, 2}, {256, 16, 4}, {256, 8, 2}};
 
 // Every KV storage the engine can be configured with. The route table branches on storage, so a
 // planner that is right for one of them is not thereby right for the rest.
