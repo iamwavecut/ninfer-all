@@ -257,9 +257,11 @@ inline constexpr int attention_parts = attention_pieces * G::query_heads * (256 
 template <class G>
 bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);
-// The calls attend_tiles leaves divide the positions of calls of up to piece_tokens tokens into
-// attention_pieces; merge_pieces makes the pieces' softmaxes one.
-inline constexpr int piece_tokens = 4;
+// The pieces round their sums apart. Every call of up to piece_tokens tokens, a decode step or the
+// check of a round's drafts (projection_tokens rows at most), takes the same number of them on a
+// card, so that a token's result is the same with any drafts and without. The calls attend_tiles
+// leaves take attention_pieces; merge_pieces makes the pieces' softmaxes one.
+inline constexpr int piece_tokens = 8;
 template <class G>
 void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream);
 
@@ -274,6 +276,7 @@ struct Projection {
 };
 
 inline constexpr int projection_parts = 6, projection_tokens = 8;
+static_assert(piece_tokens >= projection_tokens);
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows

@@ -1721,8 +1721,9 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
     if (!tensor_cores() && !f16 && !hmma) { return false; }
     constexpr int groups = G::query_heads / 16;
     const int sms        = int(ops::detail::current_device_multiprocessors(80));
+    const int blocks     = groups * (n <= piece_tokens ? 1 : n); // those of a decode step
     int pieces           = 1;
-    while (pieces < attention_pieces && 2 * pieces * n * groups <= sms) { pieces *= 2; }
+    while (pieces < attention_pieces && 2 * pieces * blocks <= sms) { pieces *= 2; }
     if (hmma) {
         attention_hmma_kernel<G>
             <<<dim3(n, pieces, groups), 128, 0, stream>>>(a, cache, position, parts);

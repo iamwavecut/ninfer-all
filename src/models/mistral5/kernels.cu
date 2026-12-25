@@ -1060,8 +1060,6 @@ void attend(Attention a, void* cache, const int* position, int limit, int rows, 
     if (limit > index_top) { select_positions<G>(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles<G>(a, cache, position, parts, n, stream)) {
         // A decode or draft check: a block a head would leave the card nearly idle.
-        // The same pieces at every such width keep a token's result the same with and without
-        // drafts.
         const int pieces  = n <= piece_tokens ? attention_pieces : 1;
         with_form(a.form, [&](auto form) {
             attention_kernel<G, form()><<<dim3(n * (G::query_heads / kHeads), pieces), 256, 0,
