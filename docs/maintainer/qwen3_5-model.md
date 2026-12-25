@@ -380,6 +380,43 @@ can share it:
 A rotated Use anywhere else, including MoE experts, is refused at load time. A token embedding
 stored rotated is converted back to the primal basis by the converter.
 
+## OrbitQuant checkpoints
+
+An artifact converted with `qwen3_8_27b_orbitquant` stores its text projections as
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) in a rotated basis. Unlike
+`hadamard_signs`, the rotation belongs to the product: a Use's `rpbh_*` and `activation_*`
+auxiliaries reach the Op as `Weight::rpbh`, and `src/ops/linear/stq/orbit_linear.cpp` calls
+OrbitQuant's `orbitquant_stq` library to rotate and quantize the input and to multiply. The execution
+layer sees primal inputs and outputs only.
+
+The parts of a GDN or attention input projection may differ in bit width but share one basis: the
+input is quantized once for all of them, and contiguous rows of one parent run as one product. FFN
+gate and up are one parent. The product ignores the Use's activation policy, because the format fixes
+its INT8 arithmetic. The input goes through in chunks of 512 columns. Calls wider than 4 columns use
+tensor cores on Ampere and newer; older GPUs decode the tiles again for every 4 columns.
+
+The kernels round the values `v` of the tiles to INT8. OrbitQuant's CPU layers multiply by the
+unrounded values, so a column of their output differs from the engine's by up to 1.3 % of its norm (13
+projections of two Qwen3.8-27B layers at 2, 3 and 4 bits).
+
+Time of the four products of one GDN layer of Qwen3.8-27B (input projection, mixer output, FFN gate
+and up, FFN down) on an RTX 4060 Ti at 165 W, in microseconds. The packages have one rotation round
+and INT8 activations; Q4_0 is the GGUF format with the routes of the card's built-in profile:
+
+| Columns | Q4_0 | STQ 4 bits | STQ 3 bits | STQ 2 bits |
+|---:|---:|---:|---:|---:|
+| 1 | 766 | 757 | 559 | 446 |
+| 4 | 792 | 877 | 809 | 761 |
+| 8 | 824 | 864 | 768 | 596 |
+| 32 | 956 | 915 | 882 | 708 |
+| 128 | 1,469 | 1,575 | 1,563 | 1,500 |
+| 512 | 5,969 | 4,803 | 4,833 | 4,789 |
+| 2,048 | 23,546 | 19,468 | 19,464 | 19,286 |
+
+The tables of one basis are uploaded once for all matrices that share it, and once to each further
+device whose layers read them. A tensor-parallel rank can hold rows of an STQ matrix, not columns, so
+`--tensor-parallel` refuses these artifacts where a projection would divide its columns.
+
 ## GGUF block checkpoints
 
 An artifact converted with `qwen3_8_27b_gguf` stores its text projections, token table, output head

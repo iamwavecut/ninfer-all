@@ -15,6 +15,7 @@ from tools.artifact.formats import (
     Fp8RowFormat,
     GgufFormat,
     Nvfp4Format,
+    TrellisFormat,
     get_format,
 )
 from tools.artifact.schema import ACTIVATION_POLICIES, TensorSpec
@@ -75,6 +76,8 @@ def default_layout(format: str) -> str:
         return "gguf_blocks_v1"
     if isinstance(kind, RowBlockFormat):
         return "row_blocks_v1"
+    if isinstance(kind, TrellisFormat):
+        return "trellis_tiles_m16_v1"
     return "row_split_k128_v1"
 
 

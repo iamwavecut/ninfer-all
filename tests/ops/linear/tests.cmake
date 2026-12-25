@@ -136,6 +136,11 @@ target_include_directories(ninfer_linear_gguf_cooperative_test PRIVATE
 
 # STQ products (the sushi DSpark drafter's matrices) against an FP64 oracle over an independent
 # decode of the trellis.
+# Products of OrbitQuant's STQ matrices: Linear, LinearAdd, LinearSwiGLU and the input projections.
+ninfer_add_op_test(ninfer_linear_orbit_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_orbit.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_stq_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stq.cpp"
   LIBRARIES ninfer_ops)

@@ -9,7 +9,8 @@ namespace ninfer::models::qwen3_5 {
 namespace {
 
 Tensor auxiliary_tensor(const BoundWeight& weight) {
-    return weight_tensor(weight.view, {static_cast<std::int32_t>(weight.view.shape[0])});
+    return weight_tensor(weight.view,
+                         {static_cast<std::int32_t>(weight_element_count(weight.view.shape))});
 }
 
 } // namespace
@@ -17,11 +18,10 @@ Tensor auxiliary_tensor(const BoundWeight& weight) {
 AuxiliaryReplicas::AuxiliaryReplicas(std::span<const BoundWeight> bound, DeviceContext& device) {
     for (const auto& weight : bound) {
         for (const auto& use : weight.uses) {
-            for (const auto& auxiliary : {use.hadamard_signs, use.input_columns}) {
-                if (!auxiliary) { continue; }
-                const BoundWeight& source = bound[auxiliary->index];
+            for (const WeightId auxiliary : use.auxiliaries()) {
+                const BoundWeight& source = bound[auxiliary.index];
                 if (source.rank == weight.rank ||
-                    copies_.contains({auxiliary->index, weight.rank})) {
+                    copies_.contains({auxiliary.index, weight.rank})) {
                     continue;
                 }
                 const Tensor tensor = auxiliary_tensor(source);
@@ -30,7 +30,7 @@ AuxiliaryReplicas::AuxiliaryReplicas(std::span<const BoundWeight> bound, DeviceC
                 CUDA_CHECK(ninfer::copy_between_devices_and_wait(
                     copy.p, device.rank(weight.rank).device, tensor.data,
                     device.rank(source.rank).device, tensor.bytes()));
-                copies_.emplace(std::pair{auxiliary->index, weight.rank}, std::move(copy));
+                copies_.emplace(std::pair{auxiliary.index, weight.rank}, std::move(copy));
             }
         }
     }

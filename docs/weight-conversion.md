@@ -136,6 +136,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 | `qwen3_8_27b_nvfp4_nvidia` | nvidia/Qwen3.8-27B-NVFP4 (ModelOpt AutoQuant): imported NVFP4 MLP projections and per-row FP8 attention and GDN projections; FP8 embedding, and the NVFP4 output head re-quantized to FP8 | `quantized` |
 | `qwen3_8_27b_nvfp4_orcarouter` | orcarouter/Qwen3.8-27B-Uncensored-NVFP4 (GPTQ compressed-tensors): imported NVFP4 MLP projections in layers 0-55, per-row FP8 everywhere else; FP8 embedding and output head from BF16 | `quantized` |
+| `qwen3_8_27b_orbitquant` | An [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package of the model: every text projection's [STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) of 2, 3 or 4 bits and row norms as the package stores them, with the RPBH rotation and activation levels of their inputs; GDN A/B controls BF16, embedding and output head FP8 ([details](#orbitquant-packages)) | `quantized` |
 | `bonsai2_27b_ternary` | Ternary Bonsai 2 or 2.5: the Hadamard-rotated ternary text tower, token table and output head kept as stored (PQ2_0 as `t2_g128_fp16`, PTQ1_0 as `gguf_ptq1_0`) with the signs on their Uses; an `-mtp` GGUF's MTP head in its Q4_0 blocks | `ternary` (GGUF), `vision` (mmproj GGUF) |
 | `qwen3_8_27b_gguf` | Every text, embedding, head and MTP tensor in its GGUF block format, byte for byte; an untied BF16 output head as BF16 words; a Hadamard-rotated ternary text tower ([Loyal 6GB](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-rotated-ternary-gguf)) as PTQ1_0 with the signs on its Uses | `gguf` (GGUF), `vision` (mmproj GGUF) |
 | `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html): every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's rows as the GGUF stores them (BF16, IQ4_NL, Q8_0 or another block type) in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16, Q4_K or Q5_K ones re-quantised); the MTP block from an MTP GGUF or from the model's GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF; Qwen4-35B-A3B's model GGUF holds its own) |
@@ -174,6 +175,30 @@ from a reference v3 or v4 artifact.
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;
 it does not select kernels.
+
+### OrbitQuant packages
+
+`qwen3_8_27b_orbitquant` reads a package that OrbitQuant made with STQ weights
+(`weight_quantizer="stq"`) for every projection of the text layers but the GDN `in_proj_a` and
+`in_proj_b`. The two MLP projections `gate_proj` and `up_proj` of a layer need one bit width; other
+widths can differ. `--model` is the original checkpoint, which gives the unquantized tensors.
+Install `orbitquant` in the converter's environment: it computes the rotations and activation levels
+from the package's configuration.
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B \
+  --recipe qwen3_8_27b_orbitquant \
+  --source quantized=/path/to/Qwen3.8-27B-OrbitQuant \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --name qwen3.8-27b-orbitquant \
+  --out models/qwen3_8_27b_orbitquant.ninfer
+```
+
+The recipe takes one or two rotation rounds, and INT8 activations with one scale per row
+(`absmax_int8`) or Lloyd-Max levels of 2, 3, 4 or 6 bits. It refuses Lloyd-Max weights and packages
+with `outlier_channels`. Several GPUs can take whole layers of such a model (`--devices`);
+`--tensor-parallel` is refused, because the rotation mixes all columns of a matrix.
 
 `qwen3_8_27b_q6` differs from `qwen3_8_27b` in one place: the MLP gate and up projections carry Q6
 instead of Q4. Those two parameters are 43% of the text weights, and at 4.25 bits per weight Q4

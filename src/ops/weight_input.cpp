@@ -135,6 +135,13 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
                 "an input gather must be INT32 [K]");
         result.weight.input_columns = static_cast<const std::int32_t*>(columns.data);
     }
+    const RpbhInput& basis = inputs.front().rpbh;
+    for (const auto& input : inputs) {
+        require(input.rpbh == basis, "fused projection rows must share one RPBH input basis");
+    }
+    require(is_stq(result.weight.qtype) == (basis.permutation != nullptr),
+            "an STQ matrix requires an RPBH input basis, and no other matrix takes one");
+    result.weight.rpbh = basis;
     return result;
 }
 
@@ -143,9 +150,14 @@ bool gguf_parent(const WeightInput& input) {
            is_gguf(input.weight.parts.front().parent->geometry.format);
 }
 
-// The parts of an input projection, one per logical input: GGUF parts, merged where consecutive
-// logical inputs continue one parent's rows into one output's rows, or a tensor-parallel rank's
-// pieces of another format, each its own device object.
+bool stq_parent(const WeightInput& input) {
+    return !input.weight.parts.empty() && input.weight.parts.front().parent != nullptr &&
+           is_stq(input.weight.parts.front().parent->geometry.format);
+}
+
+// The parts of an input projection, one per logical input: GGUF or STQ parts, merged where
+// consecutive logical inputs continue one parent's rows into one output's rows, or a
+// tensor-parallel rank's pieces of another format, each its own device object.
 PartProjectionWeights part_projection(std::span<const WeightInput> inputs,
                                       std::span<const std::int32_t> outputs,
                                       std::span<const std::int32_t> rows) {
@@ -162,6 +174,21 @@ PartProjectionWeights part_projection(std::span<const WeightInput> inputs,
             const auto* end = static_cast<const std::byte*>(last.weight.qdata) + last.weight.n * row_bytes;
             if (part.weight.qtype == last.weight.qtype && part.weight.qdata == end &&
                 outputs[i] == last.output && rows[i] == last.row + last.weight.n) {
+                last.weight.n += part.weight.n;
+                last.weight.shape[0] = last.weight.padded_shape[0] = last.weight.n;
+                continue;
+            }
+        }
+        if (is_stq(part.weight.qtype) && !result.parts.empty()) {
+            auto& last       = result.parts.back();
+            const auto after = [&](const void* plane, std::int64_t row_bytes) {
+                return static_cast<const std::byte*>(plane) + last.weight.n * row_bytes;
+            };
+            const std::int64_t row = std::int64_t(last.weight.k) * stq_bits(last.weight.qtype) / 8;
+            if (part.weight.qtype == last.weight.qtype && part.weight.rpbh == last.weight.rpbh &&
+                part.weight.qdata == after(last.weight.qdata, row) &&
+                part.weight.scales == after(last.weight.scales, 2) && outputs[i] == last.output &&
+                rows[i] == last.row + last.weight.n) {
                 last.weight.n += part.weight.n;
                 last.weight.shape[0] = last.weight.padded_shape[0] = last.weight.n;
                 continue;
@@ -206,8 +233,9 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                               !joins(inputs.last<2>());
     const bool share = dense_share || attention_share || whole_pieces;
     require(dense || moe || share, "input projection: unsupported logical projection geometry");
-    if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) || share) {
-        require(dense || share, "input projection: GGUF parts need the dense geometry");
+    if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) ||
+        std::any_of(inputs.begin(), inputs.end(), stq_parent) || share) {
+        require(dense || share, "input projection: GGUF and STQ parts need the dense geometry");
         const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
         const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);
         if (attention) {

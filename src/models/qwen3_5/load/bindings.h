@@ -12,8 +12,10 @@
 #include "ops/common/device_tier.h"
 
 #include <map>
+#include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::loading {
@@ -159,6 +161,11 @@ private:
     // One device weight per distinct input-gather binding, the same way.
     WeightId input_columns(const artifact::Binding& binding, std::uint64_t width,
                            const std::string& use);
+    // One device weight per distinct table of STQ input bases, the same way.
+    WeightId rpbh_table(const artifact::Binding& binding, QType format, const std::string& use);
+    // The input basis that the `rpbh_*` and `activation_*` auxiliaries of an STQ matrix's Use hold,
+    // checked against the input's `width`.
+    RpbhUse rpbh(const artifact::Use& stored, std::uint64_t width, const std::string& use);
     // A tensor-parallel piece's gather: the entries of `gather` at the stored `columns`, less
     // `base`, on `rank`.
     WeightId gather_piece(const artifact::Binding& gather,
@@ -168,6 +175,10 @@ private:
     std::map<std::string, WeightId, std::less<>> parameters_;
     std::map<std::string, WeightId, std::less<>> signs_;
     std::map<std::string, WeightId, std::less<>> columns_;
+    // The tables of the RPBH input bases by object and format, and the pairs of permutation and
+    // signs whose values were checked.
+    std::map<std::pair<std::string, QType>, WeightId> tables_;
+    std::set<std::pair<std::size_t, std::size_t>> checked_rotations_;
     std::map<std::string, WeightId, std::less<>> gather_pieces_;
     PolicyTally tally_;
 };

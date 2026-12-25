@@ -58,6 +58,10 @@ constexpr std::array kFormats = {
     std::pair{QType::FRACTIONAL_Q4_G256_MMA, std::string_view{"fractional_q4_g256_mma"}},
     std::pair{QType::FRACTIONAL_Q4_G256, std::string_view{"fractional_q4_g256"}},
     std::pair{QType::BF16_C12_G320, std::string_view{"bf16_c12_g320"}},
+    std::pair{QType::STQ2_ROW_BF16, std::string_view{"stq2_row_bf16"}},
+    std::pair{QType::STQ3_ROW_BF16, std::string_view{"stq3_row_bf16"}},
+    std::pair{QType::STQ4_ROW_BF16, std::string_view{"stq4_row_bf16"}},
+    std::pair{QType::INT8, std::string_view{"int8"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
@@ -68,6 +72,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::GgufBlocks, std::string_view{"gguf_blocks_v1"}},
     std::pair{QuantLayout::RowBlocks, std::string_view{"row_blocks_v1"}},
     std::pair{QuantLayout::ColumnTiles, std::string_view{"column_tiles_m64_v1"}},
+    std::pair{QuantLayout::TrellisTiles, std::string_view{"trellis_tiles_m16_v1"}},
 };
 
 // Layouts a device may hold but an artifact may never declare. They are produced by a load-time

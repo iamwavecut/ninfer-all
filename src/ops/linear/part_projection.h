@@ -17,8 +17,8 @@
 namespace ninfer::ops::detail {
 
 // Whether every part is a GGUF matrix (projected over one q8_1 activation by gguf_project), or
-// every part a format Linear projects at any shape: BF16 or row-split Q4/Q5/Q6/Q8. Throws for a
-// mix or another format.
+// every part a format Linear projects at any shape: BF16, row-split Q4/Q5/Q6/Q8 or STQ, whose
+// parts share one quantized activation (orbit_project). Throws for a mix or another format.
 [[nodiscard]] bool gguf_parts(const PartProjectionWeights& weights);
 
 // Rows [row, row + n) of outputs[part.output] (each a BF16 [rows, T] matrix) take part's product.

@@ -56,13 +56,14 @@ enum class QType : std::uint16_t {
     FP16   = 31,
     UINT16 = 32,
     // ggml's NVFP4 blocks (GgufBlocks) of 64 values: four UE4M3 scale bytes, one per 16 values,
-    // then 32 bytes of E2M1 codes; value j of sub-block s is the low nibble of code byte 8 s + j for
-    // j < 8 and the high nibble of code byte 8 s + j - 8 otherwise.
+    // then 32 bytes of E2M1 codes; value j of sub-block s is the low nibble of code byte 8 s + j
+    // for j < 8 and the high nibble of code byte 8 s + j - 8 otherwise.
     GGUF_NVFP4 = 33,
     // PrismML's ternary PTQ1_0 blocks (GgufBlocks) of 128 values {-1, 0, 1} times one binary16 d:
-    // 24 bytes of five base-3 digits each (qs), 2 bytes of four (qh), then d. Byte i < 16 of qs holds
-    // values 16 t + i, byte i >= 16 values 80 + 8 t + i - 16 (digit t = 0..4), qh byte h values
-    // 120 + 2 t + h (t = 0..3); digit t of byte q is ((q * 3^t) mod 256) * 3 >> 8, value digit - 1.
+    // 24 bytes of five base-3 digits each (qs), 2 bytes of four (qh), then d. Byte i < 16 of qs
+    // holds values 16 t + i, byte i >= 16 values 80 + 8 t + i - 16 (digit t = 0..4), qh byte h
+    // values 120 + 2 t + h (t = 0..3); digit t of byte q is ((q * 3^t) mod 256) * 3 >> 8, value
+    // digit - 1.
     GGUF_PTQ1_0 = 34,
     // OCP MXFP8 (RowSplit): E4M3FN codes (one byte per element) with one E8M0 exponent scale byte
     // per 32 columns.
@@ -84,22 +85,39 @@ enum class QType : std::uint16_t {
     // d, then 16 bytes, value j bit j % 8 of byte j / 8, set for +d.
     GGUF_Q1_0 = 40,
     // ggml's Q4_1 and Q5_1 (GgufBlocks), 32 values code * d + m of unsigned 4- and 5-bit codes: the
-    // binary16 d and m, (Q5_1: a word whose bit j is value j's fifth bit,) 16 bytes, value j < 16 the
-    // low nibble of byte j, value j + 16 its high nibble.
+    // binary16 d and m, (Q5_1: a word whose bit j is value j's fifth bit,) 16 bytes, value j < 16
+    // the low nibble of byte j, value j + 16 its high nibble.
     GGUF_Q4_1 = 41,
     GGUF_Q5_1 = 42,
-    // Agention's trellis types (its llama.cpp fork, GgufBlocks), 128 values of one binary16 d: d, then a
-    // circular bit stream of 32 steps of four values (TQ2_T 8 bits a step, TQK6 6, TQK7 7) or of 64
-    // steps of two (TQP5, TQP6, TQP7: 5, 6, 7 bits). A step's low 15 state bits hash to one or two
-    // points of a fixed codebook of 2048 int8 pairs (ggml-common.h's tq_lut_i8), a pair of values each.
-    // Routed experts only.
+    // Agention's trellis types (its llama.cpp fork, GgufBlocks), 128 values of one binary16 d: d,
+    // then a circular bit stream of 32 steps of four values (TQ2_T 8 bits a step, TQK6 6, TQK7 7)
+    // or of 64 steps of two (TQP5, TQP6, TQP7: 5, 6, 7 bits). A step's low 15 state bits hash to
+    // one or two points of a fixed codebook of 2048 int8 pairs (ggml-common.h's tq_lut_i8), a pair
+    // of values each. Routed experts only.
     GGUF_TQ2_T = 43,
     GGUF_TQK6  = 44,
     GGUF_TQK7  = 45,
     GGUF_TQP5  = 46,
     GGUF_TQP6  = 47,
     GGUF_TQP7  = 48,
+    // OrbitQuant's STQ weights (TrellisTiles only): 16 x 16 tiles of 2, 3 or 4 bits a weight whose
+    // trellis windows hash to unit-variance values (orbitquant/stq_format.h), times one BF16 norm
+    // per row over sqrt(K). They multiply an input in the matrix's own rotated basis (RpbhInput).
+    STQ2_ROW_BF16 = 49,
+    STQ3_ROW_BF16 = 50,
+    STQ4_ROW_BF16 = 51,
+    // Signed bytes (Contiguous): the signs of an RPBH rotation and the codes of its activations.
+    INT8 = 52,
 };
+
+// Bits a weight of an STQ format; 0 for every other one.
+[[nodiscard]] constexpr int stq_bits(QType format) {
+    return format >= QType::STQ2_ROW_BF16 && format <= QType::STQ4_ROW_BF16
+               ? int(format) - int(QType::STQ2_ROW_BF16) + 2
+               : 0;
+}
+
+[[nodiscard]] constexpr bool is_stq(QType format) { return stq_bits(format) != 0; }
 
 [[nodiscard]] constexpr bool is_fractional_q4(QType q) {
     return q == QType::FRACTIONAL_Q4_G256 || q == QType::FRACTIONAL_Q4_G256_MMA;
