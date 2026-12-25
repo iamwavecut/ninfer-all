@@ -62,6 +62,7 @@ PromptLaunch prompt_launch(const Tensor& q, const Tensor& positions, float scale
     launch.out           = out.data;
     launch.tokens        = static_cast<std::int32_t>(q.ne[2]);
     launch.q_heads       = static_cast<std::int32_t>(q.ne[1]);
+    launch.kv_heads      = cache.num_kv_heads;
     launch.cache_k       = cache.k_pages.data;
     launch.cache_v       = cache.v_pages.data;
     launch.cache_k_scale = cache.k_scale_pages.data;
@@ -206,7 +207,7 @@ void causal_attention_prompt_attention_launch(const Tensor& q, const Tensor& pos
     }
     PromptLaunch launch = prompt_launch(q, positions, scale, cache, out, stream);
     launch.tables       = static_cast<const std::int32_t*>(cache.block_table.data);
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_prompt_attention_launch_for<Geometry, PromptMetadataForm::Direct>(
             cache, launch, max_visible_keys, workspace, fast);
     });
@@ -239,7 +240,7 @@ void causal_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tens
     launch.table_rows   = static_cast<const std::int32_t*>(table_rows.data);
     launch.table_stride = cache.block_tables.ne[0];
     const auto attend   = [&]<PromptMetadataForm Form>() {
-        with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+        with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
             causal_attention_prompt_attention_launch_for<Geometry, Form>(cache, launch,
                                                                          max_visible_keys,
                                                                          workspace, fast);

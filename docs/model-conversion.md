@@ -159,6 +159,35 @@ def configure(model, recipe, sources):
     recipe.assign("text/layers/*/gdn/output", format="q6_g64_fp16", method="grouped_absmax")
 ```
 
+### Qwen3.5 9B, 4B, 2B and 0.8B
+
+`qwen3_8_27b_gguf` takes its sizes from the model's configuration and checks them against the
+GGUF's, so it imports a GGUF of any dense Qwen3.5, 3.6 or 3.8 release. The smaller Qwen3.5 releases
+(9B, 4B, 2B and 0.8B) run from GGUF blocks only: the native integer, FP8 and NVFP4 formats have
+kernels for the 27B's and the 35B's shapes.
+
+- 4B, 2B and 0.8B tie their output head to the token table. The artifact stores the table once, in
+  its own blocks, and the head reads it.
+- These releases have no `generation_config.json`. The converter takes the stop tokens from the
+  tokenizer's `eos_token` and the configuration's `eos_token_id`, and prints them.
+- Their `mmproj` files hold smaller Vision towers (24 blocks of width 1024, or 12 of width 768),
+  which run as the 27B's does. An `-MTP` GGUF's block becomes the `mtp` component.
+- Matrices the GGUF keeps in F16 or BF16, as in Unsloth's UD-Q8_K_XL files and 9B's UD-Q6_K_XL, stay
+  BF16 and run beside the blocks, for the 27B too.
+- An RTX 3060 writes 95 tok/s with 4B and 163 with three MTP drafts after a 4,066-token prompt
+  ([every size](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen35-9b-4b-2b-and-08b)).
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.5-4B \
+  --recipe qwen3_8_27b_gguf \
+  --source gguf=/path/to/Qwen3.5-4B-UD-Q4_K_XL-MTP.gguf \
+  --source vision=/path/to/mmproj-Qwen3.5-4B-BF16.gguf \
+  --components text,vision,mtp \
+  --name qwen3.5-4b \
+  --out models/qwen3_5_4b_q4_k_xl.ninfer
+```
+
 ### A rotated ternary GGUF
 
 Some releases ternarize a Qwen3.8-27B after rotating its text projections with the Hadamard

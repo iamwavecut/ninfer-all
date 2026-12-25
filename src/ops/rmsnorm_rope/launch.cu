@@ -64,7 +64,14 @@ void rmsnorm_rope_text_launch(const Tensor& positions, const Tensor& q_norm_weig
                               const Tensor& k_norm_weight, const Tensor& q_in, const Tensor& k_in,
                               Tensor& q_out, Tensor& k_out, std::int32_t tokens,
                               cudaStream_t stream) {
-    if (q_in.ne[1] == 16) {
+    if (q_in.ne[1] == 8) {
+        // Qwen3.5's 2B and 0.8B, and below its 9B and 4B.
+        launch_text<8, 2>(positions, q_norm_weight, k_norm_weight, q_in, k_in, q_out, k_out, tokens,
+                          stream);
+    } else if (q_in.ne[1] == 16 && k_in.ne[1] == 4) {
+        launch_text<16, 4>(positions, q_norm_weight, k_norm_weight, q_in, k_in, q_out, k_out,
+                           tokens, stream);
+    } else if (q_in.ne[1] == 16) {
         launch_text<16, 2>(positions, q_norm_weight, k_norm_weight, q_in, k_in, q_out, k_out,
                            tokens, stream);
     } else if (k_in.ne[1] == 2) {

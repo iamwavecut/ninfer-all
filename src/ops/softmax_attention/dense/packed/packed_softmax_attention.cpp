@@ -13,7 +13,8 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kHeads = 16;
+// The registered head counts: 16 for every tower but Qwen3.5-0.8B's, which has 12.
+constexpr bool heads_supported(std::int32_t heads) { return heads == 12 || heads == 16; }
 
 // 1/sqrt(D) of a registered head dimension, 64, 72, 96 or 128.
 float expected_scale(std::int32_t head_dim) {
@@ -27,7 +28,7 @@ void require_profile(AttentionHeadGeometry geometry, float scale, const char* op
     if (!valid_attention_head_geometry(geometry) ||
         (geometry.head_dim != 64 && geometry.head_dim != 72 && geometry.head_dim != 96 &&
          geometry.head_dim != 128) ||
-        geometry.query_heads != kHeads || geometry.kv_heads != kHeads) {
+        !heads_supported(geometry.query_heads) || geometry.kv_heads != geometry.query_heads) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
     if (!std::isfinite(scale) || std::abs(scale - expected_scale(geometry.head_dim)) > 1.0e-7f) {
@@ -52,15 +53,17 @@ Tensor allocate_workspace(Allocator& allocator, std::int32_t tokens, std::int32_
     return tiles == 0 ? Tensor{} : allocator.alloc(DType::I32, {4, tiles});
 }
 
-void require_qkv(const Tensor& tensor, std::int32_t head_dim, std::int32_t tokens, const char* op,
-                 const char* name) {
-    if (tensor.dtype != DType::BF16 || tensor.ne[0] != head_dim || tensor.ne[1] != kHeads ||
+void require_qkv(const Tensor& tensor, AttentionHeadGeometry geometry, std::int32_t tokens,
+                 const char* op, const char* name) {
+    const std::int32_t head_dim = geometry.head_dim;
+    const std::int32_t heads    = geometry.query_heads;
+    if (tensor.dtype != DType::BF16 || tensor.ne[0] != head_dim || tensor.ne[1] != heads ||
         tensor.ne[2] != tokens || tensor.ne[3] != 1) {
         throw std::invalid_argument(std::string(op) + ": invalid " + name + " shape");
     }
     constexpr std::int64_t elem = 2;
     if (tensor.nb[0] != elem || tensor.nb[1] != elem * head_dim ||
-        tensor.nb[2] < elem * head_dim * kHeads || (tensor.nb[2] % elem) != 0) {
+        tensor.nb[2] < elem * head_dim * heads || (tensor.nb[2] % elem) != 0) {
         throw std::invalid_argument(std::string(op) + ": invalid " + name + " strides");
     }
     if (tensor.data == nullptr) {
@@ -73,10 +76,10 @@ std::int32_t validate_qkv(const Tensor& q, const Tensor& k, const Tensor& v, con
     require_profile(geometry, scale, op);
     const std::int32_t tokens = q.ne[2];
     if (tokens <= 0) { throw std::invalid_argument(std::string(op) + ": T must be positive"); }
-    require_qkv(q, geometry.head_dim, tokens, op, "q");
-    require_qkv(k, geometry.head_dim, tokens, op, "k");
-    require_qkv(v, geometry.head_dim, tokens, op, "v");
-    require_qkv(out, geometry.head_dim, tokens, op, "out");
+    require_qkv(q, geometry, tokens, op, "q");
+    require_qkv(k, geometry, tokens, op, "k");
+    require_qkv(v, geometry, tokens, op, "v");
+    require_qkv(out, geometry, tokens, op, "out");
     if (!out.is_contiguous()) {
         throw std::invalid_argument(std::string(op) + ": out must be contiguous");
     }

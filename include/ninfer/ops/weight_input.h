@@ -45,7 +45,7 @@ struct PairedProjectionWeights {
 // matrices, which may sit in different parents of different formats, or a tensor-parallel rank's
 // pieces of BF16, row-split, FP8 or NVFP4 projections. Each part is rows of one parent landing at
 // `row` of output `output`: for a GDN projection 0 = q/k/v and 1 = z; for an attention projection 0
-// = query, 1 = gate, 2 = key and 3 = value. The parts are all GGUF or all of the other formats.
+// = query, 1 = gate, 2 = key and 3 = value. A GGUF model may keep some of its parts in BF16.
 struct ProjectionPart {
     Weight weight;
     std::int32_t output = 0;

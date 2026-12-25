@@ -19,7 +19,7 @@ void launch_prompt_i8_fast_merge(const PromptLaunch& launch) {
     // A build for Volta alone launches no fast kernel (causal_attention_prompt_fast_kernel).
     if constexpr (kBuildPostVolta) {
         constexpr float kLog2E = 1.4426950408889634074f;
-        with_causal_query_geometry(launch.q_heads, [&]<typename Geometry>() {
+        with_causal_geometry(launch.q_heads, launch.kv_heads, [&]<typename Geometry>() {
             causal_attention_prompt_fast_merge_kernel<Geometry>
                 <<<dim3(static_cast<unsigned>(launch.tokens),
                         static_cast<unsigned>(launch.q_heads)),

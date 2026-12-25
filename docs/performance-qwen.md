@@ -520,6 +520,28 @@ The [MXFP8 tune](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-a
 large for 16 GB. On the TITAN RTX (engine, `rk8v4`) it prompts at 810 tok/s (512 tokens) and 832
 (2,048) and decodes at 30.9.
 
+## Qwen3.5 9B, 4B, 2B and 0.8B
+
+Unsloth's UD-Q4_K_XL files with their MTP blocks, [converted](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen35-9b-4b-2b-and-08b)
+with `qwen3_8_27b_gguf`. One RTX 3060 (12 GB, 170 W), CLI, BF16 KV, a 70,000-token context, 256 greedy
+tokens after a document of 4,066 or 64,020 tokens, tok/s, December 25, 2026:
+
+| Model | File, GiB | Prompt, 4K / 64K | Decode, 4K / 64K | With three MTP drafts, 4K / 64K | GPU memory left |
+|---|---:|---:|---:|---:|---:|
+| 9B | 5.97 | 2,240 / 1,640 | 55.5 / 41.9 | 109.8 / 73.2 | 3.1 GiB |
+| 4B | 2.98 | 3,820 / 2,340 | 95.1 / 61.0 | 163.4 / 95.4 | 6.1 GiB |
+| 2B | 1.48 | 8,640 / 6,070 | 198.0 / 137.8 | 283.6 / 200.3 | 9.1 GiB |
+| 0.8B | 0.60 | 15,200 / 8,680 | 369.5 / 204.3 | 414.1 / 257.8 | 9.9 GiB |
+
+The last column is what the runs with drafts left free. Drafting speed depends on the text: another
+build's answers to the same prompts gave 0.8B 459 / 272 tok/s and 2B 268 / 181. Without `--spec` these
+models draft with three MTP drafts too.
+
+Over six windows of 1,023 tokens of an English article, NInfer and llama.cpp b13710 give the same
+GGUFs these nats a token: 1.9471 and 1.9533 (9B), 2.1305 and 2.1261 (4B), 2.2895 and 2.2897 (2B),
+2.6015 and 2.6042 (0.8B). The largest difference of one window is 0.030, 0.010, 0.006 and 0.007.
+Each size named the shape and the colors of a test picture.
+
 ## Looped Qwen3.8-27B
 
 Jason Titus's [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html) (three passes over layers 24-39 with LoopCD) on each base,

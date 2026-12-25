@@ -181,6 +181,26 @@ def _normalize_prefix_semantics(config: dict) -> bool:
     return changed
 
 
+def _stop_tokens(model_dir: Path, tokenizer: dict, tokenizer_config: dict) -> dict:
+    """The generation_config.json of a release without one, as Qwen3.5-9B and smaller are: the
+    tokenizer's eos_token, which ends a chat turn, and the model config's eos_token_id, which ends a
+    text. The larger Qwen3.5 releases list the same two."""
+
+    ids = []
+    name = tokenizer_config.get("eos_token")
+    name = name.get("content") if isinstance(name, dict) else name
+    ids += [token["id"] for token in tokenizer.get("added_tokens", []) if token["content"] == name]
+    config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    for part in (config.get("text_config"), config):
+        value = part.get("eos_token_id") if isinstance(part, dict) else None
+        ids += value if isinstance(value, list) else [] if value is None else [value]
+    ids = list(dict.fromkeys(ids))
+    if not ids or any(type(index) is not int for index in ids):
+        raise ValueError(f"{model_dir}: generation_config.json is missing, and neither the "
+                         "tokenizer's eos_token nor the config's eos_token_id names a stop token")
+    return {"eos_token_id": ids}
+
+
 def load_resources(
     model_dir: Path,
     *,
@@ -204,6 +224,10 @@ def load_resources(
         references[component] = {}
         for role in names:
             path = Path(overrides[role]) if role in overrides else model_dir / role
+            object_id = f"resource/{component}/{role}"
+            if role == "generation_config.json" and role not in overrides and not path.exists():
+                references[component][role] = object_id
+                continue
             data = path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")
@@ -226,7 +250,6 @@ def load_resources(
                             raise ValueError(
                                 f"{path}: {field} differs from Vision config"
                             )
-            object_id = f"resource/{component}/{role}"
             references[component][role] = object_id
             payloads[object_id] = data
     tokenizer_json = parsed["tokenizer.json"]
@@ -261,4 +284,9 @@ def load_resources(
     if config_changed:
         payloads["resource/text/tokenizer_config.json"] = _dump_json(tokenizer_config)
     count, special = token_domain(tokenizer_json, tokenizer_config, vocab_size)
+    if "generation_config.json" not in parsed:
+        stops = _stop_tokens(model_dir, tokenizer_json, tokenizer_config)
+        print(f"no generation_config.json: stop tokens {stops['eos_token_id']} from the tokenizer's "
+              "eos_token and the config's eos_token_id", flush=True)
+        payloads["resource/text/generation_config.json"] = _dump_json(stops)
     return references, payloads, count, special

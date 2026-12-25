@@ -27,7 +27,8 @@ using ninfer::ops::detail::causal_attention_route_name;
 using ninfer::ops::detail::CausalAttentionRoute;
 // Both registered attention geometries: the 27B models (Qwen3.6/3.8-27B, Ternary Bonsai 2) and
 // Qwen3.6-35B-A3B. Their route tables differ, and the 27B one turns on the storage below a cutoff.
-constexpr AttentionHeadGeometry kGeometries[] = {{256, 24, 4}, {256, 16, 2}};
+constexpr AttentionHeadGeometry kGeometries[] = {
+    {256, 24, 4}, {256, 16, 2}, {256, 16, 4}, {256, 8, 2}};
 
 // Every KV storage the engine can be configured with. The route table branches on storage, so a
 // planner that is right for one of them is not thereby right for the rest.
@@ -55,7 +56,7 @@ CausalAttentionRoute route_at(AttentionHeadGeometry geometry, std::uint32_t capa
     const std::uint64_t target =
         std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(frontier) + draft_window + 1);
     return causal_attention_resolve_route(
-        geometry.query_heads, static_cast<std::int32_t>(draft_window) + 1,
+        geometry.query_heads, geometry.kv_heads, static_cast<std::int32_t>(draft_window) + 1,
         static_cast<std::int32_t>(batch_size), storage,
         CausalAttentionExecutionEnvelope{1U, static_cast<std::uint32_t>(target)});
 }
@@ -161,8 +162,8 @@ void check(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t
             const std::uint64_t target = std::min<std::uint64_t>(
                 capacity, static_cast<std::uint64_t>(profile.max) + draft_window + step + 2);
             steps.push_back(causal_attention_resolve_route(
-                geometry.query_heads, 1, static_cast<std::int32_t>(batch_size), storage,
-                CausalAttentionExecutionEnvelope{1U, static_cast<std::uint32_t>(target)}));
+                geometry.query_heads, geometry.kv_heads, 1, static_cast<std::int32_t>(batch_size),
+                storage, CausalAttentionExecutionEnvelope{1U, static_cast<std::uint32_t>(target)}));
         }
         const auto [it, inserted] = steps_of_class.emplace(profile.topology_class, steps);
         if (!inserted && it->second != steps) {
@@ -184,8 +185,8 @@ void check_ordinary(AttentionHeadGeometry geometry, std::uint32_t capacity, KvCa
     std::map<std::uint32_t, CausalAttentionRoute> route_of_class;
     for (const auto& profile : profiles) {
         const CausalAttentionRoute route = causal_attention_resolve_route(
-            geometry.query_heads, 1, static_cast<std::int32_t>(batch_size), storage,
-            CausalAttentionExecutionEnvelope{profile.min + 1U, profile.max + 1U});
+            geometry.query_heads, geometry.kv_heads, 1, static_cast<std::int32_t>(batch_size),
+            storage, CausalAttentionExecutionEnvelope{profile.min + 1U, profile.max + 1U});
         const auto [it, inserted] = route_of_class.emplace(profile.topology_class, route);
         if (!inserted && it->second != route) {
             std::cerr << "ordinary heads=" << geometry.query_heads << " capacity=" << capacity

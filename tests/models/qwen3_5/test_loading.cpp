@@ -394,6 +394,67 @@ void native_uses() {
         "combined coverage hid an incorrect gate/up boundary");
 }
 
+// The parts an input projection binds when a GGUF keeps some of its rows in BF16.
+void bf16_projection_parts() {
+    using Views                      = std::array<WeightView, 4>;
+    constexpr std::uint64_t kLargest = 16384ULL * 5120 * 2;
+    // Only the addresses are read.
+    const std::unique_ptr<std::byte[]> first(new std::byte[kLargest]);
+    const std::unique_ptr<std::byte[]> second(new std::byte[kLargest]);
+    const auto parent = [](QType format, QuantLayout layout, std::uint64_t rows, std::uint64_t k,
+                           const std::byte* data) {
+        return WeightParent{weight_geometry(format, layout, std::array<std::uint64_t, 2>{rows, k}),
+                            data, 0.0F};
+    };
+    const auto rows = [](const WeightParent& from, std::uint64_t at, std::uint64_t n,
+                         std::uint64_t k) {
+        return WeightView{{n, k}, {{&from, at * k, (at + n) * k}}};
+    };
+    const auto gdn = [](const Views& v) {
+        return ops::prepare_gdn_input_proj_weights({v[0]}, {v[1]}, {v[2]}, {v[3]});
+    };
+    const auto is_part = [](const ops::ProjectionPart& part, QType format, std::int32_t n,
+                            std::int32_t output, std::int32_t row) {
+        return part.weight.qtype == format && part.weight.n == n && part.output == output &&
+               part.row == row;
+    };
+
+    // Blocks for q, k and v, BF16 for the gate.
+    const auto blocks = parent(QType::GGUF_Q8_0, QuantLayout::GgufBlocks, 2560, 2048, first.get());
+    const auto gate   = parent(QType::BF16, QuantLayout::Contiguous, 1536, 2048, second.get());
+    const auto mixed  = std::get<ops::PartProjectionWeights>(
+        gdn(Views{rows(blocks, 0, 512, 2048), rows(blocks, 512, 512, 2048),
+                  rows(blocks, 1024, 1536, 2048), rows(gate, 0, 1536, 2048)}));
+    require(mixed.parts.size() == 2 && is_part(mixed.parts[0], QType::GGUF_Q8_0, 2560, 0, 0) &&
+                is_part(mixed.parts[1], QType::BF16, 1536, 1, 0),
+            "GGUF rows beside a BF16 gate did not bind as two parts");
+
+    // The 27B's rows, all in one BF16 parent: two parts for the GDN, one matrix for the attention.
+    const auto whole = parent(QType::BF16, QuantLayout::Contiguous, 16384, 5120, first.get());
+    const auto loose = std::get<ops::PartProjectionWeights>(
+        gdn(Views{rows(whole, 0, 2048, 5120), rows(whole, 2048, 2048, 5120),
+                  rows(whole, 4096, 6144, 5120), rows(whole, 10240, 6144, 5120)}));
+    require(loose.parts.size() == 2 && is_part(loose.parts[0], QType::BF16, 10240, 0, 0) &&
+                is_part(loose.parts[1], QType::BF16, 6144, 1, 0),
+            "a BF16 GDN projection of the 27B did not bind as two parts");
+    const auto attention = parent(QType::BF16, QuantLayout::Contiguous, 14336, 5120, first.get());
+    const auto query     = rows(attention, 0, 6144, 5120);
+    const auto key       = rows(attention, 6144, 1024, 5120);
+    const auto gating    = rows(attention, 7168, 6144, 5120);
+    const auto value     = rows(attention, 13312, 1024, 5120);
+    require(std::holds_alternative<ops::SingleProjectionWeight>(
+                ops::prepare_attn_input_proj_weights({query}, {key}, {gating}, {value})),
+            "one BF16 parent left the attention projection's one-parent route");
+
+    const auto q4 = parent(QType::Q4_G64_FP16, QuantLayout::RowSplit, 1536, 2048, second.get());
+    rejects<std::invalid_argument>(
+        [&] {
+            (void)gdn(Views{rows(blocks, 0, 512, 2048), rows(blocks, 512, 512, 2048),
+                            rows(blocks, 1024, 1536, 2048), rows(q4, 0, 1536, 2048)});
+        },
+        "GGUF rows were bound beside row-split ones");
+}
+
 // An input gather (`input_columns`) names the order of a GGUF matrix's stored columns, which only
 // the GGUF linears read. Every other format stores its columns in the input's order, so a gather on
 // it is refused when the model binds it, by the Use's name.
@@ -689,6 +750,7 @@ int main() {
     try {
         logical_data_and_instances();
         native_uses();
+        bf16_projection_parts();
         input_gathers();
         rpbh_inputs();
         bf16_head_beside_gguf_blocks();
