@@ -193,7 +193,10 @@ __global__ void gather_kernel(const Matrix exact, int rows, int cols, int column
                                                : std::int64_t(cols) * 2;
     const auto* row = static_cast<const std::uint8_t*>(exact.data) + std::int64_t(id) * row_bytes;
     if (!exact.coded && !exact.scales) {
-        *destination = *reinterpret_cast<const uint4*>(row + at);
+        // at counts BF16 elements, while row is a byte pointer. Advancing by at bytes
+        // would make every other uint4 load misaligned and read the wrong row elements.
+        const auto* plain = static_cast<const B*>(exact.data) + std::int64_t(id) * cols;
+        *destination = *reinterpret_cast<const uint4*>(plain + at);
         return;
     }
     if (exact.coded) {
