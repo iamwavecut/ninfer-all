@@ -2,6 +2,7 @@
 
 #include "core/layout.h"
 #include "core/qtype.h"
+#include "ops/linear/stq/orbit_long_block.h"
 #include "ops/moe_experts/stq_rows.h"
 
 #include <orbitquant/rpbh_cuda.h>
@@ -113,6 +114,17 @@ float orbit_factor(QType format, std::int32_t k, float code_scale) {
 
 void orbit_quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::int32_t columns,
                     void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream) {
+    if (basis.block > kOrbitLongPart && !orbit::cuda::rotation_supported(k, basis.block)) {
+        const auto* column = static_cast<const __nv_bfloat16*>(x);
+        require(basis.rounds <= 2, "a long Hadamard block takes one or two rounds");
+        if (basis.rounds == 2) {
+            auto* turned = static_cast<__nv_bfloat16*>(rotated);
+            orbit_rotate_long(column, basis, 0, k, columns, turned, stream);
+            column = turned;
+        }
+        orbit_quantize_long(column, basis, k, columns, codes, scales, stream);
+        return;
+    }
     for (std::int32_t round = 0; round + 1 < basis.rounds; ++round) {
         orbit::cuda::rotate(x, orbit::ValueType::kBfloat16, columns, rotation(basis, round, k),
                             rotated, stream);

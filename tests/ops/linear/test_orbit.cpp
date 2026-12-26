@@ -15,6 +15,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ops/linear/stq/orbit_long_block.h"
 #include "ops/linear/stq/orbit_rows.h"
 #include "ops/op_tester.h"
 #include "ops/stq_oracle.h"
@@ -452,6 +453,72 @@ int decoded_rows_case(std::mt19937& rng, int rate) {
     return failures;
 }
 
+// The kernels for Hadamard blocks beyond a device's shared memory, on every device. An FP32
+// transform may move a value over the edge of its code, by one code of INT8 or one cell.
+int long_block_case(std::mt19937& rng, const Basis& b) {
+    constexpr std::int32_t kColumns = 5;
+    const Input input(rng, b, kColumns);
+    const DeviceBasis basis(b);
+    const std::string label  = "long block " + std::to_string(b.k) + "/" + std::to_string(b.block) +
+                               " rounds " + std::to_string(b.rounds) + " levels " +
+                               std::to_string(b.codes.size());
+    const std::size_t values = std::size_t(kColumns) * std::size_t(b.k);
+    GuardedDeviceBuffer turned(values * 2), codes(values), scales(kColumns * sizeof(float));
+    const auto* x = static_cast<const __nv_bfloat16*>(input.device.p);
+    if (b.rounds == 2) {
+        ops::detail::orbit_rotate_long(x, basis.input, 0, b.k, kColumns,
+                                       static_cast<__nv_bfloat16*>(turned.data()), nullptr);
+        x = static_cast<const __nv_bfloat16*>(turned.data());
+    }
+    ops::detail::orbit_quantize_long(x, basis.input, b.k, kColumns,
+                                     static_cast<std::int8_t*>(codes.data()),
+                                     static_cast<float*>(scales.data()), nullptr);
+    cuda_synchronize();
+    int failures =
+        turned.verify_guards(label) + codes.verify_guards(label) + scales.verify_guards(label);
+    const auto got        = from_device<std::int8_t>(codes.data(), values);
+    const auto got_scales = from_device<float>(scales.data(), kColumns);
+    // Codes in the order of the cells: how far apart two of them are.
+    const auto cell = [&](int code) {
+        return b.codes.empty() ? code : int(std::ranges::find(b.codes, code) - b.codes.begin());
+    };
+    std::size_t moved = 0;
+    int furthest      = 0;
+    double scale      = 0;
+    for (std::size_t c = 0; c < std::size_t(kColumns); ++c) {
+        const Activation& want = input.activations[c];
+        scale = std::max(scale, std::fabs(got_scales[c] * double(b.code_scale) / want.scale - 1.0));
+        for (std::size_t i = 0; i < std::size_t(b.k); ++i) {
+            const int off = std::abs(cell(got[c * std::size_t(b.k) + i]) - cell(want.codes[i]));
+            moved += off != 0;
+            furthest = std::max(furthest, off);
+        }
+    }
+    // Between two rounds BF16 rounds a tie either way, half a unit of 2^-8 of a value.
+    const double allowed = b.rounds == 2 ? 1e-2 : 1e-3;
+    std::cout << label << ": " << moved << " of " << values << " codes moved, scale off by "
+              << scale << '\n';
+    if (furthest > 1 || double(moved) > allowed * double(values) ||
+        scale > (b.rounds == 2 ? 1e-3 : 1e-6)) {
+        std::cerr << label << ": codes up to " << furthest << " apart\n";
+        ++failures;
+    }
+    return failures;
+}
+
+int long_blocks(std::mt19937& rng) {
+    int failures = 0;
+    for (const auto& [k, block] : {std::pair{16384, 16384}, std::pair{32768, 16384},
+                                   std::pair{32768, 32768}, std::pair{24576, 8192}}) {
+        for (const int levels : {0, 16}) {
+            for (const int rounds : {1, 2}) {
+                failures += long_block_case(rng, make_basis(rng, k, block, rounds, levels));
+            }
+        }
+    }
+    return failures;
+}
+
 // Rows of a token table, turned back: the rotation of a result is the stored row.
 int table_case(std::mt19937& rng, int rate, const Basis& b) {
     constexpr std::int32_t kRows = 160, kStride = 4;
@@ -558,6 +625,7 @@ int main() {
         failures += swiglu_case("gate_up 34816x5120 4 bits", rng, make_basis(rng, 5120, 1024, 1, 0),
                                 17408, 64, 4e-3, 0.08);
         failures += decoded_rows(rng);
+        failures += long_blocks(rng);
         // Hy4-Flash's matrices: the output of its 64 heads, whose rotation is one Hadamard block,
         // and the pair of the dense block.
         failures += linear_case("heads output 3072x16384 5 bits", rng,
