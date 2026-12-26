@@ -1775,8 +1775,6 @@ void test_tap_planner() {
     require(plan_taps(1, 0, hints, {}, {}, config).empty(), "no taps for a 1-token prompt");
 }
 
-// A Host tier smaller than a saved one restores whole snapshots with their paths, most valuable
-// first, and never a block no chosen snapshot resumes through.
 // A prompt whose steps hold several pieces leaves the snapshots of steps of one piece.
 void test_settled_taps() {
     constexpr std::uint32_t width = 4096;
@@ -1786,7 +1784,8 @@ void test_settled_taps() {
         std::uint32_t cursor = 0, last = 0;
         const auto take = [&](std::uint32_t position) { taken.push_back(last = position); };
         while (cursor < prompt) {
-            const std::uint32_t end = cursor + std::min(prompt - cursor, width * pieces());
+            const std::uint32_t end =
+                cursor + std::min(prompt - cursor, width * static_cast<std::uint32_t>(pieces()));
             settle_flexible_taps(taps, next, {.origin = cursor, .width = width}, cursor, end,
                                  prompt, last, {});
             for (std::size_t tap = next; tap < taps.size(); ++tap) {
@@ -1831,6 +1830,8 @@ void test_settled_taps() {
     require(same && any, "steps of several pieces must leave the snapshots of single ones");
 }
 
+// A Host tier smaller than a saved one restores whole snapshots with their paths, most valuable
+// first, and never a block no chosen snapshot resumes through.
 void test_restore_plan() {
     const PrefixIndexConfig config = small_config();
     // Two lineages sharing blocks 0-1: 0-1-2-3-4 and 0-1-5-6-7-8-9.

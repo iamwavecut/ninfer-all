@@ -485,6 +485,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             },
             [this] { advance_resource_revision(); });
     }
+    if (plan.prompt_piece != 0) {
+        if (!experts) { throw std::logic_error("a prompt chunk of several pieces needs experts"); }
+        experts->set_prompt_piece(static_cast<std::int32_t>(plan.prompt_piece));
+    }
     if (kv_arena && experts && experts->elastic() && device.size() == 1) {
         // Free pages kept back from the loan: a few small reservations' worth (prompt chunks,
         // checkpoint tails), and a Vision window's.
