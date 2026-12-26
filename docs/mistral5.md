@@ -895,6 +895,13 @@ blocks of 256 values all fit takes its BF16 words in 12 bits each; the embedding
 the router's FP32 matrices and the other weights retain their BF16 or FP32 representation. One
 file supplies all components.
 
+A `mistral5_stq_v1` pack can also be read when its dense tensors are BF16 and each expert layer has
+one uniform PAIR1 W16 group. The converter checks `pair1_meta`, normalizes pair-major tiles to pack
+order, and stores the trellis, `suh`, `svh` and metadata as direct tensors. This is a conversion
+increment only: the engine does not yet execute these Mistral expert banks. FAST dense codecs and
+multi-group or ragged banks are refused during conversion. PP2 STQ execution and residency are not
+implemented yet, so converted artifacts need further runtime work before inference.
+
 An artifact from before the column layout takes it without the release's files, in a second copy
 that differs only in the order of `w2`'s bytes. The tool reads the source and publishes the output
 when it is complete and verified against the source's hashes:

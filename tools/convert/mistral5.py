@@ -18,6 +18,7 @@ from .coded_bf16 import coded_bf16_source, coded_format
 from .gguf_blocks import dequantize_mxfp4, dequantize_q4_0, quantize_q4_0
 from .methods import import_encoded
 from .model import Model, Parameter
+from .mistral5_stq import add_stq_layer, require_dense_compatible, stq_pack
 from .sources.logical import EncodedRows, LogicalSource
 from .sources.safetensors import SafetensorsSource, tensor_source
 
@@ -186,6 +187,9 @@ def geometry(config: dict) -> str:
 
 def build_model(store: SafetensorsSource) -> Model:
     config = json.loads((store.root / "params.json").read_text())
+    stq = stq_pack(config)
+    if stq:
+        require_dense_compatible(config)
     pattern = config["hybrid_layer_pattern"]
     moe = config["moe"]
     geometry(config)
@@ -193,14 +197,17 @@ def build_model(store: SafetensorsSource) -> Model:
             config["ffn_type"] != "squared_relu" or config["nope"] != "nope" or
             moe["router_bias_space"] not in ("score", "logit") or not moe["shortcut_moe_pos1"] or
             moe["renorm_strategy"] != "NORMALIZED_SIGMOID" or
-            not config["converted"]["PackMxfp4RoutedExperts"]):
-        raise ValueError("Expected Mistral 5 with sigmoid routing and MXFP4 experts")
+            (not stq and not config["converted"]["PackMxfp4RoutedExperts"])):
+        raise ValueError("Expected Mistral 5 with sigmoid routing and MXFP4 or STQ experts")
     vocab = config["vocab_size"]
     tekken = json.loads((store.root / "tekken.json").read_bytes())
     resources = tekken_resources(tekken, vocab)
     refs = {role: "resource/text/" + role for role in resources}
     text = {**config, "architectures": ["Mistral5ForCausalLM"], "model_type": "mistral5",
             "hidden_size": config["dim"], "num_hidden_layers": len(pattern)}
+    if stq:
+        # Tiles are normalized to pack order; rates remain in each trellis shape and pair1_meta.
+        text["stq"] = {"experts": "pair1_w16", "tile_order": "pack"}
     model = Model({"text": {"config": text, "resources": refs},
                    "vision": {"config": text.pop("vision_encoder"), "resources": {}},
                    "mtp": {"config": text.pop("mtp"), "resources": {}}},
@@ -215,6 +222,9 @@ def build_model(store: SafetensorsSource) -> Model:
                 raise ValueError("Each MoE must follow a mixer")
             prefix, target = f"layers.{pos}", f"text/layers/{pos}"
         latent, width = moe["expert_latent_dim"], moe["expert_hidden_dim"]
+        if stq:
+            add_stq_layer(model, store, prefix, target, moe["num_experts"], latent, width, consumed)
+            continue
         for projection, rows, cols in (("w1", width, latent), ("w2", latent, width)):
             source = expert_bank(store, prefix, projection, moe["num_experts"], rows, cols, consumed)
             name = f"{target}/experts/{projection}"
@@ -235,6 +245,11 @@ def build_model(store: SafetensorsSource) -> Model:
     consumed |= {name.removesuffix("weight") + "qscale_weight" for name in scaled}
     for name in sorted(store.weight_map.keys() - consumed):
         info = store.describe(name)
+        if name.startswith("__pad__."):
+            if info.dtype != "U8" or len(info.shape) != 1 or info.shape[0] >= 16384:
+                raise ValueError(f"{name}: invalid Mistral STQ padding tensor")
+            consumed.add(name)
+            continue
         if ".experts." in name or info.dtype not in ("BF16", "F32"):
             raise ValueError(f"{name}: unexpected {info.dtype} tensor")
         component = ("mtp" if name.startswith("mtp_") else "vision" if name.startswith(
