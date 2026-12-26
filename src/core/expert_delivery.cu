@@ -2001,7 +2001,11 @@ struct ExpertDelivery::Impl {
     }
 
     // The routes of a wide call that seed the cache: its newest tokens'.
-    std::uint32_t recent_pairs() const noexcept { return kSeedTokens * options.top_k; }
+    static int lab_recent() noexcept {
+        static const int n = [] { const char* e = std::getenv("NINFER_LAB_RECENT"); return e ? std::atoi(e) : int(kSeedTokens); }();
+        return n;
+    }
+    std::uint32_t recent_pairs() const noexcept { return lab_recent() > 0 ? std::uint32_t(lab_recent()) * options.top_k : 0; }
 
     // The step of a request a stall message names (CudaHostHandshake::phase), with how this
     // delivery copies: a service stuck outside its watched waits shows which CUDA work it began.
@@ -2037,7 +2041,7 @@ struct ExpertDelivery::Impl {
         const bool wide = 2 * routes >= std::uint32_t(experts);
         if (wide) {
             const auto* recent =
-                delta.pairs > recent_pairs() ? needed + experts : call_count.data();
+                recent_pairs() != 0 && delta.pairs > recent_pairs() ? needed + experts : call_count.data();
             std::copy_n(recent, experts, call_recent.begin());
         }
         step("serving, copies by kernel: querying earlier copies' events",
@@ -2230,9 +2234,11 @@ struct ExpertDelivery::Impl {
         auto& layer = layers[li];
         if (options.top_k != 0 && cache_slots() != 0) {
             std::lock_guard lock(mutex);
-            tier->prompt(li, std::span(call_recent.data(), layer.source.experts.size()),
-                         float(options.top_k));
-            settle_pending = true;
+            if (lab_recent() >= 0) {
+                tier->prompt(li, std::span(call_recent.data(), layer.source.experts.size()),
+                             float(options.top_k));
+                settle_pending = true;
+            }
         }
         if (cache_slots() != 0 && call_bank >= 0) {
             const auto& bank = bank_state[std::size_t(call_bank)];
