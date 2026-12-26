@@ -1698,10 +1698,14 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
             }
         }
     }
-    if constexpr ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0) && !Wide) {
+    if constexpr ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
+                   type == GGML_TYPE_Q5_1) &&
+                  !Wide) {
         if (device_facts().cc < 900) {
-            constexpr std::string_view key =
-                type == GGML_TYPE_Q4_0 ? "gguf_vector/q4_0" : "gguf_vector/q5_0";
+            constexpr std::string_view key = type == GGML_TYPE_Q4_0   ? "gguf_vector/q4_0"
+                                             : type == GGML_TYPE_Q4_1 ? "gguf_vector/q4_1"
+                                             : type == GGML_TYPE_Q5_0 ? "gguf_vector/q5_0"
+                                                                      : "gguf_vector/q5_1";
             if (device_route_schedule(key, T) == "w1") {
                 return launch<type, T, Fused, 0, Cooperative, 2, D, false, 1>(args, stream);
             }
