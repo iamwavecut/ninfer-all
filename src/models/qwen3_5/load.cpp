@@ -646,7 +646,9 @@ bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& opt
     // Host experts pin their bytes and disk experts read them through the page cache: the table
     // takes host memory only where every routed expert still fits beside it, so it pushes none of
     // them out of the pinned block or the cache.
-    if (options.expert_residency != ExpertResidency::Device) { bytes += routed_expert_bytes(reader); }
+    if (options.expert_residency != ExpertResidency::Device) {
+        bytes += routed_expert_bytes(reader);
+    }
     const std::optional<std::uint64_t> available = available_host_memory_bytes();
     return available && *available >= bytes &&
            *available - bytes >= artifact::kPinnedHeadroomBytes;
