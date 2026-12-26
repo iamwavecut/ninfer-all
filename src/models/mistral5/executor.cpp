@@ -723,8 +723,17 @@ struct Core {
             // The widest prompt call borrows its memory from a cache that can give back every slot
             // but the delivery's two transfer banks.
             const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-            const std::uint64_t lent =
-                borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
+            const auto borrowing     = [&]() -> std::uint64_t {
+                return borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
+            };
+            // plan_span() weighs a span against the expert cache, which has the caches' memory
+            // until they grow. One that would not fit beside them grown gives way to half of it,
+            // down to a chunk.
+            while (growing && span_tokens > n && growable() + keep + borrowing() > free) {
+                span_tokens = std::max(std::uint32_t(n), span_tokens / 2);
+                borrows     = span_tokens > n || kept_tokens < n;
+            }
+            const std::uint64_t lent = borrowing();
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
@@ -894,6 +903,13 @@ struct Core {
             });
         }
         return bytes;
+    }
+
+    // What the start leaves for the growing caches: all of them, or where the sequences may share
+    // the room (share_context), one sequence's whole context.
+    std::uint64_t growable() const {
+        if (!options.share_context || options.sequences < 2) { return unbacked(); }
+        return std::min<std::uint64_t>(unbacked(), context_bytes(options.max_context));
     }
 
     void count_backed() {
