@@ -208,10 +208,19 @@ A prompt runs in chunks of 2,048 tokens, or of 1,024 or 512 where the device mem
 expert on the devices, the first keeps at least 320 MiB for CUDA graphs and kernels, or 256 MiB with
 `--no-cuda-graph`.
 
+With experts in host memory or files, a longer prompt runs up to eight chunks block by block (a span), as on
+[Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency), so each block's
+missing experts cross the bus once a span instead of once a chunk. Every chunk computes what it would alone.
+The span's residual streams and Engram rows, 822 MiB for 16,384 tokens with a Q4_0 table, come from the
+automatic expert cache while the span runs and go back to it for decoding; beside a fixed
+`--expert-cache-mib` they stay on the device, in at most half the memory left. The startup log names the
+span. It is one prompt step: other requests decode before and after it, not between its chunks.
+
 A chunk's length changes how its products round. In a prompt of more than 1,024 tokens the engine may keep a
 checkpoint. A chunk ends there with the experts on the devices, while host and disk experts move the
-checkpoint to the end of a whole chunk. So a greedy answer after such a prompt may differ between these
-placements, and between chunk sizes. Over equal chunks two cards and one gave the same bits.
+checkpoint back to the end of a whole span, and a prompt with no span before it keeps none. So a greedy
+answer after such a prompt may differ between these placements, and between chunk sizes. Over equal chunks
+two cards and one gave the same bits.
 
 The full Q2_K_M model with the Q4_0 table produced the same total negative log-likelihood,
 379.2275899511633, on one RTX 3090 with host experts and on four that divide the experts, across 135
@@ -236,6 +245,26 @@ tokens after a prompt of 4,066 or 64,068 tokens. One card keeps the routed exper
 |---:|---:|---:|---:|---:|
 | 1 | 899 tok/s | 27.3 tok/s | 1,020 tok/s | 23.8 tok/s |
 | 4 | 1,500 tok/s | 47.6 tok/s | 1,530 tok/s | 45.1 tok/s |
+
+[Prompt spans](#serving-and-placements) with the same artifact on an RTX 4090 (24 GB, 450 W, PCIe 4.0
+x16, driver 595.112.13, CUDA 13.4) with an EPYC 7502 and 251 GB of RAM, December 26, 2026:
+`ninfer-serve --max-context 70000 --max-concurrency 1`, one greedy request of 128 tokens a cell, one
+run. Release 2026-12-26.8 ran the prompts chunk by chunk and gave the same answers.
+
+| Experts | Prompt | First token before | With spans | Prefill before | With spans |
+|---|---:|---:|---:|---:|---:|
+| `host` | 3,682 | 3.3 s | 1.9 s | 1,130 tok/s | 1,980 tok/s |
+| `host` | 14,275 | 10.0 s | 5.4 s | 1,430 tok/s | 2,630 tok/s |
+| `host` | 56,931 | 36.2 s | 21.7 s | 1,570 tok/s | 2,620 tok/s |
+| `host`, `--expert-cache-mib 4096` | 56,931 | 40.7 s | 20.3 s | 1,400 tok/s | 2,810 tok/s |
+| `disk`, the file in the page cache | 56,961 | 79.3 s | 21.9 s | 719 tok/s | 2,600 tok/s |
+
+Decode keeps its rate: the two builds in turn gave 22.3 to 23.8 and 22.3 to 24.0 tok/s after 3,700
+tokens with `host`. The log probabilities of 14,418 tokens in windows of 12,288 have the same sum
+with and without spans, 45253.24294351161. A span holds up the other requests for longer than a
+chunk: with two clients, the longest pause of a stream grew from 1.6 to 6.3 s while the other
+request read 48,000 tokens. All pauses above 200 ms together fell from 31.6 to 16.6 s, and that
+request's first token came after 45 s instead of 66 s.
 
 AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25` (384 of 512 experts a block, 139,749,200,640 bytes with its FP8
 Engram table) on an RTX 4090 (450 W, driver 620.73, CUDA 13.4) with 385 GB of RAM, December 23, 2026:

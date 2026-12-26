@@ -7,12 +7,15 @@
 #include "core/host_copy.h"
 #include "core/image_blocks.h"
 #include "core/pinned_memory.h"
+#include "core/prompt_span.h"
 #include "core/qtype.h"
+#include "core/vmm.h"
 #include "core/weight_view.h"
 #include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
 #include "models/expert_bank_formats.h"
 #include "models/kv_page_pool.h"
+#include "models/score_rows.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/ngram_rows.h"
@@ -44,6 +47,8 @@ constexpr std::size_t kAlign = 256;
 constexpr int kMaxDecodeGraphT = 8;
 // The widest call whose attention splits each head's keys over several blocks.
 constexpr int kSplitTokens = 8;
+// The most prompt chunks a span runs block by block (Executor::prompt_step).
+constexpr std::uint32_t kSpanChunks = 8;
 
 constexpr int attention_splits(bool sliding) { return sliding ? 8 : 16; }
 
@@ -243,6 +248,12 @@ struct Executor::Impl {
     std::unique_ptr<CpuExperts> cpu_experts;
     std::unique_ptr<ExpertDelivery> delivery;
     DeviceBuffer d_cpu_input_buf;
+    // Prompt spans (forward_span): the most tokens the staging takes for one (0: spans off), the
+    // planned span (0: off), and its rows' memory, borrowed from an elastic expert cache for each
+    // span or else kept in span_rows.
+    std::uint32_t span_capacity = 0, span_tokens = 0;
+    bool span_borrow = false;
+    DeviceBuffer span_rows;
 
     // Workspace buffers (sized for max_T = prefill_chunk)
     int max_t = 0;
@@ -360,6 +371,11 @@ struct Executor::Impl {
         }
         max_t     = static_cast<int>(std::max<std::uint32_t>(options.prefill_chunk,
                                                              options.sequences));
+        if (model.expert_residency() != ExpertResidency::Device && options.prefill_chunk > 64) {
+            span_capacity = std::uint32_t(std::min<std::uint64_t>(
+                options.max_context, std::uint64_t(kSpanChunks) * options.prefill_chunk));
+            if (span_capacity <= options.prefill_chunk) { span_capacity = 0; }
+        }
         lat_dim   = static_cast<int>(cfg.kv_latent_dim());
         swa_ring  = static_cast<int>(cfg.sliding_window +
                                      std::max<std::uint32_t>(options.prefill_chunk,
@@ -610,9 +626,10 @@ struct Executor::Impl {
                 std::make_unique<qwen4_exp::NgramTableReader>(*options.engram_table, options.engram_read);
             engram_row_bytes = options.engram_table->row_bytes;
             const std::size_t max_rows = std::size_t(max_t) * hasher->rows_per_token();
-            h_engram_ids.resize(max_rows);
-            h_engram_raw   = std::make_unique<PinnedHostBuffer>(max_rows * engram_row_bytes);
-            h_engram_valid = std::make_unique<PinnedHostBuffer>(std::size_t(max_t));
+            const std::size_t staged   = std::size_t(staging_tokens()) * hasher->rows_per_token();
+            h_engram_ids.resize(staged);
+            h_engram_raw   = std::make_unique<PinnedHostBuffer>(staged * engram_row_bytes);
+            h_engram_valid = std::make_unique<PinnedHostBuffer>(std::size_t(staging_tokens()));
             d_engram_raw   = DeviceBuffer(max_rows * engram_row_bytes);
             d_engram_valid = DeviceBuffer(std::size_t(max_t));
         }
@@ -734,7 +751,8 @@ struct Executor::Impl {
         if (!output_head.is_bf16) {
             d_logits_tmp = alloc(std::size_t(kLogitTmpChunk) * cfg.vocab_size * 4);
         }
-        h_meta = std::make_unique<PinnedHostBuffer>(std::size_t(max_t) * 3 * sizeof(std::int32_t));
+        h_meta = std::make_unique<PinnedHostBuffer>(std::size_t(staging_tokens()) * 3 *
+                                                    sizeof(std::int32_t));
         staged = std::make_unique<CudaCompletionEvent>(device);
 
         // Expert-parallel per-rank scratch (zero dynamic allocations during execution)
@@ -802,6 +820,10 @@ struct Executor::Impl {
             dopts.top_k         = cfg.top_k_experts;
             dopts.cache_bytes   = options.expert_cache_bytes;
             dopts.disk          = options.expert_disk;
+            dopts.keep_free_bytes = kKeepFree;
+            // A prompt span borrows its rows from the automatic cache.
+            dopts.elastic = span_capacity != 0 && !options.expert_cache_bytes &&
+                            vmm::granularity(device.rank(0).device) != 0;
             if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
                 cpu_experts = std::make_unique<CpuExperts>(
                     std::move(cpu_layers), lat, width, int(cfg.top_k_experts), cfg.swiglu_limit);
@@ -818,6 +840,11 @@ struct Executor::Impl {
                 d_cpu_input_buf = alloc(cpu_experts->input_bytes());
             }
             dopts.residents = expert_residents(model.storage_stats().device_bytes(0));
+            span_tokens     = plan_span(dopts.elastic);
+            span_borrow     = dopts.elastic && span_tokens != 0;
+            if (span_tokens != 0 && !span_borrow) {
+                span_rows = alloc(span_layout(span_tokens).bytes);
+            }
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(del_layers), dopts);
         }
@@ -825,6 +852,61 @@ struct Executor::Impl {
         if (engram_reader && model.expert_residency() != ExpertResidency::Disk) {
             (void)engram_reader->warm(qwen4_exp::NgramTableReader::kWarmReserve);
         }
+    }
+
+    // The tokens the staging buffers in host memory hold: a call's or a prompt span's.
+    [[nodiscard]] std::uint32_t staging_tokens() const {
+        return std::max(std::uint32_t(max_t), span_capacity);
+    }
+
+    // A span of n tokens' rows between blocks: the residual streams (FP32), then its Engram rows as
+    // the table stores them, which tokens have them, and the tokens and positions.
+    struct SpanLayout {
+        std::size_t engram = 0, valid = 0, tokens = 0, positions = 0, bytes = 0;
+    };
+
+    [[nodiscard]] SpanLayout span_layout(std::size_t n) const {
+        SpanLayout at;
+        const std::size_t rows = hasher ? n * hasher->rows_per_token() * engram_row_bytes : 0;
+        at.engram    = round_up(n * cfg.hc_mult * cfg.hidden_size * sizeof(float), kAlign);
+        at.valid     = at.engram + round_up(rows, kAlign);
+        at.tokens    = at.valid + round_up(n, kAlign);
+        at.positions = at.tokens + round_up(n * sizeof(std::int32_t), kAlign);
+        at.bytes     = at.positions + round_up(n * sizeof(std::int32_t), kAlign);
+        return at;
+    }
+
+    // The device memory the expert cache leaves free, and what a span leaves of it for the kernels
+    // CUDA loads at their first launch.
+    static constexpr std::size_t kKeepFree      = std::size_t(512) << 20;
+    static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
+
+    // The tokens of a prompt span (0: spans off), before the delivery takes the device's memory:
+    // with host or disk experts, the most chunks (kSpanChunks, 4 or 2, within max_context) whose
+    // rows fit the device beside two whole-layer banks and save more copies than they cost
+    // (core/prompt_span.h).
+    [[nodiscard]] std::uint32_t plan_span(bool elastic) const {
+        if (span_capacity == 0) { return 0; }
+        std::size_t free = 0, total = 0;
+        check_cuda(cudaMemGetInfo(&free, &total), "free memory");
+        std::uint64_t bank = 0;
+        for (const auto& layer : model.expert_banks()) {
+            bank = std::max(bank, all_expert_bytes(std::span(&layer, 1)));
+        }
+        const std::uint64_t fixed = kKeepFree + 2 * bank + options.expert_cache_bytes.value_or(0);
+        if (free <= fixed) { return 0; }
+        const PromptSpanMemory memory =
+            span_memory(elastic, options.expert_cache_bytes, free - fixed,
+                        all_expert_bytes(model.expert_banks()));
+        for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
+            const std::uint32_t tokens = std::min(span_capacity, chunks * options.prefill_chunk);
+            if (tokens <= options.prefill_chunk) { continue; }
+            if (span_pays(memory, span_layout(tokens).bytes,
+                          (tokens - 1) / options.prefill_chunk)) {
+                return tokens;
+            }
+        }
+        return 0;
     }
 
     // Refuses a start that leaves the first device less than its CUDA graphs and the kernels loaded
@@ -1142,10 +1224,66 @@ struct Executor::Impl {
         return (int(cfg.index_topk) / kpool - (cfg.index_select_tail ? 1 : 0) + 1) * kpool;
     }
 
+    // The rows of a call, or of one chunk of a prompt span, as run_block() reads and writes them.
+    struct BlockRows {
+        int tokens                    = 0;
+        float* h                      = nullptr; // [tokens][hc][H], the residual streams
+        const std::int32_t* positions = nullptr;
+        const std::int32_t* sequences = nullptr; // null: every row is sequence `sequence`'s
+        const std::int32_t* slots     = nullptr;
+        int sequence                  = 0;
+        int first_position            = -1;
+        bool prompt                   = false;
+        // The Engram rows [engram block][engram_tokens][column] from this chunk's first token of
+        // block 0 on, and which of the chunk's tokens have them.
+        const std::uint8_t* engram       = nullptr;
+        std::size_t engram_tokens        = 0;
+        const std::uint8_t* engram_valid = nullptr;
+    };
+
     // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*)
     void execute_body(int T, int single_seq, bool multi_seq, int logit_rows,
                       const std::int32_t* slots_override, bool is_prefill, int logit_dst_row = 0,
                       int first_position = -1) {
+        const BlockRows rows{
+            .tokens         = T,
+            .h              = static_cast<float*>(d_h.p),
+            .positions      = static_cast<const std::int32_t*>(d_positions.p),
+            .sequences      = multi_seq ? static_cast<const std::int32_t*>(d_sequences.p) : nullptr,
+            .slots          = slots_override,
+            .sequence       = single_seq,
+            .first_position = first_position,
+            .prompt         = is_prefill,
+            .engram         = static_cast<const std::uint8_t*>(d_engram_raw.p),
+            .engram_tokens  = std::size_t(T),
+            .engram_valid   = static_cast<const std::uint8_t*>(d_engram_valid.p)};
+        embed(static_cast<const std::int32_t*>(d_tokens.p), T, rows.h);
+        for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) { run_block(il, rows); }
+        if (logit_rows > 0) { head(rows.h, T, logit_rows, logit_dst_row); }
+    }
+
+    // Token embeddings -> stream 0, then replicated across the streams.
+    void embed(const std::int32_t* tokens, int T, float* h) {
+        const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
+        ops::detail::table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H, stream);
+        kernels::expand_streams(h, T, S, H, stream);
+    }
+
+    // Output iHC collapse + final norm + output head for the last `logit_rows` of the T rows at h.
+    void head(const float* h, int T, int logit_rows, int logit_dst_row) {
+        const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
+        kernels::ihc_head_norm(h + std::int64_t(T - logit_rows) * S * H, hc_head_fn, hc_head_scale,
+                               hc_head_base, final_norm, static_cast<float*>(d_hc_scratch.p),
+                               logit_rows, S, H, cfg.rms_norm_eps, cfg.hc_eps,
+                               static_cast<__nv_bfloat16*>(d_head_in.p), nullptr, stream);
+        project_bf16(output_head, static_cast<const __nv_bfloat16*>(d_head_in.p), logit_rows,
+                     static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
+                         std::int64_t(logit_dst_row) * cfg.vocab_size);
+    }
+
+    // Block `il` over a call's rows, whose other buffers hold nothing between blocks.
+    void run_block(std::uint32_t il, const BlockRows& rows) {
+        const int T              = rows.tokens;
         const int H       = int(cfg.hidden_size);
         const int S       = int(cfg.hc_mult);
         const int kv_l    = int(cfg.kv_lora_rank);
@@ -1157,439 +1295,401 @@ struct Executor::Impl {
         const int kpool   = int(cfg.index_kpool);
         const int lat     = int(cfg.expert_latent_size);
         const int top_k   = int(cfg.top_k_experts);
-        const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
-        const auto* d_seq = multi_seq ? static_cast<const std::int32_t*>(d_sequences.p) : nullptr;
-        auto* h_ptr       = static_cast<float*>(d_h.p);
+        const auto* d_pos        = rows.positions;
+        const auto* d_seq        = rows.sequences;
+        const int single_seq     = rows.sequence;
+        const int first_position = rows.first_position;
+        auto* h_ptr              = rows.h;
         // A prompt's run of one sequence, whose attention and indexer run as matrix products.
         const bool prompt_run = T > kSplitTokens && first_position >= 0;
+        const bool offload    = delivery != nullptr;
+        const auto& pl        = layers[il];
 
-        // 1. Token embeddings -> stream 0, then replicate across S streams
-        ops::detail::table_rows(token_embedding.w, static_cast<const std::int32_t*>(d_tokens.p), T,
-                                h_ptr, std::int64_t(S) * H, stream);
-        kernels::expand_streams(h_ptr, T, S, H, stream);
-
-        // 2. Layers
-        const bool offload = delivery != nullptr;
-        for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
-            const auto& pl = layers[il];
-
-            // 2a. Engram
-            if (pl.engram_idx >= 0 && engram_reader != nullptr) {
-                const int n_cols = int(cfg.engram.columns());
-                const int hd     = int(cfg.engram.head_dim);
-                const std::size_t blk_stride =
-                    std::size_t(cfg.engram.layers.size()) * n_cols * engram_row_bytes;
-                // Extract this block's rows from [T][n_e][n_cols] -> contiguous [T][n_cols]
-                // Note: for multi-engram layers, pack layer-major in prepare_engram()!
-                const std::uint8_t* raw_layer =
-                    static_cast<const std::uint8_t*>(d_engram_raw.p) +
-                    std::size_t(pl.engram_idx) * T * n_cols * engram_row_bytes;
-                (void)blk_stride;
-                // d_eng_kv holds the decoded rows until the projection writes it.
-                Tensor decoded(d_eng_kv.p, DType::FP32, {n_cols * hd, T});
-                ops::ngram_embed_rows(Tensor(const_cast<std::uint8_t*>(raw_layer), DType::U8,
-                                             {int(engram_row_bytes), n_cols * T}),
-                                      options.engram_format, n_cols, decoded, stream);
-                kernels::engram_norm(static_cast<const float*>(d_eng_kv.p), T, n_cols, hd,
-                                     pl.eng_lookup_norm,
-                                     static_cast<const std::uint8_t*>(d_engram_valid.p),
-                                     static_cast<__nv_bfloat16*>(d_eng_rows.p), stream);
-                project_f32(pl.eng_kv, static_cast<const __nv_bfloat16*>(d_eng_rows.p), T,
-                            static_cast<float*>(d_eng_kv.p));
-                kernels::engram_apply(
-                    {h_ptr, static_cast<const float*>(d_eng_kv.p), pl.eng_kv_b, pl.eng_gate,
-                     pl.eng_pre_gamma, pl.eng_hc_scale,
-                     static_cast<const std::uint8_t*>(d_engram_valid.p), T, S, H},
-                    stream);
-            }
-
-            // 2b. Attention iHC pre + input_norm
-            kernels::ihc_mix_split(
-                {h_ptr, pl.hc_attn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H,
-                 pl.hc_attn.scale, pl.hc_attn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
-                 static_cast<float*>(d_pre.p), static_cast<float*>(d_post.p)},
-                stream);
-            kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.input_norm, T, S, H,
-                                  cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
-                                  static_cast<float*>(d_norm_f32.p), stream);
-
-            // 2c. Gated MLA + Sinks (SWA or Sparse)
-            const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
-            const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
-            const float* freq    = static_cast<const float*>(pl.is_swa ? freq_swa.p : freq_sparse.p);
-
-            project_f32(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p));
-            kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank,
-                              int(cfg.q_lora_rank), T, pl.q_a_norm, cfg.rms_norm_eps,
-                              static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
-            project_f32(pl.q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
-                        static_cast<float*>(d_q_b.p));
-            kernels::split_rotate_q(static_cast<const float*>(d_q_b.p), T, pl.heads, qk_n, qk_r,
-                                    d_pos, freq, static_cast<__nv_bfloat16*>(d_q_nope_bf16.p),
-                                    static_cast<float*>(d_q_pe.p), stream);
-
-            // Absorbed q_nope: [T][heads][qk_n] @ k_b[heads][kv_l][qk_n].T -> [T][heads][kv_l]
-            const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.k_b);
-            kernels::batched_head_gemm_bf16_f32(
-                T, pl.heads, kv_l, qk_n, static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
-                pl.heads * qk_n, kb_bf16, static_cast<float*>(d_q_abs.p), kv_l, pl.heads * kv_l,
-                stream);
-            kernels::pack_absorbed_q(static_cast<const float*>(d_q_abs.p),
-                                     static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
-                                     static_cast<__half*>(d_q_packed.p), stream);
-
-            // KV latent -> cache
-            project_f32(pl.kv_a_mqa, cur_bf16, T, static_cast<float*>(d_kv_pe.p));
-            __half* kv_cache = static_cast<__half*>(
-                pl.is_swa ? swa_caches[pl.swa_idx].p : sparse_caches[pl.sparse_idx].p);
-            const std::int64_t kv_seq_stride =
-                std::int64_t(pl.is_swa ? swa_ring : int(options.max_context)) * lat_dim;
-            kernels::mla_kv_post(
-                {static_cast<const float*>(d_kv_pe.p), T, kv_l, qk_r, pl.kv_a_norm,
-                 cfg.rms_norm_eps, d_pos, slots_override, freq, kv_cache, kv_seq_stride, d_seq,
-                 single_seq, pl.is_swa ? swa_ring : 0},
-                stream);
-
-            // Sparse indexer
-            if (!pl.is_swa) {
-                const int si = pl.sparse_idx;
-                project_f32(pl.idx_q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
-                            static_cast<float*>(d_idx_q.p));
-                kernels::rotate_heads_f32(static_cast<float*>(d_idx_q.p), T, idx_h, idx_d, qk_r,
-                                          d_pos, freq, stream);
-                project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p));
-                kernels::rms_rows(static_cast<const float*>(d_idx_k.p), idx_d, idx_d, T,
-                                  pl.idx_k_norm, cfg.rms_norm_eps, nullptr,
-                                  static_cast<float*>(d_idx_k.p), stream);
-                kernels::gemm_f32(idx_d, T, idx_d, pl.idx_comp_value,
-                                  static_cast<const float*>(d_idx_k.p),
-                                  static_cast<float*>(d_idx_iv.p), stream);
-                kernels::gemm_f32(idx_d, T, idx_d, pl.idx_comp_gate,
-                                  static_cast<const float*>(d_idx_k.p),
-                                  static_cast<float*>(d_idx_ig.p), stream);
-                kernels::indexer_pool_update(
-                    {static_cast<const float*>(d_idx_iv.p), static_cast<const float*>(d_idx_ig.p),
-                     T, idx_d, qk_r, kpool, tail_ring, d_pos, d_seq, single_seq, pl.idx_comp_ape,
-                     pl.idx_comp_norm, cfg.rms_norm_eps, freq,
-                     static_cast<float*>(tail_iv[si].p), static_cast<float*>(tail_ig[si].p),
-                     std::int64_t(tail_ring) * idx_d, static_cast<__half*>(pool_caches[si].p),
-                     std::int64_t(max_pools) * idx_d},
-                    stream);
-                kernels::gemm_f32(idx_h, T, H, pl.idx_proj, cur_f32, static_cast<float*>(d_idx_w.p),
+        // 2a. Engram
+        if (pl.engram_idx >= 0 && engram_reader != nullptr) {
+            const int n_cols              = int(cfg.engram.columns());
+            const int hd                  = int(cfg.engram.head_dim);
+            const std::uint8_t* raw_layer = rows.engram + std::size_t(pl.engram_idx) *
+                                                              rows.engram_tokens * n_cols *
+                                                              engram_row_bytes;
+            // d_eng_kv holds the decoded rows until the projection writes it.
+            Tensor decoded(d_eng_kv.p, DType::FP32, {n_cols * hd, T});
+            ops::ngram_embed_rows(Tensor(const_cast<std::uint8_t*>(raw_layer), DType::U8,
+                                         {int(engram_row_bytes), n_cols * T}),
+                                  options.engram_format, n_cols, decoded, stream);
+            kernels::engram_norm(static_cast<const float*>(d_eng_kv.p), T, n_cols, hd,
+                                 pl.eng_lookup_norm, rows.engram_valid,
+                                 static_cast<__nv_bfloat16*>(d_eng_rows.p), stream);
+            project_f32(pl.eng_kv, static_cast<const __nv_bfloat16*>(d_eng_rows.p), T,
+                        static_cast<float*>(d_eng_kv.p));
+            kernels::engram_apply({h_ptr, static_cast<const float*>(d_eng_kv.p), pl.eng_kv_b,
+                                   pl.eng_gate, pl.eng_pre_gamma, pl.eng_hc_scale,
+                                   rows.engram_valid, T, S, H},
                                   stream);
-                const float w_scale = 1.0F / std::sqrt(float(idx_d * idx_h));
-                const kernels::IndexerScoreArgs score{static_cast<const float*>(d_idx_q.p),
-                                                      static_cast<const float*>(d_idx_w.p),
-                                                      w_scale,
-                                                      T,
-                                                      idx_h,
-                                                      idx_d,
-                                                      kpool,
-                                                      max_pools,
-                                                      d_pos,
-                                                      d_seq,
-                                                      single_seq,
-                                                      static_cast<const __half*>(pool_caches[si].p),
-                                                      std::int64_t(max_pools) * idx_d,
-                                                      static_cast<float*>(d_idx_scores.p)};
-                if (prompt_run) {
-                    kernels::indexer_prompt_scores(score, first_position,
-                                                   std::clamp(dense_below() - first_position, 0, T),
-                                                   d_attn_v.p, d_attn_v.bytes, stream);
-                } else {
-                    kernels::indexer_scores(score, stream);
-                }
-                kernels::indexer_select_pools(
-                    static_cast<const float*>(d_idx_scores.p), max_pools, T, d_pos, kpool,
-                    int(cfg.index_topk), cfg.index_select_tail,
-                    static_cast<std::int32_t*>(d_vis_pos.p),
-                    static_cast<std::int32_t*>(d_vis_count.p), stream);
-            }
+        }
 
-            // Absorbed MLA attention
+        // 2b. Attention iHC pre + input_norm
+        kernels::ihc_mix_split({h_ptr, pl.hc_attn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H,
+                                pl.hc_attn.scale, pl.hc_attn.base, cfg.rms_norm_eps, cfg.hc_eps,
+                                cfg.hc_magnitude, static_cast<float*>(d_pre.p),
+                                static_cast<float*>(d_post.p)},
+                               stream);
+        kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.input_norm, T, S, H,
+                              cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                              static_cast<float*>(d_norm_f32.p), stream);
+
+        // 2c. Gated MLA + Sinks (SWA or Sparse)
+        const auto* cur_bf16 = static_cast<const __nv_bfloat16*>(d_norm_bf16.p);
+        const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
+        const float* freq    = static_cast<const float*>(pl.is_swa ? freq_swa.p : freq_sparse.p);
+
+        project_f32(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p));
+        kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank, int(cfg.q_lora_rank),
+                          T, pl.q_a_norm, cfg.rms_norm_eps,
+                          static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
+        project_f32(pl.q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
+                    static_cast<float*>(d_q_b.p));
+        kernels::split_rotate_q(static_cast<const float*>(d_q_b.p), T, pl.heads, qk_n, qk_r, d_pos,
+                                freq, static_cast<__nv_bfloat16*>(d_q_nope_bf16.p),
+                                static_cast<float*>(d_q_pe.p), stream);
+
+        // Absorbed q_nope: [T][heads][qk_n] @ k_b[heads][kv_l][qk_n].T -> [T][heads][kv_l]
+        const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.k_b);
+        kernels::batched_head_gemm_bf16_f32(
+            T, pl.heads, kv_l, qk_n, static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
+            pl.heads * qk_n, kb_bf16, static_cast<float*>(d_q_abs.p), kv_l, pl.heads * kv_l,
+            stream);
+        kernels::pack_absorbed_q(static_cast<const float*>(d_q_abs.p),
+                                 static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
+                                 static_cast<__half*>(d_q_packed.p), stream);
+
+        // KV latent -> cache
+        project_f32(pl.kv_a_mqa, cur_bf16, T, static_cast<float*>(d_kv_pe.p));
+        __half* kv_cache = static_cast<__half*>(pl.is_swa ? swa_caches[pl.swa_idx].p
+                                                          : sparse_caches[pl.sparse_idx].p);
+        const std::int64_t kv_seq_stride =
+            std::int64_t(pl.is_swa ? swa_ring : int(options.max_context)) * lat_dim;
+        kernels::mla_kv_post({static_cast<const float*>(d_kv_pe.p), T, kv_l, qk_r, pl.kv_a_norm,
+                              cfg.rms_norm_eps, d_pos, rows.slots, freq, kv_cache, kv_seq_stride,
+                              d_seq, single_seq, pl.is_swa ? swa_ring : 0},
+                             stream);
+
+        // Sparse indexer
+        if (!pl.is_swa) {
+            const int si = pl.sparse_idx;
+            project_f32(pl.idx_q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
+                        static_cast<float*>(d_idx_q.p));
+            kernels::rotate_heads_f32(static_cast<float*>(d_idx_q.p), T, idx_h, idx_d, qk_r, d_pos,
+                                      freq, stream);
+            project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p));
+            kernels::rms_rows(static_cast<const float*>(d_idx_k.p), idx_d, idx_d, T, pl.idx_k_norm,
+                              cfg.rms_norm_eps, nullptr, static_cast<float*>(d_idx_k.p), stream);
+            kernels::gemm_f32(idx_d, T, idx_d, pl.idx_comp_value,
+                              static_cast<const float*>(d_idx_k.p), static_cast<float*>(d_idx_iv.p),
+                              stream);
+            kernels::gemm_f32(idx_d, T, idx_d, pl.idx_comp_gate,
+                              static_cast<const float*>(d_idx_k.p), static_cast<float*>(d_idx_ig.p),
+                              stream);
+            kernels::indexer_pool_update(
+                {static_cast<const float*>(d_idx_iv.p), static_cast<const float*>(d_idx_ig.p), T,
+                 idx_d, qk_r, kpool, tail_ring, d_pos, d_seq, single_seq, pl.idx_comp_ape,
+                 pl.idx_comp_norm, cfg.rms_norm_eps, freq, static_cast<float*>(tail_iv[si].p),
+                 static_cast<float*>(tail_ig[si].p), std::int64_t(tail_ring) * idx_d,
+                 static_cast<__half*>(pool_caches[si].p), std::int64_t(max_pools) * idx_d},
+                stream);
+            kernels::gemm_f32(idx_h, T, H, pl.idx_proj, cur_f32, static_cast<float*>(d_idx_w.p),
+                              stream);
+            const float w_scale = 1.0F / std::sqrt(float(idx_d * idx_h));
+            const kernels::IndexerScoreArgs score{static_cast<const float*>(d_idx_q.p),
+                                                  static_cast<const float*>(d_idx_w.p),
+                                                  w_scale,
+                                                  T,
+                                                  idx_h,
+                                                  idx_d,
+                                                  kpool,
+                                                  max_pools,
+                                                  d_pos,
+                                                  d_seq,
+                                                  single_seq,
+                                                  static_cast<const __half*>(pool_caches[si].p),
+                                                  std::int64_t(max_pools) * idx_d,
+                                                  static_cast<float*>(d_idx_scores.p)};
             if (prompt_run) {
-                kernels::mla_prompt_attention(
-                    {.q              = static_cast<const __half*>(d_q_packed.p),
-                     .tokens         = T,
-                     .heads          = pl.heads,
-                     .kv_lora        = kv_l,
-                     .qk_rope        = qk_r,
-                     .first_position = first_position,
-                     .cache          = kv_cache + std::int64_t(single_seq) * kv_seq_stride,
-                     .ring           = pl.is_swa ? swa_ring : 0,
-                     .window_size    = pl.is_swa ? int(cfg.sliding_window) : 0,
-                     .dense_below    = pl.is_swa ? 0 : dense_below(),
-                     .vis_pos = pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
-                     .vis_count =
-                         pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
-                     .top_k = pl.is_swa ? 0 : int(cfg.index_topk),
-                     .sinks = pl.sinks,
-                     .scale = 1.0F / std::sqrt(float(cfg.qk_head_dim())),
-                     .out   = static_cast<__nv_bfloat16*>(d_attn_lat.p)},
-                    d_attn_v.p, d_attn_v.bytes, stream);
+                kernels::indexer_prompt_scores(score, first_position,
+                                               std::clamp(dense_below() - first_position, 0, T),
+                                               d_attn_v.p, d_attn_v.bytes, stream);
             } else {
-                kernels::mla_attention(
-                    {static_cast<const __half*>(d_q_packed.p),
-                     T,
-                     pl.heads,
-                     kv_l,
-                     qk_r,
-                     d_pos,
-                     d_seq,
-                     single_seq,
-                     kv_cache,
-                     kv_seq_stride,
-                     pl.is_swa ? swa_ring : 0,
-                     pl.is_swa ? int(cfg.sliding_window) : 0,
-                     pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
-                     pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
-                     int(cfg.index_topk),
-                     pl.sinks,
-                     1.0F / std::sqrt(float(cfg.qk_head_dim())),
-                     T <= kSplitTokens ? attention_splits(pl.is_swa) : 1,
-                     static_cast<float*>(d_attn_partial.p),
-                     static_cast<__nv_bfloat16*>(d_attn_lat.p)},
-                    stream);
+                kernels::indexer_scores(score, stream);
             }
+            kernels::indexer_select_pools(static_cast<const float*>(d_idx_scores.p), max_pools, T,
+                                          d_pos, kpool, int(cfg.index_topk), cfg.index_select_tail,
+                                          static_cast<std::int32_t*>(d_vis_pos.p),
+                                          static_cast<std::int32_t*>(d_vis_count.p), stream);
+        }
 
-            // Project latent value output: [T][heads][kv_l] @ v_b[heads][v_dim][kv_l].T -> [T][heads][v_dim]
-            const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.v_b);
-            kernels::batched_head_gemm_bf16_f32(
-                T, pl.heads, v_dim, kv_l, static_cast<const __nv_bfloat16*>(d_attn_lat.p), kv_l,
-                pl.heads * kv_l, vb_bf16, static_cast<float*>(d_attn_v.p), v_dim, pl.heads * v_dim,
+        // Absorbed MLA attention
+        if (prompt_run) {
+            kernels::mla_prompt_attention(
+                {.q              = static_cast<const __half*>(d_q_packed.p),
+                 .tokens         = T,
+                 .heads          = pl.heads,
+                 .kv_lora        = kv_l,
+                 .qk_rope        = qk_r,
+                 .first_position = first_position,
+                 .cache          = kv_cache + std::int64_t(single_seq) * kv_seq_stride,
+                 .ring           = pl.is_swa ? swa_ring : 0,
+                 .window_size    = pl.is_swa ? int(cfg.sliding_window) : 0,
+                 .dense_below    = pl.is_swa ? 0 : dense_below(),
+                 .vis_pos   = pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
+                 .vis_count = pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
+                 .top_k     = pl.is_swa ? 0 : int(cfg.index_topk),
+                 .sinks     = pl.sinks,
+                 .scale     = 1.0F / std::sqrt(float(cfg.qk_head_dim())),
+                 .out       = static_cast<__nv_bfloat16*>(d_attn_lat.p)},
+                d_attn_v.p, d_attn_v.bytes, stream);
+        } else {
+            kernels::mla_attention(
+                {static_cast<const __half*>(d_q_packed.p),
+                 T,
+                 pl.heads,
+                 kv_l,
+                 qk_r,
+                 d_pos,
+                 d_seq,
+                 single_seq,
+                 kv_cache,
+                 kv_seq_stride,
+                 pl.is_swa ? swa_ring : 0,
+                 pl.is_swa ? int(cfg.sliding_window) : 0,
+                 pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_pos.p),
+                 pl.is_swa ? nullptr : static_cast<const std::int32_t*>(d_vis_count.p),
+                 int(cfg.index_topk),
+                 pl.sinks,
+                 1.0F / std::sqrt(float(cfg.qk_head_dim())),
+                 T <= kSplitTokens ? attention_splits(pl.is_swa) : 1,
+                 static_cast<float*>(d_attn_partial.p),
+                 static_cast<__nv_bfloat16*>(d_attn_lat.p)},
                 stream);
+        }
 
-            // Output gate + projection + sandwich post_attention_norm + iHC post
-            project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p));
-            kernels::mla_gate_mul(static_cast<const float*>(d_attn_v.p),
-                                  static_cast<const float*>(d_attn_gate.p), T, pl.heads * v_dim,
-                                  static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
-            project_f32(pl.output, static_cast<const __nv_bfloat16*>(d_attn_gated.p), T,
+        // Project latent value output: [T][heads][kv_l] @ v_b[heads][v_dim][kv_l].T ->
+        // [T][heads][v_dim]
+        const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.v_b);
+        kernels::batched_head_gemm_bf16_f32(
+            T, pl.heads, v_dim, kv_l, static_cast<const __nv_bfloat16*>(d_attn_lat.p), kv_l,
+            pl.heads * kv_l, vb_bf16, static_cast<float*>(d_attn_v.p), v_dim, pl.heads * v_dim,
+            stream);
+
+        // Output gate + projection + sandwich post_attention_norm + iHC post
+        project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p));
+        kernels::mla_gate_mul(static_cast<const float*>(d_attn_v.p),
+                              static_cast<const float*>(d_attn_gate.p), T, pl.heads * v_dim,
+                              static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
+        project_f32(pl.output, static_cast<const __nv_bfloat16*>(d_attn_gated.p), T,
+                    static_cast<float*>(d_sub_out.p));
+        kernels::rms_rows(static_cast<const float*>(d_sub_out.p), H, H, T, pl.post_attention_norm,
+                          cfg.rms_norm_eps, nullptr, static_cast<float*>(d_sub_out.p), stream);
+        kernels::ihc_post(h_ptr, static_cast<const float*>(d_sub_out.p),
+                          static_cast<const float*>(d_post.p), T, S, H, stream);
+
+        // 2d. FFN iHC pre + ffn_norm
+        kernels::ihc_mix_split({h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H,
+                                pl.hc_ffn.scale, pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps,
+                                cfg.hc_magnitude, static_cast<float*>(d_pre.p),
+                                static_cast<float*>(d_post.p)},
+                               stream);
+        kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.ffn_norm, T, S, H,
+                              cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
+                              static_cast<float*>(d_norm_f32.p), stream);
+
+        // 2e. Dense MLP (layer 0) or Latent MoE (layers 1..N-1)
+        if (pl.is_dense) {
+            project_f32(pl.mlp_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p));
+            project_f32(pl.mlp_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p));
+            kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
+                            static_cast<const float*>(d_mlp_up.p), T, int(cfg.intermediate_size),
+                            static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
+            project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
                         static_cast<float*>(d_sub_out.p));
-            kernels::rms_rows(static_cast<const float*>(d_sub_out.p), H, H, T,
-                              pl.post_attention_norm, cfg.rms_norm_eps, nullptr,
-                              static_cast<float*>(d_sub_out.p), stream);
-            kernels::ihc_post(h_ptr, static_cast<const float*>(d_sub_out.p),
-                              static_cast<const float*>(d_post.p), T, S, H, stream);
+        } else {
+            // Router (FP32) + sigmoid + bias + top-16
+            kernels::gemm_f32(int(cfg.num_experts), T, H, pl.router, cur_f32,
+                              static_cast<float*>(d_router_lg.p), stream);
+            ExpertRouteBias held_bias{};
+            if (offload && options.expert_route_bias != 0.0F &&
+                (!rows.prompt || options.expert_route_bias_prompts)) {
+                held_bias =
+                    delivery->route_bias(std::size_t(pl.moe_idx), options.expert_route_bias);
+            }
+            kernels::route_sigmoid_bias(static_cast<const float*>(d_router_lg.p), pl.router_bias, T,
+                                        int(cfg.num_experts), top_k, cfg.routed_scaling_factor,
+                                        static_cast<std::int32_t*>(d_exp_ids.p),
+                                        static_cast<float*>(d_exp_wt.p), stream, held_bias);
 
-            // 2d. FFN iHC pre + ffn_norm
-            kernels::ihc_mix_split(
-                {h_ptr, pl.hc_ffn.fn, static_cast<float*>(d_hc_scratch.p), T, S, H, pl.hc_ffn.scale,
-                 pl.hc_ffn.base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude,
-                 static_cast<float*>(d_pre.p), static_cast<float*>(d_post.p)},
-                stream);
-            kernels::ihc_pre_norm(h_ptr, static_cast<const float*>(d_pre.p), pl.ffn_norm, T, S, H,
-                                  cfg.rms_norm_eps, static_cast<__nv_bfloat16*>(d_norm_bf16.p),
-                                  static_cast<float*>(d_norm_f32.p), stream);
-
-            // 2e. Dense MLP (layer 0) or Latent MoE (layers 1..N-1)
-            if (pl.is_dense) {
-                project_f32(pl.mlp_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p));
-                project_f32(pl.mlp_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p));
-                kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
-                                static_cast<const float*>(d_mlp_up.p), T,
-                                int(cfg.intermediate_size),
-                                static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
-                project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
-                            static_cast<float*>(d_sub_out.p));
-            } else {
-                // Router (FP32) + sigmoid + bias + top-16
-                kernels::gemm_f32(int(cfg.num_experts), T, H, pl.router, cur_f32,
-                                  static_cast<float*>(d_router_lg.p), stream);
-                ExpertRouteBias held_bias{};
-                if (offload && options.expert_route_bias != 0.0F &&
-                    (!is_prefill || options.expert_route_bias_prompts)) {
-                    held_bias = delivery->route_bias(std::size_t(pl.moe_idx),
-                                                     options.expert_route_bias);
-                }
-                kernels::route_sigmoid_bias(
-                    static_cast<const float*>(d_router_lg.p), pl.router_bias, T,
-                    int(cfg.num_experts), top_k, cfg.routed_scaling_factor,
-                    static_cast<std::int32_t*>(d_exp_ids.p), static_cast<float*>(d_exp_wt.p),
-                    stream, held_bias);
-
-                // Latent down projection: [T][H] -> [T][exp_lat] BF16 (guarded if needed)
-                project_f32(pl.routed_down, cur_bf16, T, static_cast<float*>(d_routed_in.p));
-                kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p),
-                                     static_cast<__nv_bfloat16*>(d_routed_bf16.p),
-                                     std::int64_t(T) * lat, stream);
-                bool need_guard = false;
-                for (const auto& bank : pl.exp.gate_up_products(1, 1)) {
-                    need_guard = need_guard || (is_gguf(bank.format) &&
-                                                (gguf::vector_activation_f16_sums(bank.type) ||
-                                                 gguf::matrix_activation_f16_sums(bank.type)));
-                }
-                float* exp_guard = nullptr;
-                if (need_guard) {
-                    kernels::guard_columns(static_cast<__nv_bfloat16*>(d_routed_bf16.p), lat, T,
-                                           static_cast<float*>(d_guard_scale.p), stream);
-                    exp_guard = static_cast<float*>(d_guard_scale.p);
-                }
-
-                // Zero fixed-point sums
-                check_cuda(cudaMemsetAsync(d_moe_fixed.p, 0, std::size_t(T) * lat * 8, stream),
-                           "zero moe_fixed");
-                auto* fixed_sums = static_cast<unsigned long long*>(d_moe_fixed.p);
-                const bool wide  = T > 8;
-
-                if (offload) {
-                    const int pairs = T * top_k;
-                    const bool stq  = pl.exp.stq_experts();
-                    const auto* x   = static_cast<const __nv_bfloat16*>(d_routed_bf16.p);
-                    const ops::StqExpertInput stq_x =
-                        stq ? stq_input(pl, 0, x, T, lat, d_mat_act, stream) : ops::StqExpertInput{};
-                    std::vector<ExpertDelivery::Input> cpu_in;
-                    if (cpu_experts != nullptr && !pl.exp.bf16_experts() && !wide && T <= CpuExperts::kMaxTokens &&
-                        cpu_experts->supports(std::size_t(pl.moe_idx))) {
-                        if (stq) {
-                            cpu_in.push_back({stq_x.codes, std::size_t(T) * lat});
-                            cpu_in.push_back({stq_x.scales, std::size_t(T) * sizeof(float)});
-                        } else {
-                            gguf::quantize_vector_activation(
-                                x, lat, T, nullptr, d_cpu_input_buf.p, stream,
-                                gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
-                            cpu_in.push_back(
-                                {d_cpu_input_buf.p,
-                                 cpu_experts->activation_bytes(std::size_t(pl.moe_idx), T)});
-                        }
-                        cpu_in.push_back({d_exp_wt.p, cpu_experts->weight_bytes(T)});
-                        if (!stq) {
-                            cpu_in.push_back({exp_guard ? static_cast<void*>(exp_guard) : d_ones.p,
-                                              CpuExperts::scale_bytes(T)});
-                        }
-                    }
-                    auto call = delivery->begin(std::size_t(pl.moe_idx),
-                                                static_cast<const std::int32_t*>(d_exp_ids.p),
-                                                std::uint32_t(pairs), stream, cpu_in);
-                    const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
-                    const auto* ids    = static_cast<const std::int32_t*>(d_exp_ids.p);
-                    const auto* wt     = static_cast<const float*>(d_exp_wt.p);
-                    if (stq) {
-                        run_stq_experts(pl, 0, tables, ids, wt, stq_x, T, wide, d_moe_route,
-                                        d_mat_act, d_moe_gu_out, d_moe_mid_bf16, d_moe_dn_out,
-                                        fixed_sums, stream, &call);
-                    } else {
-                        run_experts_gpu(pl, tables, ids, wt, x, exp_guard, T, wide, d_moe_route,
-                                        d_mat_act, d_moe_gu_out, d_moe_mid_bf16, d_moe_dn_out,
-                                        fixed_sums, stream, &call);
-                    }
-                    if (call.products != nullptr) {
-                        kernels::add_fixed(fixed_sums, call.products, call.cpu,
-                                           std::int64_t(T) * lat, stream);
-                    }
-                } else if (model.expert_parallel()) {
-                    const int pairs         = T * top_k;
-                    const ExpertInput input = expert_input(T);
-                    auto* pack              = static_cast<std::byte*>(expert_pack.p);
-                    const auto put = [&](std::size_t at, const void* from, std::size_t bytes) {
-                        check_cuda(cudaMemcpyAsync(pack + at, from, bytes, cudaMemcpyDeviceToDevice,
-                                                   stream),
-                                   "expert input");
-                    };
-                    put(0, d_routed_bf16.p, std::size_t(T) * lat * 2);
-                    put(input.ids, d_exp_ids.p, std::size_t(pairs) * 4);
-                    put(input.weights, d_exp_wt.p, std::size_t(pairs) * 4);
-                    if (exp_guard != nullptr) { put(input.guard, exp_guard, std::size_t(T) * 4); }
-                    const std::size_t part = std::size_t(T) * lat * 8;
-                    const std::size_t slot = expert_exchange->send(pack, input.bytes, stream);
-                    for (std::size_t r = 1; r < device.size(); ++r) {
-                        RankBinding bind(device, r);
-                        cudaStream_t rst = device.rank(r).stream;
-                        auto* in         = static_cast<std::byte*>(
-                            expert_exchange->receive(r, input.bytes, slot, rst));
-                        auto* ids   = reinterpret_cast<std::int32_t*>(in + input.ids);
-                        auto* fixed = static_cast<unsigned long long*>(expert_exchange->part(r));
-                        check_cuda(cudaMemsetAsync(fixed, 0, part, rst), "zero a rank's sums");
-                        gguf::moe_keep_experts(ids, pairs,
-                                               static_cast<const std::int32_t*>(pl.rank_held[r].p),
-                                               ids, rst);
-                        run_experts_gpu(pl, static_cast<const void* const*>(pl.rank_tables[r].p),
-                                        ids, reinterpret_cast<const float*>(in + input.weights),
-                                        reinterpret_cast<const __nv_bfloat16*>(in),
-                                        exp_guard != nullptr
-                                            ? reinterpret_cast<const float*>(in + input.guard)
-                                            : nullptr,
-                                        T, wide, rank_route[r], rank_act[r], rank_gu[r],
-                                        rank_mid[r], rank_dn[r], fixed, rst, nullptr, r);
-                        expert_exchange->reply(r, part, slot, rst);
-                    }
-                    auto* ids = static_cast<std::int32_t*>(own_ids.p);
-                    gguf::moe_keep_experts(static_cast<const std::int32_t*>(d_exp_ids.p), pairs,
-                                           static_cast<const std::int32_t*>(pl.rank_held[0].p), ids,
-                                           stream);
-                    run_experts_gpu(pl, static_cast<const void* const*>(pl.rank_tables[0].p), ids,
-                                    static_cast<const float*>(d_exp_wt.p),
-                                    static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard,
-                                    T, wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
-                                    d_moe_dn_out, fixed_sums, stream);
-                    std::vector<const unsigned long long*> parts;
-                    for (void* received : expert_exchange->collect(stream)) {
-                        parts.push_back(static_cast<const unsigned long long*>(received));
-                    }
-                    gguf::add_fixed_parts(fixed_sums, parts.data(), int(parts.size()),
-                                          std::int64_t(T) * lat, stream);
-                } else {
-                    run_experts_gpu(pl, static_cast<const void* const*>(pl.exp_tables.p),
-                                    static_cast<const std::int32_t*>(d_exp_ids.p),
-                                    static_cast<const float*>(d_exp_wt.p),
-                                    static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard,
-                                    T, wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
-                                    d_moe_dn_out, fixed_sums, stream);
-                }
-
-                // Convert fixed sums -> FP32 -> BF16 -> routed_up
-                kernels::moe_combine_replace(static_cast<float*>(d_moe_lat_f32.p), T, lat, nullptr,
-                                             nullptr, top_k, fixed_sums, stream);
-                kernels::f32_to_bf16(static_cast<const float*>(d_moe_lat_f32.p),
-                                     static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p),
-                                     std::int64_t(T) * lat, stream);
-                project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), T,
-                            static_cast<float*>(d_moe_up_f32.p));
-
-                // Shared expert (unclamped SwiGLU)
-                project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p));
-                project_f32(pl.shared_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p));
-                kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
-                                static_cast<const float*>(d_mlp_up.p), T,
-                                int(cfg.shared_intermediate()),
-                                static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
-                project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
-                            static_cast<float*>(d_shared_f32.p));
-
-                kernels::add_f32(static_cast<float*>(d_moe_up_f32.p),
-                                 static_cast<const float*>(d_shared_f32.p), std::int64_t(T) * H,
-                                 stream);
-                check_cuda(cudaMemcpyAsync(d_sub_out.p, d_moe_up_f32.p,
-                                           std::size_t(T) * H * 4, cudaMemcpyDeviceToDevice,
-                                           stream),
-                           "copy moe out");
+            // Latent down projection: [T][H] -> [T][exp_lat] BF16 (guarded if needed)
+            project_f32(pl.routed_down, cur_bf16, T, static_cast<float*>(d_routed_in.p));
+            kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p),
+                                 static_cast<__nv_bfloat16*>(d_routed_bf16.p),
+                                 std::int64_t(T) * lat, stream);
+            bool need_guard = false;
+            for (const auto& bank : pl.exp.gate_up_products(1, 1)) {
+                need_guard = need_guard || (is_gguf(bank.format) &&
+                                            (gguf::vector_activation_f16_sums(bank.type) ||
+                                             gguf::matrix_activation_f16_sums(bank.type)));
+            }
+            float* exp_guard = nullptr;
+            if (need_guard) {
+                kernels::guard_columns(static_cast<__nv_bfloat16*>(d_routed_bf16.p), lat, T,
+                                       static_cast<float*>(d_guard_scale.p), stream);
+                exp_guard = static_cast<float*>(d_guard_scale.p);
             }
 
-            // Sandwich post_ffw_norm + iHC post
-            kernels::rms_rows(static_cast<const float*>(d_sub_out.p), H, H, T, pl.post_ffw_norm,
-                              cfg.rms_norm_eps, nullptr, static_cast<float*>(d_sub_out.p), stream);
-            kernels::ihc_post(h_ptr, static_cast<const float*>(d_sub_out.p),
-                              static_cast<const float*>(d_post.p), T, S, H, stream);
+            // Zero fixed-point sums
+            check_cuda(cudaMemsetAsync(d_moe_fixed.p, 0, std::size_t(T) * lat * 8, stream),
+                       "zero moe_fixed");
+            auto* fixed_sums = static_cast<unsigned long long*>(d_moe_fixed.p);
+            const bool wide  = T > 8;
+
+            if (offload) {
+                const int pairs = T * top_k;
+                const bool stq  = pl.exp.stq_experts();
+                const auto* x   = static_cast<const __nv_bfloat16*>(d_routed_bf16.p);
+                const ops::StqExpertInput stq_x =
+                    stq ? stq_input(pl, 0, x, T, lat, d_mat_act, stream) : ops::StqExpertInput{};
+                std::vector<ExpertDelivery::Input> cpu_in;
+                if (cpu_experts != nullptr && !pl.exp.bf16_experts() && !wide &&
+                    T <= CpuExperts::kMaxTokens && cpu_experts->supports(std::size_t(pl.moe_idx))) {
+                    if (stq) {
+                        cpu_in.push_back({stq_x.codes, std::size_t(T) * lat});
+                        cpu_in.push_back({stq_x.scales, std::size_t(T) * sizeof(float)});
+                    } else {
+                        gguf::quantize_vector_activation(
+                            x, lat, T, nullptr, d_cpu_input_buf.p, stream,
+                            gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
+                        cpu_in.push_back({d_cpu_input_buf.p, cpu_experts->activation_bytes(
+                                                                 std::size_t(pl.moe_idx), T)});
+                    }
+                    cpu_in.push_back({d_exp_wt.p, cpu_experts->weight_bytes(T)});
+                    if (!stq) {
+                        cpu_in.push_back({exp_guard ? static_cast<void*>(exp_guard) : d_ones.p,
+                                          CpuExperts::scale_bytes(T)});
+                    }
+                }
+                auto call          = delivery->begin(std::size_t(pl.moe_idx),
+                                                     static_cast<const std::int32_t*>(d_exp_ids.p),
+                                                     std::uint32_t(pairs), stream, cpu_in);
+                const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
+                const auto* ids    = static_cast<const std::int32_t*>(d_exp_ids.p);
+                const auto* wt     = static_cast<const float*>(d_exp_wt.p);
+                if (stq) {
+                    run_stq_experts(pl, 0, tables, ids, wt, stq_x, T, wide, d_moe_route, d_mat_act,
+                                    d_moe_gu_out, d_moe_mid_bf16, d_moe_dn_out, fixed_sums, stream,
+                                    &call);
+                } else {
+                    run_experts_gpu(pl, tables, ids, wt, x, exp_guard, T, wide, d_moe_route,
+                                    d_mat_act, d_moe_gu_out, d_moe_mid_bf16, d_moe_dn_out,
+                                    fixed_sums, stream, &call);
+                }
+                if (call.products != nullptr) {
+                    kernels::add_fixed(fixed_sums, call.products, call.cpu, std::int64_t(T) * lat,
+                                       stream);
+                }
+            } else if (model.expert_parallel()) {
+                const int pairs         = T * top_k;
+                const ExpertInput input = expert_input(T);
+                auto* pack              = static_cast<std::byte*>(expert_pack.p);
+                const auto put          = [&](std::size_t at, const void* from, std::size_t bytes) {
+                    check_cuda(
+                        cudaMemcpyAsync(pack + at, from, bytes, cudaMemcpyDeviceToDevice, stream),
+                        "expert input");
+                };
+                put(0, d_routed_bf16.p, std::size_t(T) * lat * 2);
+                put(input.ids, d_exp_ids.p, std::size_t(pairs) * 4);
+                put(input.weights, d_exp_wt.p, std::size_t(pairs) * 4);
+                if (exp_guard != nullptr) { put(input.guard, exp_guard, std::size_t(T) * 4); }
+                const std::size_t part = std::size_t(T) * lat * 8;
+                const std::size_t slot = expert_exchange->send(pack, input.bytes, stream);
+                for (std::size_t r = 1; r < device.size(); ++r) {
+                    RankBinding bind(device, r);
+                    cudaStream_t rst = device.rank(r).stream;
+                    auto* in         = static_cast<std::byte*>(
+                        expert_exchange->receive(r, input.bytes, slot, rst));
+                    auto* ids   = reinterpret_cast<std::int32_t*>(in + input.ids);
+                    auto* fixed = static_cast<unsigned long long*>(expert_exchange->part(r));
+                    check_cuda(cudaMemsetAsync(fixed, 0, part, rst), "zero a rank's sums");
+                    gguf::moe_keep_experts(
+                        ids, pairs, static_cast<const std::int32_t*>(pl.rank_held[r].p), ids, rst);
+                    run_experts_gpu(pl, static_cast<const void* const*>(pl.rank_tables[r].p), ids,
+                                    reinterpret_cast<const float*>(in + input.weights),
+                                    reinterpret_cast<const __nv_bfloat16*>(in),
+                                    exp_guard != nullptr
+                                        ? reinterpret_cast<const float*>(in + input.guard)
+                                        : nullptr,
+                                    T, wide, rank_route[r], rank_act[r], rank_gu[r], rank_mid[r],
+                                    rank_dn[r], fixed, rst, nullptr, r);
+                    expert_exchange->reply(r, part, slot, rst);
+                }
+                auto* ids = static_cast<std::int32_t*>(own_ids.p);
+                gguf::moe_keep_experts(static_cast<const std::int32_t*>(d_exp_ids.p), pairs,
+                                       static_cast<const std::int32_t*>(pl.rank_held[0].p), ids,
+                                       stream);
+                run_experts_gpu(pl, static_cast<const void* const*>(pl.rank_tables[0].p), ids,
+                                static_cast<const float*>(d_exp_wt.p),
+                                static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard, T,
+                                wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
+                                d_moe_dn_out, fixed_sums, stream);
+                std::vector<const unsigned long long*> parts;
+                for (void* received : expert_exchange->collect(stream)) {
+                    parts.push_back(static_cast<const unsigned long long*>(received));
+                }
+                gguf::add_fixed_parts(fixed_sums, parts.data(), int(parts.size()),
+                                      std::int64_t(T) * lat, stream);
+            } else {
+                run_experts_gpu(pl, static_cast<const void* const*>(pl.exp_tables.p),
+                                static_cast<const std::int32_t*>(d_exp_ids.p),
+                                static_cast<const float*>(d_exp_wt.p),
+                                static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard, T,
+                                wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
+                                d_moe_dn_out, fixed_sums, stream);
+            }
+
+            // Convert fixed sums -> FP32 -> BF16 -> routed_up
+            kernels::moe_combine_replace(static_cast<float*>(d_moe_lat_f32.p), T, lat, nullptr,
+                                         nullptr, top_k, fixed_sums, stream);
+            kernels::f32_to_bf16(static_cast<const float*>(d_moe_lat_f32.p),
+                                 static_cast<__nv_bfloat16*>(d_moe_lat_bf16.p),
+                                 std::int64_t(T) * lat, stream);
+            project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), T,
+                        static_cast<float*>(d_moe_up_f32.p));
+
+            // Shared expert (unclamped SwiGLU)
+            project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p));
+            project_f32(pl.shared_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p));
+            kernels::swiglu(
+                static_cast<const float*>(d_mlp_gate.p), static_cast<const float*>(d_mlp_up.p), T,
+                int(cfg.shared_intermediate()), static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
+            project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
+                        static_cast<float*>(d_shared_f32.p));
+
+            kernels::add_f32(static_cast<float*>(d_moe_up_f32.p),
+                             static_cast<const float*>(d_shared_f32.p), std::int64_t(T) * H,
+                             stream);
+            check_cuda(cudaMemcpyAsync(d_sub_out.p, d_moe_up_f32.p, std::size_t(T) * H * 4,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "copy moe out");
         }
 
-        // 3. Output iHC collapse + final norm + output head for the last `logit_rows` tokens
-        if (logit_rows > 0) {
-            const int first_row = T - logit_rows;
-            const float* h_tail = h_ptr + std::int64_t(first_row) * S * H;
-            kernels::ihc_head_norm(h_tail, hc_head_fn, hc_head_scale, hc_head_base, final_norm,
-                                   static_cast<float*>(d_hc_scratch.p), logit_rows, S, H,
-                                   cfg.rms_norm_eps, cfg.hc_eps,
-                                   static_cast<__nv_bfloat16*>(d_head_in.p), nullptr, stream);
-            project_bf16(output_head, static_cast<const __nv_bfloat16*>(d_head_in.p), logit_rows,
-                         static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
-                             std::int64_t(logit_dst_row) * cfg.vocab_size);
-        }
+        // Sandwich post_ffw_norm + iHC post
+        kernels::rms_rows(static_cast<const float*>(d_sub_out.p), H, H, T, pl.post_ffw_norm,
+                          cfg.rms_norm_eps, nullptr, static_cast<float*>(d_sub_out.p), stream);
+        kernels::ihc_post(h_ptr, static_cast<const float*>(d_sub_out.p),
+                          static_cast<const float*>(d_post.p), T, S, H, stream);
     }
 
-    // Prepare Engram rows in layer-major [n_e][T][n_cols] layout on device.
-    void prepare_engram(std::span<const std::uint32_t> seqs, std::span<const std::int32_t> toks,
-                        bool advance) {
-        if (engram_reader == nullptr || hasher == nullptr) { return; }
+    // The table rows of `toks` as [engram block][token][column] in h_engram_ids, and which tokens
+    // have them in h_engram_valid.
+    void hash_engram(std::span<const std::uint32_t> seqs, std::span<const std::int32_t> toks,
+                     bool advance) {
         const std::size_t T      = toks.size();
         const std::size_t n_e    = cfg.engram.layers.size();
         const std::size_t n_cols = cfg.engram.columns();
@@ -1604,13 +1704,26 @@ struct Executor::Impl {
                             n_cols * sizeof(std::uint64_t));
             }
         }
-        const std::size_t total_rows = n_e * T * n_cols;
-        engram_reader->read_rows(std::span<const std::uint64_t>(h_engram_ids.data(), total_rows),
-                                 std::span<std::uint8_t>(static_cast<std::uint8_t*>(h_engram_raw->data()),
-                                                         total_rows * engram_row_bytes));
-        check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(),
-                                   total_rows * engram_row_bytes, cudaMemcpyHostToDevice, stream),
+    }
+
+    // Reads `count` of the hashed rows from `first` on and copies them to the same place of `raw`.
+    void read_engram(std::size_t first, std::size_t count, std::uint8_t* raw) {
+        auto* host = static_cast<std::uint8_t*>(h_engram_raw->data()) + first * engram_row_bytes;
+        engram_reader->read_rows(std::span<const std::uint64_t>(h_engram_ids.data() + first, count),
+                                 std::span<std::uint8_t>(host, count * engram_row_bytes));
+        check_cuda(cudaMemcpyAsync(raw + first * engram_row_bytes, host, count * engram_row_bytes,
+                                   cudaMemcpyHostToDevice, stream),
                    "engram raw H2D");
+    }
+
+    // Prepare Engram rows in layer-major [n_e][T][n_cols] layout on device.
+    void prepare_engram(std::span<const std::uint32_t> seqs, std::span<const std::int32_t> toks,
+                        bool advance) {
+        if (engram_reader == nullptr || hasher == nullptr) { return; }
+        const std::size_t T = toks.size();
+        hash_engram(seqs, toks, advance);
+        read_engram(0, T * cfg.engram.layers.size() * cfg.engram.columns(),
+                    static_cast<std::uint8_t*>(d_engram_raw.p));
         check_cuda(cudaMemcpyAsync(d_engram_valid.p, h_engram_valid->data(), T,
                                    cudaMemcpyHostToDevice, stream),
                    "engram valid H2D");
@@ -1634,9 +1747,132 @@ struct Executor::Impl {
         pages->trim(sequence, std::max(tokens, positions.at(sequence)));
     }
 
+    // A prompt span of several chunks, block by block (Executor::prompt_step): every chunk passes a
+    // block before any passes the next, so the block's wide expert calls bring the experts the
+    // cache lacks into one layer bank for every chunk of the span while the delivery fetches the
+    // next block's. The span's residual streams and Engram rows stay between blocks, in memory
+    // borrowed from an elastic expert cache (borrow_span) or else in span_rows. Each chunk's
+    // arithmetic is execute_body()'s for that chunk alone, so a span computes the bits its chunks
+    // would one after another; the logit rows are the last chunk's.
+    void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                      std::uint32_t logit_rows, const ScoreRows& score = {}) {
+        const int n      = int(tokens.size());
+        const int c      = int(score.chunk(options.prefill_chunk, Executor::kMaxLogitRows));
+        const int last_t = n - (n - 1) / c * c;
+        if (std::uint32_t(n) > span_tokens ||
+            logit_rows > std::min(std::uint32_t(last_t), Executor::kMaxLogitRows)) {
+            throw std::invalid_argument("Hy4-Flash forward: invalid prompt span");
+        }
+        device.activate_rank(0);
+        const std::uint32_t pos0 = positions.at(sequence);
+        if (pos0 + tokens.size() > options.max_context) {
+            throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
+        }
+        const SpanLayout layout = span_layout(std::size_t(n));
+        DeviceBuffer borrowed;
+        if (span_borrow) {
+            borrowed = borrow_span(*delivery, layout.bytes, kKernelReserve);
+            if (!borrowed.p) {
+                // The cache cannot lend the span's rows now: its halves (whole chunks) as spans
+                // whose rows it may lend, down to chunk by chunk, which compute the same bits.
+                const std::size_t half = half_span(std::size_t(n), std::size_t(c));
+                if (score.take != nullptr) {
+                    if (half == 0) {
+                        score_chunk_rows(sequence, tokens, score);
+                        return;
+                    }
+                    forward_span(sequence, tokens.first(half), 0, score);
+                    forward_span(sequence, tokens.subspan(half), 0, score.from(half));
+                    return;
+                }
+                forward_into(sequence, tokens.first(half), 0, 0);
+                forward_into(sequence, tokens.subspan(half), logit_rows, 0);
+                return;
+            }
+        }
+        back(sequence, pos0 + std::uint32_t(n));
+        auto* base   = static_cast<std::byte*>(span_borrow ? borrowed.p : span_rows.p);
+        auto* h      = reinterpret_cast<float*>(base);
+        auto* engram = reinterpret_cast<std::uint8_t*>(base + layout.engram);
+        auto* valid  = reinterpret_cast<std::uint8_t*>(base + layout.valid);
+        auto* d_tok  = reinterpret_cast<std::int32_t*>(base + layout.tokens);
+        auto* d_pos  = reinterpret_cast<std::int32_t*>(base + layout.positions);
+        staged->synchronize();
+        auto* h_tok = static_cast<std::int32_t*>(h_meta->data());
+        auto* h_pos = h_tok + n;
+        std::memcpy(h_tok, tokens.data(), std::size_t(n) * 4);
+        for (int i = 0; i < n; ++i) { h_pos[i] = int(pos0) + i; }
+        const auto upload = [&](void* to, const void* from, std::size_t bytes) {
+            check_cuda(cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, stream),
+                       "span rows H2D");
+        };
+        upload(d_tok, h_tok, std::size_t(n) * 4);
+        upload(d_pos, h_pos, std::size_t(n) * 4);
+        const bool tables        = engram_reader != nullptr && hasher != nullptr;
+        const std::size_t n_cols = cfg.engram.columns();
+        if (tables) {
+            hash_engram(std::span<const std::uint32_t>(&sequence, 1), tokens, true);
+            upload(valid, h_engram_valid->data(), std::size_t(n));
+        }
+        embed(d_tok, n, h);
+        const std::int64_t row_floats = std::int64_t(cfg.hc_mult) * cfg.hidden_size;
+        for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
+            for (int row = 0; row < n; row += c) {
+                const int t = std::min(c, n - row);
+                // An Engram block's rows are read as its chunks come, while the device runs the
+                // work queued before them.
+                if (tables && layers[il].engram_idx >= 0) {
+                    read_engram((std::size_t(layers[il].engram_idx) * n + row) * n_cols, t * n_cols,
+                                engram);
+                }
+                run_block(il, {.tokens         = t,
+                               .h              = h + row * row_floats,
+                               .positions      = d_pos + row,
+                               .sequence       = int(sequence),
+                               .first_position = int(pos0) + row,
+                               .prompt         = true,
+                               .engram = engram + std::size_t(row) * n_cols * engram_row_bytes,
+                               .engram_tokens = std::size_t(n),
+                               .engram_valid  = valid + row});
+            }
+        }
+        staged->record(stream);
+        if (logit_rows > 0) { head(h, n, int(logit_rows), 0); }
+        for (int row = 0; row < n; row += c) {
+            const int t = std::min(c, n - row);
+            if (!score.before(std::size_t(row + t))) { continue; }
+            head(h + row * row_floats, t, t, 0);
+            score.hand(std::size_t(row), row_logits(std::size_t(t)));
+        }
+        if (span_borrow) { return_span(*delivery, borrowed, stream); }
+        positions[sequence]     = pos0 + std::uint32_t(n);
+        rewind_floors[sequence] = positions[sequence];
+    }
+
+    // The first `rows` logit rows.
+    [[nodiscard]] Tensor row_logits(std::size_t rows) const {
+        return Tensor(d_logits_bf16.p, DType::BF16,
+                      {std::int32_t(cfg.vocab_size), std::int32_t(rows)});
+    }
+
+    // Executor::score in chunks of one head call's rows.
+    void score_chunk_rows(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                          const ScoreRows& rows) {
+        score_chunks(tokens, std::min(options.prefill_chunk, Executor::kMaxLogitRows), rows,
+                     [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                         forward_into(sequence, part, logit_rows, 0);
+                         return row_logits(part.size());
+                     });
+    }
+
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, int logit_dst_row) {
         if (tokens.empty()) { return; }
+        if (tokens.size() > options.prefill_chunk && tokens.size() <= span_tokens &&
+            logit_dst_row == 0) {
+            forward_span(sequence, tokens, logit_rows);
+            return;
+        }
         if (tokens.size() > options.prefill_chunk || logit_rows > Executor::kMaxLogitRows ||
             logit_rows > tokens.size()) {
             throw std::invalid_argument("Hy4-Flash forward: invalid token or logit_rows count");
@@ -1824,16 +2060,22 @@ std::string Executor::expert_cpu_description() const {
     return impl_->delivery ? impl_->delivery->cpu_description() : std::string{};
 }
 
-std::uint32_t Executor::prompt_step() const noexcept { return impl_->options.prefill_chunk; }
+std::uint32_t Executor::prompt_step() const noexcept {
+    return impl_->span_tokens != 0 ? impl_->span_tokens : impl_->options.prefill_chunk;
+}
 
 void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                      std::size_t first_row, const LogitRows& take) {
-    score_chunks(tokens, std::min(prompt_step(), kMaxLogitRows),
-                 ScoreRows{.take = &take, .first = first_row},
-                 [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
-                     forward(sequence, part, logit_rows);
-                     return logits(std::uint32_t(part.size()));
-                 });
+    const ScoreRows rows{.take = &take, .first = first_row};
+    const std::size_t step = impl_->span_tokens != 0 ? impl_->span_tokens : tokens.size();
+    for (std::size_t at = 0; at < tokens.size(); at += step) {
+        const auto part = tokens.subspan(at, std::min(step, tokens.size() - at));
+        if (impl_->span_tokens != 0) {
+            impl_->forward_span(sequence, part, 0, rows.from(at));
+        } else {
+            impl_->score_chunk_rows(sequence, part, rows.from(at));
+        }
+    }
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,

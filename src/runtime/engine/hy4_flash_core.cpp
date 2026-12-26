@@ -317,13 +317,19 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     }
     instance->free_after_weights = free_after_weights;
     instance->free_after_startup = free_bytes();
-    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "Hy4-Flash: %u sequence(s), prompt chunks of %u tokens, F16 MLA+indexer KV "
-                       "%.0f MiB, workspace %.0f MiB, Engram %s",
-                       executor.sequences, executor.prefill_chunk,
-                       double(instance->executor->memory().kv_bytes) / 1048576.0,
-                       double(instance->executor->memory().workspace_bytes) / 1048576.0,
-                       instance->executor->engram_description().c_str());
+    const std::string spans      = instance->executor->prompt_step() > executor.prefill_chunk
+                                       ? " block by block in spans of " +
+                                             std::to_string(instance->executor->prompt_step()) +
+                                             " tokens"
+                                       : std::string();
+    publish_diagnostic(
+        options.diagnostic_observer, DiagnosticLevel::Info,
+        "Hy4-Flash: %u sequence(s), prompt chunks of %u tokens%s, F16 MLA+indexer KV "
+        "%.0f MiB, workspace %.0f MiB, Engram %s",
+        executor.sequences, executor.prefill_chunk, spans.c_str(),
+        double(instance->executor->memory().kv_bytes) / 1048576.0,
+        double(instance->executor->memory().workspace_bytes) / 1048576.0,
+        instance->executor->engram_description().c_str());
     if (model->expert_parallel()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
