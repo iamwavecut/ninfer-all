@@ -355,7 +355,9 @@ at 94.6 tok/s with two drafts.
 On the RTX 3060 with the default two drafts, the expert cache has 492 MiB beside the draft block and a
 70,000-token context. It lends a [prompt span](#model-execution) its memory: the first token of the
 two prompts comes after 3.5 and 31.8 s instead of the 5.7 and 75.8 s that single chunks of 2,048
-tokens took in release 2026-12-26.7. The answers and the decode rate stay the same.
+tokens took in release 2026-12-26.7. The answers and the decode rate stay the same. A wide
+span holds other requests longer at a time: beside a running answer, a document of 48,000 tokens
+stopped it for up to 9.4 s instead of 3.1 s, and for 26 s in all instead of 63 s.
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 

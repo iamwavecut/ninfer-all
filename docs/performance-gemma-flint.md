@@ -267,7 +267,10 @@ answer is the same.
 | | 56,942 | 26.6 s | 26.6 s | 2,140 tok/s | 2,140 tok/s | 46.3 | 46.3 |
 
 Gemma 4 and Flint had their longest spans on this card before. Inkling 2 decodes the first 128 tokens
-after a prompt 4 to 13% slower, because the span displaced experts that decode then copies again.
+after a prompt 4 to 13% slower, because the span displaced experts that decode then copies again. In
+an answer of 768 tokens after 57,451 tokens the rest decodes 2 to 3% slower: the answer takes 16.2 s
+instead of 15.5 s and begins 6.4 s sooner. DeepSeek-V4.1-Flash on an RTX 4090 had its longest spans
+before and stays level.
 
 ## Flint
 
