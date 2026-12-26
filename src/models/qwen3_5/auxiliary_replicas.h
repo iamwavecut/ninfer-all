@@ -27,6 +27,11 @@ public:
     // Copies every auxiliary to each rank whose weights read it from another rank.
     AuxiliaryReplicas(std::span<const BoundWeight> bound, DeviceContext& device);
 
+    // Copies the tables of `basis` to device `rank`, which reads them for matrices that no rank
+    // holds: experts in host memory or files that it serves.
+    void add(std::span<const BoundWeight> bound, const RpbhUse& basis, std::size_t rank,
+             DeviceContext& device);
+
     // The auxiliary `id` of `bound`, as a 1-D tensor in the memory of device `rank`.
     [[nodiscard]] Tensor on_rank(std::span<const BoundWeight> bound, WeightId id,
                                  std::size_t rank) const;
@@ -38,6 +43,10 @@ public:
     [[nodiscard]] std::size_t copies() const noexcept { return copies_.size(); }
 
 private:
+    // Copies `id` to `rank`, unless it lies or was copied there.
+    void copy(std::span<const BoundWeight> bound, WeightId id, std::size_t rank,
+              DeviceContext& device);
+
     std::map<std::pair<std::size_t, std::size_t>, DeviceBuffer> copies_; // by (auxiliary, rank)
 };
 

@@ -53,6 +53,9 @@ struct ExecutorOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> expert_profile;
     std::optional<float> expert_dma_share;
+    // Host or disk experts on several devices: each one's share of every block's experts. Empty: by
+    // the memory for its cache and its bus speed.
+    std::vector<double> expert_split;
     std::uint32_t expert_cpu_threads = 0;
     float expert_route_bias          = 0.0F;
     bool expert_route_bias_prompts   = false;
@@ -122,6 +125,9 @@ public:
     [[nodiscard]] std::string engram_description() const;
     [[nodiscard]] std::string expert_cpu_description() const;
     [[nodiscard]] std::uint32_t prompt_step() const noexcept;
+    // Host or disk experts on several devices: the last expert of a block that each device serves,
+    // plus one, by device. Empty otherwise.
+    [[nodiscard]] std::vector<std::uint32_t> expert_ends() const;
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows);

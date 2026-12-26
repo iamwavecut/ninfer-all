@@ -143,9 +143,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     ExpertOwners owners;
     if (!options.expert_split.empty()) {
         if (offload) {
-            throw std::invalid_argument(
-                "--tensor-parallel divides Hy4-Flash's experts over devices: requires "
-                "--expert-residency device");
+            throw std::invalid_argument("Hy4-Flash: the executor divides host and disk experts");
         }
         if (options.expert_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument("expert parallelism needs one share per device rank");
@@ -170,7 +168,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                options.expert_counts, bytes);
     } else if (!options.expert_counts.empty()) {
         throw std::invalid_argument("Hy4-Flash: expert placement requires --tensor-parallel");
-    } else if (device.size() != 1) {
+    } else if (device.size() != 1 && !offload) {
         throw std::invalid_argument(
             "Hy4-Flash runs on one device, or divides its experts over several with "
             "--tensor-parallel");
@@ -384,6 +382,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
     model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
+    // Every rank may serve host and disk experts, whose banks are bound to none.
+    for (std::size_t r = 1; offload && r < device.size(); ++r) {
+        for (const LayerWeights& layer : model->weights_.layers) {
+            if (!layer.moe) { continue; }
+            for (const auto& basis : {layer.moe->gate_up_basis, layer.moe->down_basis}) {
+                if (basis) { model->replicas_.add(model->bound_, *basis, r, device); }
+            }
+        }
+    }
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);

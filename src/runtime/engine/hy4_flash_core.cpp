@@ -151,8 +151,11 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                     "host or disk experts (--expert-residency host|disk), except "
                                     "a profile for --expert-placement hot");
     }
-    if (hot && !options.tensor_parallel) {
-        throw std::invalid_argument("--expert-placement needs --tensor-parallel");
+    const bool offload = options.expert_residency != ExpertResidency::Device;
+    if (hot && (!options.tensor_parallel || offload)) {
+        throw std::invalid_argument(
+            "--expert-placement hot needs --tensor-parallel and the experts "
+            "on the devices");
     }
     check_expert_route_bias(options);
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
@@ -214,7 +217,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         .engram_table        = table.path,
                                         .host_embedding      = options.embedding_residency ==
                                                                EmbeddingResidency::Host};
-    if (options.tensor_parallel) {
+    if (options.tensor_parallel && !offload) {
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
@@ -261,6 +264,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.kv_page_budget_bytes      = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
     executor.expert_dma_share          = hybrid.dma_share;
+    if (offload) { executor.expert_split = options.tensor_split; }
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads        = hybrid.cpu_threads;
     executor.expert_route_bias         = hybrid.route_bias;
@@ -340,6 +344,21 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             "Hy4-Flash: expert parallelism, routed experts by device %s%s",
             models::describe_expert_owners(model->expert_owners(), load.expert_counts).c_str(),
             hot ? " a block, the most routed first" : "");
+    }
+    if (const auto ends = instance->executor->expert_ends(); !ends.empty()) {
+        std::string ranges;
+        std::uint32_t first = 0;
+        for (const std::uint32_t end : ends) {
+            ranges +=
+                (ranges.empty() ? "" : ", ") +
+                (end == first ? "none" : std::to_string(first) + "-" + std::to_string(end - 1));
+            first = end;
+        }
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "Hy4-Flash: expert parallelism, routed experts by device %s, each served "
+            "by its own delivery and cache",
+            ranges.c_str());
     }
     if (options.expert_residency != ExpertResidency::Device) {
         const auto memory = instance->executor->memory().experts;

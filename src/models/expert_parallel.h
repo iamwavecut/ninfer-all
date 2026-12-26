@@ -18,10 +18,9 @@ namespace ninfer::models {
 
 // The fraction of the routed experts' `divided` bytes each rank has room for in its free memory:
 // rank 0 beside `first` bytes of other weights and `reserve` bytes for the requests' state, KV and
-// workspace, a peer beside 1 GiB. Without `reserve` rank 0 keeps 3 GiB, and where that and the
-// peers' 1 GiB are more than the weights leave free, each keeps its part of what they leave. Rank
-// 0's fraction is never zero, and with `reserve` at least what the peers leave, so the largest
-// reserve gives rank 0 as few experts as the peers' memory allows.
+// workspace, a peer beside 1 GiB. Without `reserve` rank 0 keeps 3 GiB. Rank 0's fraction is never
+// zero, and with `reserve` at least what the peers leave, so the largest reserve gives rank 0 as
+// few experts as the peers' memory allows.
 [[nodiscard]] std::vector<double> expert_capacities(std::span<const std::uint64_t> free_bytes,
                                                     std::uint64_t first, std::uint64_t divided,
                                                     std::optional<std::uint64_t> reserve);

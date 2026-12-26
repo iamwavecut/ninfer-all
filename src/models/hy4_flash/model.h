@@ -3,7 +3,7 @@
 // Tencent Hy4-Flash (HYV4FlashForCausalLM): immutable model loaded from a v3 artifact.
 // Matrices stay in their stored GGUF blocks (or BF16 where unquantized); vectors are FP32.
 // Routed experts may be device-resident, divided over devices (--tensor-parallel), or streamed
-// from pinned host memory / files (ExpertDelivery).
+// from pinned host memory / files (ExpertDelivery), which the executor may divide too.
 
 #include "artifact/materializer.h"
 #include "core/device.h"

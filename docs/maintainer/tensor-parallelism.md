@@ -722,9 +722,8 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
 
 ### Expert parallelism of the other MoE families
 
-Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash (with device experts
-only) keep every layer on rank 0 and divide only the
-routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
+Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash keep every layer on rank 0
+and divide only the routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
 `--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
 `[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint, Inkling 2 and Mistral 5 Nano with device experts) each block's experts
 ranked by a routing profile's counts (`--expert-profile`, then embedded v4 counts, then the family's built-in profile; the
@@ -768,8 +767,8 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
 - **Residency.** Gemma 4, Flint, Inkling 2 and Mistral 5 Nano divide device-resident experts: each
   rank binds its experts' rows of every bank as a piece of its own (one row range per run of
   consecutive experts, with the matrix kernel's zero tail) and builds expert tables whose other
-  entries are null. DeepSeek-V4.1-Flash, and Mistral 5 Nano with its experts in
-  pinned host memory or the artifact's files, give every rank an `ExpertDelivery` of its own over
+  entries are null; so does Hy4-Flash. DeepSeek-V4.1-Flash, and Mistral 5 Nano and Hy4-Flash with their
+  experts in pinned host memory or the artifact's files, give every rank an `ExpertDelivery` of its own over
   its experts (tables of those alone, local ids from `moe_local_experts`): its own layer banks and
   device cache, filled over its own bus. Without `--tensor-split` the device families size the
   shares by each card's copy bandwidth within its free memory (`models::default_expert_split`),
@@ -777,10 +776,10 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   runs out of memory, or prompt chunks shrink while the other devices have room, the Engine measures
   what the first device needs with a start that reads no weights and loads the model again with fewer
   experts there (`Engine::construct`).
-  DeepSeek and Nano size them once the deliveries are about to start, so that every rank's misses take the
+  DeepSeek, Nano and Hy4-Flash size them once the deliveries are about to start, so that every rank's misses take the
   same time over its bus (`delivery_shares`): rank r's cache holds `room_r` bytes of its share
   (its free memory beside the delivery's tables and the launch reserve, DeepSeek's 320 MiB with CUDA
-  graphs and 64 MiB without, Nano's 512 MiB; rank 0's beside the model, its caches and workspace) and its bus copies the rest
+  graphs and 64 MiB without, Nano's and Hy4-Flash's 512 MiB; rank 0's beside the model, its caches and workspace) and its bus copies the rest
   at `bus_r` (a pinned host copy measured at startup, `rank_host_copy_bandwidth`), so with `B` bytes
   of experts in all each rank takes `(room_r + t * bus_r) / B` with
   `t = (B - sum room) / sum bus`. Rank 0, which also holds the model, takes fewer experts; when the
@@ -793,7 +792,7 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   DeepSeek runs a prompt in spans as on one device
   ([prompt spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)): the span's buffers stay on rank 0, every MoE
   call keeps a chunk's width, and each rank's delivery fills a block's bank once for all of the
-  span's chunks; so does Nano. Every rank's delivery takes its CPU share of a narrow call's
+  span's chunks; so do Nano and Hy4-Flash. Every rank's delivery takes its CPU share of a narrow call's
   misses as on one device (`ExpertCpuOptions`), each with a `CpuSpinPool` whose pinned threads
   start at its own `first_core`, so the pools take separate physical cores; the CPU's rows join
   the rank's part before the reply. Refused: Gemma 4's, Flint's and Inkling 2's host or disk

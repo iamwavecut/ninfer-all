@@ -31,25 +31,11 @@ std::vector<double> expert_capacities(std::span<const std::uint64_t> free_bytes,
     // Beside the weights: the sequences' state, KV and the activation planes on rank 0, a peer's
     // planes, workspace and exchange buffers.
     constexpr std::uint64_t kFirstMargin = 3ULL << 30, kPeerMargin = 1ULL << 30;
-    // Devices that hold the weights but not the margins too divide what is left in the margins'
-    // proportion: narrower prompt chunks and a shorter context may still fit there.
-    double granted = 1.0;
-    if (!reserve) {
-        const auto total = std::accumulate(free_bytes.begin(), free_bytes.end(), std::uint64_t{0});
-        const auto margins = kFirstMargin + kPeerMargin * (free_bytes.size() - 1);
-        const auto weights = first + divided;
-        if (total > weights && total - weights < margins) {
-            granted = double(total - weights) / double(margins);
-        }
-    }
     std::vector<double> capacity(free_bytes.size());
     double peers = 0.0;
     for (std::size_t rank = free_bytes.size(); rank-- > 0;) {
         std::uint64_t room       = free_bytes[rank];
-        const std::uint64_t kept =
-            rank == 0 && reserve
-                ? *reserve
-                : std::uint64_t(granted * double(rank == 0 ? kFirstMargin : kPeerMargin));
+        const std::uint64_t kept = rank == 0 ? reserve.value_or(kFirstMargin) : kPeerMargin;
         room -= std::min(room, kept);
         if (rank == 0) { room -= std::min(room, first); }
         capacity[rank] = double(room) / double(divided);
