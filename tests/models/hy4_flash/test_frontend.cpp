@@ -28,7 +28,7 @@ namespace {
 using namespace ninfer::models::qwen3_5::frontend;
 using namespace ninfer::models::hy4_flash;
 
-void require(bool cond, const char* msg) {
+void require(bool cond, const std::string& msg) {
     if (!cond) { throw std::runtime_error(msg); }
 }
 
@@ -356,10 +356,8 @@ void test_engram_hasher() {
     require(ids == inc && valid == inc_v, "incremental vs batch EngramHasher mismatch");
 }
 
-} // namespace
-
-// The output of a prompt without a chat template: every token is content, the reasoning too, and
-// special tokens have no text.
+// The output of a prompt without a chat template: every token is content, the reasoning too. The
+// release's tokenizer does not mark the reasoning markers as special, so they keep their text.
 void test_plain_text() {
     const auto frontend = hy4_frontend();
     auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
@@ -371,8 +369,10 @@ void test_plain_text() {
             text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
         }
     }
-    require(text == "planOK", "plain text: [" + text + "]");
+    require(text == "plan" + std::string(kHy4ThinkClose) + "OK", "plain text: [" + text + "]");
 }
+
+} // namespace
 
 int main() {
     try {

@@ -713,8 +713,6 @@ void test_shown_channel_markers() {
     }
 }
 
-} // namespace
-
 // The output of a prompt without a chat template: every token is content, the reasoning too, and
 // special tokens have no text.
 void test_plain_text() {
@@ -731,6 +729,8 @@ void test_plain_text() {
     }
     expect(text == "tO", "plain text: [" + text + "]");
 }
+
+} // namespace
 
 int main() {
     const std::string q = "<|\"|>";
