@@ -1052,7 +1052,7 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
     expect(empty.hits == 0 && empty.misses == kLayers * 5, "an empty cache serves from the banks");
     // Then the second bank goes too, never the last.
     const auto bank = full.bank_bytes / 2;
-    expect(full.banks == 2 && delivery.make_room(1) == bank && delivery.make_room(1) == 0 &&
+    expect(full.banks == 2 && delivery.make_room(bank) == bank && delivery.make_room(1) == 0 &&
                delivery.memory().banks == 1 && delivery.memory().bank_bytes == bank,
            "an empty cache makes room with its second bank");
     const auto one = replay(0, 5);
@@ -1061,6 +1061,33 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
     expect(grown == bank + full.cache_bytes &&
                delivery.memory().cache_slots == kLayers * kExperts && delivery.memory().banks == 2,
            "growing takes both back");
+    {
+        // What the bank frees beyond the request stays in slots, and the bank returns from free
+        // memory that comes in pieces smaller than it is.
+        const auto wanted = full.cache_bytes + 1;
+        const auto room   = delivery.make_room(wanted);
+        const auto fewer  = delivery.memory();
+        expect(room >= wanted && room < wanted + granule && fewer.banks == 1 && fewer.cache_slots != 0,
+               "the slots keep what the bank frees beyond the request");
+        replay(0, 5);
+        const auto piece = [&] {
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            delivery.set_keep_free_bytes(free - granule - granule / 2);
+            delivery.grow_cache();
+            return delivery.memory();
+        };
+        const auto first = piece();
+        expect(first.banks == 1 && first.cache_slots > fewer.cache_slots, "a piece becomes slots");
+        const auto second = piece();
+        expect(second.banks == 2 && second.cache_slots != 0 && second.cache_slots < first.cache_slots,
+               "with enough of them the bank returns");
+        replay(0, 5);
+        delivery.set_keep_free_bytes(options.keep_free_bytes);
+        delivery.grow_cache();
+        expect(delivery.memory().cache_slots == kLayers * kExperts && delivery.memory().banks == 2,
+               "and the slots again");
+    }
     // A copy that has not landed when the next call starts serves only a later one.
     for (int i = 0; i < 4; ++i) { replay(0, 5); }
     const auto again = replay(0, 5);

@@ -2100,8 +2100,7 @@ struct Executor::Impl {
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            while (free < need && peer.delivery->shrink_cache(
-                                      std::max(need - free, std::size_t(64) << 20)) != 0) {
+            while (free < need && peer.delivery->make_room(need - free) != 0) {
                 CUDA_CHECK(cudaMemGetInfo(&free, &total));
             }
             if (free >= need) {
