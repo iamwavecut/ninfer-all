@@ -1435,7 +1435,7 @@ void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt1993
     std::vector<QType> formats;
     for (int e = 0; e < kExperts; ++e) {
         const auto i = std::size_t(e % distinct);
-        formats.push_back(stq::stq_format(gate_up[i].rate));
+        formats.push_back(stq_format(gate_up[i].rate));
         for (const int bank : {0, 1}) {
             const auto* tiles = static_cast<const std::byte*>(banks[2 * i + std::size_t(bank)].p);
             table[std::size_t(bank * kExperts + e)]       = tiles;

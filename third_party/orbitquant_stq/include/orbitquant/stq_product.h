@@ -23,7 +23,8 @@ inline constexpr std::int64_t kRowsWithoutWorkspace = 1;
 // cores where the GPU and the code in the library have compute capability 7.5 (Turing) or newer.
 // With 7.0 (Volta) more than 32 rows take its FP16 tensor cores if that is faster. Integer dot
 // products take the rest. nvcc 13 takes 7.5 by default. The kernel for many rows needs 8.0 (Ampere)
-// in both. Whatever the kernel, the results are the same bits.
+// in both. Only 2, 3, 4 and 5 bits have the kernels for many rows and for Volta. Whatever the
+// kernel, the results are the same bits.
 struct Product {
   const std::int8_t* x;     // [rows][inputs], 4-byte aligned; 16 is faster for 2 to 8 rows
   const float* x_scales;    // [rows]

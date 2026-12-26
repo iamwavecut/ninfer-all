@@ -1,6 +1,7 @@
 #include "orbitquant/stq.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -31,26 +32,46 @@ constexpr int kClosingValues = 64;
 
 void check(std::int64_t outputs, std::int64_t inputs, int bits) {
   if (!supported(bits)) {
-    throw std::invalid_argument("STQ widths are 2 to 5, and 24, 28, 40 for 1.5, 1.75, 2.5 bits");
+    throw std::invalid_argument(
+        "STQ widths are 1 to 8 bits, or an even number of bits per 16 weights from 16 to 128");
   }
   if (outputs <= 0 || inputs <= 0 || outputs % kTile != 0 || inputs % kTile != 0) {
     throw std::invalid_argument("STQ dimensions must be positive multiples of 16");
   }
 }
 
-// Constants of a width that only the host needs.
-struct Row {
-  int bits;
-  double unit_scale;
-  float int8_factor;
+constexpr int kMostWords = format(8).tile_words();
+constexpr int kWidths = kMostWords - format(1).tile_words() + 1;
+
+// Tables of the widths, one after the other from 16 to 128 bits per 16 weights. A table is built at
+// the first use. Threads that meet there build it twice and one keeps its own: a lock would hang
+// the child of a fork().
+template <class Table>
+class Tables {
+ public:
+  template <class Build>
+  const Table& get(int bits, const Build& build) {
+    std::atomic<const Table*>& own = tables_[format(bits).tile_words() - format(1).tile_words()];
+    const Table* table = own.load(std::memory_order_acquire);
+    if (table == nullptr) {
+      auto built = std::make_unique<const Table>(build(format(bits)));
+      if (own.compare_exchange_strong(table, built.get(), std::memory_order_acq_rel)) {
+        table = built.release();
+      }
+    }
+    return *table;
+  }
+
+ private:
+  std::atomic<const Table*> tables_[kWidths] = {};
 };
-constexpr Row kRows[] = {{2, 1.0325839, 46.545f}, {3, 0.867, 32.0f},   {4, 0.8897471, 32.0f},
-                         {5, 1.02, 32.0f},        {24, 0.985, 46.545f}, {28, 1.0, 46.545f},
-                         {40, 0.925, 32.0f}};
+
+// The widths with code of their own.
+constexpr int kOwn[] = {2, 3, 4, 5, 24, 28, 40};
 
 std::size_t row_of(int bits) {
   std::size_t row = 0;
-  while (kRows[row].bits != bits) ++row;
+  while (kOwn[row] != bits) ++row;
   return row;
 }
 
@@ -110,7 +131,7 @@ const std::vector<float>& search_values(int bits, int odd) {
   };
   static const std::vector<std::vector<float>> tables = [] {
     std::vector<std::vector<float>> all;
-    for (const Row& row : kRows) all.push_back(build(row.bits, 0));
+    for (const int width : kOwn) all.push_back(build(width, 0));
     all.push_back(build(28, 1));  // the only width whose steps differ
     return all;
   }();
@@ -119,6 +140,31 @@ const std::vector<float>& search_values(int bits, int odd) {
 
 // Costs that a step can hand on: one per prefix, the bits of a window without those it adds.
 constexpr int max_prefixes(Format f) { return 1 << (f.window_bits - f.fresh_bits(0)); }
+
+// The codebook in unit variance, in the order of the windows: the values of a window, each in a
+// table of its own, and the sum of their squares.
+struct AnyValues {
+  std::vector<float> values[2], squares;
+};
+
+const AnyValues& any_values(int bits) {
+  static Tables<AnyValues> tables;
+  return tables.get(bits, [](Format f) {
+    AnyValues table;
+    const auto& values = codebook(f.bits);
+    const float scale = float(unit_scale(f.bits));
+    table.squares.resize(std::size_t(1) << f.window_bits);
+    for (int v = 0; v < f.values_per_window; ++v) {
+      table.values[v].resize(table.squares.size());
+      for (std::size_t w = 0; w < table.squares.size(); ++w) {
+        const float value = values[w * std::size_t(f.values_per_window) + std::size_t(v)] * scale;
+        table.values[v][w] = value;
+        table.squares[w] += value * value;
+      }
+    }
+    return table;
+  });
+}
 
 struct Workspace {
   std::vector<float> cost, next;
@@ -154,33 +200,28 @@ std::size_t packed_bytes(std::int64_t outputs, std::int64_t inputs, int bits) {
 
 double unit_scale(int bits) {
   check(kTile, kTile, bits);
-  return kRows[row_of(bits)].unit_scale;
+  return width_constants(bits).unit_scale;
 }
 
 float int8_factor(int bits) {
   check(kTile, kTile, bits);
-  return kRows[row_of(bits)].int8_factor;
+  return width_constants(bits).int8_factor;
 }
 
 double int8_scale(int bits) { return unit_scale(bits) / double(int8_factor(bits)); }
 
 const std::vector<float>& codebook(int bits) {
   check(kTile, kTile, bits);
-  static const auto build = [](int width) {
-    const Format f = format(width);
+  static Tables<std::vector<float>> books;
+  return books.get(bits, [](Format f) {
+    const Codebook c = codebook_constants(f.bits);
     std::vector<float> values((std::size_t(1) << f.window_bits) * f.values_per_window);
     for (std::size_t i = 0; i < values.size(); ++i) {
-      values[i] = decode_window(f, std::uint32_t(i / f.values_per_window),
+      values[i] = decode_window(c, std::uint32_t(i / f.values_per_window),
                                 int(i % f.values_per_window));
     }
     return values;
-  };
-  static const std::vector<std::vector<float>> books = [] {
-    std::vector<std::vector<float>> all;
-    for (const Row& row : kRows) all.push_back(build(row.bits));
-    return all;
-  }();
-  return books[row_of(bits)];
+  });
 }
 
 // Everything that is computed once is ready when the library is loaded: a fork() during a first use
@@ -196,6 +237,7 @@ const std::vector<float>& codebook(int bits) {
 void encode(const float* weight, std::int64_t stride, std::int64_t outputs, std::int64_t inputs,
             int bits, TileOrder order, std::uint8_t* packed, const ParallelFor& parallel) {
   check(outputs, inputs, bits);
+  bits = format(bits).bits;
   const std::int64_t columns = inputs / kTile;
   run(parallel, outputs / kTile * columns, [&](std::int64_t tile) {
     const std::int64_t output = tile / columns, input = tile % columns;
@@ -214,6 +256,8 @@ void encode(const float* weight, std::int64_t stride, std::int64_t outputs, std:
 }
 
 void decode_tile(const std::uint8_t* tile, int bits, std::int16_t* values, std::int64_t stride) {
+  check(kTile, kTile, bits);
+  bits = format(bits).bits;
 #if defined(ORBITQUANT_STQ_X86)
   if (has_avx2()) return avx2::decode(tile, bits, values, stride);
 #endif

@@ -291,14 +291,37 @@ inline constexpr bool kOnlyPascal<DotOctets<2>> = true;
 template <>
 inline constexpr bool kOnlyPascal<DotOctets<1, kOctet / 2>> = true;
 
+// In place of a width: the kernel gets it at its launch.
+inline constexpr int kAnyWidth = 0;
+
+struct AnyTiles : Tiles {
+  AnyWidth width;
+};
+
+// How a kernel gets the tiles, what a lane loads of one, and its window.
 template <int kBits, bool kWarpWindow>
 struct Decoder {
+  using Tiles = cuda::Tiles;
+  using Words = uint2;
   using Window = LaneWindow<kBits>;
+  __device__ __forceinline__ static Window window(int lane, const Tiles&) { return Window(lane); }
 };
 template <int kBits>
-struct Decoder<kBits, true> {
+struct Decoder<kBits, true> : Decoder<kBits, false> {
   using Window = WarpWindow<kBits>;
+  __device__ __forceinline__ static Window window(int lane, const Tiles&) { return Window(lane); }
 };
+template <>
+struct Decoder<kAnyWidth, false> {
+  using Tiles = AnyTiles;
+  using Words = uint4;
+  using Window = AnyWindow;
+  __device__ __forceinline__ static Window window(int lane, const Tiles& tiles) {
+    return Window(lane, tiles.width);
+  }
+};
+template <>
+struct Decoder<kAnyWidth, true> : Decoder<kAnyWidth, false> {};
 
 // The product for Inputs::kRows rows and band_warps * kBands bands of 16 outputs a block. The warps
 // split the inputs into blockDim.x / 32 / band_warps parts, so a block is as short as it has parts,
@@ -306,8 +329,8 @@ struct Decoder<kBits, true> {
 // [bands, rows].
 template <int kBits, int kBands, class Inputs>
 __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
-    tiles_kernel(const void* __restrict__ x, Tiles tiles, int first_row, int band_warps,
-                 Epilogue epilogue) {
+    tiles_kernel(const void* __restrict__ x, typename Decoder<kBits, false>::Tiles tiles,
+                 int first_row, int band_warps, Epilogue epilogue) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   if constexpr (kOnlyPascal<Inputs>) return;
 #endif
@@ -321,7 +344,8 @@ __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
   for (int i = thread; i < count; i += blockDim.x) total[i / kLanes][i % kLanes] = 0;
   __syncthreads();
 
-  const typename Decoder<kBits, Inputs::warp_window(kBits)>::Window window(lane);
+  using Own = Decoder<kBits, Inputs::warp_window(kBits)>;
+  const typename Own::Window window = Own::window(lane, tiles);
   const int groups = (tiles.columns + kGroupTiles - 1) / kGroupTiles, last = tiles.columns - 1;
   Inputs inputs(x, tiles, first_row, epilogue.rows, lane);
   const std::uint32_t* bands[kBands];
@@ -332,7 +356,8 @@ __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
   }
   int sums[kBands][kSums] = {};
   for (int g = part; g < groups; g += parts) {
-    uint2 codes[kBands][kGroupTiles];
+    // The words of the tiles, and then in their place the codes.
+    typename Own::Words codes[kBands][kGroupTiles];
     std::int64_t at = 0;
 #pragma unroll
     for (int i = 0; i < kGroupTiles; ++i) {
@@ -349,9 +374,16 @@ __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
     inputs.load(g);
 #pragma unroll
     for (int b = 0; b < kBands; ++b) {
+      if constexpr (kBits == kAnyWidth) {
+        uint2 band_codes[kGroupTiles];
 #pragma unroll
-      for (int i = 0; i < kGroupTiles; ++i) codes[b][i] = window.codes(codes[b][i]);
-      inputs.multiply(sums[b], codes[b]);
+        for (int i = 0; i < kGroupTiles; ++i) band_codes[i] = window.codes(codes[b][i]);
+        inputs.multiply(sums[b], band_codes);
+      } else {
+#pragma unroll
+        for (int i = 0; i < kGroupTiles; ++i) codes[b][i] = window.codes(codes[b][i]);
+        inputs.multiply(sums[b], codes[b]);
+      }
     }
   }
 #pragma unroll
