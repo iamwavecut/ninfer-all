@@ -6,6 +6,7 @@
 
 #include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
+#include "runtime/contract/suffix_draft.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -542,6 +543,80 @@ void verification_fits_one_round() {
     }
 }
 
+void short_numeric_sequences_go_on() {
+    const Numbers numbers(Groups::Single);
+    std::vector<TokenId> out(31);
+    const std::string array = "[1, 2, 3, 4, 5, 6, 7, 8";
+    const auto array_ledger = numbers.tokens(array);
+    const auto array_next   = numbers.tokens(", 9, 10, 11");
+    const auto array_count  = SeriesDraft::propose(array_ledger, numbers.digits, 1, 31, out.data());
+    require(array_count >= array_next.size(), "a short JSON array must go on");
+    require(std::equal(array_next.begin(), array_next.end(), out.begin()),
+            "the short JSON array continuation is wrong");
+
+    std::string lines;
+    for (int i = 1; i <= 8; ++i) { lines += std::to_string(i) + "\n"; }
+    const auto line_ledger = numbers.tokens(lines);
+    const auto line_next   = numbers.tokens("9\n10\n11\n");
+    const auto line_count  = SeriesDraft::propose(line_ledger, numbers.digits, 1, 31, out.data());
+    require(line_count >= line_next.size(), "a short numbered list must go on");
+    require(std::equal(line_next.begin(), line_next.end(), out.begin()),
+            "the short numbered-list continuation is wrong");
+
+    out.assign(1, 77);
+    numbers.digits.write("-1", out);
+    require(out.empty(), "a signed number is not a digit-token sequence");
+    DigitTokens empty(10, [](TokenId) { return std::string_view("x"); },
+                      [](std::string_view) { return std::vector<TokenId>{}; });
+    empty.write("1", out);
+    require(out.empty(), "an empty digit encoding leaves no tokens");
+}
+
+void periodic_suffix_goes_on() {
+    const std::vector<TokenId> pattern{10, 11, 12, 13, 14, 15};
+    std::vector<TokenId> ledger;
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        ledger.insert(ledger.end(), pattern.begin(), pattern.end());
+    }
+    std::vector<TokenId> out(16);
+    require(SuffixDraft::propose(ledger, 16, out.data()) == 16, "a periodic suffix must go on");
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        require(out[i] == pattern[i % pattern.size()], "the periodic continuation is wrong");
+    }
+
+    ledger.insert(ledger.end(), pattern.begin(), pattern.begin() + 2);
+    require(SuffixDraft::propose(ledger, 16, out.data()) == 16,
+            "a partial period must go on");
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        require(out[i] == pattern[(i + 2) % pattern.size()],
+                "the partial-period continuation is wrong");
+    }
+
+    const std::vector<TokenId> unique{1, 2, 3, 4, 5, 6, 7, 8};
+    require(SuffixDraft::propose(unique, 8, out.data()) == 0, "non-periodic text must not go on");
+    require(SuffixDraft::propose(unique, 0, out.data()) == 0, "zero suffix width is refused");
+    require(SuffixDraft::propose(unique, 8, nullptr) == 0, "a null suffix destination is refused");
+    require(SuffixDraft::propose({}, 8, out.data()) == 0, "an empty suffix is refused");
+}
+
+void context_width_adapts_to_acceptance() {
+    ContextAdaptiveWidth width;
+    require(width.select(8) == 8, "a fresh context probes its configured width");
+    width.observe(8, 3, 8);
+    require(width.select(8) == 3, "a mismatch contracts to the accepted prefix");
+    for (int round = 0; round < 3; ++round) { width.observe(3, 3, 8); }
+    require(width.select(8) == 6, "complete narrow rounds probe wider");
+    for (int round = 0; round < 3; ++round) { width.observe(6, 6, 8); }
+    require(width.select(8) == 8, "a wide probe restores the configured width");
+    width.observe(8, 0, 8);
+    require(width.select(8) == 1, "a first-token mismatch keeps a one-token probe");
+    width.reset();
+    require(width.select(8) == 8, "reset restores a fresh probe");
+    width.observe(2, 2, 8);
+    require(width.select(8) == 8, "a short source ending does not widen or narrow");
+    require(width.select(0) == 0, "zero context width stays disabled");
+}
+
 } // namespace
 
 int main() {
@@ -568,6 +643,9 @@ int main() {
         a_lookup_prefers_the_next_row();
         a_copied_table_stays_a_copy();
         a_digit_with_two_tokens_is_the_written_one();
+        short_numeric_sequences_go_on();
+        periodic_suffix_goes_on();
+        context_width_adapts_to_acceptance();
         std::printf("lookup draft checks passed\n");
         return 0;
     } catch (const std::exception& error) {

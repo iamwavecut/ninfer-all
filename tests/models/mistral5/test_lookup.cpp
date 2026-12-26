@@ -64,6 +64,9 @@ int main() {
     speculative.lookup_ngram = 8;
     const auto widths = runtime::lookup_widths(speculative, 7, 7, "test");
     check(widths.copies == 7 && widths.rows == 7, "default lookup width is preserved");
+    const auto pp2_widths = runtime::lookup_widths(speculative, 31, 7, "test");
+    check(pp2_widths.copies == 7 && pp2_widths.rows == 31,
+          "PP2 rows use the wide verification without widening copies");
     speculative.lookup_draft_tokens = 3;
     const auto narrow = runtime::lookup_widths(speculative, 7, 7, "test");
     check(narrow.copies == 3 && narrow.rows == 3, "explicit lookup width is preserved");

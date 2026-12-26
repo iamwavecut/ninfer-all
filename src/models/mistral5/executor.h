@@ -24,6 +24,8 @@ struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
     // PP2 copy proposals use the host n-gram index. Non-PP2 Mistral keeps this disabled.
     std::uint32_t ngram_tokens{}, ngram_min_match = 12;
+    // PP2 may continue a periodic suffix when neither lookup nor the host n-gram finds a copy.
+    bool suffix_drafting{};
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
     bool checkpoints{}, cuda_graphs{};
     // Hard backstop for a PP2 call that cannot complete. The ordinary device stall watch normally

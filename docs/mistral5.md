@@ -269,6 +269,12 @@ lookup drafts and two MTP drafts therefore reserve seven intermediate states in 
 lookup's length beside `--spec mtp` too. Without PP2 the engine ignores `--ngram-draft-tokens` for
 this drafter. PP2 instead uses it for host n-gram copy proposals, with `--ngram-min-match`; an
 explicit `--ngram-draft-tokens 0` disables them even though `--spec mtp` defaults the width to 15.
+PP2 lookup rows may verify up to 31 drafts while copies keep their automatic width of seven. When
+exact lookup and the host n-gram miss, a suffix repeated for at least three periods is continued as a
+periodic proposal; target verification still rejects a wrong guess. With `--adaptive-mtp`, PP2
+context proposals contract to the accepted prefix after a mismatch and probe wider again after
+three complete rounds. This is an incremental drafting policy, not a claim of parity with another
+drafter.
 
 ## Measurements
 
