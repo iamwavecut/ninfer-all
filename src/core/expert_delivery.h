@@ -246,16 +246,16 @@ struct ExpertDeliveryMemory {
 // change that order); one with them leaves the next layer's misses to the CPU and the bus by the
 // measured split instead of bringing in the whole layer. A wide call promotes its most routed
 // experts from the bank by device copies: into free cache slots up to the layer's share, then, with
-// top_k, into the slots of colder experts by the tier's scores, its routes joining the tier's
-// counts scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache
-// its reply starts with, and a long one never outweighs the reply's own routes. While only narrow
-// calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks): a narrow call's
-// miss that no free cache slot takes enters a free slot of a lent bank, else the slot of the
-// coldest expert of both that the call does not route, and stays there. A round candidate that a
-// narrow call routes from a lent slot moves to its cache slot only at a later call, so no miss of
-// the call takes the slot its cached pairs read. A wide call treats the lent slots as misses and
-// takes back the bank it fills. A call that routes every expert without CPU operands also takes
-// back the second bank when a previous pass identified the next layer.
+// top_k, into the slots of colder experts by the tier's scores, the routes of its newest 64 tokens
+// joining the tier's counts scaled down to the decode's steady sum (ExpertTier::prompt). A prompt
+// so places the cache its reply starts with, and a long one never outweighs the reply's own routes.
+// While only narrow calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks):
+// a narrow call's miss that no free cache slot takes enters a free slot of a lent bank, else the
+// slot of the coldest expert of both that the call does not route, and stays there. A round
+// candidate that a narrow call routes from a lent slot moves to its cache slot only at a later
+// call, so no miss of the call takes the slot its cached pairs read. A wide call treats the lent
+// slots as misses and takes back the bank it fills. A call that routes every expert without CPU
+// operands also takes back the second bank when a previous pass identified the next layer.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,

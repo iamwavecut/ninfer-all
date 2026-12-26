@@ -80,6 +80,12 @@ constexpr std::uint64_t kAheadBytes = 32ULL << 20;
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
 // lies in the persistent cache.
 constexpr std::uint32_t kCountMask = (1u << 30) - 1;
+// The newest tokens of a prompt chunk whose routes seed the cache: the reply routes like the text
+// just before it. Qwen3.6-35B-A3B on an RTX 5070, experts in RAM, a 3 GiB cache, tok/s of the reply
+// to a question behind 2,772 to 21,885 tokens, and of eight chats over code, prose, logs and
+// Russian: the whole chunk 105-118 and 117.3, 256 tokens 107-132 and 119.6, 64 tokens 112-138 and
+// 121.6, 16 tokens 123-141 and 119.7; without seeding the eight chats decode at 120.8.
+constexpr std::uint32_t kSeedTokens = 64;
 // Request flag: begin() received the family's CPU inputs, so the call may leave misses to the CPU.
 constexpr std::uint32_t kCpuCall = 1;
 constexpr std::uint32_t kHit     = 1u << 30;
@@ -173,12 +179,14 @@ struct HostCopies {
 // can read them while the host prepares the rest. An entry in a lent bank (`lent`: [bank][low,
 // high), empty when not lent) hits in a narrow call only: a wide call, which routes half the
 // layer's experts or more, may take that bank back while its cached pairs run.
+// With more pairs than `recent` it also writes the counts of the last `recent` ones after `needed`.
 __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int experts,
                              const void* const* tables, std::uintptr_t low, std::uintptr_t high,
                              const std::uintptr_t* lent, std::int32_t* cached,
                              std::int32_t* missing, std::int32_t* cached_experts,
                              std::int32_t* missing_experts, std::uint32_t* needed,
-                             HostCopies copies, handshake::DeviceMailbox mailbox, std::uint32_t tag,
+                             std::uint32_t recent, HostCopies copies,
+                             handshake::DeviceMailbox mailbox, std::uint32_t tag,
                              std::uint32_t flags) {
     extern __shared__ std::uint32_t counts[];
     __shared__ std::uint32_t routes, sets[2][32], listed[2];
@@ -251,6 +259,17 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
         const bool cached_pair = valid && (counts[e] & kInCache) != 0;
         cached[p]  = cached_pair ? e : -1;
         missing[p] = valid && !cached_pair ? e : -1;
+    }
+    if (recent != 0 && pairs > recent) {
+        __syncthreads();
+        for (int e = threadIdx.x; e < experts; e += blockDim.x) { counts[e] = 0; }
+        __syncthreads();
+        for (std::uint32_t p = pairs - recent + threadIdx.x; p < pairs; p += blockDim.x) {
+            const int e = ids[p];
+            if (e >= 0 && e < experts) { atomicAdd(counts + e, 1u); }
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < experts; e += blockDim.x) { needed[experts + e] = counts[e]; }
     }
     // 16-byte words where both ends and the length allow, else 4-byte words or bytes: a warp's
     // writes into mapped memory cross the bus as fewer, wider writes.
@@ -507,7 +526,7 @@ struct ExpertDelivery::Impl {
     bool call_wide              = false;
     bool call_cpu_operands      = false;
     std::vector<unsigned char> call_routed, call_cpu;
-    std::vector<std::uint32_t> call_count;
+    std::vector<std::uint32_t> call_count, call_recent;
     std::vector<Piece> pieces;
     std::vector<std::pair<std::byte*, std::uint64_t>> zeroes;
 
@@ -669,7 +688,7 @@ struct ExpertDelivery::Impl {
                           reinterpret_cast<std::uint32_t*>(missing_experts + 1 + max_experts),
                           "expert delivery");
         // Mapped: the split writes it.
-        needed_host = std::make_unique<PinnedHostBuffer>(std::size_t(max_experts) * 4);
+        needed_host = std::make_unique<PinnedHostBuffer>(std::size_t(max_experts) * 8);
         std::memset(needed_host->data(), 0, needed_host->size());
         CUDA_CHECK(cudaHostGetDevicePointer(&needed_mapped, needed_host->data(), 0));
         allocation.metadata_bytes =
@@ -842,6 +861,7 @@ struct ExpertDelivery::Impl {
         call_routed.assign(max_experts, 0);
         call_cpu.assign(max_experts, 0);
         call_count.assign(max_experts, 0);
+        call_recent.assign(max_experts, 0);
         std::vector<std::uint32_t> widths;
         std::vector<std::vector<std::uint32_t>> layer_pools;
         for (const auto& layer : layers) {
@@ -1980,6 +2000,9 @@ struct ExpertDelivery::Impl {
         if (options.cpu.balance) { split.computed(work_done, microseconds + read_us); }
     }
 
+    // The routes of a wide call that seed the cache: its newest tokens'.
+    std::uint32_t recent_pairs() const noexcept { return kSeedTokens * options.top_k; }
+
     // The step of a request a stall message names (CudaHostHandshake::phase), with how this
     // delivery copies: a service stuck outside its watched waits shows which CUDA work it began.
     void step(const char* by_kernel, const char* by_engine) noexcept {
@@ -2012,6 +2035,11 @@ struct ExpertDelivery::Impl {
         }
         delta.routes = routes;
         const bool wide = 2 * routes >= std::uint32_t(experts);
+        if (wide) {
+            const auto* recent =
+                delta.pairs > recent_pairs() ? needed + experts : call_count.data();
+            std::copy_n(recent, experts, call_recent.begin());
+        }
         step("serving, copies by kernel: querying earlier copies' events",
              "serving, copies by the copy engine: querying earlier copies' events");
         land(!wide);
@@ -2202,7 +2230,7 @@ struct ExpertDelivery::Impl {
         auto& layer = layers[li];
         if (options.top_k != 0 && cache_slots() != 0) {
             std::lock_guard lock(mutex);
-            tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
+            tier->prompt(li, std::span(call_recent.data(), layer.source.experts.size()),
                          float(options.top_k));
             settle_pending = true;
         }
@@ -2214,10 +2242,11 @@ struct ExpertDelivery::Impl {
                     candidates.push_back(std::int32_t(e));
                 }
             }
-            std::sort(candidates.begin(), candidates.end(), [&](std::int32_t a, std::int32_t b) {
-                const auto ca = call_count[std::size_t(a)], cb = call_count[std::size_t(b)];
-                return ca != cb ? ca > cb : a < b;
-            });
+            const auto rank = [&](std::int32_t e) {
+                return std::tuple(~call_recent[std::size_t(e)], ~call_count[std::size_t(e)], e);
+            };
+            std::sort(candidates.begin(), candidates.end(),
+                      [&](std::int32_t a, std::int32_t b) { return rank(a) < rank(b); });
             const auto share = std::max<std::uint64_t>(
                 1, cache_slots() * layer.source.experts.size() / expert_count);
             for (const auto e : candidates) {
@@ -2665,8 +2694,8 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         ids, pairs, experts, static_cast<const void* const*>(layer.tables.p), low,
         low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),
         static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
-        p.cached_experts, p.missing_experts, static_cast<std::uint32_t*>(p.needed_mapped), copies,
-        p.handshake->device(), std::uint32_t(index), cpu ? kCpuCall : 0);
+        p.cached_experts, p.missing_experts, static_cast<std::uint32_t*>(p.needed_mapped),
+        p.recent_pairs(), copies, p.handshake->device(), std::uint32_t(index), cpu ? kCpuCall : 0);
     CUDA_CHECK(cudaGetLastError());
     return call;
 }
