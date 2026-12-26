@@ -6,6 +6,7 @@
 // (cpu_rows.h, activation.h), so no split of a call's misses changes a result.
 
 #include "core/expert_delivery.h"
+#include "models/mistral5/cpu_expert_cache.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
 #include <cstddef>
@@ -30,19 +31,10 @@ public:
     Done compute(const Work& work) override;
 
 private:
-    // Up to kCpuColumns pairs of one expert, whose rows are decoded once.
-    struct Group {
-        const std::uint8_t* up   = nullptr;
-        const std::uint8_t* down = nullptr;
-        int pairs[4]             = {};
-        int size                 = 0;
-        std::size_t at           = 0; // its first column of middle_ and rows_
-    };
-
     int latent_, width_, routes_;
     ops::GgufCpuBackend backend_;
     bool tiled_;
-    std::vector<Group> groups_;
+    CpuExpertHelperCache cache_;
     std::vector<float> inputs_, middle_, rows_;
 };
 
