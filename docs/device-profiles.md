@@ -48,7 +48,11 @@ calibrates the two-stage GDN switch, the BF16 router and the GGUF vector and MoE
 
 An entry applies only to the same hardware class (the GPU name and compute capability) and the same
 SM count, so a laptop part that shares a desktop part's name but not its SM count is calibrated on its
-own. With several GPUs (`--devices`), every distinct device gets its own profile.
+own. An entry with `memory_bus_bits` also applies only to cards of that memory bus width: the RTX 3060
+of 12 GB (192 bits) and the one of 8 GB (128 bits) report one name and 28 SMs each, and have a
+built-in profile each. Calibration records the width; an entry without it applies to any width where
+no entry names the card's. With several GPUs (`--devices`), every distinct device gets its own
+profile.
 
 `--device-profile auto` (the default) follows the order above, `--device-profile calibrate` measures
 again and stores the result over the file's entry, and `--device-profile off` uses the compiled
@@ -59,7 +63,8 @@ tables only.
 Each calibrated entry records its provenance in a `calibration` block:
 
 ```json
-{"hardware_class": "nvidia-geforce-rtx-3090-sm86", "multiprocessors": 82, "origin": "ninfer-calibrate on NVIDIA GeForce RTX 3090",
+{"hardware_class": "nvidia-geforce-rtx-3090-sm86", "multiprocessors": 82, "memory_bus_bits": 384,
+ "origin": "ninfer-calibrate on NVIDIA GeForce RTX 3090",
  "calibration": {"route_catalog": "33f546be871d5bec", "ninfer_build": "v0.12.0-41-gabcdef0",
                  "cuda_driver": 12080, "cuda_runtime": 12080, "date": "2026-10-02T09:30:00Z"},
  "routes": {"...": [[32, "r16c8"]]}}
@@ -168,9 +173,9 @@ turns the prompt key splits off and `N` forces N splits wherever a call may spli
 
 ## Dexter INT8 products
 
-The RTX 3060 profile sets `dexter_int8_product` to `banded` for large products on
+Both RTX 3060 profiles set `dexter_int8_product` to `banded` for large products on
 [long passes](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#int8-on-the-rtx-3060).
-This entry comes from timing whole executor steps. The calibrator does not set it.
+These entries come from timing whole executor steps. The calibrator does not set it.
 
 ## Q8_0 vector projections
 
