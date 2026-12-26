@@ -580,14 +580,18 @@ bool cpu_has_avx_vnni() noexcept {
 bool cpu_has_avx512_vnni() noexcept {
 #if defined(NINFER_CPU_EXPERT_X86) && (defined(__GNUC__) || defined(__clang__))
     return cpu_has_avx2() && __builtin_cpu_supports("avx512f") &&
-           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
+           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vnni") &&
+           __builtin_cpu_supports("bmi2");
 #elif defined(NINFER_CPU_EXPERT_X86) && defined(_MSC_VER)
-    // XCR0 opmask and ZMM state; leaf 7 EBX AVX512F and AVX512VL, ECX AVX512_VNNI.
+    // XCR0 opmask and ZMM state; leaf 7 EBX BMI2, AVX512F, AVX512DQ, AVX512BW and
+    // AVX512VL, ECX AVX512_VNNI.
     if (!cpu_has_avx2()) { return false; }
     const CpuFeatures cpu = cpu_features();
     int regs[4];
     __cpuidex(regs, 7, 0);
-    return (cpu.xcr0 & 0xE6U) == 0xE6U && all_bits(cpu.leaf7_ebx, (1U << 16) | (1U << 31)) &&
+    return (cpu.xcr0 & 0xE6U) == 0xE6U &&
+           all_bits(cpu.leaf7_ebx, (1U << 8) | (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31)) &&
            all_bits(static_cast<unsigned>(regs[2]), 1U << 11);
 #else
     return false;
@@ -616,8 +620,8 @@ bool cpu_is_amd() noexcept {
 }
 
 GgufCpuBackend automatic_backend() noexcept {
-    if (cpu_has_avx_vnni()) { return GgufCpuBackend::AvxVnni; }
     if (cpu_has_avx512_vnni()) { return GgufCpuBackend::Avx512Vnni; }
+    if (cpu_has_avx_vnni()) { return GgufCpuBackend::AvxVnni; }
     if (cpu_has_avx2()) { return GgufCpuBackend::Avx2; }
     if (cpu_has_avx()) { return GgufCpuBackend::Avx; }
     return GgufCpuBackend::Scalar;
@@ -699,23 +703,27 @@ bool gguf_cpu_backend_avx2(GgufCpuBackend backend) noexcept {
 GgufCpuBackend gguf_cpu_rows_backend(QType format, GgufCpuBackend backend) noexcept {
     const GgufCpuBackend selected = gguf_cpu_backend_selected(backend);
     if (selected != GgufCpuBackend::AvxVnni && selected != GgufCpuBackend::Avx512Vnni) { return selected; }
-    // AVX2's rows for the formats whose vpdpbusd rows measured slower (ninfer_gguf_cpu_rows_bench,
-    // 2026-11-27, medians of three rounds of 1, 4 and 8 tokens on one thread and one a core): Q8_0
-    // by 6-10% on one thread of a Ryzen 9 9950X and no faster on a Ryzen 7 7700X or a Core i5-12600K;
-    // IQ2_XXS and IQ2_S by 1-4% for 4 and 8 tokens on the 9950X, faster on the 12600K; with
-    // AVX512-VNNI, whose unit the compiler builds with other register moves, the grid formats with
-    // sign bytes by 1.5-6% for one token on the 7700X.
-    bool avx2_rows = false;
+    // The choices are ninfer_gguf_cpu_rows_bench's, 1, 4 and 8 tokens on one thread and one a core.
     switch (format) {
-    case QType::GGUF_Q8_0: avx2_rows = true; break;
+    case QType::GGUF_Q8_0:
+        // With vpdpbusd 6-10% slower than AVX2's on one thread of a Ryzen 9 9950X and no faster on a
+        // Ryzen 7 7700X or a Core i5-12600K (2026-11-27).
+        return GgufCpuBackend::Avx2;
     case QType::GGUF_IQ2_XXS:
-    case QType::GGUF_IQ2_S: avx2_rows = selected == GgufCpuBackend::Avx512Vnni || cpu_is_amd(); break;
-    case QType::GGUF_IQ1_S:
-    case QType::GGUF_IQ2_XS:
-    case QType::GGUF_IQ3_S: avx2_rows = selected == GgufCpuBackend::Avx512Vnni; break;
-    default: break;
+    case QType::GGUF_IQ2_S:
+        // With AVX-VNNI 1-4% slower than AVX2's for 4 and 8 tokens on the 9950X, faster on the
+        // 12600K (2026-11-27).
+        return selected == GgufCpuBackend::AvxVnni && cpu_is_amd() ? GgufCpuBackend::Avx2 : selected;
+    case QType::GGUF_Q2_0:
+    case QType::GGUF_Q5_0:
+    case QType::GGUF_T3_2:
+    case QType::GGUF_P5_1:
+        // No rows on 512-bit vectors, and the 256-bit ones are faster as AVX-VNNI's unit builds
+        // them: T3_2 and P5_1 by 1-37% on a Ryzen 9 9900X and 5-17% on a Xeon w7-3545, Q2_0 by up to
+        // 13% and Q5_0 by up to 17% for 8 tokens on the 9900X (2026-12-26).
+        return cpu_has_avx_vnni() ? GgufCpuBackend::AvxVnni : selected;
+    default: return selected;
     }
-    return avx2_rows ? GgufCpuBackend::Avx2 : selected;
 }
 
 GgufCpuActivation::GgufCpuActivation(int token_capacity, int k)
