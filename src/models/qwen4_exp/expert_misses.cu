@@ -328,7 +328,7 @@ struct ExpertMisses::Impl {
     std::unique_ptr<ExpertReader> own_reader;
     const ExpertReader* reader = nullptr;
     std::unique_ptr<ReadPool> read_pool; // wide calls' reads, and all without CPU workers
-    std::vector<ExpertReader::Read> file_reads;
+    std::vector<FileRead> file_reads;
     std::vector<FileCopy> file_copies;
     // The layer's experts the request put into cache slots whose bytes are still to be read; with
     // the stream, every admission since the last reads (a copy from pinned memory may wait for
@@ -705,7 +705,7 @@ struct ExpertMisses::Impl {
         }
         const auto elapsed  = now_ns() - started;
         std::uint64_t bytes = 0;
-        for (const auto& piece : file_reads) { bytes += piece.bytes; }
+        for (const auto& piece : file_reads) { bytes += piece.destination.size(); }
         {
             std::lock_guard lock(stats_mutex);
             counters.buffered_bytes += bytes;
