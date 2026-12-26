@@ -437,6 +437,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for every request to reach\n"
            "                                --max-context, within the host's free memory\n"
+           "  --kv-recall N                 Qwen3.5 family, one device: in decode steps every\n"
+           "                                full-attention layer reads the newest 4096 tokens\n"
+           "                                of its KV cache and the N older ones nearest to\n"
+           "                                the step's queries; prompts read all of it. Lossy\n"
+           "                                (default 0, off)\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -1077,6 +1082,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--kv-host-mib is out of range");
             }
             options.kv_host_tier = KvHostTier{.bytes = static_cast<std::size_t>(mib << 20)};
+            continue;
+        }
+        if (arg == "--kv-recall") {
+            options.kv_recall.tokens = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-recall"), "kv-recall"));
             continue;
         }
         if (arg == "--max-concurrency") {

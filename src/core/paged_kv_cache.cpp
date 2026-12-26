@@ -877,6 +877,46 @@ void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle d
     }
 }
 
+DeviceKVPageLease DeviceKVPagePool::take_free_page(std::size_t run_index, std::int32_t page) {
+    consume_free_run(run_index, page, 1);
+    page_allocated_[static_cast<std::size_t>(page)] = true;
+    ++allocated_pages_;
+    return DeviceKVPageLease(*this, page, page_generations_[static_cast<std::size_t>(page)]);
+}
+
+bool DeviceKVPagePool::raise_page(DeviceKVPageLease& raised, RankStreams streams) {
+    const auto limit = static_cast<std::int32_t>(device_page_limit());
+    if (physical_index(raised.handle()) < limit) {
+        throw std::invalid_argument("Paged KV tier move names a page of the wrong tier");
+    }
+    // The free list is sorted: the first run is the device's where the device has a free page.
+    if (free_page_runs_.empty() || free_page_runs_.front().begin >= limit) { return false; }
+    DeviceKVPageLease moved = take_free_page(0, free_page_runs_.front().begin);
+    copy_page(raised.handle(), moved.handle(), streams);
+    raised = std::move(moved);
+    return true;
+}
+
+bool DeviceKVPagePool::exchange_tiers(DeviceKVPageLease& raised, DeviceKVPageLease& lowered,
+                                      RankStreams streams) {
+    const auto limit = static_cast<std::int32_t>(device_page_limit());
+    if (physical_index(raised.handle()) < limit || physical_index(lowered.handle()) >= limit) {
+        throw std::invalid_argument("Paged KV tier exchange names pages of the wrong tier");
+    }
+    if (free_page_runs_.empty()) { return false; }
+    // The free list is sorted: the last run is the tier's where the tier has a free page.
+    const std::int32_t page = free_page_runs_.back().begin +
+                              static_cast<std::int32_t>(free_page_runs_.back().count) - 1;
+    DeviceKVPageLease moved = take_free_page(free_page_runs_.size() - 1U, page);
+    copy_page(lowered.handle(), moved.handle(), streams);
+    copy_page(raised.handle(), lowered.handle(), streams);
+    // The host page `raised` leaves goes back to the free list; a later owner's writes follow the
+    // copies on the same streams.
+    raised  = std::move(lowered);
+    lowered = std::move(moved);
+    return true;
+}
+
 void DeviceKVPagePool::copy_residue_page(std::size_t first_sibling, std::int32_t source,
                                          std::int32_t destination, RankStreams streams) const {
     const std::int32_t stride  = spec_.geometry.planes[first_sibling].page_stride;

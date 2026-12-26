@@ -441,6 +441,16 @@ int run_tests() {
                                        "--kv-host-mib", "-1"});
                       }),
                       "CLI accepted an invalid --kv-host-mib");
+    failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).kv_recall.enabled() &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-recall",
+                                 "4096"})
+                                  .kv_recall.tokens == 4096,
+                      "CLI did not default --kv-recall off or keep it");
+    failures += check(rejects([] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-recall",
+                                       "auto"});
+                      }),
+                      "CLI accepted an invalid --kv-recall");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-residency",
                              "host"}).hybrid_experts.tail_skip_rank == 0 &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
@@ -776,6 +786,7 @@ int run_tests() {
                                         "--kv-dtype",
                                         "--kv-headroom-mib",
                                         "--kv-host-mib",
+                                        "--kv-recall",
                                         "--lm-head-draft",
                                         "--lm-head-q4",
                                         "--lm-head-q6",

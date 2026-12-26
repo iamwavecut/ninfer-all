@@ -2,6 +2,8 @@
 #include "core/paged_kv_storage.h"
 #include "runtime/engine/kv_capacity.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -320,6 +322,45 @@ int main() {
                       "drafts that leave half of the pool gave way");
     failures += check(!ninfer::runtime::drafts_leave_kv(10'048, 100'352, contexts),
                       "drafts stayed that leave the requests a tenth of the pool");
+
+    // A pool with a host tier. Without device bytes a page, the device holds floor(room / page).
+    const auto tiers = [](std::uint64_t device, std::uint64_t kept, std::uint64_t budget,
+                          std::uint64_t target) {
+        return ninfer::runtime::split_kv_pool({.device_bytes      = device,
+                                               .page_bytes        = 100,
+                                               .device_page_bytes = kept,
+                                               .budget_pages      = budget},
+                                              target);
+    };
+    const auto is = [](const ninfer::runtime::KvHostSplit& got, std::uint64_t device,
+                       std::uint64_t host) {
+        return got.device_pages == device && got.host_pages == host;
+    };
+    failures += check(is(tiers(1050, 0, 7, 9), 9, 0), "a pool the device holds took the host tier");
+    failures += check(is(tiers(1050, 0, 7, 40), 10, 7), "the tier's budget did not bound the pool");
+    failures += check(is(tiers(1050, 0, 70, 40), 10, 30), "the pool missed the pages asked for");
+    failures += check(is(tiers(1050, 0, 0, 40), 10, 0), "an empty tier took pages");
+    failures += check(is(tiers(99, 0, 70, 40), 0, 0), "a device without room for a page got one");
+    // Every page keeps some bytes on the device, wherever it lies.
+    for (const std::uint64_t device : {110U, 250U, 1050U, 99'999U}) {
+        for (const std::uint64_t budget : {0U, 1U, 30U, 1'000'000U}) {
+            for (const std::uint64_t target : {1U, 9U, 500U, 10'000'000U}) {
+                const auto got            = tiers(device, 10, budget, target);
+                const std::uint64_t pages = got.device_pages + got.host_pages;
+                const auto fits           = [&](std::uint64_t at_device, std::uint64_t at_host) {
+                    return at_device != 0 && at_host <= budget &&
+                           at_device * 100 + (at_device + at_host) * 10 <= device;
+                };
+                // One page more has its best chance with as many pages in the tier as may lie
+                // there.
+                const std::uint64_t in_tier = std::min(budget, pages);
+                const bool larger           = pages < target && fits(pages + 1 - in_tier, in_tier);
+                failures +=
+                    check(fits(got.device_pages, got.host_pages) && pages <= target && !larger,
+                          "a split does not fit, or is not the largest");
+            }
+        }
+    }
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

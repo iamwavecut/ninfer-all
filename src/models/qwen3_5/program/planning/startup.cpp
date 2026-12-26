@@ -10,6 +10,7 @@
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
+#include "models/qwen3_5/program/storage/kv_recall.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/workspace.h"
@@ -21,6 +22,7 @@
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
+#include "ninfer/ops/kv_recall.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -499,6 +501,17 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             }
         }
     }
+    if (plan.kv_recall.enabled()) {
+        out.kv_recall_index = add_tensor(
+            builder, DType::U8,
+            {static_cast<std::int32_t>(ops::kv_recall_page_bytes(
+                 dimension(config.attention->num_key_value_heads))),
+             checked_i32(physical_pages, "KV recall pages exceed int32"),
+             static_cast<std::int32_t>(config.full_attention_layers)},
+            "KV recall index");
+        out.kv_recall_pages =
+            add_tensor(builder, DType::I32, {kKvRecallBuildPages}, "KV recall build pages");
+    }
     out.bytes = builder.finish(kArenaAlign, "persistent layout");
     for (std::size_t rank = 1; rank < ranks; ++rank) {
         out.extra_rank_bytes.push_back(builders[rank].finish(
@@ -720,6 +733,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                     scratch(layout, execution::attention_projection_workspace_bytes(*attention,
                                                                                     first, last));
                     (void)workspace::text_attention_results(layout, config, last);
+                    if (plan.kv_recall.enabled() && phase == TextPhase::Verify) {
+                        const auto pages = static_cast<std::int32_t>(page_count(plan.capacity));
+                        (void)workspace::paged_kv_window(layout, pages, max_width, batch_size);
+                        scratch(layout, ops::kv_recall_workspace_bytes(
+                                            pages, dimension(share.attention->num_attention_heads),
+                                            max_width, batch_size));
+                    }
                     scratch(layout,
                             ops::causal_softmax_attention_workspace_capacity_bytes(
                                 {dimension(share.attention->head_dim),
@@ -1828,6 +1848,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->proposal_head       = inputs.proposal_head;
     impl->rope_yarn           = inputs.rope_yarn;
     impl->mtp_attention_window = inputs.mtp_attention_window;
+    impl->kv_recall           = inputs.kv_recall;
     impl->features            = inputs.features;
     impl->expert_cache_bytes  = inputs.expert_cache_bytes;
     impl->use_cuda_graph      = inputs.use_cuda_graph;
@@ -2210,6 +2231,23 @@ MtpAttentionWindow planned_mtp_attention_window(const EngineOptions& options) {
                                                                      : MtpAttentionWindow{};
 }
 
+KvRecall planned_kv_recall(const execution::Parameters& parameters, const DeviceContext& device,
+                           const EngineOptions& options) {
+    if (!options.kv_recall.enabled() || options.purpose != EnginePurpose::Generation) { return {}; }
+    const auto& attention = parameters.model.config().text.attention;
+    if (!attention || attention->head_dim != static_cast<std::uint32_t>(ops::kKvRecallWidth) ||
+        !ops::kv_recall_supports(options.kv_cache)) {
+        throw std::invalid_argument(
+            "--kv-recall needs attention heads of 256 values and an unsealed --kv-dtype");
+    }
+    if (device.size() > 1) { throw std::invalid_argument("--kv-recall runs on one device"); }
+    constexpr auto page = static_cast<std::uint32_t>(kPagedKVPageSize);
+    // No row has more pages than the context.
+    return {.select_pages =
+                (std::min(options.kv_recall.tokens, options.max_context) - 1U) / page + 1U,
+            .recent_pages = kKvRecallRecentTokens / page};
+}
+
 // The dearest price of the devices, or none where one of them has not been measured.
 std::optional<GraphPrice> graph_price(const DeviceContext& device) {
     GraphPrice dearest;
@@ -2285,6 +2323,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .proposal_head = models::planned_proposal_head(options.speculative.proposal_head),
         .rope_yarn                  = planned_rope_yarn(parameters, options),
         .mtp_attention_window       = planned_mtp_attention_window(options),
+        .kv_recall                  = planned_kv_recall(parameters, device, options),
         .features                   = models::load_options(options),
         .expert_cache_bytes         = options.expert_cache_bytes,
         .use_cuda_graph             = options.cuda_graph_mode == CudaGraphMode::On,

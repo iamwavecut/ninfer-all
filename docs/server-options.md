@@ -152,6 +152,12 @@ Device memory in MiB that `--kv-capacity auto` leaves free after sizing the KV p
 
 Qwen3.5 family on one device under Linux: continue the KV pool into N MiB of pinned host memory that the GPU reads in place, exact but slower for the part of a context there ([KV host tier](https://iamwavecut.github.io/ninfer-all/docs/memory.html#kv-host-tier)); `auto` sizes it for every request to reach `--max-context`.
 
+#### `--kv-recall`
+
+`--kv-recall N` · **Default** `0` (off)
+
+Lossy. Qwen3.5 family on one device: in a decode step every full-attention layer reads the newest 4,096 tokens of its KV cache and the `N` older ones that its queries weigh most, in pages of 64; prompts read all of the cache ([KV recall](https://iamwavecut.github.io/ninfer-all/docs/memory.html#kv-recall)). With `--kv-host-mib` the older part may lie in host memory at a small cost a step.
+
 ### Concurrency and prefill
 
 #### `--max-concurrency`

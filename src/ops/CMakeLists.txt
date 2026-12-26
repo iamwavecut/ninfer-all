@@ -33,6 +33,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/dynamic_grouped_conv/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gdn_gating_proj/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gdn_input_proj/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/kv_cache/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/kv_recall/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_add/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/sources.cmake")
@@ -168,7 +169,7 @@ ninfer_cuda_fp8_units(ninfer_ops
 ninfer_cuda_fp8_units(ninfer_ops
   "/moe_experts/(dense_rows|moe_experts_gguf|moe_experts_native|moe_latent_gguf)\\.cu$|/sparse_moe/(decode|prefill)/[^/]+_kernels\\.cu$")
 ninfer_cuda_fp8_units(ninfer_ops
-  "/(launcher/embed_gather|ple_inject/ngram_rows|qsa_indexer/qsa_indexer)\\.cu$")
+  "/(kv_recall/launch|launcher/embed_gather|ple_inject/ngram_rows|qsa_indexer/qsa_indexer)\\.cu$")
 
 # Windows release builds divide the device code between the shared runtime and this kernel DLL:
 # the Windows loader refuses a PE image whose SizeOfImage passes 0x77000000 (1904 MiB). The DLL

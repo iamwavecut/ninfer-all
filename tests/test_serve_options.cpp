@@ -357,6 +357,14 @@ int main() {
             (void)parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "lots"});
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an invalid --kv-host-mib");
+        rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--kv-recall", "-1"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected && !parse({"ninfer-serve", "model.ninfer"}).kv_recall.enabled() &&
+                              parse({"ninfer-serve", "model.ninfer", "--kv-recall", "2048"})
+                                      .kv_recall.tokens == 2048,
+                          "server did not default --kv-recall off, keep it or refuse a bad one");
     }
     failures += check(!parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host"})
                                .hybrid_experts.dma_share.has_value(),
@@ -1917,6 +1925,7 @@ int main() {
                                         "--kv-headroom-mib",
                                         "--kv-host-mib",
                                         "--kv-lease-growth",
+                                        "--kv-recall",
                                         "--lenient-assistant-history",
                                         "--lenient-image-detail",
                                         "--lm-head-draft",

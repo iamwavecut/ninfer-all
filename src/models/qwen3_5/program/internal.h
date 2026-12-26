@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/program/program.h"
+#include "models/qwen3_5/state/kv_recall_view.h"
 
 #include <cstdint>
 

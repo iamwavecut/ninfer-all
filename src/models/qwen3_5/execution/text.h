@@ -214,6 +214,9 @@ public:
         mtp_attention_window_ = window;
     }
 
+    // The part of the cache a sequence batch's text attention reads; null reads it whole.
+    void set_kv_recall(const KvRecallView* recall) noexcept { recall_ = recall; }
+
     // Present when the model is split over several devices; see StageRuntime.
     void set_stage_runtime(StageRuntime* runtime) noexcept { stage_runtime_ = runtime; }
 
@@ -652,6 +655,7 @@ private:
     PromptProceed prompt_proceed_;
     ops::RopeYarn rope_yarn_;
     MtpAttentionWindow mtp_attention_window_;
+    const KvRecallView* recall_                 = nullptr;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
     const SteeringView* steering_               = nullptr;
