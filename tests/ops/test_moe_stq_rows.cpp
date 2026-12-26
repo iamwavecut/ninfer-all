@@ -272,8 +272,8 @@ int main() {
         if (cuda_unavailable()) { return failures ? 1 : 77; }
         const Basis one = make_basis(rng, kWidth, 512, 1, 0);
         const Basis two = make_basis(rng, kWidth, 256, 2, 16);
-        const std::vector<int> mixed = {24, 40, 28, 48, 32, 64};
-        const Case cases[] = {
+        const std::vector<int> mixed = {24, 40, 28, 48, 32, 64, 80};
+        const Case cases[]           = {
             {"gate_up 2 bits, 1 token", {32}, 2 * kWidth, 24, 1, kTopK},
             {"down 2 bits, 1 token", {32}, kWidth, 24, 1, 1},
             {"gate_up 2 bits, 96 tokens", {32}, 2 * kWidth, 40, 96, kTopK, 5},
@@ -283,6 +283,8 @@ int main() {
             {"down 2.5 bits, 5 tokens", {40}, kWidth, 40, 5, 1},
             {"gate_up 3 bits, 17 tokens", {48}, 2 * kWidth, 32, 17, kTopK},
             {"down 4 bits, 17 tokens", {64}, kWidth, 32, 17, 1},
+            {"gate_up 5 bits, 5 tokens", {80}, 2 * kWidth, 32, 5, kTopK},
+            {"down 5 bits, 17 tokens", {80}, kWidth, 32, 17, 1},
             {"gate_up of mixed widths, 1 token", mixed, 2 * kWidth, 24, 1, kTopK},
             {"down of mixed widths, 5 tokens", mixed, kWidth, 40, 5, 1},
             {"gate_up of mixed widths, 96 tokens", mixed, 2 * kWidth, 40, 96, kTopK, 5},

@@ -13,4 +13,5 @@ target_link_libraries(ninfer_ops PRIVATE ninfer_orbitquant_stq)
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/stq_linear.cu"
   "${CMAKE_CURRENT_LIST_DIR}/orbit_linear.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/orbit_rows.cu"
 )

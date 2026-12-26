@@ -75,7 +75,10 @@ stq_cpu_detail::Sums sums_of(int width, [[maybe_unused]] GgufCpuBackend backend)
     case 2: return sums_scalar<2>;
     case 40: return sums_scalar<40>;
     case 3: return sums_scalar<3>;
-    default: return sums_scalar<4>;
+    case 4:
+        return sums_scalar<4>;
+    default:
+        return sums_scalar<5>;
     }
 }
 

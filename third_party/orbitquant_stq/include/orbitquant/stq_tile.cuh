@@ -61,8 +61,8 @@ __device__ __forceinline__ std::uint32_t code_of_fp32(std::uint32_t hash, std::u
   const float low = __uint_as_float(std::uint32_t(std::int32_t(hash << 16) >> 3) & low_bits);
   const float high = __uint_as_float(std::uint32_t(std::int32_t(hash) >> 3) & high_bits);
   float sum = __fadd_rn(low, high);
-  if constexpr (format(kBits).values_per_window == 2) {
-    // Rounds the sum to the 11 bits of a binary16 number. At 3 and 4 bits this changes no code.
+  if constexpr (!exact_sums(kBits)) {
+    // Rounds the sum to the 11 bits of a binary16 number.
     const float wide = __fmul_rn(sum, 8193.0f);
     sum = __fsub_rn(wide, __fsub_rn(wide, sum));
   }
@@ -135,26 +135,40 @@ __device__ __forceinline__ void slot_hashes(std::uint32_t bits, int late,
   }
 }
 
-// The two words of a tile that hold the lane's eight slots. They are the weights of the outputs
-// lane / 4 and lane / 4 + 8 for the inputs i, i + 1, i + 8 and i + 9 with i = 2 * (lane % 4).
+// The two words of a tile, or three at 5 bits, that hold the lane's eight slots. They are the
+// weights of the outputs lane / 4 and lane / 4 + 8 for the inputs i, i + 1, i + 8 and i + 9 with
+// i = 2 * (lane % 4).
 template <int kBits>
 struct LaneWindow {
   static_assert(supported(kBits), "STQ has no such width");
   int first, second, offset;
+  int third, half;  // only at 5 bits
 
   __device__ __forceinline__ explicit LaneWindow(int lane) {
     constexpr int kWords = format(kBits).tile_words(), kTotal = 32 * kWords;
     constexpr int kLaneBits = format(kBits).rate() / 2;
     // 32 bits hold the windows of four slots, up to 2.5 bits those of all eight.
-    constexpr int kSpan = kBits == 3 ? 39 : kBits == 4 ? 48 : 32;
+    constexpr int kSpan = kBits == 3 ? 39 : kBits == 4 ? 48 : kBits == 5 ? 50 : 32;
     const int start = (lane * kLaneBits + kLaneBits - kSpan + kTotal) % kTotal;
     first = start / 32;
     second = first + 1 == kWords ? 0 : first + 1;
     offset = start % 32;
+    if constexpr (kBits == 5) {
+      // The windows of half of the lanes end in a third word. Those of all lanes fit into 64 bits
+      // from the start or from the middle of the first word.
+      third = second + 1 == kWords ? 0 : second + 1;
+      half = offset / 16 * 16;
+      offset %= 16;
+    }
   }
 
   __device__ __forceinline__ uint2 words(const std::uint32_t* tile) const {
-    return make_uint2(tile[first], tile[second]);
+    const uint2 pair = make_uint2(tile[first], tile[second]);
+    if constexpr (kBits == 5) {
+      return make_uint2(__funnelshift_l(pair.y, pair.x, half),
+                        __funnelshift_l(tile[third], pair.y, half));
+    }
+    return pair;
   }
 
   // The masked hashes of the slots of outputs lane / 4 and lane / 4 + 8.
@@ -165,9 +179,9 @@ struct LaneWindow {
       slot_hashes<4>(words.y, 0, high);
     } else {
       const std::uint32_t bits = __funnelshift_l(words.y, words.x, offset);
-      slot_hashes<kBits>(bits, kBits == 3 ? 5 : format(kBits).rate() / 4, low);
-      if constexpr (kBits == 3) {
-        slot_hashes<3>(__funnelshift_lc(words.y, words.x, offset + 7), 0, high);
+      slot_hashes<kBits>(bits, kLate, low);
+      if constexpr (kBits == 3 || kBits == 5) {
+        slot_hashes<kBits>(__funnelshift_lc(words.y, words.x, offset + kUpper), 0, high);
       } else {
         slot_hashes<kBits>(bits, 0, high);
       }
@@ -178,10 +192,10 @@ struct LaneWindow {
   __device__ __forceinline__ uint2 codes(uint2 words) const {
     if constexpr (kPascalCode) {
       const std::uint32_t bits = __funnelshift_l(words.y, words.x, kBits == 4 ? 16 : offset);
-      constexpr int kLate = kBits == 4 ? 0 : kBits == 3 ? 5 : format(kBits).rate() / 4;
       const std::uint32_t last = kBits == 4 ? words.y
-                                 : kBits == 3 ? __funnelshift_lc(words.y, words.x, offset + 7)
-                                              : bits;
+                                 : kBits == 3 || kBits == 5
+                                     ? __funnelshift_lc(words.y, words.x, offset + kUpper)
+                                     : bits;
       return make_uint2(pascal_slot_codes<kBits>(bits, kLate), pascal_slot_codes<kBits>(last, 0));
     }
     std::uint32_t low[4], high[4];
@@ -194,6 +208,15 @@ struct LaneWindow {
   __device__ __forceinline__ uint2 codes(const std::uint32_t* tile) const {
     return codes(words(tile));
   }
+
+ private:
+  // The windows of the first four slots end so many bits before the 32 bits from `offset` on do, and
+  // those of the last four slots end with the 32 bits from offset + kUpper on.
+  static constexpr int kLate = kBits == 3   ? 5
+                               : kBits == 4 ? 0
+                               : kBits == 5 ? 2
+                                            : format(kBits).rate() / 4;
+  static constexpr int kUpper = kBits == 5 ? 18 : 7;
 };
 
 // The same codes in less time: tensor cores add the halves of the hashes, as binary16. All 32 lanes
@@ -201,9 +224,9 @@ struct LaneWindow {
 // capability 7.5 decodes as LaneWindow does.
 template <int kBits>
 struct WarpWindow : LaneWindow<kBits> {
-  // Tensor cores do not round the sum of the halves before they scale it. At 3 and 4 bits the codes
-  // are the same, the other widths scale in a second step.
-  static constexpr bool kScaleLater = format(kBits).values_per_window == 2;
+  // Tensor cores do not round the sum of the halves before they scale it. Where that would change
+  // codes they scale in a second step.
+  static constexpr bool kScaleLater = !exact_sums(kBits);
   std::uint32_t even, odd;  // the lane's part of the second operand
 
   // The first operand holds the four hashes of a result in its columns 2 * p, 2 * p + 1, 2 * p + 8

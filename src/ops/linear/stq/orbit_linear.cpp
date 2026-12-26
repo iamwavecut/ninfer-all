@@ -2,6 +2,7 @@
 
 #include "core/layout.h"
 #include "core/qtype.h"
+#include "ops/moe_experts/stq_rows.h"
 
 #include <orbitquant/rpbh_cuda.h>
 #include <orbitquant/stq.h>
@@ -38,6 +39,10 @@ void require_weight(const Weight& w, std::int32_t k) {
                 (basis.levels == 0 || (basis.boundaries != nullptr && basis.codes != nullptr)),
             "a weight has no input basis");
 }
+
+// The library multiplies matrices of 2 to 5 bits; 1.5, 1.75 and 2.5 bits, whose names are their
+// bits per 16 weights, run in the experts' kernels.
+constexpr int kLibraryBits = 5;
 
 struct Buffers {
     std::int8_t* codes = nullptr; // [columns, K]
@@ -77,6 +82,11 @@ orbit::cuda::RotationTables rotation(const RpbhInput& basis, std::int32_t round,
 void multiply(const Weight& w, std::int32_t columns, const Buffers& buffers, void* out,
               orbit::ValueType type, cudaStream_t stream) {
     const int bits = stq_width(w.qtype);
+    if (bits > kLibraryBits) {
+        stq_matrix_rows(w, {buffers.codes, buffers.scales}, columns, out,
+                        type == orbit::ValueType::kBfloat16, stream);
+        return;
+    }
     orbit::cuda::Product product{};
     product.x                  = buffers.codes;
     product.x_scales           = buffers.scales;

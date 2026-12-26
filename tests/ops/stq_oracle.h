@@ -50,10 +50,11 @@ struct Trellis {
 };
 
 // The formats by rate, bits per 16 weights: sushi's pair1-w16-v1 (up to 2.5 bits) and spec1-w15 (3
-// and 4 bits) tables, with OrbitQuant's two scales.
+// to 5 bits) tables, with OrbitQuant's two scales.
 inline constexpr std::pair<int, QType> kFormats[] = {
     {24, QType::STQ1_5_ROW_BF16}, {28, QType::STQ1_75_ROW_BF16}, {32, QType::STQ2_ROW_BF16},
-    {40, QType::STQ2_5_ROW_BF16}, {48, QType::STQ3_ROW_BF16},    {64, QType::STQ4_ROW_BF16}};
+    {40, QType::STQ2_5_ROW_BF16}, {48, QType::STQ3_ROW_BF16},    {64, QType::STQ4_ROW_BF16},
+    {80, QType::STQ5_ROW_BF16}};
 
 inline Trellis trellis(int rate) {
     switch (rate) {
@@ -67,6 +68,8 @@ inline Trellis trellis(int rate) {
         return {40, 16, 2, 0x46C63E17U, {0x8F9A8E6EU, 0x8E258FFEU}, 19, 0.925, 32.0};
     case 48:
         return {48, 15, 1, 0x84181FB5U, {0x8FE08F80U, 0U}, 0, 0.867, 32.0};
+    case 80:
+        return {80, 15, 1, 0x8000387BU, {0x8FE08FF7U, 0U}, 0, 1.02, 32.0};
     default:
         return {64, 15, 1, 0x3FED4CEFU, {0x8FF08FF0U, 0U}, 0, 0.8897471, 32.0};
     }

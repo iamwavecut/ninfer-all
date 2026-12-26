@@ -15,6 +15,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ops/linear/stq/orbit_rows.h"
 #include "ops/op_tester.h"
 #include "ops/stq_oracle.h"
 
@@ -398,6 +399,152 @@ int projection_case(const std::string& label, std::mt19937& rng, const Basis& b,
     return failures;
 }
 
+// --- decoded rows (ops/linear/stq/orbit_rows.h)
+// ---------------------------------------------------
+
+// The weight of value `v` in units of the codebook, in the basis.
+double represented(const Matrix& m, std::size_t row, std::size_t input) {
+    return m.values[row * std::size_t(m.k) + input] * trellis(m.rate).unit * m.norm(m.rows[row]) /
+           std::sqrt(double(m.k));
+}
+
+// BF16 values against FP64 ones: one rounding, and the FP32 products before it.
+int same_rounding(const std::string& label, const std::vector<double>& got,
+                  const std::vector<double>& want, double slack) {
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        if (std::fabs(got[i] - want[i]) <= std::fabs(want[i]) * std::ldexp(1.0, -8) + slack) {
+            continue;
+        }
+        std::cerr << label << ": value " << i << " is " << got[i] << ", not " << want[i] << '\n';
+        return 1;
+    }
+    return 0;
+}
+
+// The head matrices of Hy4-Flash: of each head's 448 rows its 192 key rows or its 256 value rows.
+int decoded_rows_case(std::mt19937& rng, int rate) {
+    constexpr std::int32_t kHeads = 3, kGroup = 448, kInputs = 512;
+    std::vector<std::int32_t> all(std::size_t(kHeads * kGroup));
+    std::iota(all.begin(), all.end(), 0);
+    const Matrix m = make_matrix(rng, kHeads * kGroup, kInputs, rate, all);
+    const DeviceMatrix device(m);
+    const Weight weight = native_weight(device.rows(0, m.n));
+    int failures        = 0;
+    for (const auto& [first, count] : {std::pair{0, 192}, std::pair{192, 256}, std::pair{5, 1}}) {
+        const std::string label =
+            "decoded rows at " + std::to_string(rate) + "/16 bits from " + std::to_string(first);
+        const std::size_t values = std::size_t(kHeads) * std::size_t(count) * kInputs;
+        GuardedDeviceBuffer out(values * 2);
+        ops::detail::orbit_decode_rows(weight, kGroup, first, count,
+                                       static_cast<__nv_bfloat16*>(out.data()), nullptr);
+        cuda_synchronize();
+        std::vector<double> want;
+        for (std::int32_t head = 0; head < kHeads; ++head) {
+            for (std::int32_t row = first; row < first + count; ++row) {
+                for (std::size_t k = 0; k < kInputs; ++k) {
+                    want.push_back(represented(m, std::size_t(head * kGroup + row), k));
+                }
+            }
+        }
+        failures += out.verify_guards(label) +
+                    same_rounding(label, from_device_bf16(out.data(), values), want, 0);
+    }
+    return failures;
+}
+
+// Rows of a token table, turned back: the rotation of a result is the stored row.
+int table_case(std::mt19937& rng, int rate, const Basis& b) {
+    constexpr std::int32_t kRows = 160, kStride = 4;
+    const std::vector<std::int32_t> ids{0, 159, 17, 17, 96, 31};
+    const Matrix m = make_matrix(rng, kRows, b.k, rate, ids);
+    const DeviceMatrix device(m);
+    const DeviceBasis basis(b);
+    Weight weight = native_weight(device.rows(0, kRows));
+    weight.rpbh   = basis.input;
+    const std::string label =
+        "table rows of " + std::to_string(b.k) + " at " + std::to_string(rate) + "/16 bits";
+    const std::size_t stride = std::size_t(b.k) + kStride;
+    const std::vector<float> filled(ids.size() * stride, -7.0F);
+    const DeviceBuffer out = to_device(filled), d_ids = to_device(ids);
+    ops::detail::orbit_table_rows(weight, static_cast<const std::int32_t*>(d_ids.p),
+                                  std::int32_t(ids.size()), static_cast<float*>(out.p),
+                                  std::int64_t(stride), nullptr);
+    cuda_synchronize();
+    const auto values = from_device<float>(out.p, filled.size());
+    int failures      = 0;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto* at = values.data() + i * stride;
+        std::vector<double> want, got;
+        double size = 0;
+        for (std::size_t k = 0; k < std::size_t(b.k); ++k) {
+            want.push_back(represented(m, i, k));
+            size += want.back() * want.back();
+            if (bf16_to_f32(f32_to_bf16(at[k])) != at[k]) {
+                std::cerr << label << ": a value is no BF16 number\n";
+                return failures + 1;
+            }
+        }
+        // Each of the K values is rounded once, which the rotation spreads over all of them.
+        got                = rotate(b, std::vector<double>(at, at + b.k));
+        const double slack = std::ldexp(std::sqrt(size / double(b.k)), -6);
+        failures += same_rounding(label + ", row " + std::to_string(ids[i]), got, want, slack);
+        for (std::size_t k = std::size_t(b.k); k < stride; ++k) {
+            if (at[k] != -7.0F) {
+                std::cerr << label << ": wrote past a row\n";
+                return failures + 1;
+            }
+        }
+    }
+    return failures;
+}
+
+// The tile of OrbitQuant's description of the 5-bit width: byte k is (37 k + 11) % 256.
+int published_tile() {
+    Matrix m;
+    m.n = m.k  = 16;
+    m.rate     = 80;
+    m.geometry = weight_geometry(QType::STQ5_ROW_BF16, QuantLayout::TrellisTiles,
+                                 std::vector<std::uint64_t>{16, 16});
+    m.payload.resize(m.geometry.bytes);
+    for (std::size_t i = 0; i < 160; ++i) { m.payload[i] = std::uint8_t(37 * i + 11); }
+    const std::uint16_t four = f32_to_bf16(4.0F); // over sqrt(16)
+    for (std::size_t row = 0; row < 16; ++row) {
+        std::memcpy(m.payload.data() + m.geometry.scale_offset + 2 * row, &four, 2);
+    }
+    const double want[2][4] = {{-0.205810546875, 0.145263671875, 0.9443359375, -1.2060546875},
+                               {-0.278076171875, -0.07421875, -0.94140625, -1.0302734375}};
+    const auto decoded      = decode_tile(m.payload.data(), 80);
+    const DeviceMatrix device(m);
+    const DeviceBuffer out(256 * 2);
+    ops::detail::orbit_decode_rows(native_weight(device.rows(0, 16)), 16, 0, 16,
+                                   static_cast<__nv_bfloat16*>(out.p), nullptr);
+    cuda_synchronize();
+    const auto got = from_device_bf16(out.p, 256);
+    int failures   = 0;
+    for (const std::size_t at : {std::size_t(0), std::size_t(15 * 16 + 12)}) {
+        const double* values = want[at == 0 ? 0 : 1];
+        for (std::size_t i = 0; i < 4; ++i) {
+            if (decoded[at + i] != values[i]) {
+                std::cerr << "the oracle misreads the published 5-bit tile\n";
+                ++failures;
+            }
+        }
+        failures += same_rounding(
+            "the published 5-bit tile",
+            {got.begin() + std::ptrdiff_t(at), got.begin() + std::ptrdiff_t(at + 4)},
+            {values[0] * 1.02, values[1] * 1.02, values[2] * 1.02, values[3] * 1.02}, 0);
+    }
+    return failures;
+}
+
+int decoded_rows(std::mt19937& rng) {
+    int failures = published_tile();
+    for (const auto& [rate, format] : kFormats) { failures += decoded_rows_case(rng, rate); }
+    failures += table_case(rng, 80, make_basis(rng, 3072, 1024, 1, 0));
+    failures += table_case(rng, 32, make_basis(rng, 1536, 512, 2, 0));
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -410,6 +557,23 @@ int main() {
                                 make_basis(rng, 6144, 2048, 1, 0), 5120, 64, 2e-3, 0.05);
         failures += swiglu_case("gate_up 34816x5120 4 bits", rng, make_basis(rng, 5120, 1024, 1, 0),
                                 17408, 64, 4e-3, 0.08);
+        failures += decoded_rows(rng);
+        // Hy4-Flash's matrices: the output of its 64 heads, whose rotation is one Hadamard block,
+        // and the pair of the dense block.
+        failures += linear_case("heads output 3072x16384 5 bits", rng,
+                                make_basis(rng, 16384, 16384, 1, 0), 3072, 80, 2e-3, 0.05);
+        failures += swiglu_case("gate_up 27648x3072 5 bits", rng, make_basis(rng, 3072, 1024, 1, 0),
+                                13824, 80, 4e-3, 0.08);
+        // The widths that run in the kernels of the experts. The BF16 row between two rounds may be
+        // rounded to the other side of a tie, and then an activation code differs by one.
+        failures += linear_case("output 3088x1536 1.5 bits", rng, make_basis(rng, 1536, 512, 1, 0),
+                                3088, 24, 2e-3, 0.05);
+        failures += linear_case("output 1024x3072 1.75 bits", rng,
+                                make_basis(rng, 3072, 1024, 2, 0), 1024, 28, 2e-2, 0.05);
+        failures += swiglu_case("gate_up 4096x2560 2.5 bits", rng, make_basis(rng, 2560, 512, 1, 0),
+                                2048, 40, 4e-3, 0.08);
+        failures += add_case("down 2560x2048 1.75 bits", rng, make_basis(rng, 2048, 1024, 1, 64),
+                             2560, 28, 1e-2, 0.2);
         failures += projection_case("attention 5120 4/2/3 bits", rng,
                                     make_basis(rng, 5120, 1024, 1, 0), true, {64, 32, 48}, 2e-3,
                                     0.05);

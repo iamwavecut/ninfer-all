@@ -39,6 +39,8 @@ namespace ninfer::ops {
 
 inline constexpr int kStqRowsMmaPairs  = 1024;
 inline constexpr int kStqRowsWidePairs = 2048;
+// One matrix fills every block of 64 columns but the last, so its calls leave simt early.
+inline constexpr int kStqMatrixSimtColumns = 8;
 
 enum class StqRowsRoute : std::uint8_t { Simt, Wide, Mma };
 
@@ -90,5 +92,11 @@ struct StqExpertInput {
 void stq_expert_rows(const StqExpertBank& bank, int rows, int k, const RpbhInput& basis,
                      const gguf::MoeRouting& routing, int max_active, int pairs,
                      const StqExpertInput& x, int x_div, float* out, cudaStream_t stream);
+
+// The rows of one matrix of any STQ width for `columns` columns of its basis, out [columns][w.n]
+// BF16 or FP32: the kernels above with the matrix as the only expert. ops::detail::orbit_linear
+// calls it for the widths that the library's own product does not take.
+void stq_matrix_rows(const Weight& w, const StqExpertInput& x, int columns, void* out, bool bf16,
+                     cudaStream_t stream);
 
 } // namespace ninfer::ops

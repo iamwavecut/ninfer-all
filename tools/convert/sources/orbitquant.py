@@ -23,14 +23,13 @@ NORMS = ".row_norms"
 
 
 def stq_format(store: SafetensorsSource, prefix: str, shape: tuple[int, int]) -> str:
-    """The format of a packed matrix, whose width the size of its tiles tells. The engine multiplies
-    whole matrices of 2, 3 and 4 bits."""
+    """The format of a packed matrix, whose width the size of its tiles tells."""
     size = prod(store.describe(prefix + TILES).shape)
     for item in TRELLIS_FORMATS.values():
-        if item.rate in (32, 48, 64) and size == shape[0] * item.row_bytes(shape[1]):
+        if size == shape[0] * item.row_bytes(shape[1]):
             return item.name
     raise ValueError(
-        f"{prefix}{TILES}: {size} bytes for {shape} weights are not 2, 3 or 4 bits a weight"
+        f"{prefix}{TILES}: {size} bytes for {shape} weights are none of the STQ widths"
     )
 
 
@@ -46,10 +45,10 @@ def stq_matrix_source(
         raise ValueError(
             f"{prefix}: channels kept out of the quantizer (outlier_channels) have no form here"
         )
-    return _stq_rows(store, prefix, prefix + TILES, prefix + NORMS, shape, format)
+    return stq_rows(store, prefix, prefix + TILES, prefix + NORMS, shape, format)
 
 
-def _stq_rows(
+def stq_rows(
     store: SafetensorsSource,
     prefix: str,
     tiles_name: str,
@@ -139,7 +138,7 @@ class ExpertPack:
         self._layers: dict[int, SafetensorsSource] = {}
         self.metadata: dict[str, str] = {}
         for file in sorted(self.path.glob("experts-layer-*.safetensors")):
-            metadata = _metadata(file)
+            metadata = safetensors_metadata(file)
             for key, value in self.FIXED.items():
                 if metadata.get(key) != value:
                     raise ValueError(f"{file}: {key} is {metadata.get(key)!r}, not {value!r}")
@@ -188,7 +187,7 @@ class ExpertPack:
             size = prod(store.describe(prefix + "_codes").shape)
             for item in self.RATES.values():
                 if size == n * item.row_bytes(k):
-                    return [ExpertRows(item.name, _stq_rows(store, prefix, prefix + "_codes", norms,
+                    return [ExpertRows(item.name, stq_rows(store, prefix, prefix + "_codes", norms,
                                                             shape, item.name), tuple(range(experts)))]
             raise ValueError(f"{store.path}:{prefix}_codes: {size} bytes are not {n}x{k} weights of "
                              "one STQ width")
@@ -203,7 +202,7 @@ class ExpertPack:
                                  f"{rows}x{k} weights of {rate} bits per 16")
             if len(held):
                 order = (held[:, None] * rows + torch.arange(rows)).reshape(-1)
-                out.append(ExpertRows(item.name, _stq_rows(store, tiles, tiles, norms,
+                out.append(ExpertRows(item.name, stq_rows(store, tiles, tiles, norms,
                                                            (len(held) * rows, k), item.name, order),
                                       tuple(held.tolist())))
         if sorted(expert for part in out for expert in part.experts) != list(range(experts)):
@@ -249,7 +248,7 @@ class ExpertPack:
         )
 
 
-def _metadata(file: Path) -> dict[str, str]:
+def safetensors_metadata(file: Path) -> dict[str, str]:
     with file.open("rb") as stream:
         length = struct.unpack("<Q", stream.read(8))[0]
         return json.loads(stream.read(length)).get("__metadata__", {})

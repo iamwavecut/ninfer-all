@@ -13,7 +13,7 @@
 namespace orbitquant::stq::cuda {
 
 // Workspace that lets `tiles` tiles be searched at once. A few tiles per multiprocessor of the
-// device keep it busy; more only cost memory (0.5 MiB a tile, 1 MiB at 1.5, 1.75 and 3 bits).
+// device keep it busy; more only cost memory (0.25 to 1 MiB a tile).
 std::size_t encode_workspace_bytes(int bits, std::int64_t tiles);
 
 // orbitquant::stq::encode on the GPU, with the same result up to floating-point ties. The

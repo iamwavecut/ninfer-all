@@ -223,6 +223,7 @@ STQ2_ROW_BF16 = TrellisFormat("stq2_row_bf16", 32)
 STQ2_5_ROW_BF16 = TrellisFormat("stq2_5_row_bf16", 40)
 STQ3_ROW_BF16 = TrellisFormat("stq3_row_bf16", 48)
 STQ4_ROW_BF16 = TrellisFormat("stq4_row_bf16", 64)
+STQ5_ROW_BF16 = TrellisFormat("stq5_row_bf16", 80)
 NF3_G128_FP16 = CodeRowFormat("nf3_g128_fp16", 12, 128)
 NF4_G128_FP16 = CodeRowFormat("nf4_g128_fp16", 16, 128)
 NF5_G64_FP16 = CodeRowFormat("nf5_g64_fp16", 20, 64)
@@ -309,7 +310,7 @@ ROW_BLOCK_FORMATS = MappingProxyType({
 })
 TRELLIS_FORMATS = MappingProxyType(
     {item.name: item for item in (STQ1_5_ROW_BF16, STQ1_75_ROW_BF16, STQ2_ROW_BF16,
-                                  STQ2_5_ROW_BF16, STQ3_ROW_BF16, STQ4_ROW_BF16)}
+                                  STQ2_5_ROW_BF16, STQ3_ROW_BF16, STQ4_ROW_BF16, STQ5_ROW_BF16)}
 )
 # The columns of one trellis of the tcq*_row_fp16 formats.
 TCQ_COLUMNS = 576

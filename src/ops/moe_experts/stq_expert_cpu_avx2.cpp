@@ -2,7 +2,7 @@
 //
 // A tile's stream is a circle of bits read from the most significant bit of 32-bit words. Sixteen
 // steps at a time, a step's window is the 16 bits that end with its fresh ones (the low 15 of them
-// at 3 and 4 bits), its hash window * multiplier mod 2^32 holds two binary16 numbers under the
+// from 3 bits on), its hash window * multiplier mod 2^32 holds two binary16 numbers under the
 // codebook's masks, up to 2.5 bits also after a rotation, and the INT8 code is their binary16 sum
 // times 4096 * int8_factor, rounded to nearest even (orbitquant/stq_format.h).
 #include "ops/moe_experts/stq_expert_cpu.h"
@@ -104,10 +104,10 @@ struct Tile {
 
     // The codes of eight steps from the two binary16 numbers of each. The binary32 sum is exact;
     // x * 8193 - (x * 8193 - x) rounds it to the 11 bits of binary16, to nearest even for every
-    // window. At 3 and 4 bits no code depends on that rounding.
+    // window. Where every sum is exact in binary16 no code depends on that rounding.
     static __m256i codes(__m128i low, __m128i high, __m256 factor) {
         __m256 x = _mm256_add_ps(_mm256_cvtph_ps(low), _mm256_cvtph_ps(high));
-        if constexpr (kTwo) {
+        if constexpr (!orbit::exact_sums(kBits)) {
             const __m256 wide = _mm256_mul_ps(x, _mm256_set1_ps(8193.0F));
             x                 = _mm256_sub_ps(wide, _mm256_sub_ps(wide, x));
         }
@@ -211,6 +211,8 @@ Sums sums_avx2(int width) {
     case 40: return Tile<40>::run;
     case 3: return Tile<3>::run;
     case 4: return Tile<4>::run;
+    case 5:
+        return Tile<5>::run;
     default: throw std::invalid_argument("STQ CPU rows: no such width");
     }
 }
