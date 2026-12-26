@@ -279,7 +279,8 @@ int repeated(int d, int kv_heads, int slots, int rows) {
         worst = std::max(worst, relative);
     }
     std::cout << "Repeated values D=" << d << " slots=" << slots << " worst=" << worst << '\n';
-    return worst > kRowRelative ? 1 : 0;
+    // The mean of equal values is the value: only the last rounding to half may remain, one unit.
+    return worst > 1e-3 ? 1 : 0;
 }
 
 } // namespace
@@ -327,6 +328,8 @@ int main(int argc, char** argv) {
                     failures += run(128, 2, 5, slots - 9, rng, slots, limit_kv, true);
                 }
             }
+            // A full tile of query rows past 4,096 slots: each of its columns has a query.
+            failures += run(512, 2, 13, 16371, rng, 16384, true);
             failures += run(256, 8, 3, 8187, rng, 8192, true, true);
             failures += repeated(128, 2, 131072, 511);
             failures += repeated(256, 8, 8192, 53);
