@@ -591,7 +591,7 @@ struct ExpertMisses::Impl {
             // With disk experts the pool also reads the files.
             const auto devices = std::uint32_t(ranks.size());
             const std::uint32_t threads =
-                disk                       ? file_pool_place(options.cpu_threads, 0, devices).threads
+                disk ? file_pool_place(options.cpu_threads, 0, devices).threads
                 : options.cpu_threads != 0 ? options.cpu_threads
                                            : pool_cpu_count(devices);
             pool        = std::make_unique<CpuSpinPool>(threads, true);
@@ -696,9 +696,13 @@ struct ExpertMisses::Impl {
                 const std::size_t bytes = piece - std::size_t(rest.offset % kPage);
                 FileRead part           = rest;
                 part.destination        = rest.destination.first(bytes);
-                if (first) { reads[i] = part; } else { reads.push_back(part); }
-                first            = false;
-                rest.offset     += bytes;
+                if (first) {
+                    reads[i] = part;
+                } else {
+                    reads.push_back(part);
+                }
+                first = false;
+                rest.offset += bytes;
                 rest.destination = rest.destination.subspan(bytes);
                 if (rest.source != nullptr) { rest.source += bytes; }
             }

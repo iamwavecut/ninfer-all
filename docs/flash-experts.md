@@ -528,7 +528,7 @@ requests decode, so a call's products start without a wake-up; the thread that d
 left unpinned.
 
 The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
-have no second hardware thread. Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
+have no second hardware thread. With disk experts it stays [under one L3 cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#the-cpu-threads-and-the-processors-caches). Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
 device cache, one request without drafting, on an RTX 5090 D and a Core Ultra 7 270K Plus (24 cores
 without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs, where the default
 is 19 threads):

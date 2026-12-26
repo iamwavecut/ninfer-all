@@ -196,54 +196,37 @@ bool keep_on(std::span<const int> cpus) {
 #endif
 }
 
-CacheCpus cache_cpus(int cpu) {
+CoreCache core_cache(int cpu) {
+    CoreCache out;
 #ifdef __linux__
+    out.package = topology(cpu, "physical_package_id");
     std::ifstream in("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
                      "/cache/index3/shared_cpu_list");
     std::string list;
-    return in >> list ? parse_cpu_list(list) : CacheCpus{};
+    if (in >> list) { out.cpus = parse_cpu_list(list); }
 #elif defined(_WIN32)
-    CacheCpus out;
-    each_processor_record(RelationCache, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& entry) {
-        const GROUP_AFFINITY& group = entry.Cache.GroupMask;
-        if (entry.Cache.Level != 3 || group.Group != WORD(cpu / 64) ||
-            (group.Mask >> (cpu % 64) & 1) == 0) {
-            return;
+    const auto holds = [&](const GROUP_AFFINITY& group) {
+        return group.Group == WORD(cpu / 64) && (group.Mask >> (cpu % 64) & 1) != 0;
+    };
+    long package = 0;
+    each_processor_record(RelationProcessorPackage, [&](const auto& entry) {
+        for (WORD g = 0; g < entry.Processor.GroupCount; ++g) {
+            if (holds(entry.Processor.GroupMask[g])) { out.package = package; }
         }
+        ++package;
+    });
+    each_processor_record(RelationCache, [&](const auto& entry) {
+        const GROUP_AFFINITY& group = entry.Cache.GroupMask;
+        if (entry.Cache.Level != 3 || !holds(group)) { return; }
         for (KAFFINITY mask = group.Mask; mask; mask &= mask - 1) {
-            out.push_back(int(group.Group) * 64 + std::countr_zero(mask));
+            out.cpus.push_back(int(group.Group) * 64 + std::countr_zero(mask));
         }
     });
-    return out;
 #else
     (void)cpu;
-    return {};
 #endif
-}
-
-std::vector<int> cores_by_cache(std::span<const int> cores, std::span<const CacheCpus> caches) {
-    std::vector<int> out;
-    std::vector<bool> placed(cores.size(), false);
-    for (std::size_t i = 0; i < cores.size(); ++i) {
-        for (std::size_t j = i; !placed[i] && j < cores.size(); ++j) {
-            if (j != i && (placed[j] || caches[j] != caches[i])) { continue; }
-            out.push_back(cores[j]);
-            if (j != i) { placed[j] = true; }
-        }
-        placed[i] = true;
-    }
     return out;
 }
-
-namespace {
-
-std::vector<CacheCpus> caches_of(std::span<const int> cores) {
-    std::vector<CacheCpus> out;
-    for (const int cpu : cores) { out.push_back(cache_cpus(cpu)); }
-    return out;
-}
-
-} // namespace
 
 std::vector<int> physical_core_cpus() {
     std::vector<int> out;
@@ -258,7 +241,6 @@ std::vector<int> physical_core_cpus() {
         }
         if (seen.emplace(package, core).second) { out.push_back(cpu); }
     }
-    out = cores_by_cache(out, caches_of(out));
     const std::set<int> efficiency = efficiency_cpus();
     std::stable_partition(out.begin(), out.end(),
                           [&](int cpu) { return !efficiency.contains(cpu); });
@@ -283,25 +265,41 @@ std::vector<int> physical_core_cpus() {
 
 FilePoolPlace file_pool_place(std::uint32_t threads, std::uint32_t first, std::uint32_t devices) {
     const auto cores = physical_core_cpus();
-    return file_pool_place(cores, caches_of(cores), pool_cpu_count(devices), threads, first);
+    std::vector<CoreCache> caches;
+    for (const int cpu : cores) { caches.push_back(core_cache(cpu)); }
+    FilePoolPlace place = file_pool_place(caches, pool_cpu_count(devices), threads, first);
+#ifdef __linux__
+    const std::vector<int> allowed = allowed_cpus();
+    std::erase_if(place.readers,
+                  [&](int cpu) { return !std::ranges::binary_search(allowed, cpu); });
+#elif defined(_WIN32)
+    const GROUP_AFFINITY allowed = allowed_group();
+    std::erase_if(place.readers, [&](int cpu) {
+        return allowed.Group != WORD(cpu / 64) || (allowed.Mask >> (cpu % 64) & 1) == 0;
+    });
+#endif
+    return place;
 }
 
-FilePoolPlace file_pool_place(std::span<const int> cores, std::span<const CacheCpus> caches,
-                              std::uint32_t most, std::uint32_t threads, std::uint32_t first) {
-    FilePoolPlace place{.threads = threads != 0 ? threads : most};
-    if (first >= cores.size() || caches[first].empty()) { return place; }
-    std::size_t under = 0; // the cores from `first` on under its cache
-    while (first + under < cores.size() && caches[first + under] == caches[first]) { ++under; }
-    const bool several = std::ranges::any_of(
-        caches, [&](const CacheCpus& cache) { return cache != caches[first]; });
+FilePoolPlace file_pool_place(std::span<const CoreCache> caches, std::uint32_t most,
+                              std::uint32_t threads, std::uint32_t first) {
+    FilePoolPlace place{.threads = threads != 0 ? threads : most, .readers = {}};
+    if (first >= caches.size() || caches[first].cpus.empty()) { return place; }
+    const CoreCache& own = caches[first];
+    std::size_t under    = 0; // the cores from `first` on under its cache
+    while (first + under < caches.size() && caches[first + under] == own) { ++under; }
     // Unlike caches belong to unlike cores: which of them suit the pool is not known here.
-    const bool alike = std::ranges::all_of(
-        caches, [&](const CacheCpus& cache) { return cache.size() == caches[first].size(); });
+    bool several = false, alike = true;
+    for (const auto& cache : caches) {
+        if (cache.package != own.package) { continue; }
+        several |= cache != own;
+        alike &= cache.cpus.size() == own.cpus.size();
+    }
     if (!several || !alike) { return place; }
     if (threads == 0 && under >= kCacheCores) {
         place.threads = std::min(most, std::uint32_t(under));
     }
-    if (place.threads <= under) { place.readers = caches[first]; }
+    if (place.threads <= under) { place.readers = own.cpus; }
     return place;
 }
 
