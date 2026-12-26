@@ -473,14 +473,17 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
 // experts 8 and 9 finds them in the cache (its split read the table before they landed, so they
 // count as misses that need no admission) and the next such call hits them. Without top_k nothing
 // moves: a miss takes a slot only from the coldest experts as the last pass ended, and no pass has
-// ended since prime(), so both calls routing experts 8 and 9 miss them.
-int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
+// ended since prime(), so both calls routing experts 8 and 9 miss them. A long prompt first routes
+// experts 2..7 more often than its newest 64 tokens route 8..15, which take the slots all the same.
+int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k, bool long_prompt,
                   const std::filesystem::path& path) {
     Fixture fixture(disk, path);
+    const int newest       = long_prompt ? 64 * int(top_k) : kPairs;
+    const int prompt_pairs = long_prompt ? 3 * newest : kPairs;
     ExpertDeliveryOptions options;
     options.copy_kernel = copy_kernel;
     options.disk          = disk_reads;
-    options.pair_capacity = kPairs;
+    options.pair_capacity = std::uint32_t(std::max(prompt_pairs, kPairs));
     options.cache_bytes   = 6ULL << 20;
     options.top_k         = top_k;
     options.tier          = {.every = 4, .decay = 0.75F};
@@ -493,7 +496,7 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
     }
     delivery.prime(&profile);
     const auto primed = delivery.memory();
-    DeviceBuffer prompt(kPairs * 4), cached(kPairs * 4), reply(kPairs * 4), failures(8), visited(8);
+    DeviceBuffer prompt(prompt_pairs * 4), cached(kPairs * 4), reply(kPairs * 4), failures(8), visited(8);
     failures.fill();
     visited.fill();
     std::vector<std::int32_t> routes(kPairs);
@@ -501,30 +504,34 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
         for (int p = 0; p < kPairs; ++p) { routes[p] = first + p % count; }
         ids.copy_from_host(routes.data(), ids.bytes);
     };
-    fill(prompt, 8, 8);
+    std::vector<std::int32_t> prompt_routes(prompt_pairs);
+    for (int p = 0; p < prompt_pairs; ++p) {
+        prompt_routes[p] = p < prompt_pairs - newest ? 2 + p % 6 : 8 + p % 8;
+    }
+    prompt.copy_from_host(prompt_routes.data(), prompt.bytes);
     fill(cached, 0, 2);
     fill(reply, 8, 2);
-    const auto call = [&](const DeviceBuffer& ids) {
+    const auto call = [&](const DeviceBuffer& ids, int n) {
         const auto* pairs = static_cast<const std::int32_t*>(ids.p);
-        const auto c      = delivery.begin(0, pairs, kPairs, device.stream);
-        inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(0), c.cached_ids, kPairs, 0,
+        const auto c      = delivery.begin(0, pairs, std::uint32_t(n), device.stream);
+        inspect<<<n, 32, 0, device.stream>>>(delivery.tables(0), c.cached_ids, n, 0,
             static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p));
         delivery.await(device.stream);
-        inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(0), c.missing_ids, kPairs, 0,
+        inspect<<<n, 32, 0, device.stream>>>(delivery.tables(0), c.missing_ids, n, 0,
             static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p));
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         delivery.drain();
     };
-    call(prompt);
+    call(prompt, prompt_pairs);
     const auto before_cached = delivery.stats();
-    call(cached);
+    call(cached, kPairs);
     const auto settled = delivery.stats() - before_cached;
     const auto before_first = delivery.stats();
-    call(reply);
+    call(reply, kPairs);
     const auto first = delivery.stats() - before_first;
     const auto before_reply = delivery.stats();
-    call(reply);
+    call(reply, kPairs);
     const auto answered = delivery.stats() - before_reply;
     unsigned long long bad = 0, count = 0;
     failures.copy_to_host(&bad, 8);
@@ -535,12 +542,12 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
                                          answered.misses == 0
                                    : settled.admissions == 0 && answered.hits == 0 &&
                                          answered.misses == 2;
-    const bool ok = !bad && count == 4ULL * kPairs && per_layer >= 4 && per_layer < 8 &&
+    const bool ok = !bad && count == 3ULL * kPairs + prompt_pairs && per_layer >= 4 && per_layer < 8 &&
                     settled.hits == 2 && settled.misses == 0 && first.misses == 2 &&
                     first.admissions == 0 && placed;
-    std::printf("%s prompt settle top_k=%u bad=%llu pairs=%llu slots=%u settled %llu, first reply "
+    std::printf("%s prompt settle top_k=%u long=%d bad=%llu pairs=%llu slots=%u settled %llu, first reply "
                 "admitted %llu, next reply hits=%llu misses=%llu %s\n",
-                disk_label(disk), top_k, bad, count, primed.cache_slots,
+                disk_label(disk), top_k, int(long_prompt), bad, count, primed.cache_slots,
                 (unsigned long long)settled.admissions, (unsigned long long)first.admissions,
                 (unsigned long long)answered.hits, (unsigned long long)answered.misses,
                 ok ? "PASS" : "FAIL");
@@ -1661,7 +1668,10 @@ int main(int argc, char** argv) {
                 failures += lent_banks(device, disk, path);
                 failures += span_prefetch(device, disk, path);
                 failures += lent_landing(device, disk, path);
-                for (const std::uint32_t top_k : {0U, 8U}) { failures += prompt_settle(device, disk, top_k, path); }
+                for (const std::uint32_t top_k : {0U, 8U}) {
+                    failures += prompt_settle(device, disk, top_k, false, path);
+                }
+                failures += prompt_settle(device, disk, 8, true, path);
             }
             // Disk experts read directly (into the host window), from a drive mirror, and both.
             for (const auto& reads : {ExpertDiskReads{{}, ExpertDirect::On, true},

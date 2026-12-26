@@ -139,12 +139,13 @@ decoded Flash-Next at 149.4 tok/s on the RTX 4090, 64 at 169.5-169.9, 128 at 183
 193.8; Qwen3.6-35B-A3B at 207.1-207.9, 216.1-216.5, 220.1-220.4 and 215.0, and 512 at 151.5, more than
 the calls between two rounds copy into the slots their victims left.
 
-The other families' caches (`core/expert_delivery`) also take a prompt's routes: a prompt chunk's
-counts join the tier's, scaled down to the sum the decode's counts settle to (four passes of a
-token's routes over 1 - 0.975), so a long prompt weighs no more than a stretch of decode. The first
-decode call after it swaps in every expert with three times the score of the one that leaves (the
-[costs of their misses](#host-experts-that-do-not-all-fit) left out), past a round's limit. A
-routing profile seeds the counts at that sum.
+The other families' caches (`core/expert_delivery`) also take a prompt's routes: the counts of a
+prompt chunk's newest 64 tokens, which route most like the reply, join the tier's, scaled down to
+the sum the decode's counts settle to (four passes of a token's routes over 1 - 0.975), so a long
+prompt weighs no more than a stretch of decode. The first decode call after it swaps in every expert
+with three times the score of the one that leaves (the [costs of their
+misses](#host-experts-that-do-not-all-fit) left out), past a round's limit. A routing profile seeds
+the counts at that sum.
 
 These caches copy a round's candidates on the side stream after each decode or verification call,
 the oldest first, 4 MiB a call (one expert at least), and a round swaps no more than the calls until
