@@ -1212,20 +1212,28 @@ public:
         return 2048;
     }
 
-    // A start with narrower prompt chunks than another division of the experts may give.
-    struct NarrowedChunk : DeviceMemoryExhausted {
+    // A start that works and that another division of the experts may improve.
+    struct CrampedStart : DeviceMemoryExhausted {
         using DeviceMemoryExhausted::DeviceMemoryExhausted;
     };
 
-    // Before its core is built, refuses an instance whose prompt chunks the first device's memory
-    // narrowed where its experts could make the room for whole ones: what the other devices can
-    // take of them, by the memory their own took, against the workspace grown with the chunk and
-    // 1 GiB.
+    // Before its core is built, refuses an instance that leaves the first device less than
+    // kLeastFree for the graphs and buffers of its first requests, and one whose prompt chunks the
+    // first device's memory narrowed where its experts could make the room for whole ones: what the
+    // other devices can take of them, by the memory their own took, against the workspace grown with
+    // the chunk and 1 GiB. The first of two RTX 4090 holding Hy4.1-flash with experts of 1.5 to 3
+    // bits had 47 MiB left and could not create its first CUDA Graph.
     template <typename Instance>
-    void require_whole_chunks(const Instance& instance) const {
+    void require_roomy_first_device(const Instance& instance) const {
+        constexpr std::size_t kLeastFree = 256ULL << 20;
+        if (free_at_start.empty()) { return; }
+        if (instance.free_after_startup < kLeastFree) {
+            throw CrampedStart("the start left it " +
+                               std::to_string(instance.free_after_startup >> 20) + " MiB");
+        }
         const std::uint32_t chunk = instance.executor->options().prefill_chunk,
                             whole = whole_chunk<Instance>(options);
-        if (free_at_start.empty() || chunk >= whole) { return; }
+        if (chunk >= whole) { return; }
         const auto& layers = [&]() -> const auto& {
             if constexpr (std::is_same_v<Instance, runtime::Mistral5Instance>) {
                 return instance.model->owners;
@@ -1247,8 +1255,8 @@ public:
         const double missing = double(instance.executor->memory().workspace_bytes) *
                                (double(whole) / double(chunk) - 1.0);
         if (movable > missing + kept) {
-            throw NarrowedChunk("its memory narrowed the prompt chunks to " +
-                                std::to_string(chunk) + " tokens");
+            throw CrampedStart("its memory narrowed the prompt chunks to " + std::to_string(chunk) +
+                               " tokens");
         }
     }
 
@@ -1330,7 +1338,8 @@ public:
     // there by itself:
     // - Routed experts it divided over the devices by itself move from the first device to the
     //   others, by a measurement of what the first needs. So they do where the first device's
-    //   memory narrowed the prompt chunks. The fixed reservation of default_expert_split suits a
+    //   memory narrowed the prompt chunks or the start left it too little
+    //   (require_roomy_first_device). The fixed reservation of default_expert_split suits a
     //   few short sequences: Hy4-Flash with eight slots of 4,096 tokens needs 4.4 GiB on the first
     //   of four RTX 3090, and did not start while the others had 10 GiB free.
     // - The Vision tower (--vision-residency auto) of a family with a core of its own goes to
@@ -1346,7 +1355,7 @@ public:
     void construct(EngineOptions requested) {
         const SpeculativeOptions asked = requested.speculative;
         bool divides                   = divides_experts(options);
-        bool worked                    = false; // a division that starts, with narrower chunks
+        bool worked                    = false; // a division that starts (CrampedStart)
         for (;;) {
             free_at_start    = divides ? rank_free_bytes(device) : std::vector<std::uint64_t>{};
             const bool tower = options.enable_vision &&
@@ -1400,13 +1409,13 @@ public:
                     throw;
                 }
                 if (std::exchange(divides, false)) {
-                    worked = dynamic_cast<const NarrowedChunk*>(&error) != nullptr;
+                    worked = dynamic_cast<const CrampedStart*>(&error) != nullptr;
                     if (divide_again(requested, error.what()) || worked) {
                         options = prepared_engine_options(requested);
                         continue;
                     }
                 } else if (std::exchange(worked, false) && requested.first_device_reserve_bytes) {
-                    // Back to the division that started with narrower chunks.
+                    // Back to the division that started.
                     requested.first_device_reserve_bytes.reset();
                     options = prepared_engine_options(requested);
                     continue;
@@ -1476,7 +1485,7 @@ public:
     void attempt_family() {
         try {
             construct_family();
-        } catch (const NarrowedChunk&) { throw; } catch (const DraftsOutgrowCache&) {
+        } catch (const CrampedStart&) { throw; } catch (const DraftsOutgrowCache&) {
             throw;
         } catch (...) {
             if (const std::string memory = video_memory_report(device); !memory.empty()) {
@@ -1522,7 +1531,7 @@ public:
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
-            require_whole_chunks(*constructed.instance);
+            require_roomy_first_device(*constructed.instance);
             gemma               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1543,7 +1552,7 @@ public:
         if (runtime::is_flint_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Flint", kMaximumConcurrency);
             auto constructed    = runtime::construct_flint(options, device);
-            require_whole_chunks(*constructed.instance);
+            require_roomy_first_device(*constructed.instance);
             flint               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1561,7 +1570,7 @@ public:
         if (runtime::is_mistral5_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Mistral5", kMaximumConcurrency);
             auto constructed    = runtime::construct_mistral5(options, device);
-            require_whole_chunks(*constructed.instance);
+            require_roomy_first_device(*constructed.instance);
             mistral5               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1596,7 +1605,7 @@ public:
         if (runtime::is_inkling2_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Inkling 2", kMaximumConcurrency);
             auto constructed    = runtime::construct_inkling2(options, device);
-            require_whole_chunks(*constructed.instance);
+            require_roomy_first_device(*constructed.instance);
             require_draft_cache(constructed.instance->executor->memory().experts);
             inkling             = std::move(constructed.instance);
             load                = std::move(constructed.load);
@@ -1615,7 +1624,7 @@ public:
         if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Hy4-Flash", kMaximumConcurrency);
             auto constructed    = runtime::construct_hy4_flash(options, device);
-            require_whole_chunks(*constructed.instance);
+            require_roomy_first_device(*constructed.instance);
             hy4                 = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1900,7 +1909,7 @@ public:
     std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     // Each device's free memory before a start whose division of the experts may be measured and
-    // drawn again (require_whole_chunks); empty for the others.
+    // drawn again (require_roomy_first_device); empty for the others.
     std::vector<std::uint64_t> free_at_start;
     LoadSummary load;
     ModelMetadata model_metadata;
