@@ -14,8 +14,33 @@ Both options require `--expert-residency disk`; startup refuses `--expert-mirror
 ## How the experts are read
 
 Eight threads read a call's missing experts into pinned host memory, up to 512 KiB at a time, and
-each expert leaves for the GPU as soon as its own bytes have arrived. The threads fill one of two 8
-MiB halves of that memory while the GPU copies the experts of the other. With the file in the page
+each expert leaves for the GPU as soon as its own bytes have arrived. The memory has four parts of 4
+MiB. The threads read into two of them, one after the other without a pause between, while the GPU
+copies the experts of the others, so the drive always has requests to work on. Reads slower than 10
+GB/s come from a drive, not from the page cache. Eight more threads then join, and each reads up to
+256 KiB at a time, because a drive reads faster with more requests waiting. Copies from the page
+cache do not, so the eight threads leave again once the reads exceed 12 GB/s.
+
+This shortens the first answer after a start, and every prompt on a computer whose free RAM cannot
+hold the file. Seconds to the first token with `--expert-cache-mib 2048` on an RTX 5080 (400 W) with
+a Ryzen 9 9950X and a Samsung 990 PRO drive, driver 620.70.06, 2026-12-26. "Before" is release
+2026-12-26.8, "after" the release with this change:
+
+| Model | Input tokens | From the drive: before | after | From the page cache: before | after |
+|---|---:|---:|---:|---:|---:|
+| Flint UD-Q4_K_XL | 3,880 | 4.05 to 4.24 | 3.15 to 3.28 | 0.84 to 0.90 | 0.92 |
+| | 16,381 | 4.33 to 4.40 | 3.53 to 3.54 | 1.50 to 1.51 | 1.50 |
+| | 31,165 | 6.14 to 6.19 | 5.28 to 5.29 | 3.26 to 3.27 | 3.22 |
+| Gemma 4 26B-A4B QAT Q4_0 | 4,056 | 2.19 to 2.35 | 1.72 to 1.80 | 0.57 to 0.61 | 0.54 |
+| | 17,362 | 3.01 to 3.03 | 2.54 to 2.64 | 1.85 to 1.87 | 1.82 |
+| | 32,787 | 4.68 to 4.71 | 4.20 to 4.22 | 3.46 to 3.47 | 3.45 |
+
+With Gemma's file kept out of the page cache the whole time, as on a computer short of RAM, decode
+rose from 18.4 to 21.9 tok/s after 4,504 tokens and from 16.4 to 19.3 after 17,528. Hard drives gain
+as well: with an RTX 3060 12 GB, two Xeon E5-2673 v4 and a RAID of hard drives, a prompt of 6,208
+tokens of Gemma took 45.9 to 48.6 s from the drives instead of 54.7 to 54.9.
+
+Earlier builds read two halves of that memory in turn, each to its end. With the file in the page
 cache and no drafts, halves of 64 MiB took 2.03 to 2.05 and 9.39 to 9.40 s to the first token of
 4,096 and 64,000 tokens of Mistral 5 Nano on an RTX 4090 against 1.87 to 1.88 and 9.23 to 9.25 s,
 1.33 to 1.77 and 6.66 to 6.70 s against 0.97 to 1.03 and 6.28 to 6.35 s on an RTX 5090, and 0.60 to
@@ -30,15 +55,15 @@ allow.
 
 A decode or verification call's CPU share (`--expert-dma-share`) reads its experts in the same
 submission as the call's last copies, so its reads overlap theirs instead of starting after the last
-copy leaves; the automatic share counts their part of that submission's time, by bytes, as the
-CPU's. With the file in the page cache, Mistral 5 Nano then decoded at 74.8 to 76.7 tok/s after
-4,096 tokens and 77.7 to 80.8 after 64,000 instead of 72.3 to 73.6 and 74.8 to 76.9 on an RTX 4090,
-at 129.1 to 134.4 and 139.9 to 140.8 instead of 128.7 to 131.9 and 131.6 to 132.2 on an RTX 5090
-(177.5 to 178.7 and 185.8 to 187.4 instead of 157.2 to 157.7 and 173.5 to 173.6 with MTP), and at
-55.0 to 55.2 and 54.9 to 57.6 instead of 51.1 to 51.8 and 53.2 to 54.6 on an RTX 3090 with an EPYC
-7B12; with a 4 GiB cache on the RTX 5090, Gemma 4 26B-A4B kept its rate (109.2 to 110.8 tok/s after
-4,782 tokens) and Qwen3.6-35B-A3B decoded at 104.6 to 106.8 and 71.3 to 73.6 instead of 101.5 to
-106.2 and 68.6 to 70.5. The first token came as soon.
+copy leaves; the automatic share counts their part of the call's read time, by bytes, as the CPU's.
+With the file in the page cache, Mistral 5 Nano then decoded at 74.8 to 76.7 tok/s after 4,096
+tokens and 77.7 to 80.8 after 64,000 instead of 72.3 to 73.6 and 74.8 to 76.9 on an RTX 4090, at
+129.1 to 134.4 and 139.9 to 140.8 instead of 128.7 to 131.9 and 131.6 to 132.2 on an RTX 5090 (177.5
+to 178.7 and 185.8 to 187.4 instead of 157.2 to 157.7 and 173.5 to 173.6 with MTP), and at 55.0 to
+55.2 and 54.9 to 57.6 instead of 51.1 to 51.8 and 53.2 to 54.6 on an RTX 3090 with an EPYC 7B12;
+with a 4 GiB cache on the RTX 5090, Gemma 4 26B-A4B kept its rate (109.2 to 110.8 tok/s after 4,782
+tokens) and Qwen3.6-35B-A3B decoded at 104.6 to 106.8 and 71.3 to 73.6 instead of 101.5 to 106.2 and
+68.6 to 70.5. The first token came as soon.
 
 They go through the operating system's page cache, and NInfer keeps no other copy in RAM. The first
 read of an expert takes the drive's time. Later reads copy it from RAM for as long as the system

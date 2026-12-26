@@ -882,10 +882,11 @@ __global__ void partition(const std::int32_t* ids, const std::int32_t* cached, c
 // (`routed` ten of the sixteen experts) leave the CPU its share too and bring in no other layer's
 // bank.
 int cpu_share(DeviceContext& device, bool disk, double share, const std::filesystem::path& path,
-              int routed = 6) {
+              int routed = 6, std::uint64_t staging_bytes = 0) {
     Fixture fixture(disk, path);
     PairEcho echo;
     ExpertDeliveryOptions options;
+    if (staging_bytes != 0) { options.staging_bytes = staging_bytes; }
     options.copy_kernel = copy_kernel;
     options.disk              = disk_reads;
     options.pair_capacity = kPairs;
@@ -1655,6 +1656,8 @@ int main(int argc, char** argv) {
                 for (auto cache : {0ULL, 6ULL << 20}) { failures += run(device, true, cache, path); }
                 failures += run(device, true, 6ULL << 20, path, true);
                 failures += cpu_share(device, true, 0.5, path);
+                // The share's reads join the last of many parts.
+                failures += cpu_share(device, true, 0.5, path, 6, 4096);
                 failures += lent_banks(device, true, path);
                 failures += span_prefetch(device, true, path);
             }
