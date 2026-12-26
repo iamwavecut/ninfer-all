@@ -867,6 +867,8 @@ struct DeepSeekV41Core::Request {
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
     runtime::LookupIndex lookup_index;
+    // The most drafts of a lone request's next copy, where copies grow (runtime::copy_width).
+    std::uint32_t copy_width = 0;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -954,6 +956,8 @@ struct DeepSeekV41Core::Impl {
     // DSpark's keep to dspark_block too).
     // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
     const std::uint32_t lookup_drafts, copy_drafts, drafter_drafts;
+    // Whether a lone request's copies grow past copy_drafts while they are accepted whole.
+    const bool copies_grow = copy_drafts != 0 && copy_drafts < lookup_drafts;
     const std::uint32_t dspark_block; // --spec dspark: the drafter's block; 0 is off
     const float dspark_floor;         // the confidence a kept draft reaches
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
@@ -3179,12 +3183,12 @@ struct DeepSeekV41Core::Impl {
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
-    // output exact. The count proposed, 0 without a match.
-    std::uint32_t lookup(Request& r, std::uint32_t steps, TokenId* out) {
+    // output exact. A copy takes at most `copies` of them. The count proposed, 0 without a match.
+    std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            ledger, lookup_ngram, std::min(steps, copies), out, slots[r.slot].lookup_cursor,
             &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
@@ -3288,8 +3292,10 @@ struct DeepSeekV41Core::Impl {
                 const std::uint32_t room = std::min<std::uint32_t>(
                     lookup_steps, max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
+                const std::uint32_t copies =
+                    decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
                 const std::uint32_t found =
-                    room != 0 ? lookup(*request, room, proposal.data()) : 0;
+                    room != 0 ? lookup(*request, room, copies, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -3785,6 +3791,11 @@ struct DeepSeekV41Core::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
+            if (copies_grow && looked_up[j] != 0 && !slots[r.slot].lookup_cursor.rows) {
+                r.copy_width = runtime::copy_width(std::max(copy_drafts, r.copy_width),
+                                                   draft_extents[j], std::uint32_t(drafts_n),
+                                                   copy_drafts, lookup_drafts);
+            }
             if (looked_up[j] != 0) {
                 // Reported with the n-gram proposals as well: the context, not a model, proposed them.
                 ++r.speculative.ngram_rounds;
