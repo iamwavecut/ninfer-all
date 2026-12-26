@@ -139,18 +139,46 @@ there and 772 tok/s over two copies.
 
 The copies path is the existing data-parallel mechanism. It does not share weights or make an
 artifact fit: every copy loads its own device weights, host experts, caches and request state. A
-future pool should therefore be admitted copy by copy, checking each GPU's free memory and the sum
-of the host-side copies before loading any of them. If one copy cannot be loaded, startup should
-fail rather than silently run a smaller pool.
+pool must be admitted copy by copy, checking each GPU's free memory and the sum of the host-side
+copies before loading any of them. If one copy cannot be loaded, startup must fail rather than
+silently run a smaller pool. `--memory-plan` measures one model and deliberately refuses
+`--copies`; each copy needs its own plan.
 
-Mistral 5 Nano's device-resident text weights take about 51.7 GiB per copy, so replicas do not fit
-on 32 GiB GPUs. Host or disk experts reduce the fixed device weights to about 5.6 GiB, but host mode
-keeps about 44.6 GiB of pinned experts per copy; two copies also duplicate that host allocation and
-need a separate host-memory plan.
+### Current dual-5090 result (2026-12-26)
 
-The documented dense Qwen4 27B recipe takes about 17.4 GiB of device weights, so it is a possible
-candidate for two GPUs only after an artifact-specific memory plan. Qwen4-35B-A3B artifacts range
-from 10.10 to 36.67 GiB and do not all fit on one card. For one request split across both GPUs, use
-`--devices 0,1 --tensor-parallel`; for independent requests, use the existing `--copies "0;1"`
-router after those checks. A shared-weight or Engine-level pool is not implemented by this path and
-is not claimed here.
+Read-only inspection of `dualrtxsrv00` (`10.10.10.222`) found these artifact and resource
+boundaries:
+
+- `NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer` is 61,109,582,336 bytes (56.913
+  GiB). Its device-resident text weights take about 51.7 GiB per copy, before context, workspace,
+  Vision and drafting. One 32 GiB RTX 5090 cannot hold one such copy. With host experts, each copy
+  retains about 44.6 GiB of pinned experts; two copies need 89.2 GiB for experts alone, before the
+  OS, server, caches and request state.
+- `Qwen4-35B-A3B-q8-vision-ninfer-v3.ninfer` is 60,136,092,416 bytes (56.006 GiB). Its conversion
+  metadata contains a 160,003,584-row FP8 n-gram table (20.27 GiB at 136 bytes a row). A recorded
+  launch of this artifact loaded 38.2 GiB of device weights, split over two tensor-parallel ranks
+  (20.2 and 18.1 GiB), with state and workspace additional. `--copies "0;1"` does not split a
+  replica: each copy needs its own full device plan, so device-resident replicas do not fit one
+  32 GiB card. The Q8_0 text layers also contain 31.875 GiB of routed experts; host residency
+  duplicates that allocation per copy, while disk residency still needs per-copy caches and state.
+  Neither offloaded two-copy configuration is qualified by this inspection.
+
+At inspection time, an existing Mistral PP2 server occupied both cards: 31,850/32,607 MiB and
+31,851/32,607 MiB were used, leaving 322 and 321 MiB free. Host RAM had 8,379,408,384 bytes (about
+7.8 GiB) available on a 91 GiB machine. No additional replica pool can be admitted in that state.
+Two Mistral host-expert copies also need 89.2 GiB for experts alone, so their other allocations
+push the total beyond the machine's RAM even before considering the live server.
+
+With the current artifacts and live RAM, Mistral/Qwen4 replica/data-parallel serving is therefore
+not feasible on this 2×RTX 5090 host. This is a current-host and artifact boundary, not a claim
+that every Qwen4 artifact is impossible. Published Qwen4 artifacts from 10.10 to 36.67 GiB remain
+candidates only after an artifact-specific, per-copy memory plan; a smaller artifact with disk
+experts may be evaluated after resources are free. For one request split across both GPUs, use
+`--devices 0,1 --tensor-parallel`; for independent requests, use the existing
+`--copies "0;1"` router only after those checks. A shared-weight or Engine-level pool is not
+implemented or claimed here.
+
+Before retrying, free both GPUs and provide enough host RAM, then run `--memory-plan` separately
+for each intended copy. Mistral host-expert replicas require more than 89.2 GiB for experts plus
+state and cache headroom; device residency requires GPUs larger than the 51.7 GiB text weights. No
+full build or live replica test was run.
