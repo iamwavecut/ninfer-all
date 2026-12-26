@@ -19,9 +19,7 @@
 // multiplied by `decay`, so the cache follows the conversation and forgets what it stopped routing.
 //
 // A layer's counts settle near a steady sum: `every` passes of a token's routes between rounds,
-// over 1 - decay (steady()). A routing profile seeds them at that sum (seed()); a prompt's routes
-// join them scaled down to it (prompt()), so a prompt places the cache its reply starts with and
-// its thousands of tokens never outweigh the reply's routes.
+// over 1 - decay (steady()). A routing profile seeds them at that sum (seed()).
 //
 // Slots of one pool are interchangeable: a candidate replaces a victim of its own pool (one pool
 // per layer when every layer owns its slots, as Flash-Next's cache does; one for each slot size in
@@ -44,7 +42,6 @@ struct ExpertTierOptions {
     std::uint32_t swaps = 128; // swaps a round, at most, over every pool
     float decay         = 0.975F;
     float min_count     = 2.0F;
-    float settle_ratio  = 3.0F;
 };
 
 // What a miss costs by where the expert's bytes lie, against one that a copy reads from pinned
@@ -90,9 +87,6 @@ public:
     // Sets `layer`'s counts to the shares of `counts` (a routing profile's, per expert) of
     // steady(per_pass); without a steady sum, to the counts themselves.
     void seed(std::size_t layer, std::span<const std::uint64_t> counts, float per_pass);
-    // A wide call's routes through `layer` (a prompt chunk: `counts` per expert) join its counts,
-    // which then scale down to steady(per_pass) when they exceed it.
-    void prompt(std::size_t layer, std::span<const std::uint32_t> counts, float per_pass);
 
     struct Victim {
         std::uint32_t layer = 0;
@@ -122,17 +116,11 @@ public:
     // Ends a decode pass. Every `every` passes: the round's swaps, best gain first, and the counts'
     // decay. The caller carries the swaps out and reports the states.
     [[nodiscard]] std::vector<Swap> end_pass();
-    // Every swap the counts call for now, best gain first, without the round's cap and without a
-    // pass or a decay: after a prompt has joined its routes (prompt()), the cache its reply starts
-    // with. A candidate needs `settle_ratio` times its victim's score, the costs of their misses
-    // left out: a prompt routes to nearly every expert, which evens out their ages, and each
-    // swap's slot serves nobody until its copy has landed.
-    [[nodiscard]] std::vector<Swap> settle();
 
 private:
     struct Entry {
         float count        = 0;
-        std::uint32_t last = 0; // the pass that routed to it, or placed it with a seed or a prompt
+        std::uint32_t last = 0; // the pass that routed to it, or placed it with a seed
         State state        = State::Out;
     };
 
@@ -141,9 +129,8 @@ private:
         return entry.count * costs_[i] / float(pass_ - entry.last + 1);
     }
     void refresh_cold();
-    // The swaps that gain, at most `cap`; those that evict need a candidate of `ratio` times its
-    // victim's count by age.
-    [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap, float ratio) const;
+    // The swaps that gain, at most `cap`.
+    [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap) const;
     [[nodiscard]] std::size_t index(std::size_t layer, std::int32_t expert) const;
 
     ExpertTierOptions options_;

@@ -187,9 +187,8 @@ void tier_admission() {
 }
 
 // A layer's counts settle near every * routes / (1 - decay): a routing profile seeds them at that sum
-// in its shares, a prompt's routes join them and scale down to it, and the coldest seeded expert is
-// the one an admission takes first.
-void tier_settle() {
+// in its shares, and the coldest seeded expert is the one an admission takes first.
+void tier_seed() {
     using State = ExpertTier::State;
     const auto close = [](float a, double b) { return std::fabs(double(a) - b) <= 1e-5 * (1 + std::fabs(b)); };
     ExpertTier tier({4}, {0}, {.every = 4, .decay = 0.75F});
@@ -207,51 +206,18 @@ void tier_settle() {
     const std::vector<unsigned char> busy(4, 0);
     require(tier.admission_victim(0, 0, busy).expert == 1, "the coldest seeded expert leaves first");
 
-    // A short prompt joins as is; a long one scales the layer down to the steady sum.
-    tier.prompt(0, std::vector<std::uint32_t>{0, 0, 0, 0}, 8);
-    require(close(tier.count(0, 0), 96), "an empty prompt changes nothing");
-    tier.prompt(0, std::vector<std::uint32_t>{0, 0, 1000, 0}, 8);
-    const double scale = 128.0 / 1128.0;
-    require(close(tier.count(0, 0), 96 * scale) && close(tier.count(0, 1), 32 * scale) &&
-                close(tier.count(0, 2), 1000 * scale),
-            "a long prompt scales the layer down to the steady sum");
-    require(tier.admission_victim(0, 0, busy).expert == 1, "a prompt keeps the cold order current");
-    // A prompt's routes end the age of the experts it routed to, and of no other.
-    require(tier.end_pass().empty(), "a pass ends");
-    tier.prompt(0, std::vector<std::uint32_t>{0, 1, 0, 0}, 8);
-    require(close(tier.score(0, 1), tier.count(0, 1)) &&
-                close(tier.score(0, 0), tier.count(0, 0) / 2),
-            "a prompt's routes are the pass's own");
-
-    // A settle swaps every candidate of three times its victim's score, past the round's cap, and
-    // decays nothing.
-    ExpertTier near_miss({4}, {0}, plain(4));
-    near_miss.set(0, 0, State::Held);
-    near_miss.set(0, 1, State::Held);
-    near_miss.prompt(0, std::vector<std::uint32_t>{4, 3, 11, 9}, 8);
-    const auto worth = near_miss.settle();
-    require(worth.size() == 1 && worth[0].in == 2 && worth[0].out == 1,
-            "a settle leaves the swaps of a small gain");
-    ExpertTier wide({8}, {0}, plain(4, 1));
-    for (std::int32_t e = 0; e < 4; ++e) { wide.set(0, e, State::Held); }
-    wide.prompt(0, std::vector<std::uint32_t>{0, 0, 0, 0, 9, 9, 9, 9}, 8);
-    const auto settled = wide.settle();
-    require(settled.size() == 4 && settled[0].in == 4 && settled[0].out == 0,
-            "a settle takes every swap, warmest candidate for the coldest victim first");
-    require(close(wide.count(0, 4), 9), "a settle decays nothing");
-
     // reset() forgets counts, states and passes.
-    wide.reset();
-    require(wide.count(0, 4) == 0 && wide.state(0, 0) == State::Out && wide.settle().empty(),
+    tier.reset();
+    require(tier.count(0, 0) == 0 && tier.state(0, 0) == State::Out && tier.end_pass().empty(),
             "a reset tier holds nothing");
 
     bool refused = false;
     try {
-        tier.prompt(0, std::vector<std::uint32_t>{1, 2, 3}, 8);
+        tier.seed(0, std::vector<std::uint64_t>{1, 2, 3}, 8);
     } catch (const std::invalid_argument&) {
         refused = true;
     }
-    require(refused, "a prompt of another layer's size is refused");
+    require(refused, "a seed of another layer's size is refused");
     refused = false;
     try {
         ExpertTier bad({4}, {0}, {.decay = 1.5F});
@@ -755,15 +721,6 @@ void miss_costs() {
         require(round.size() == 1 && round[0].in == 4 && round[0].out == 0,
                 "the costliest candidate replaces the cheapest victim");
     }
-    // A settle asks for three times the routes, whatever the misses cost: expert 1's file does not
-    // bring it in for expert 0, and expert 5, behind it by score, comes.
-    ExpertTier after({6}, {0}, plain(4, 1));
-    after.weigh(0, 1, kFileMissCost);
-    after.set(0, 0, State::Held);
-    after.prompt(0, std::vector<std::uint32_t>{4, 11, 0, 0, 0, 13}, 8);
-    const auto settled = after.settle();
-    require(settled.size() == 1 && settled[0].in == 5 && settled[0].out == 0,
-            "a settle counts the routes, not the cost of a miss");
     bool refused = false;
     try {
         tier.weigh(0, 0, 0.0F);
@@ -806,7 +763,7 @@ int main() {
         tier_rounds();
         tier_admission();
         tier_matches_plain_search();
-        tier_settle();
+        tier_seed();
         miss_costs();
         prompt_spans();
         split();

@@ -139,12 +139,23 @@ decoded Flash-Next at 149.4 tok/s on the RTX 4090, 64 at 169.5-169.9, 128 at 183
 193.8; Qwen3.6-35B-A3B at 207.1-207.9, 216.1-216.5, 220.1-220.4 and 215.0, and 512 at 151.5, more than
 the calls between two rounds copy into the slots their victims left.
 
-The other families' caches (`core/expert_delivery`) also take a prompt's routes: a prompt chunk's
-counts join the tier's, scaled down to the sum the decode's counts settle to (four passes of a
-token's routes over 1 - 0.975), so a long prompt weighs no more than a stretch of decode. The first
-decode call after it swaps in every expert with three times the score of the one that leaves (the
-[costs of their misses](#host-experts-that-do-not-all-fit) left out), past a round's limit. A
-routing profile seeds the counts at that sum.
+A prompt changes none of these counts and evicts nothing: the experts that earlier replies routed
+serve the next reply better than those its prompt routed. Eight chats in turn (code, prose, a log,
+Russian text and two short questions, 19 to 10,215 tokens), answered by Qwen3.6-35B-A3B with its
+experts in host memory on an RTX 5070 12 GB (drafts off, the same answers, December 26, 2026), tok/s
+of all replies:
+
+| Cache | The prompt changes nothing | Its newest 64 tokens place experts | All of its tokens do |
+|---|---:|---:|---:|
+| automatic | 148.8 | 143.5 | 138.8 |
+| 3 GiB | 123.9 | 121.6 | 117.3 |
+
+A server that has just started gains nothing from its first prompt either. Its first reply, in the
+same three cases: 152.1, 151.3 and 153.1 tok/s after 6,491 tokens of prose, 144.4, 136.6 and 132.5
+after a log of 10,012 tokens, 148.4, 146.1 and 146.8 after 4,377 tokens of Russian text.
+
+The other families' caches (`core/expert_delivery`) also take a routing profile's counts, scaled to
+the sum the decode's counts settle to (four passes of a token's routes over 1 - 0.975).
 
 These caches copy a round's candidates on the side stream after each decode or verification call,
 the oldest first, 4 MiB a call (one expert at least), and a round swaps no more than the calls until
