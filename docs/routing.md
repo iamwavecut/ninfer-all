@@ -134,3 +134,23 @@ request, decode tok/s of all requests together:
 
 With 32 requests one GPU runs 16 and queues the rest: the batch, prompts included, gives 420 tok/s
 there and 772 tok/s over two copies.
+
+## Memory boundary for Mistral and Qwen4 pools
+
+The copies path is the existing data-parallel mechanism. It does not share weights or make an
+artifact fit: every copy loads its own device weights, host experts, caches and request state. A
+future pool should therefore be admitted copy by copy, checking each GPU's free memory and the sum
+of the host-side copies before loading any of them. If one copy cannot be loaded, startup should
+fail rather than silently run a smaller pool.
+
+Mistral 5 Nano's device-resident text weights take about 51.7 GiB per copy, so replicas do not fit
+on 32 GiB GPUs. Host or disk experts reduce the fixed device weights to about 5.6 GiB, but host mode
+keeps about 44.6 GiB of pinned experts per copy; two copies also duplicate that host allocation and
+need a separate host-memory plan.
+
+The documented dense Qwen4 27B recipe takes about 17.4 GiB of device weights, so it is a possible
+candidate for two GPUs only after an artifact-specific memory plan. Qwen4-35B-A3B artifacts range
+from 10.10 to 36.67 GiB and do not all fit on one card. For one request split across both GPUs, use
+`--devices 0,1 --tensor-parallel`; for independent requests, use the existing `--copies "0;1"`
+router after those checks. A shared-weight or Engine-level pool is not implemented by this path and
+is not claimed here.
