@@ -67,6 +67,14 @@ constexpr std::array kFormats = {
     std::pair{QType::STQ2_5_ROW_BF16, std::string_view{"stq2_5_row_bf16"}},
     std::pair{QType::STQ3_ROW_BF16, std::string_view{"stq3_row_bf16"}},
     std::pair{QType::STQ4_ROW_BF16, std::string_view{"stq4_row_bf16"}},
+    std::pair{QType::TCQ1_ROW_FP16, std::string_view{"tcq1_row_fp16"}},
+    std::pair{QType::TCQ1_25_ROW_FP16, std::string_view{"tcq1_25_row_fp16"}},
+    std::pair{QType::TCQ1_5_ROW_FP16, std::string_view{"tcq1_5_row_fp16"}},
+    std::pair{QType::TCQ1_75_ROW_FP16, std::string_view{"tcq1_75_row_fp16"}},
+    std::pair{QType::TCQ2_ROW_FP16, std::string_view{"tcq2_row_fp16"}},
+    std::pair{QType::NF3_G128_FP16, std::string_view{"nf3_g128_fp16"}},
+    std::pair{QType::NF4_G128_FP16, std::string_view{"nf4_g128_fp16"}},
+    std::pair{QType::NF5_G64_FP16, std::string_view{"nf5_g64_fp16"}},
     std::pair{QType::INT8, std::string_view{"int8"}},
 };
 constexpr std::array kLayouts = {
@@ -79,6 +87,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::RowBlocks, std::string_view{"row_blocks_v1"}},
     std::pair{QuantLayout::ColumnTiles, std::string_view{"column_tiles_m64_v1"}},
     std::pair{QuantLayout::TrellisTiles, std::string_view{"trellis_tiles_m16_v1"}},
+    std::pair{QuantLayout::CodeRows, std::string_view{"code_rows_v1"}},
 };
 
 // Layouts a device may hold but an artifact may never declare. They are produced by a load-time

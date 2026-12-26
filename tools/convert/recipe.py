@@ -10,6 +10,7 @@ from typing import Sequence
 
 from tools.artifact.layouts import encoded_size
 from tools.artifact.formats import (
+    CodeRowFormat,
     RowBlockFormat,
     DirectFormat,
     Fp8RowFormat,
@@ -81,6 +82,8 @@ def default_layout(format: str) -> str:
         return "row_blocks_v1"
     if isinstance(kind, TrellisFormat):
         return "trellis_tiles_m16_v1"
+    if isinstance(kind, CodeRowFormat):
+        return "code_rows_v1"
     return "row_split_k128_v1"
 
 

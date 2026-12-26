@@ -804,8 +804,8 @@ struct Executor::Impl {
                 }
                 CpuExpertLayer& cpu = cpu_layers.back();
                 cpu.down_basis      = found->second;
-                for (std::size_t e = 0; e < bank.stq_down.size(); ++e) {
-                    const QType up = bank.stq_gate_up[e], down = bank.stq_down[e];
+                for (std::size_t e = 0; e < bank.down_formats.size(); ++e) {
+                    const QType up = bank.gate_up_formats[e], down = bank.down_formats[e];
                     cpu.stq_gate_up.push_back(
                         {up, ops::stq_expert_factor(up, lat, pl.gate_up_basis.front())});
                     cpu.stq_down.push_back({down, ops::stq_expert_factor(down, width, basis)});

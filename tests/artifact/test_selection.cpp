@@ -216,6 +216,51 @@ void trellis_tiles() {
             "STQ weights are only in trellis tiles");
 }
 
+void code_rows() {
+    // Five rows of two trellises at 1.25 bits: 2 x 90 bytes, then an FP16 scale a row on the next
+    // 256-byte boundary.
+    const auto whole = stored(QType::TCQ1_25_ROW_FP16, QuantLayout::CodeRows, {5, 1152});
+    require(whole.code_bytes_per_row == 180 && whole.scale_offset == 1024 &&
+                whole.bytes == 1024 + 10,
+            "code rows, then their scales");
+    // An expert's rows start anywhere, unlike an STQ expert's.
+    const ObjectSelection rows{.rows = {{0, 1}, {3, 5}}, .columns = {{0, 1152}}};
+    const auto piece = selected_geometry(whole, rows);
+    require(piece.shape == std::vector<std::uint64_t>({3, 1152}) &&
+                piece.layout == QuantLayout::CodeRows && piece.scale_offset == 768,
+            "a piece of code rows is in code rows");
+    const auto runs = selected_runs(whole, rows);
+    const std::vector<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> expected{
+        {0, 0, 180}, {540, 180, 360}, {1024, 768, 2}, {1030, 770, 4}};
+    require(runs.size() == expected.size(), "codes and scales gather in one run a range");
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        require(std::tuple(runs[i].source, runs[i].destination, runs[i].bytes) == expected[i],
+                "a run of code rows or their scales");
+    }
+    // Centroid codes have a scale per group: 5 bits with one per 64, 4 and 3 bits with one per 128.
+    require(stored(QType::NF5_G64_FP16, QuantLayout::CodeRows, {2, 128}).scale_bytes_per_row == 4 &&
+                stored(QType::NF4_G128_FP16, QuantLayout::CodeRows, {2, 128}).code_bytes_per_row ==
+                    64 &&
+                stored(QType::NF3_G128_FP16, QuantLayout::CodeRows, {2, 128}).code_bytes_per_row ==
+                    48,
+            "a scale per group of centroid codes");
+    const auto refused = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::exception&) { return true; }
+        return false;
+    };
+    require(
+        refused([&] { (void)selected_geometry(whole, {.rows = {{0, 5}}, .columns = {{0, 576}}}); }),
+        "the rotation of the input leaves no columns to divide");
+    require(refused([] { (void)stored(QType::TCQ2_ROW_FP16, QuantLayout::CodeRows, {1, 640}); }),
+            "part of a trellis is refused");
+    require(refused([] { (void)stored(QType::NF5_G64_FP16, QuantLayout::CodeRows, {1, 96}); }),
+            "part of a group is refused");
+    require(refused([] { (void)stored(QType::TCQ2_ROW_FP16, QuantLayout::RowScale, {1, 576}); }),
+            "code rows are only in their layout");
+}
+
 void coded_bf16_rows() {
     // 12-bit BF16 [3, 2560]: ten blocks of 256 values in 400 bytes, or eight of 320 in 496.
     const auto whole = stored(QType::BF16_C12_G256, QuantLayout::RowBlocks, {3, 2560});
@@ -481,6 +526,7 @@ int main() {
         ggml_blocks();
         column_tiles();
         trellis_tiles();
+        code_rows();
         coded_bf16_rows();
         row_split_layouts();
         fp8_layouts();

@@ -16,6 +16,7 @@ from typing import Callable, Mapping
 import torch
 
 from tools.artifact.formats import (
+    CODE_ROW_FORMATS,
     ROW_BLOCK_FORMATS,
     GGUF_FORMATS,
     TRELLIS_FORMATS,
@@ -411,14 +412,15 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
 
 
 def import_encoded(request: PrepareRequest) -> PreparedMethod:
-    """Preserve compatible FP8/NVFP4/T2/Q2/Q8/MXFP8/STQ/GGUF/row block source codes, scales, weight
-    divisor and stored input order."""
+    """Preserve compatible FP8/NVFP4/T2/Q2/Q8/MXFP8/STQ/NF/TCQ/GGUF/row block source codes, scales,
+    weight divisor and stored input order."""
     if (
         request.target.format not in ("nvfp4", "fp8_e4m3fn_row_bf16", "fp8_e4m3fn_row_fp16",
                                       "t2_g128_fp16", "q2_g64_fp16", "q8_g32_fp16", "mxfp8")
         and request.target.format not in GGUF_FORMATS
         and request.target.format not in ROW_BLOCK_FORMATS
         and request.target.format not in TRELLIS_FORMATS
+        and request.target.format not in CODE_ROW_FORMATS
     ) or len(request.target.shape) != 2:
         raise ValueError("import_encoded requires a known encoded matrix target")
     _preflight(request, values=False)

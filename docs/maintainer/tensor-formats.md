@@ -70,6 +70,20 @@ The trellis formats hold OrbitQuant's STQ weights ([3.9](#39-stq-trellis-tiles))
 | `stq3_row_bf16` | 16 × 16 tiles, 3 bits/weight | one BF16 norm per row | 3 |
 | `stq4_row_bf16` | 16 × 16 tiles, 4 bits/weight | one BF16 norm per row | 4 |
 
+The code-row formats hold the weights of [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html)
+([3.10](#310-trellis-and-centroid-rows)):
+
+| Canonical name | Code | Scale | Stored bits/weight |
+|---|---|---|---:|
+| `tcq1_row_fp16` | trellis of 576 columns, 4 bits a step of four weights | one binary16 scale per row | 1 |
+| `tcq1_25_row_fp16` | 5 bits a step | one binary16 scale per row | 1.25 |
+| `tcq1_5_row_fp16` | 6 bits a step | one binary16 scale per row | 1.5 |
+| `tcq1_75_row_fp16` | 7 bits a step | one binary16 scale per row | 1.75 |
+| `tcq2_row_fp16` | 8 bits a step | one binary16 scale per row | 2 |
+| `nf3_g128_fp16` | 3-bit normal-distribution centroid | one binary16 scale per 128 columns | 3.125 |
+| `nf4_g128_fp16` | 4-bit normal-distribution centroid | one binary16 scale per 128 columns | 4.125 |
+| `nf5_g64_fp16` | 5-bit normal-distribution centroid | one binary16 scale per 64 columns | 5.25 |
+
 GGUF block formats keep ggml's quantized blocks byte for byte, so a GGUF tensor imports without
 decoding or requantizing (`gguf_ptq1_0` is PrismML's ternary block: five base-3 digits a byte, one
 binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggml-org/llama.cpp/pull/29672)):
@@ -533,6 +547,45 @@ over one width share them. The rotation mixes all `K` columns: a matrix can be d
 by columns. The only layout is
 [`trellis_tiles_m16_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#52-trellis_tiles_m16_v1).
 The converter copies tiles and norms and does not encode them.
+
+### 3.10 Trellis and centroid rows
+
+These formats hold the matrices of Fermion Research's Neutrino-2 as its release stores them. Every
+row stands alone, so a matrix can be divided by rows; its columns are mixed by the rotation below.
+
+A `tcq*_row_fp16` row is a chain of trellises of 576 columns each: 144 steps of four weights, `R` bits
+a step (4 to 8). The bits are one circular stream, the first in the highest bit of the first byte. The
+window `x` of step `t` is the 16 bits that end with bit `R (t + 1) - 1`; the windows of the first steps
+begin in the trellis's last bits. It selects four codes of an INT8 table `T` `[1024,4]`, which the
+artifact holds as a tensor of its own:
+
+```text
+x ^= x >> 8;  x = 34997 x mod 2^16;  x ^= x >> 7;  x = 56109 x mod 2^16;  x ^= x >> 9
+code[j]  = T[x mod 1024][(j + floor(x / 2^14)) mod 4] * (bit 10 + j of x ? -1 : 1),  j = 0..3
+w_hat[n, 4 t + j] = scale[n] * code[j] / 36
+```
+
+An `nf3`, `nf4` or `nf5` code of `B` bits, the first code of a row in the lowest bits of its first byte,
+names one of `2^B` centroids of a normal distribution, ascending (`nf_decode.cuh` lists them):
+
+```text
+w_hat[n,k] = scale[n, floor(k / G)] * centroid_B[code[n,k]]
+```
+
+All of these are weights in a rotated basis: the product with an input row `x` is `w_hat * R x`, with
+
+```text
+R x = M (H_B / sqrt(B)) (s * x)
+```
+
+where `s` are `K` signs, `H_B` is the Walsh-Hadamard matrix over each block of `B` columns, and `M` is
+an orthogonal matrix that mixes the values at one place of the `K / B` blocks. The artifact stores `s`
+and `M` as FP32 tensors. The kernels take 9 blocks of 128 or 256 columns and 3 blocks of 1,024.
+
+The product over trellis rows is defined on integers: `R x` is scaled by `16256 / max|R x|` and rounded
+to 15 bits, and the sum with the INT8 codes is exact. The product over centroid rows is in FP32. The
+only layout is [`code_rows_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#53-code_rows_v1). The converter copies
+codes and scales and does not encode them.
 
 ## 4. Grouped signed-integer tensor model
 

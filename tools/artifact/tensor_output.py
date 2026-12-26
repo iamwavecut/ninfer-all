@@ -16,6 +16,8 @@ from .codecs.nvfp4 import encode_nvfp4
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
     BF16,
+    FP16,
+    CodeRowFormat,
     RowBlockFormat,
     DirectFormat,
     Fp8RowFormat,
@@ -29,6 +31,7 @@ from .layouts import (
     COLUMN_TILE_ROWS,
     COLUMN_TILES_M64_V1,
     TRELLIS_TILE_ROWS,
+    code_rows_geometry,
     block_scale_geometry,
     gguf_blocks_geometry,
     row_blocks_geometry,
@@ -88,6 +91,9 @@ class TensorOutput:
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, TrellisFormat):
             g = trellis_tiles_geometry(self.format, obj.shape)
+            gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
+        elif isinstance(self.format, CodeRowFormat):
+            g = code_rows_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Nvfp4Format):
             g = block_scale_geometry(self.format, obj.shape)
@@ -205,6 +211,22 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_plane_offset + row_begin * 2, encode_direct(scales, BF16)
             )
+        elif isinstance(self.format, CodeRowFormat):
+            # Codes and scales as the source stores them.
+            g = code_rows_geometry(self.format, obj.shape)
+            row_bytes, per_row = self.format.row_bytes(k), self.format.scales(k)
+            if codes.dtype != torch.uint8 or tuple(codes.shape) != (rows, row_bytes):
+                raise ValueError(
+                    f"{obj.id}: expected uint8 code rows [{rows}, {row_bytes}], "
+                    f"got {codes.dtype} {tuple(codes.shape)}"
+                )
+            if scales.dtype != torch.float16 or tuple(scales.shape) != (rows, per_row):
+                raise ValueError(f"{obj.id}: expected FP16 scales [{rows}, {per_row}]")
+            if not torch.isfinite(scales).all():
+                raise ValueError(f"{obj.id}: scales must be finite")
+            self.write_bytes(row_begin * row_bytes, codes.contiguous().numpy().tobytes())
+            self.write_bytes(g.scale_plane_offset + row_begin * per_row * 2,
+                             encode_direct(scales, FP16))
         elif isinstance(self.format, Nvfp4Format):
             if row_begin % 128 or rows % 128 or weight_divisor is None:
                 raise ValueError(

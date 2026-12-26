@@ -59,8 +59,8 @@ struct ExpertBankFormats {
         up_row_bytes      = std::int64_t(banks.up_row_bytes);
         down_row_bytes    = std::int64_t(banks.down_row_bytes);
         split             = banks.split;
-        stq_gate_up       = banks.stq_gate_up;
-        stq_down          = banks.stq_down;
+        stq_gate_up       = banks.gate_up_formats;
+        stq_down          = banks.down_formats;
     }
 
     // Resident banks (`up` null: joined with the gate rows). A second call, another device's share
@@ -170,6 +170,37 @@ inline std::vector<const void*> expert_table(const ExpertBankFormats& f, const v
     return table;
 }
 
+// The experts `held` of a resident bank whose experts each take a format of their own (STQ or TCQ
+// rows), which its parts hold one after the other, `rows` rows each: the scales of expert x into
+// entry scales * experts + x of the pointer table, its codes into codes * experts + x. Returns
+// every expert's format; one of another device has no entry, and the first part's format.
+inline std::vector<QType> own_format_bank(const WeightView& bank, int experts, int rows,
+                                          std::span<const std::uint32_t> held,
+                                          std::vector<const void*>& table, std::size_t scales,
+                                          std::size_t codes) {
+    const auto e = std::size_t(experts);
+    if (bank.shape.at(0) != held.size() * std::size_t(rows)) {
+        throw std::invalid_argument("experts: a bank holds other experts than its device");
+    }
+    std::vector<QType> formats;
+    std::size_t i = 0;
+    for (const WeightRegion& part : bank.parts) {
+        const WeightRowPlanes planes = weight_row_planes(part);
+        const QType format           = part.parent->geometry.format;
+        if ((!is_stq(format) && !is_tcq(format)) || planes.row_count % std::uint64_t(rows) != 0) {
+            throw std::invalid_argument("STQ and TCQ experts: a part of a bank is whole experts");
+        }
+        formats.resize(e, format);
+        for (std::uint64_t row = 0; row < planes.row_count; row += std::uint64_t(rows), ++i) {
+            const std::uint32_t x = held[i];
+            formats[x]            = format;
+            table[scales * e + x] = planes.scales + row * planes.scale_row_bytes;
+            table[codes * e + x]  = planes.codes + row * planes.code_row_bytes;
+        }
+    }
+    return formats;
+}
+
 // Whether a resident bank holds STQ rows.
 inline bool is_stq_bank(const WeightView& bank) {
     return !bank.parts.empty() && bank.parts.front().parent != nullptr &&
@@ -177,38 +208,13 @@ inline bool is_stq_bank(const WeightView& bank) {
 }
 
 // The pointer table of resident STQ banks, in the order of ExpertBankFormats::stq_experts, and the
-// formats of the experts `held`, whose rows the banks' parts hold one after the other. An expert of
-// another device has no entry, and the first held one's format.
+// formats of the experts `held` (own_format_bank).
 inline std::vector<const void*> stq_expert_table(ExpertBankFormats& f, const WeightView& gate_up,
                                                  const WeightView& down, int experts, int width,
                                                  int hidden, std::span<const std::uint32_t> held) {
-    const auto e = std::size_t(experts);
-    std::vector<const void*> table(4 * e, nullptr);
-    const auto bank = [&](const WeightView& view, int rows, std::size_t norms, std::size_t tiles) {
-        std::vector<QType> formats;
-        std::size_t i = 0;
-        for (const WeightRegion& part : view.parts) {
-            const WeightRowPlanes planes = weight_row_planes(part);
-            const QType format           = part.parent->geometry.format;
-            if (!is_stq(format) || planes.row_count % std::uint64_t(rows) != 0) {
-                throw std::invalid_argument("STQ experts: a part of a bank is whole STQ experts");
-            }
-            formats.resize(e, format);
-            for (std::uint64_t row = 0; row < planes.row_count; row += std::uint64_t(rows), ++i) {
-                const std::uint32_t x = held[i];
-                formats[x]            = format;
-                table[norms * e + x]  = planes.scales + row * planes.scale_row_bytes;
-                table[tiles * e + x]  = planes.codes + row * planes.code_row_bytes;
-            }
-        }
-        return formats;
-    };
-    if (gate_up.shape.at(0) != held.size() * 2 * std::size_t(width) ||
-        down.shape.at(0) != held.size() * std::size_t(hidden)) {
-        throw std::invalid_argument("STQ experts: a bank holds other experts than its device");
-    }
-    f.stq_gate_up = bank(gate_up, 2 * width, 0, 2);
-    f.stq_down    = bank(down, hidden, 1, 3);
+    std::vector<const void*> table(4 * std::size_t(experts), nullptr);
+    f.stq_gate_up = own_format_bank(gate_up, experts, 2 * width, held, table, 0, 2);
+    f.stq_down    = own_format_bank(down, experts, hidden, held, table, 1, 3);
     f.set_formats(f.stq_gate_up.front(), f.stq_down.front());
     f.split = false;
     return table;

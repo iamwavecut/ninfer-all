@@ -44,6 +44,7 @@
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 #include "ops/moe_experts/dense_rows.h"
 #include "ops/moe_experts/stq_rows.h"
+#include "ops/moe_experts/tcq_rows.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 
 #include <cuda_runtime.h>
@@ -1486,6 +1487,123 @@ void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
         [&](std::int32_t pairs) {
             return std::pair<const void*, std::size_t>{output.p,
                                                        static_cast<std::size_t>(width) * pairs};
+        },
+        {}};
+    auto bands = sweep(family, timer, options);
+    if (!bands.empty()) {
+        profile.routes[family.key] = std::move(bands);
+        ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+    }
+}
+
+// The routed-expert products over TCQ rows (ops/moe_experts/tcq_rows.h) of a Neutrino-2 layer: 128
+// experts of 1 to 2 bits a weight in turn, each token routing eight, the [gate; up] product (2304
+// rows over 2304 columns, a token's input) and the down product (2304 rows over 1152, a pair's
+// own), per call width in pairs. Token t routes experts 17 j + 5 t (mod 128), j < 8. The bank
+// stores 40 experts, more than any card's L2 holds.
+void calibrate_tcq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
+                        const CalibrationOptions& options) {
+    constexpr int experts = 128, stored = 40, per_token = 8, hidden = 2304, width = 1152;
+    constexpr int rates                    = 5; // TCQ1_ROW_FP16 to TCQ2_ROW_FP16
+    const std::vector<std::int32_t> widths = {8,   16,  24,   32,   64,   128,
+                                              256, 512, 1024, 2048, 4096, 16384};
+    const std::string key                  = "moe_tcq_rows";
+    if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return; }
+    std::vector<QType> formats;
+    for (int expert = 0; expert < experts; ++expert) {
+        formats.push_back(QType(int(QType::TCQ1_ROW_FP16) + expert % stored % rates));
+    }
+    // An expert: its [gate; up] and down rows, in the room of the widest format.
+    const std::size_t up_bytes =
+        2 * width * std::size_t(code_row_bytes(QType::TCQ2_ROW_FP16, hidden));
+    const std::size_t down_bytes =
+        hidden * std::size_t(code_row_bytes(QType::TCQ2_ROW_FP16, width));
+    DeviceBuffer bank(stored * (up_bytes + down_bytes));
+    fill_random(bank.p, bank.bytes, 0x5be0cd19U);
+    const std::vector<std::uint16_t> scale_words(2 * width, 0x1C00); // 2^-8
+    DeviceBuffer scales(scale_words.size() * 2);
+    scales.copy_from_host(scale_words.data(), scales.bytes);
+    std::vector<std::int8_t> values(4096);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        values[i] = std::int8_t(int(i * 37 % 79) - 39);
+    }
+    DeviceBuffer codebook(values.size());
+    codebook.copy_from_host(values.data(), codebook.bytes);
+    std::vector<const void*> pointers(3 * static_cast<std::size_t>(experts), scales.p);
+    for (int expert = 0; expert < experts; ++expert) {
+        const auto* codes =
+            static_cast<const std::uint8_t*>(bank.p) + expert % stored * (up_bytes + down_bytes);
+        pointers[expert]           = codes;
+        pointers[experts + expert] = codes + up_bytes;
+    }
+    DeviceBuffer table(pointers.size() * sizeof(const void*));
+    table.copy_from_host(pointers.data(), table.bytes);
+    const auto* tables = reinterpret_cast<const void* const*>(table.p);
+    const ops::TcqExpertRates formats_here(formats);
+    const std::vector<float> plus(hidden, 1.0F);
+    DeviceBuffer signs(plus.size() * sizeof(float));
+    signs.copy_from_host(plus.data(), signs.bytes);
+    ops::HadamardMix basis;
+    basis.signs  = static_cast<const float*>(signs.p);
+    basis.k      = hidden;
+    basis.blocks = 9;
+    for (int i = 0; i < basis.blocks; ++i) { basis.mix[i * basis.blocks + i] = 1.0F; }
+    ops::HadamardMix down_basis  = basis;
+    down_basis.k                 = width;
+    const std::int32_t max_pairs = widths.back();
+    const int max_tokens         = max_pairs / per_token;
+    std::vector<std::int32_t> ids(max_pairs);
+    for (int p = 0; p < max_pairs; ++p) {
+        ids[p] = (17 * (p % per_token) + 5 * (p / per_token)) % experts;
+    }
+    DeviceBuffer ids_device(ids.size() * sizeof(std::int32_t));
+    ids_device.copy_from_host(ids.data(), ids_device.bytes);
+    DeviceBuffer input  = bf16_buffer(static_cast<std::size_t>(hidden) * max_tokens);
+    DeviceBuffer middle = bf16_buffer(static_cast<std::size_t>(width) * max_pairs);
+    DeviceBuffer space_x(ops::split_rows_bytes(max_tokens, hidden));
+    DeviceBuffer space_m(ops::split_rows_bytes(max_pairs, width));
+    DeviceBuffer gate_up(static_cast<std::size_t>(2 * width) * max_pairs * sizeof(float));
+    DeviceBuffer rows(static_cast<std::size_t>(hidden) * max_pairs * sizeof(float));
+    DeviceBuffer output = bf16_buffer(static_cast<std::size_t>(hidden) * max_pairs);
+
+    struct Prepared {
+        DeviceBuffer workspace;
+        ops::gguf::MoeRouting routing;
+    };
+
+    std::map<std::int32_t, Prepared> prepared;
+    for (const std::int32_t pairs : widths) {
+        Prepared entry{DeviceBuffer(ops::gguf::moe_routing_bytes(experts, pairs)), {}};
+        entry.routing = ops::gguf::moe_sort_routes(static_cast<const std::int32_t*>(ids_device.p),
+                                                   pairs, experts, entry.workspace.p, nullptr);
+        prepared.emplace(pairs, std::move(entry));
+    }
+    CUDA_CHECK(ninfer::wait_for_device());
+    const Family family{
+        key,
+        widths,
+        [&](std::int32_t pairs, cudaStream_t stream) {
+            const ops::gguf::MoeRouting& r = prepared.at(pairs).routing;
+            const int active = std::min(pairs, experts), tokens = pairs / per_token;
+            const ops::SplitRows x = ops::tcq_input_at(space_x.p, tokens, hidden, pairs);
+            const ops::SplitRows m = ops::tcq_input_at(space_m.p, pairs, width, pairs);
+            ops::hadamard_mix_split(static_cast<const __nv_bfloat16*>(input.p), tokens, basis, x,
+                                    stream);
+            ops::tcq_expert_rows({tables, tables + 2 * experts, &formats_here, codebook.p},
+                                 2 * width, hidden, r, active, pairs, x, per_token,
+                                 static_cast<float*>(gate_up.p), stream);
+            ops::hadamard_mix_split(static_cast<const __nv_bfloat16*>(middle.p), pairs, down_basis,
+                                    m, stream);
+            ops::tcq_expert_rows(
+                {tables + experts, tables + 2 * experts, &formats_here, codebook.p}, hidden, width,
+                r, active, pairs, m, 1, static_cast<float*>(rows.p), stream);
+            const std::size_t count = static_cast<std::size_t>(hidden) * pairs;
+            cast_f32_to_bf16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+                static_cast<const float*>(rows.p), static_cast<__nv_bfloat16*>(output.p), count);
+        },
+        [&](std::int32_t pairs) {
+            return std::pair<const void*, std::size_t>{output.p,
+                                                       static_cast<std::size_t>(hidden) * pairs};
         },
         {}};
     auto bands = sweep(family, timer, options);
@@ -3096,6 +3214,8 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         }
         calibrate_grouped_q5(profile, timer, options);
         if (!gguf_only) { calibrate_stq_rows(profile, timer, options); }
+        // Cards without INT8 tensor cores have the CUDA cores' product alone.
+        if (!gguf_only && projections) { calibrate_tcq_rows(profile, timer, options); }
         if (projections && !ops::turing_shapes_here()) {
             for (const AsyncMatrixFormat& format : kAsyncMatrixFormats) {
                 calibrate_gguf_matrix(profile, timer, options, format);
