@@ -588,8 +588,9 @@ struct ExpertMisses::Impl {
         if (cpu) {
             // By default one thread per physical core, this service's included; pinned, since the
             // products read the experts at memory speed and a core's two threads share its loads.
-            const std::uint32_t threads =
-                options.cpu_threads != 0 ? options.cpu_threads : pool_cpu_count();
+            const std::uint32_t threads = options.cpu_threads != 0
+                                              ? options.cpu_threads
+                                              : pool_cpu_count(std::uint32_t(ranks.size()));
             pool        = std::make_unique<CpuSpinPool>(threads, true);
             backend     = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
             cpu_threads = pool->threads();

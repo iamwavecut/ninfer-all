@@ -488,11 +488,47 @@ left unpinned.
 The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
 have no second hardware thread. Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
 device cache, one request without drafting, on an RTX 5090 D and a Core Ultra 7 270K Plus (24 cores
-without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs):
+without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs, where the default
+is 19 threads):
 
-| threads | 4, performance cores | 7, performance cores | 8 | 12 | 16 | 20 (default) | 22 | 24 |
+| threads | 4, performance cores | 7, performance cores | 8 | 12 | 16 | 20 | 22 | 24 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | decode, tok/s | 154.6 | 163.8 | 158.1 | 164.8 | 170.3 | 176.5 | 168.1 | 59.7 |
+
+#### CPU threads under a quota
+
+A container's CPU limit (`docker run --cpus`, most rented hosts) counts processor time and not cores.
+One GPU's pool takes one thread per physical core up to 24 threads, or the quota's share of the cores
+where that is more, and leaves an eighth of the quota and half a CPU to the other threads. Pools of
+several GPUs together take the share, because each GPU has threads of its own to run. A pool that
+needs the whole quota is throttled: it stops until the next scheduling period.
+
+One greedy request of 256 tokens at a time, experts in host memory, tok/s for a chat, code, an edit
+and a table, 2026-12-26. The texts do not depend on the thread count:
+
+| Host, card and model | Drafts | Threads | Chat | Code | Edit | Table |
+|---|---|---|---:|---:|---:|---:|
+| i7-4930K (6 cores, 12 CPUs), quota 5.76, RTX 3060 12 GB, Qwen4-35B-A3B IQ3_XXS Uncensored | none | 2 | 66.4 | 69.5 | 57.6 | 65.5 |
+| | | 3 | 70.8 | 73.1 | 61.2 | 66.3 |
+| | | 4 (default) | 74.2 | 76.6 | 65.0 | 69.8 |
+| | | 5 | 69.0 | 71.1 | 60.6 | 68.1 |
+| | MTP | 2 | 91.5 | 95.0 | 134.8 | 103.2 |
+| | | 4 (default) | 100.5 | 102.9 | 145.7 | 118.0 |
+| | | 5 | 98.9 | 98.9 | 144.8 | 109.8 |
+| Ryzen 9 5900XT (16 cores, 32 CPUs), quota 10.24, RTX 5060 Ti 8 GB, Qwen4-35B-A3B UD-IQ4_XS | none | 5 | 50.6 | 50.8 | 46.4 | 51.6 |
+| | | 8 (default) | 52.2 | 52.4 | 49.1 | 53.5 |
+| | | 10 | 48.1 | 47.3 | 43.5 | 49.6 |
+| | MTP | 5 | 93.3 | 96.7 | 102.4 | 100.6 |
+| | | 8 (default) | 95.3 | 111.4 | 117.9 | 103.2 |
+| | | 10 | 93.8 | 97.0 | 98.1 | 93.8 |
+| i5-9600K (6 cores), quota 2.88, RTX 3060 8 GB, Tess 4.5 | none | 1 | 19.0 | 18.4 | 17.3 | 18.4 |
+| | | 2 (default) | 19.8 | 19.2 | 18.2 | 19.1 |
+| | | 3 | 16.0 | 15.2 | 14.9 | 14.4 |
+
+The Ryzen host's rows are its first round. A second one, with 5 and 8 threads only, was faster and had
+the two level: 54.5 and 55.6 tok/s for the chat without drafts, 109.7 and 109.3 with MTP. On the i5
+host the default of two threads still meets the quota's limit in 680 of 879 scheduling periods, and
+decodes 4 to 5% faster than one thread.
 
 The CPU computes the GPU's decode products bit for bit, so outputs, log probabilities and context
 images do not depend on the share, on `auto`'s choices or on the thread count. The activations are

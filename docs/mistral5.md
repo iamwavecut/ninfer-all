@@ -583,9 +583,10 @@ the shares. The [automatic split](https://iamwavecut.github.io/ninfer-all/docs/m
 uses cache room and the measured bandwidth of the copies the split needs. The first GPU must
 hold at least one expert. Each GPU's delivery also leaves a share of a decode or verification
 call's misses to CPU threads, as on one GPU (`--expert-dma-share`, default `auto`): each GPU has a
-pool of its own on cores of its own. The pools share the threads one GPU's pool takes alone (the
-default, or `--expert-cpu-threads`), as evenly as they go; a GPU left without a thread copies all
-its misses.
+pool of its own on cores of its own. The pools share the threads of `--expert-cpu-threads`, or one
+thread per physical core (under a CPU quota, the [quota's share of the
+cores](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota)),
+as evenly as they go; a GPU left without a thread copies all its misses.
 
 Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round with their chunk,
 so a narrower `--prefill-chunk` can change the answer to a prompt longer than its chunk. With the
