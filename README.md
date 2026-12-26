@@ -198,3 +198,13 @@ Highlights:
 Validation: full `ninfer-serve`/`ninfer_tests` builds, host/unit tests pass, concurrent mixed-load reproducer passes on 2x RTX 5090, and the fused verify head GPU oracle passes.
 
 Known limits: STQ runtime still needs an STQ artifact for end-to-end GPU validation; host NUMA KV works with non-sealed KV and falls back for sealed `sk4v4`; data-parallel replicas are not feasible on this host; expert parallelism and non-MTP speculative backends remain restricted.
+
+## Contribuições e PRs
+
+Trabalho desenvolvido desde o início no NInfer neste fork:
+
+- **PR #1461 (open)** — [Mistral 5 PP2: multi-rank execution and advanced features](https://github.com/iamwavecut/ninfer-all/pull/1461): PP2 Mistral, deadlock fixes, features advanced e reproducer concorrente.
+- **PR #617 (merged)** — [docs(qwen4): record the q8 safetensors conversion with vision](https://github.com/iamwavecut/ninfer-all/pull/617): documentação da conversão Qwen4 Q8 com visão.
+- **PR #327 (closed)** — [fix(rope): dispatch YaRN over 12/2 head shares for tensor parallelism](https://github.com/iamwavecut/ninfer-all/pull/327): fix de YaRN em tensor parallelism.
+
+Trabalho local adicional sem PR: patches de disk tier (writer async, budget-safe, `--no-disk-kv-write`), configs/benchmarks Qwen4/Muse/Mistral, integração OpenCode, memory guard/timers e limpeza de caches.
