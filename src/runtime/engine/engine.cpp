@@ -1111,8 +1111,12 @@ public:
                 "--kv-page-budget pools the KV of the families with a core of their own; "
                 "Qwen3.5-family models size their paged KV with --kv-capacity");
         }
+        const bool mistral5_pp2 =
+            options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
+            runtime::is_mistral5_artifact(options.artifact_path) && options.devices.size() > 1 &&
+            !options.tensor_parallel;
         if (options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
-            !runtime::is_inkling2_artifact(options.artifact_path)) {
+            !runtime::is_inkling2_artifact(options.artifact_path) && !mistral5_pp2) {
             throw std::invalid_argument(
                 "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
         }

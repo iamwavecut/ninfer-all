@@ -67,7 +67,8 @@ CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the
 when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
 Pipeline stages use device, host or disk experts, with a separate expert delivery and cache on each
-rank; PP2 still requires unpaged non-sealed KV and no lookup, LoRA, structured output or fast prefill.
+rank; PP2 supports sealed KV and per-rank paged or growing KV, but still requires no lookup, LoRA,
+structured output or fast prefill.
 A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. After decode borrows the two layer
@@ -128,7 +129,7 @@ took 9.31, 9.46 and 12.4 GiB respectively. The server also ran an image request 
 disk experts and a 2048-token context on this card.
 
 `ninfer-serve --kv-page-budget N` keeps the attention layers' rows of every sequence in one pool of
-N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+N MiB per pipeline rank instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 With host or disk experts the pool takes the place of the growing rows and of the shared room
 above: its budget is fixed at startup, and requests wait for its pages as they wait for that room.
 

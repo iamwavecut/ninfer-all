@@ -10,6 +10,7 @@
 #include "models/qwen3_5/program/vision_embedding_key.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -65,7 +66,8 @@ struct Options {
     // The LoRA adapters each sequence may run at its own scales (set_lora); none without --lora.
     std::shared_ptr<const Lora> lora;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
-    // attention rows (0: none; --kv-page-budget). It takes the place of growing caches.
+    // attention rows on each rank (0: none; --kv-page-budget). PP2 owns one pool per rank; the
+    // budget is per rank. It takes the place of growing caches.
     std::uint64_t kv_page_budget_bytes{};
 };
 
@@ -129,6 +131,13 @@ public:
     std::uint64_t context_bytes(std::uint32_t positions) const;
     // The positions sequence `sequence`'s attention caches are backed to.
     std::uint32_t backed_positions(std::uint32_t sequence) const;
+    // PP2 has independent growing caches and, when paged, page pools on its two ranks. The
+    // rank-indexed forms let the engine admit every rank before starting work on either one.
+    std::size_t state_rank_count() const noexcept;
+    std::uint64_t shared_bytes(std::size_t rank) const;
+    std::uint32_t shared_positions(std::size_t rank) const;
+    std::uint64_t context_bytes(std::size_t rank, std::uint32_t positions) const;
+    std::uint32_t backed_positions(std::size_t rank, std::uint32_t sequence) const;
 
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.
@@ -145,6 +154,12 @@ public:
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // Rank-local page-pool queries used by runtime/engine/kv_page_pool.h. The unindexed forms are
+    // limiting-rank diagnostics; reserve_pages() and trim_pages() always operate on every rank.
+    [[nodiscard]] std::uint32_t kv_pool_pages(std::size_t rank) const;
+    [[nodiscard]] std::uint32_t pages_for(std::size_t rank, std::uint32_t sequence,
+                                          std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::size_t rank, std::uint32_t sequence) const;
     std::uint32_t position(std::uint32_t sequence) const;
     // The scales of Options::lora's adapters that the sequence's next tokens run with, and their
     // cache identity (qwen3_5::lora_identity); a sequence starts with none. Its state holds what

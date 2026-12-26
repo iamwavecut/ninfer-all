@@ -4,6 +4,7 @@
 #include "runtime/engine/kv_page_pool.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -47,6 +48,48 @@ struct Pool {
 struct Slot {
     bool request = false;
     std::uint64_t last_used = 0;
+};
+
+// Two independent rank-local pools. Rank one's rows take twice as many pages, which makes a
+// rank-zero-only admission check observably insufficient.
+struct RankedPool {
+    std::vector<std::uint32_t> pool;
+    std::vector<std::vector<std::uint32_t>> held;
+
+    [[nodiscard]] std::size_t state_rank_count() const { return pool.size(); }
+    [[nodiscard]] std::uint32_t kv_pool_pages(std::size_t rank) const { return pool.at(rank); }
+    [[nodiscard]] std::uint32_t pages_for(std::size_t rank, std::uint32_t,
+                                          std::uint32_t tokens) const {
+        return (tokens + 63) / 64 * (rank == 0 ? 1U : 2U);
+    }
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t, std::uint32_t tokens) const {
+        std::uint32_t out = 0;
+        for (std::size_t r = 0; r < state_rank_count(); ++r) {
+            out = std::max(out, pages_for(r, 0, tokens));
+        }
+        return out;
+    }
+    [[nodiscard]] std::uint32_t held_pages(std::size_t rank, std::uint32_t slot) const {
+        return held.at(rank).at(slot);
+    }
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t slot) const {
+        std::uint32_t out = 0;
+        for (const auto& rank : held) { out += rank.at(slot); }
+        return out;
+    }
+    [[nodiscard]] bool reserve_pages(std::uint32_t slot, std::uint32_t tokens) {
+        for (std::size_t r = 0; r < state_rank_count(); ++r) {
+            std::uint32_t others = 0;
+            for (std::size_t i = 0; i < held[r].size(); ++i) {
+                if (i != slot) { others += held[r][i]; }
+            }
+            if (others + pages_for(r, slot, tokens) > pool[r]) { return false; }
+        }
+        for (std::size_t r = 0; r < state_rank_count(); ++r) {
+            held[r][slot] = std::max(held[r][slot], pages_for(r, slot, tokens));
+        }
+        return true;
+    }
 };
 
 int test_grant() {
@@ -114,11 +157,35 @@ int test_inconsistent_grant() {
     return check(false, "a grant beyond the busy sequences' pages throws");
 }
 
+int test_ranked_fit_and_release() {
+    int failures = 0;
+    RankedPool pool{.pool = {10, 8}, .held = {{4, 0}, {5, 0}}};
+    std::vector<Slot> slots{{.request = true}, {}};
+    failures += check(kv_pages_fit(pool, slots, 1, 64),
+                      "a grant that fits both rank-local pools is admitted");
+    failures += check(!kv_pages_fit(pool, slots, 1, 4 * 64),
+                      "a grant that fits rank zero but not rank one is refused");
+
+    RankedPool granting{.pool = {4, 6}, .held = {{2, 2, 0}, {2, 0, 0}}};
+    std::vector<Slot> granting_slots{{.request = true}, {.last_used = 1}, {}};
+    std::vector<std::uint32_t> released;
+    const auto release = [&](std::uint32_t i) {
+        released.push_back(i);
+        for (auto& rank : granting.held) { rank[i] = 0; }
+    };
+    grant_kv_pages(granting, granting_slots, 2, 2 * 64, release);
+    failures += check(released == std::vector<std::uint32_t>{1},
+                      "a rank-local grant releases an idle sequence");
+    failures += check(granting.held[0][2] == 2 && granting.held[1][2] == 4,
+                      "a granted sequence is reserved on every rank");
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = test_grant() + test_fit() + test_release_least_recently_used() +
-                   test_inconsistent_grant();
+                   test_inconsistent_grant() + test_ranked_fit_and_release();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;
