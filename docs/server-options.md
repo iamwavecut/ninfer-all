@@ -1147,13 +1147,13 @@ Hybrid: new prefill state snapshots per request (`0..64`).
 
 #### `--cache-tap-ladder`
 
-`--cache-tap-ladder N` · **Default** `max(4096, 2 * prefill-chunk)`
+`--cache-tap-ladder N` · **Default** `4096`; `max(4096, 2 * prefill-chunk)` with a given `--prefill-chunk`
 
 Hybrid: history-snapshot ladder base G; flexible taps at `prompt − G·2^k`.
 
 #### `--cache-tap-min-gap`
 
-`--cache-tap-min-gap N` · **Default** `max(1024, prefill-chunk)`
+`--cache-tap-min-gap N` · **Default** `1024`; `max(1024, prefill-chunk)` with a given `--prefill-chunk`
 
 Hybrid: minimum tokens between ladder snapshots.
 

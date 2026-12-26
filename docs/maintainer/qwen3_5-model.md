@@ -357,7 +357,10 @@ of every layer, so a wider chunk moves the expert bank across the bus fewer time
 the whole chunk and the workspace of the layers' calls stays that of one piece. Pieces end every
 4096 tokens from the prompt's first step on, whatever cuts a step, and the history snapshots of
 4096-token chunks are taken at those ends inside the pass (`settle_flexible_taps`), so neither the
-text nor what a later turn resumes from depends on the width of the steps. One request on one device
+text nor what a later turn resumes from depends on the width of the steps. Where the snapshots of a
+step outnumber the device's slots, the step ends with an earlier piece and goes on from there once
+they are in host memory. The last layer appends only its K/V rows in every piece whose final hidden
+states nothing reads. One request on one device
 takes chunks of 16384 where the context asked for and the banks of whole layers still fit. Its steps
 hold the pieces that run in about six seconds, or, where the experts' copies or reads alone take
 most of that, as many as at most double their time (`PromptStepPacing`): a cancellation waits for one
