@@ -1078,6 +1078,34 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         device.synchronize();
         options.tensor_split = std::move(*refit);
     }
+    // One request with host or disk experts: a chunk carries every expert its tokens route to and
+    // the devices do not hold over the bus or off the drive once, so where they hold few, chunks of
+    // twice the length halve that. They stay as they are where the memory is wanted for the KV, and
+    // for several requests, whose streams a chunk pauses.
+    if (requested.prefill_chunk == 0 && options.expert_residency != ExpertResidency::Device &&
+        options.max_concurrency == 1) {
+        // What the planned KV leaves on each device, most of it for the expert cache.
+        const auto spare = [&] {
+            const auto& curve = planner->capacity_curve();
+            return kv_capacity_spare(
+                options.kv_capacity, curve,
+                (options.max_context + curve.main_page_tokens - 1U) / curve.main_page_tokens,
+                free_by_rank.front(), std::span<const std::size_t>(free_by_rank).subspan(1));
+        };
+        std::uint64_t cached = 0;
+        for (const std::int64_t bytes : spare()) {
+            cached += std::uint64_t(std::max<std::int64_t>(bytes, 0));
+        }
+        cached = std::min(cached, options.expert_cache_bytes.value_or(cached));
+        if (cached < models::qwen3_5::routed_expert_bytes(reader) / 5 * 2) {
+            const std::uint32_t narrow = std::exchange(options.prefill_chunk, 8192U);
+            plan_sequences();
+            if (std::ranges::any_of(spare(), [](std::int64_t bytes) { return bytes < 0; })) {
+                options.prefill_chunk = narrow;
+                plan_sequences();
+            }
+        }
+    }
     // --max-concurrency auto: the most requests, up to the count asked for, whose recurrent states
     // and one --max-context KV window each fit beside the weights (with an explicit KV capacity,
     // whose windows it holds), the default hybrid snapshot slots yielding as they do to KV.

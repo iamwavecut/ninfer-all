@@ -611,6 +611,22 @@ bool stored_as_gguf(const artifact::Reader& reader, const std::string& name) {
            is_gguf(reader.geometry(found->second.parts.front().object).format);
 }
 
+std::uint64_t routed_expert_bytes(const artifact::Reader& reader) {
+    std::uint64_t bytes = 0;
+    std::vector<std::size_t> seen;
+    for (const auto& [name, binding] : reader.directory().bindings) {
+        if (!name.starts_with("text/layers/") || name.find("/moe/experts/") == std::string::npos) {
+            continue;
+        }
+        for (const auto& part : binding.parts) {
+            if (std::find(seen.begin(), seen.end(), part.object.index) != seen.end()) { continue; }
+            seen.push_back(part.object.index);
+            bytes += reader.geometry(part.object).bytes;
+        }
+    }
+    return bytes;
+}
+
 bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& options) {
     if (options.embedding_q4 || options.embedding_q6 || options.overlay_vision() ||
         serialized_copy_queue()) {
@@ -630,19 +646,7 @@ bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& opt
     // Host experts pin their bytes and disk experts read them through the page cache: the table
     // takes host memory only where every routed expert still fits beside it, so it pushes none of
     // them out of the pinned block or the cache.
-    if (options.expert_residency != ExpertResidency::Device) {
-        std::vector<std::size_t> seen;
-        for (const auto& [name, binding] : bindings) {
-            if (!name.starts_with("text/layers/") || name.find("/moe/experts/") == std::string::npos) {
-                continue;
-            }
-            for (const auto& part : binding.parts) {
-                if (std::find(seen.begin(), seen.end(), part.object.index) != seen.end()) { continue; }
-                seen.push_back(part.object.index);
-                bytes += reader.geometry(part.object).bytes;
-            }
-        }
-    }
+    if (options.expert_residency != ExpertResidency::Device) { bytes += routed_expert_bytes(reader); }
     const std::optional<std::uint64_t> available = available_host_memory_bytes();
     return available && *available >= bytes &&
            *available - bytes >= artifact::kPinnedHeadroomBytes;
