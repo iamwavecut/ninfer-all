@@ -207,8 +207,9 @@ and 57.1 with a pool as large as the shared room (their expert caches 12,350, 6,
 The families with an Engine core of their own give each sequence a KV cache sized for
 `--max-context`, so `--max-concurrency 8` holds eight whole contexts even when most requests use a
 fraction of one. `ninfer-serve --kv-page-budget N` puts those caches in one pool of N MiB of device
-memory instead; the default, zero, keeps separate caches. Qwen3.5-family models already share a
-paged pool, which [`--kv-capacity`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--kv-capacity) sizes.
+memory instead; the default, zero, keeps separate caches. Mistral 5 PP2 applies that budget
+independently on each pipeline rank. Qwen3.5-family models already share a paged pool, which
+[`--kv-capacity`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--kv-capacity) sizes.
 
 | Family | KV in the pool |
 |---|---|

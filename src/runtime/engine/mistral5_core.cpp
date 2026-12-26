@@ -107,12 +107,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     if (pipeline &&
         ((spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::Mtp) ||
          spec.ngram_draft_tokens != 0 || spec.lookup_ngram != 0 ||
-         spec.lookup_draft_tokens != 0 || spec.automatic || options.kv_page_budget_mib != 0 ||
-         form == models::mistral5::KvForm::Index || options.structured_output ||
+         spec.lookup_draft_tokens != 0 || spec.automatic || options.structured_output ||
          !options.lora_adapters.empty() || options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 requires unpaged non-sealed KV without lookup, adapter or fast-prefill "
-            "options");
+            "Mistral 5 PP2 does not support lookup, adapter or fast-prefill options");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
@@ -288,11 +286,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                 break;
             } catch (const DeviceMemoryExhausted& error) {
                 if (chunk > 256) { continue; }
-                if (pipeline || run.share_context || chosen_drafts || run.sequences < 2 ||
-                    model->banks.empty() || options.expert_cache_bytes ||
-                    options.kv_page_budget_mib) {
-                    throw;
-                }
+                // PP2 can retry with independent shared growing caches on both ranks. The second
+                // pass has run.share_context set and is not retried again.
+                const bool can_share = !run.share_context && !chosen_drafts &&
+                                       run.sequences >= 2 && !model->banks.empty() &&
+                                       !options.expert_cache_bytes && !options.kv_page_budget_mib;
+                if (!can_share) { throw; }
                 unshared = error.what();
                 break;
             }

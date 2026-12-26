@@ -11,6 +11,7 @@
 #include "runtime/engine/effective_thinking_budget.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -33,11 +34,30 @@ namespace ninfer::runtime {
 template <class Executor, class Slots>
 [[nodiscard]] bool kv_pages_fit(const Executor& executor, const Slots& slots, std::uint32_t s,
                                 std::uint32_t tokens) {
-    std::uint64_t needed = executor.pages_for(s, tokens);
-    for (std::uint32_t i = 0; i < slots.size(); ++i) {
-        if (i != s && slots[i].request) { needed += executor.held_pages(i); }
+    if constexpr (requires {
+                      executor.state_rank_count();
+                      executor.kv_pool_pages(std::size_t{});
+                      executor.pages_for(std::size_t{}, std::uint32_t{}, std::uint32_t{});
+                      executor.held_pages(std::size_t{}, std::uint32_t{});
+                  }) {
+        // PP2 owns one pool per pipeline rank. A grant is admissible only when every rank holds
+        // its own pages beside the same busy sequences; rank zero's fit alone is not sufficient.
+        const auto ranks = executor.state_rank_count();
+        for (std::size_t r = 0; r < ranks; ++r) {
+            std::uint64_t needed = executor.pages_for(r, s, tokens);
+            for (std::uint32_t i = 0; i < slots.size(); ++i) {
+                if (i != s && slots[i].request) { needed += executor.held_pages(r, i); }
+            }
+            if (needed > executor.kv_pool_pages(r)) { return false; }
+        }
+        return true;
+    } else {
+        std::uint64_t needed = executor.pages_for(s, tokens);
+        for (std::uint32_t i = 0; i < slots.size(); ++i) {
+            if (i != s && slots[i].request) { needed += executor.held_pages(i); }
+        }
+        return needed <= executor.kv_pool_pages();
     }
-    return needed <= executor.kv_pool_pages();
 }
 
 // Grants `tokens` positions to sequence `s`, giving idle sequences' pages back least recently used

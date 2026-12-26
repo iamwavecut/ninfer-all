@@ -130,11 +130,18 @@ std::uint32_t KvPagePool::pages_for(std::uint32_t owner, std::uint32_t positions
     return static_cast<std::uint32_t>(pages);
 }
 
-bool KvPagePool::reserve(std::uint32_t owner, std::uint32_t positions, cudaStream_t zero) {
+bool KvPagePool::can_reserve(std::uint32_t owner, std::uint32_t positions) const {
     positions = round(positions);
     if (positions <= granted_.at(owner)) { return true; }
     const std::uint32_t need = pages_for(owner, positions);
-    if (counted_ - held_[owner] + need > pages()) { return false; }
+    return counted_ - held_[owner] + need <= pages();
+}
+
+bool KvPagePool::reserve(std::uint32_t owner, std::uint32_t positions, cudaStream_t zero) {
+    if (!can_reserve(owner, positions)) { return false; }
+    positions = round(positions);
+    if (positions <= granted_.at(owner)) { return true; }
+    const std::uint32_t need = pages_for(owner, positions);
     for (const Rows& r : owners_[owner]) {
         const std::size_t bytes = r.extent(positions);
         if (bytes == 0) { continue; }

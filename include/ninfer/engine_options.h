@@ -736,11 +736,11 @@ struct EngineOptions {
     // Qwen3.8-Flash-Next only.
     NgramTableOptions ngram_table;
     // MiB of one device pool that holds every sequence's context-sized KV (the full-attention or
-    // compressed rows) of the families with a core of their own: a request is granted the pages
-    // of its prompt, output and drafts at admission and waits in the queue while they are not
-    // free, and idle sequences give theirs back, their prefix to the context store first. Zero
-    // keeps each sequence's own caches. Qwen3.5-family models size their paged KV with
-    // kv_capacity.
+    // compressed rows) of the families with a core of their own. Mistral 5 PP2 owns one such pool
+    // per pipeline rank and applies this budget to each rank. A request is granted the pages of its
+    // prompt, output and drafts at admission and waits in the queue while they are not free, and
+    // idle sequences give theirs back, their prefix to the context store first. Zero keeps each
+    // sequence's own caches. Qwen3.5-family models size their paged KV with kv_capacity.
     std::uint32_t kv_page_budget_mib = 0;
     // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory,
     // INT8 and E4M3 take about a quarter (704 MiB at 524,288 positions for A3B become 352, 182 or
