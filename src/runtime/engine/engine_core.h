@@ -120,7 +120,8 @@ public:
           prefill_chunk_(std::max<std::uint32_t>(instance.program->prefill_chunk(), 1)),
           pacing_(options.prefill_stall_budget_ms, options.prefill_stall_round_budget.value_or(false),
                   context_cost),
-          step_pacing_(instance.program->prefill_batch_capacity(), prefill_chunk_),
+          step_pacing_(instance.program->prefill_batch_capacity(), prefill_chunk_,
+                       instance.program->prefill_short_tail()),
           resources_(make_resource_manager(options, std::move(context_cost))),
           suspend_options_(options.suspend) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||

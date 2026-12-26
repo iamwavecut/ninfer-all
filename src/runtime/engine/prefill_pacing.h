@@ -155,19 +155,25 @@ private:
 // cancellation or a new request is seen. A step's time is that of the experts, F, and of its n
 // pieces, n P; the last two steps of different widths give both. The next step holds as many pieces
 // as fit kStepTimeNs, or, where the experts alone take most of that, as many as at most double the
-// time of the experts: fewer would bring them in again for little.
+// time of the experts: fewer would bring them in again for little. A short tail behind the last
+// whole piece (Program::prefill_short_tail) runs in a step of its own: it routes to few experts,
+// which such a step takes as a decode call does, while in a wide step they interrupt the layers'
+// deliveries.
 class PromptStepPacing {
 public:
     static constexpr double kStepTimeNs = 6e9;
 
     PromptStepPacing() = default;
 
-    PromptStepPacing(std::uint32_t piece, std::uint32_t chunk) noexcept
-        : piece_(piece != 0 && piece < chunk ? piece : 0) {}
+    PromptStepPacing(std::uint32_t piece, std::uint32_t chunk, std::uint32_t short_tail) noexcept
+        : piece_(piece != 0 && piece < chunk ? piece : 0), short_tail_(short_tail) {}
 
     // The tokens the next step may take, or 0 for the planned step.
     [[nodiscard]] std::uint32_t step_cap(std::uint32_t planned) const noexcept {
-        return piece_ != 0 && planned > pieces_ * piece_ ? pieces_ * piece_ : 0;
+        if (piece_ == 0 || planned <= piece_) { return 0; }
+        if (planned > pieces_ * piece_) { return pieces_ * piece_; }
+        const std::uint32_t tail = planned % piece_;
+        return tail != 0 && tail < short_tail_ ? planned - tail : 0;
     }
 
     // `cap` tokens at most, cut to whole pieces where it holds one: the pieces of the steps behind
@@ -199,8 +205,9 @@ private:
         double ns     = 0.0;
     };
 
-    std::uint32_t piece_  = 0;
-    std::uint32_t pieces_ = 2;
+    std::uint32_t piece_      = 0;
+    std::uint32_t pieces_     = 2;
+    std::uint32_t short_tail_ = 0;
     Step last_;   // the latest step
     Step before_; // the latest of another width
 };
