@@ -1258,13 +1258,15 @@ public:
     };
 
     // Before its core is built, refuses an instance with host or disk experts whose drafter the
-    // Engine chose where the cache beside it holds less than a kAutomaticDraftCacheShare'th of the
-    // experts (docs/drafting.md).
+    // Engine chose where the cache beside it, sized by the Engine too, holds less than one in
+    // kAutomaticDraftCacheShare of the experts: without the drafter its memory holds more of them
+    // (docs/inkling-results.md#drafts-with-a-small-expert-cache). The banks lent to the cache
+    // between prompts are not counted.
     template <typename Instance>
     void require_draft_cache(const Instance& instance) const {
         if (!options.speculative.automatic ||
             options.speculative.backend == SpeculativeBackend::None ||
-            options.expert_residency == ExpertResidency::Device) {
+            options.expert_residency == ExpertResidency::Device || options.expert_cache_bytes) {
             return;
         }
         const ExpertDeliveryMemory experts = instance.executor->memory().experts;
@@ -1342,6 +1344,7 @@ public:
     //   first: on an RTX 3090 the 27B GSQ-RCO IQ3_S keeps 124,928 tokens of BF16 KV beside
     //   DFlash2 (13.4 GiB of weights), 149,120 beside the block (11.6 GiB) and 178,368
     //   without drafts (10.9 GiB), so a 131,072-token window drafts with the block.
+    //   It also goes where the expert cache beside it holds too few experts (require_draft_cache).
     void construct(EngineOptions requested) {
         const SpeculativeOptions asked = requested.speculative;
         bool divides                   = divides_experts(options);
@@ -1562,7 +1565,6 @@ public:
             require_own_core_concurrency(options, "Mistral5", kMaximumConcurrency);
             auto constructed    = runtime::construct_mistral5(options, device);
             require_whole_chunks(*constructed.instance);
-            require_draft_cache(*constructed.instance);
             mistral5               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
