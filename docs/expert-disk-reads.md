@@ -19,7 +19,7 @@ MiB. The threads read into two of them, one after the other without a pause betw
 copies the experts of the others, so the drive always has requests to work on. Reads slower than 10
 GB/s come from a drive, not from the page cache. Eight more threads then join, and each reads up to
 256 KiB at a time, because a drive reads faster with more requests waiting. Copies from the page
-cache do not.
+cache do not, so the eight threads leave again once the reads exceed 12 GB/s.
 
 This shortens the first answer after a start, and every prompt on a computer whose free RAM cannot
 hold the file. Seconds to the first token with `--expert-cache-mib 2048` on an RTX 5080 (400 W) with
