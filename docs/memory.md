@@ -337,6 +337,10 @@ formats on your own prompts first.
 On Qwen4-35B-A3B UD-IQ1_S (RTX 3090, device experts, 6,000-token prompts, no drafts) one request
 decodes at 179 tok/s with `sk4v4` or `sk2v2` and 185 with `int8`, and four at 399, 398 and 389 in all.
 
+Qwen3.6-35B-A3B on an RTX 5080 16 GB, experts in host memory behind a 3 GiB cache, the default drafts:
+the KV cache holds 974,272 tokens with `sk4v4` and 266,816 with `bf16`; a prompt of 69,931 tokens has
+its first token after 7.4 s and 8.7 s and decodes at 176 and 148 tok/s (December 26, one run each).
+
 Qwen3.5-core models, Flash-Next, Edge0, Qwen4, Flint and Inkling 2 take the three formats, with one
 or many requests, speculation, the context cache, pipeline stages and tensor parallelism by heads. An
 MTP block or drafter beside them keeps its own cache in `rk4v4`. Mistral 5 seals its target layers'
