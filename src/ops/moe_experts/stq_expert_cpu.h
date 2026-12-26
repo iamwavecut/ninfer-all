@@ -78,7 +78,7 @@ namespace stq_cpu_detail {
 // sums[t * 16 + r] = the integer sums of the sixteen rows whose tiles start at `tiles`.
 using Sums = void (*)(const std::uint8_t* tiles, const StqCpuActivation& x, std::int32_t* sums);
 #if defined(NINFER_CPU_EXPERT_X86)
-[[nodiscard]] Sums sums_avx2(int bits);
+[[nodiscard]] Sums sums_avx2(int width); // stq_width
 #endif
 } // namespace stq_cpu_detail
 

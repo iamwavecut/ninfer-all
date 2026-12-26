@@ -1402,10 +1402,11 @@ void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
     constexpr int experts = 128, per_token = 16, width = 1536;
     constexpr QType format = QType::STQ2_ROW_BF16;
     const std::vector<std::int32_t> widths = {16, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 32768};
+    const ops::StqExpertWidths formats(std::vector<QType>(experts, format));
     const std::string key = "moe_stq_rows";
     if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return; }
     // An expert: the tiles of its [gate; up] and down rows. All rows share norms of one.
-    const std::size_t row_bytes    = std::size_t(width) * stq_bits(format) / 8;
+    const std::size_t row_bytes    = std::size_t(stq_row_bytes(format, width));
     const std::size_t expert_bytes = 3 * std::size_t(width) * row_bytes;
     DeviceBuffer bank(experts * expert_bytes);
     fill_random(bank.p, bank.bytes, 0x1f83d9abU);
@@ -1469,10 +1470,10 @@ void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
                                                  width, basis, space_x.p, stream);
             const auto m = ops::stq_expert_input(static_cast<const __nv_bfloat16*>(middle.p), pairs,
                                                  width, basis, space_m.p, stream);
-            ops::stq_expert_rows(tables, tables + 2 * experts, format, 2 * width, width, basis, r,
+            ops::stq_expert_rows({tables, tables + 2 * experts, &formats}, 2 * width, width, basis, r,
                                  active, pairs, x, per_token, static_cast<float*>(gate_up.p),
                                  stream);
-            ops::stq_expert_rows(tables + experts, tables + 2 * experts, format, width, width,
+            ops::stq_expert_rows({tables + experts, tables + 2 * experts, &formats}, width, width,
                                  basis, r, active, pairs, m, 1, static_cast<float*>(rows.p),
                                  stream);
             const std::size_t count = static_cast<std::size_t>(width) * pairs;

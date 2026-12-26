@@ -294,6 +294,7 @@ std::size_t product_workspace_bytes(std::int64_t rows, std::int64_t inputs) {
 
 void multiply(const Product& p, void* workspace, cudaStream_t stream) {
   packed_bytes(p.outputs, p.inputs, p.bits);  // validates
+  if (p.bits > 4) throw std::invalid_argument("STQ products take 2, 3 or 4 bits");
   if (p.rows <= 0) return;
   // Not every GPU uses it for a few rows: a missing one must not depend on the GPU.
   if (p.rows > kRowsWithoutWorkspace && workspace == nullptr) {

@@ -3,8 +3,8 @@
 // A tile's stream is a circle of bits read from the most significant bit of 32-bit words. Sixteen
 // steps at a time, a step's window is the 16 bits that end with its fresh ones (the low 15 of them
 // at 3 and 4 bits), its hash window * multiplier mod 2^32 holds two binary16 numbers under the
-// codebook's masks, and the INT8 code is their binary16 sum times 4096 * int8_factor, rounded to
-// nearest even (orbitquant/stq_format.h).
+// codebook's masks, up to 2.5 bits also after a rotation, and the INT8 code is their binary16 sum
+// times 4096 * int8_factor, rounded to nearest even (orbitquant/stq_format.h).
 #include "ops/moe_experts/stq_expert_cpu.h"
 
 #include <orbitquant/stq.h>
@@ -13,8 +13,10 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
 
 namespace ninfer::ops::stq_cpu_detail {
 namespace {
@@ -33,12 +35,13 @@ struct Windows {
     alignas(32) std::uint16_t shift[16]{};
 };
 
-// The group's stream starts 16 bits after byte `first` of the load.
-constexpr Windows windows(int fresh_bits, int first) {
+// The group's stream starts 16 bits after byte `first` of the load. The ends of its steps repeat
+// from group to group.
+constexpr Windows windows(const orbit::Format& format, int first) {
     Windows out;
     const auto byte = [&](int at) { return static_cast<std::uint8_t>((first + at) ^ 3); };
     for (int step = 0; step < kSteps; ++step) {
-        const int start = fresh_bits * (step + 1), at = start / 8, shift = start % 8;
+        const int start = format.end(step), at = start / 8, shift = start % 8;
         out.pair[2 * step]      = byte(at + 1);
         out.pair[2 * step + 1]  = byte(at);
         out.third[2 * step]     = 0x80;
@@ -48,33 +51,45 @@ constexpr Windows windows(int fresh_bits, int first) {
     return out;
 }
 
+// The 16 bytes of whole words, from byte `from` of the tile on, that hold a group's windows.
+struct Load {
+    int from = 0;
+    Windows windows{};
+};
+
 template <int kBits>
 struct Tile {
     static constexpr orbit::Format kFormat     = orbit::format(kBits);
     static constexpr orbit::Codebook kCodebook = orbit::codebook_constants(kBits);
-    static constexpr int kGroupBytes           = kSteps * kFormat.fresh_bits() / 8;
-    static constexpr int kGroups               = kFormat.tile_bytes() / kGroupBytes;
-    static constexpr Windows kAt6 = windows(kFormat.fresh_bits(), 6);
-    static constexpr Windows kAt2 = windows(kFormat.fresh_bits(), 2);
-    static constexpr Windows kAt0 = windows(kFormat.fresh_bits(), 0);
+    static constexpr bool kTwo                 = kFormat.values_per_window == 2;
+    static constexpr int kGroupBytes           = kFormat.end(kSteps - 1) / 8;
+    static constexpr int kGroups               = kFormat.steps() / kSteps;
+
+    // The load of each group. The first group's windows begin two bytes before the tile does, in the
+    // tile's last word.
+    static constexpr std::array<Load, kGroups> kLoads = [] {
+        std::array<Load, kGroups> out{};
+        for (int group = 0; group < kGroups; ++group) {
+            const int begin = group * kGroupBytes - 2;
+            const int from  = std::min(begin / 4 * 4, kFormat.tile_bytes() - 16);
+            out[std::size_t(group)] = group == 0 ? Load{0, windows(kFormat, 2)}
+                                                 : Load{from, windows(kFormat, begin - from)};
+        }
+        return out;
+    }();
 
     // The sixteen windows of a group, whose first one starts two bytes before the group.
     static __m256i group_windows(const std::uint8_t* tile, int group) {
-        const Windows* at = &kAt6;
-        __m128i bytes;
+        const Load& load = kLoads[std::size_t(group)];
+        __m128i bytes    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + load.from));
         if (group == 0) {
-            bytes = _mm_unpacklo_epi64(
-                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(tile + kFormat.tile_bytes() - 8)),
-                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(tile)));
-        } else if (kGroupBytes == 8) {
-            bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + 8 * group - 8));
-        } else if (group % 2 != 0) { // 6 * group - 2 starts a word, and two words hold the group
-            at    = &kAt0;
-            bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(tile + 6 * group - 2));
-        } else {
-            at    = &kAt2;
-            bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + 6 * group - 4));
+            bytes = _mm_alignr_epi8(
+                bytes,
+                _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(tile + kFormat.tile_bytes() - 16)),
+                12);
         }
+        const Windows* at   = &load.windows;
         const __m256i both  = _mm256_broadcastsi128_si256(bytes);
         const __m256i shift = _mm256_load_si256(reinterpret_cast<const __m256i*>(at->shift));
         const __m256i pair  = _mm256_shuffle_epi8(
@@ -92,7 +107,7 @@ struct Tile {
     // window. At 3 and 4 bits no code depends on that rounding.
     static __m256i codes(__m128i low, __m128i high, __m256 factor) {
         __m256 x = _mm256_add_ps(_mm256_cvtph_ps(low), _mm256_cvtph_ps(high));
-        if constexpr (kBits == 2) {
+        if constexpr (kTwo) {
             const __m256 wide = _mm256_mul_ps(x, _mm256_set1_ps(8193.0F));
             x                 = _mm256_sub_ps(wide, _mm256_sub_ps(wide, x));
         }
@@ -119,13 +134,17 @@ struct Tile {
             high = _mm256_add_epi16(_mm256_mulhi_epu16(window, m0), _mm256_mullo_epi16(window, m1));
         };
         __m256i low, high;
-        if constexpr (kBits == 2) {
+        if constexpr (kTwo) {
             hash(group_windows(tile, o), low, high);
             const Codes even = codes(low, high, kCodebook.masks[0], factor);
-            const auto turned = [](__m256i top, __m256i bottom) { // of the hash's three-bit rotation
+            // A half of the rotated hash: rotations by 3 and by 19 differ by its halves' places.
+            const auto turned = [](__m256i top, __m256i bottom) {
                 return _mm256_or_si256(_mm256_slli_epi16(top, 3), _mm256_srli_epi16(bottom, 13));
             };
-            const Codes odd = codes(turned(low, high), turned(high, low), kCodebook.masks[1], factor);
+            static_assert(kCodebook.turn == 3 || kCodebook.turn == 19);
+            __m256i first = turned(low, high), second = turned(high, low);
+            if constexpr (kCodebook.turn == 19) { std::swap(first, second); }
+            const Codes odd = codes(first, second, kCodebook.masks[1], factor);
             const auto join = [](__m256i a, __m256i b) {
                 return _mm256_blend_epi16(a, _mm256_slli_epi32(b, 16), 0xAA);
             };
@@ -184,12 +203,15 @@ struct Tile {
 
 } // namespace
 
-Sums sums_avx2(int bits) {
-    switch (bits) {
+Sums sums_avx2(int width) {
+    switch (width) {
+    case 24: return Tile<24>::run;
+    case 28: return Tile<28>::run;
     case 2: return Tile<2>::run;
+    case 40: return Tile<40>::run;
     case 3: return Tile<3>::run;
     case 4: return Tile<4>::run;
-    default: throw std::invalid_argument("STQ CPU rows: 2, 3 or 4 bits");
+    default: throw std::invalid_argument("STQ CPU rows: no such width");
     }
 }
 

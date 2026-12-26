@@ -169,6 +169,8 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
     const auto* rpbh = std::get_if<RpbhInput>(&basis);
     require(is_stq(result.weight.qtype) == (rpbh != nullptr),
             "an STQ matrix requires an RPBH input basis, and no other matrix takes one");
+    require(stq_width(result.weight.qtype) <= 4,
+            "STQ rows of 1.5, 1.75 and 2.5 bits have products as routed experts only");
     if (rpbh != nullptr) { result.weight.rpbh = *rpbh; }
     return result;
 }
@@ -223,7 +225,7 @@ PartProjectionWeights part_projection(std::span<const WeightInput> inputs,
             const auto after = [&](const void* plane, std::int64_t row_bytes) {
                 return static_cast<const std::byte*>(plane) + last.weight.n * row_bytes;
             };
-            const std::int64_t row = std::int64_t(last.weight.k) * stq_bits(last.weight.qtype) / 8;
+            const std::int64_t row = stq_row_bytes(last.weight.qtype, last.weight.k);
             if (part.weight.qtype == last.weight.qtype && part.weight.rpbh == last.weight.rpbh &&
                 part.weight.qdata == after(last.weight.qdata, row) &&
                 part.weight.scales == after(last.weight.scales, 2) && outputs[i] == last.output &&

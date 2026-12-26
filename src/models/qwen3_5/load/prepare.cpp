@@ -8,8 +8,10 @@
 #include "ninfer/ops/linear.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -246,6 +248,39 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
             }
         }
     }
+    // A row piece takes one selection of each object, however many parts of it the parameter has: the
+    // experts of one width are parts of one object with those of other widths between them.
+    struct Rows {
+        artifact::ObjectHandle object;
+        artifact::ObjectSelection selection;
+        std::uint64_t count = 0;
+    };
+
+    std::vector<Rows> row_selections;
+    std::map<std::size_t, std::size_t> newest;     // of an object, by its index
+    std::vector<std::array<std::uint64_t, 3>> run; // selection, its first row, rows; in logical order
+    const auto take_rows = [&](artifact::ObjectHandle object, std::uint64_t begin, std::uint64_t end) {
+        auto found = newest.find(object.index);
+        if (found == newest.end() ||
+            row_selections[found->second].selection.rows.back().second > begin) {
+            found = newest.insert_or_assign(object.index, row_selections.size()).first;
+            row_selections.push_back({object, {}, 0});
+            row_selections.back().selection.columns = {{0, columns}};
+        }
+        Rows& rows    = row_selections[found->second];
+        auto& taken   = rows.selection.rows;
+        if (!taken.empty() && taken.back().second == begin) {
+            taken.back().second = end;
+        } else {
+            taken.emplace_back(begin, end);
+        }
+        if (!run.empty() && run.back()[0] == found->second) {
+            run.back()[2] += end - begin;
+        } else {
+            run.push_back({found->second, rows.count, end - begin});
+        }
+        rows.count += end - begin;
+    };
     artifact::Binding binding;
     std::uint64_t logical   = 0; // the first logical row (matrix) or column (vector) of a part
     std::uint64_t picked    = 0; // rows (row piece) or columns of the piece
@@ -264,15 +299,17 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
         }
         const std::uint64_t first = matrix ? part.begin / columns : part.begin;
         const std::uint64_t count = matrix ? (part.end - part.begin) / columns : part.end - part.begin;
-        artifact::ObjectSelection selection;
         if (piece.cut == ParameterPiece::Cut::Rows) {
             for (const auto& [begin, end] : piece.ranges) {
                 const std::uint64_t lo = std::max(begin, logical);
                 const std::uint64_t hi = std::min(end, logical + count);
-                if (lo < hi) { selection.rows.emplace_back(first + lo - logical, first + hi - logical); }
+                if (lo < hi) { take_rows(part.object, first + lo - logical, first + hi - logical); }
             }
-            if (!selection.rows.empty()) { selection.columns = {{0, columns}}; }
-        } else if (matrix) {
+            logical += count;
+            continue;
+        }
+        artifact::ObjectSelection selection;
+        if (matrix) {
             selection.rows    = {{first, first + count}};
             selection.columns = stored_piece.ranges;
         } else {
@@ -290,6 +327,14 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
         const auto elements = binder.geometry(handle).elements;
         binding.parts.push_back({handle, 0, elements});
         binding.elements += elements;
+    }
+    std::vector<artifact::ObjectHandle> handles;
+    for (Rows& rows : row_selections) {
+        handles.push_back(binder.select_device(rows.object, std::move(rows.selection), rank));
+    }
+    for (const auto& [selection, begin, rows] : run) {
+        binding.parts.push_back({handles[selection], begin * columns, (begin + rows) * columns});
+        binding.elements += rows * columns;
     }
     artifact::Shape piece_shape;
     if (piece.cut == ParameterPiece::Cut::Rows) {

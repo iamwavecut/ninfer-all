@@ -1410,28 +1410,32 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
 }
 
 // The same of experts in OrbitQuant's STQ rows, as run_stq_experts runs them and as the CPU
-// computes them from the input the GPU rotated and quantized.
-void test_stq_cpu_experts(int bits, int tokens, std::mt19937& rng, cudaStream_t stream) {
+// computes them from the input the GPU rotated and quantized. Expert e has the rate rates[e mod n]
+// of the n given.
+void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt19937& rng,
+                          cudaStream_t stream) {
     namespace gguf     = ops::gguf;
     namespace md       = models::hy4_flash;
     namespace stq      = test::stq;
-    constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 40, distinct = 3;
+    constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 40;
     constexpr float limit = 10.0F;
-    const int pairs       = tokens * kTopK;
-    const QType format    = stq::stq_format(bits);
+    const int pairs       = tokens * kTopK, distinct = std::max<int>(3, int(rates.size()));
+    const auto rate       = [&](int e) { return rates[std::size_t(e) % rates.size()]; };
     const stq::DeviceBasis up_basis(stq::make_basis(rng, kLat, 512, 1, 0));
     const stq::DeviceBasis down_basis(stq::make_basis(rng, kWidth, 512, 1, 0));
     std::vector<stq::Matrix> gate_up, down;
     std::vector<DeviceBuffer> banks;
     std::vector<const void*> table(4 * std::size_t(kExperts));
     for (int i = 0; i < distinct; ++i) {
-        gate_up.push_back(stq::make_matrix(rng, 2 * kWidth, kLat, bits, {}));
-        down.push_back(stq::make_matrix(rng, kLat, kWidth, bits, {}));
+        gate_up.push_back(stq::make_matrix(rng, 2 * kWidth, kLat, rate(i), {}));
+        down.push_back(stq::make_matrix(rng, kLat, kWidth, rate(i), {}));
         banks.push_back(test::to_device(gate_up.back().payload));
         banks.push_back(test::to_device(down.back().payload));
     }
+    std::vector<QType> formats;
     for (int e = 0; e < kExperts; ++e) {
         const auto i = std::size_t(e % distinct);
+        formats.push_back(stq::stq_format(gate_up[i].rate));
         for (const int bank : {0, 1}) {
             const auto* tiles = static_cast<const std::byte*>(banks[2 * i + std::size_t(bank)].p);
             table[std::size_t(bank * kExperts + e)]       = tiles;
@@ -1467,14 +1471,15 @@ void test_stq_cpu_experts(int bits, int tokens, std::mt19937& rng, cudaStream_t 
         d_dn(std::size_t(pairs) * kLat * 4), d_fixed(sums * 8);
     check_cuda_test(cudaMemsetAsync(d_fixed.p, 0, d_fixed.bytes, stream), "zero the sums");
     const int max_active = std::min(pairs, kExperts);
-    ops::stq_expert_rows(tables, tables + 2 * kExperts, format, 2 * kWidth, kLat, up_basis.input,
+    const ops::StqExpertWidths widths(formats);
+    ops::stq_expert_rows({tables, tables + 2 * kExperts, &widths}, 2 * kWidth, kLat, up_basis.input,
                          routing, max_active, pairs, input, kTopK, static_cast<float*>(d_gu.p),
                          stream);
     K::clamped_swiglu(static_cast<const float*>(d_gu.p), 2 * kWidth, pairs, kWidth, limit, nullptr,
                       kTopK, static_cast<__nv_bfloat16*>(d_mid.p), kWidth, stream);
     const auto middle = ops::stq_expert_input(static_cast<const __nv_bfloat16*>(d_mid.p), pairs, kWidth,
                                               down_basis.input, d_middle_in.p, stream);
-    ops::stq_expert_rows(tables + kExperts, tables + 3 * kExperts, format, kLat, kWidth,
+    ops::stq_expert_rows({tables + kExperts, tables + 3 * kExperts, &widths}, kLat, kWidth,
                          down_basis.input, routing, max_active, pairs, middle, 1,
                          static_cast<float*>(d_dn.p), stream);
     gguf::moe_weighted_rows(static_cast<const float*>(d_dn.p),
@@ -1486,12 +1491,14 @@ void test_stq_cpu_experts(int bits, int tokens, std::mt19937& rng, cudaStream_t 
     d_fixed.copy_to_host(gpu.data(), d_fixed.bytes);
 
     md::CpuExpertLayer layer;
-    layer.gate_up = layer.up = layer.down = format;
-    layer.gate_up_row_bytes = layer.up_row_bytes = std::int64_t(kLat) * bits / 8;
-    layer.down_row_bytes                         = std::int64_t(kWidth) * bits / 8;
-    layer.down_basis     = std::make_shared<ops::StqCpuBasis>(down_basis.input, kWidth);
-    layer.gate_up_factor = ops::stq_expert_factor(format, kLat, up_basis.input);
-    layer.down_factor    = ops::stq_expert_factor(format, kWidth, down_basis.input);
+    layer.gate_up = layer.up = layer.down = formats.front();
+    layer.down_basis = std::make_shared<ops::StqCpuBasis>(down_basis.input, kWidth);
+    for (const QType format : formats) {
+        layer.stq_gate_up.push_back(
+            {format, ops::stq_expert_factor(format, kLat, up_basis.input)});
+        layer.stq_down.push_back(
+            {format, ops::stq_expert_factor(format, kWidth, down_basis.input)});
+    }
     md::CpuExperts cpu({layer}, kLat, kWidth, kTopK, limit);
     require(cpu.supports(0), "the CPU takes STQ experts");
     std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
@@ -1528,8 +1535,10 @@ void test_stq_cpu_experts(int bits, int tokens, std::mt19937& rng, cudaStream_t 
         wrong += cpu_sums[i] != gpu[i] ? 1 : 0;
         zero += gpu[i] == 0 ? 1 : 0;
     }
-    const std::string what = "Hy4-Flash CPU experts of " + std::to_string(bits) + "-bit STQ T=" +
-                             std::to_string(tokens) + ": " + std::to_string(active.size()) +
+    const std::string what = "Hy4-Flash CPU experts of " + std::to_string(rates.size()) +
+                             " STQ widths from " + std::to_string(rates.front() / 16.0) +
+                             " bits T=" + std::to_string(tokens) + ": " +
+                             std::to_string(active.size()) +
                              " experts, " + std::to_string(wrong) + " sums differ, " +
                              std::to_string(zero) + " zero";
     std::cout << what << '\n';
@@ -1560,7 +1569,8 @@ int main() {
             test_cpu_experts(QType::GGUF_IQ2_S, QType::GGUF_IQ3_S, tokens, rng, stream);
             test_cpu_experts(QType::GGUF_IQ1_S, QType::GGUF_Q2_K, tokens, rng, stream,
                              QType::GGUF_IQ2_S);
-            for (const int bits : {2, 3, 4}) { test_stq_cpu_experts(bits, tokens, rng, stream); }
+            test_stq_cpu_experts({32}, tokens, rng, stream);
+            test_stq_cpu_experts({24, 28, 32, 40, 48, 64}, tokens, rng, stream);
         }
         check_cuda_test(cudaStreamDestroy(stream), "stream destroy");
         std::cout << "hy4_flash_kernels_test: PASS\n";

@@ -4,13 +4,14 @@
 // QuantLayout::TrellisTiles) for the pairs a routing groups by expert (gguf::MoeRouting).
 //
 // An expert's `rows` x K matrix is its 16 x 16 tiles, sixteen rows' together, and one BF16 norm a
-// row. Its input is a column of the experts' basis (Weight::rpbh): the column's RPBH rotation as
-// INT8 codes with one FP32 scale. For every pair p of an active expert e
+// row; the experts of a layer may differ in width. Its input is a column of the experts' basis
+// (Weight::rpbh): the column's RPBH rotation as INT8 codes with one FP32 scale. For every pair p of
+// an active expert e
 //
 //   out[p][r] = ((sum_j code(W_e)[r][j] * codes[p / x_div][j]) * scales[p / x_div] * norm_e[r])
 //               * factor
 //
-// in FP32, factor = int8_scale(bits) / sqrt(K) * code_scale: the arithmetic and the bits of
+// in FP32, factor = int8_scale(width of e) / sqrt(K) * code_scale: the arithmetic and the bits of
 // ops::detail::orbit_linear on that expert. The sum is an integer, so a pair's row does not depend
 // on the call's other pairs or on the route. Other pairs' rows of out are left as they are.
 //
@@ -22,6 +23,7 @@
 // answer, calls of kStqRowsMmaPairs pairs or more take mma where the card has tensor cores, and
 // calls of kStqRowsWidePairs or more wide elsewhere.
 
+#include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ops/linear/gguf/ggml_bridge_args.h"
@@ -31,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -41,6 +44,30 @@ enum class StqRowsRoute : std::uint8_t { Simt, Wide, Mma };
 
 // The route a call of `pairs` pairs takes on the current device.
 [[nodiscard]] StqRowsRoute stq_rows_route(int pairs);
+
+// The formats of a layer's experts on the current device: one for all, or a table by expert.
+class StqExpertWidths {
+public:
+    StqExpertWidths() = default;
+    explicit StqExpertWidths(std::span<const QType> formats); // by expert
+
+    // stq_width of every expert's format, or 0 where they differ and table() holds each one's.
+    [[nodiscard]] int width() const noexcept { return width_; }
+    [[nodiscard]] const std::uint8_t* table() const noexcept {
+        return static_cast<const std::uint8_t*>(table_.p);
+    }
+
+private:
+    int width_ = 0;
+    DeviceBuffer table_;
+};
+
+// The experts' matrices by expert: the tiles (4-byte aligned) and the BF16 norms of the rows.
+struct StqExpertBank {
+    const void* const* tiles      = nullptr;
+    const void* const* norms      = nullptr;
+    const StqExpertWidths* widths = nullptr;
+};
 
 // The input columns of a call in the experts' basis.
 struct StqExpertInput {
@@ -59,11 +86,9 @@ struct StqExpertInput {
                                               const RpbhInput& basis, void* workspace,
                                               cudaStream_t stream);
 
-// W_e: the tiles at tiles_table[e] (16-byte aligned) and the BF16 norms at norms_table[e] of `rows`
-// rows over k values, both whole tiles.
-void stq_expert_rows(const void* const* tiles_table, const void* const* norms_table, QType format,
-                     int rows, int k, const RpbhInput& basis, const gguf::MoeRouting& routing,
-                     int max_active, int pairs, const StqExpertInput& x, int x_div, float* out,
-                     cudaStream_t stream);
+// `rows` rows an expert over k values, both whole tiles.
+void stq_expert_rows(const StqExpertBank& bank, int rows, int k, const RpbhInput& basis,
+                     const gguf::MoeRouting& routing, int max_active, int pairs,
+                     const StqExpertInput& x, int x_div, float* out, cudaStream_t stream);
 
 } // namespace ninfer::ops

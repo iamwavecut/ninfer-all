@@ -25,10 +25,15 @@ struct CpuExpertLayer {
     bool split                = false;
     QType up                  = gate_up;
     std::int64_t up_row_bytes = 0;
-    // STQ banks: the basis of the down rows' input (one for all layers that share it) and the
-    // factors of the products. The gate and up rows' input comes in its basis from the GPU.
+    // STQ banks: the basis of the down rows' input (one for all layers that share it), and by expert
+    // the rows' format and the factor of their products. The gate and up rows' input comes in its
+    // basis from the GPU.
+    struct StqRows {
+        QType format = QType::STQ2_ROW_BF16;
+        float factor = 0;
+    };
     std::shared_ptr<const ops::StqCpuBasis> down_basis;
-    float gate_up_factor = 0, down_factor = 0;
+    std::vector<StqRows> stq_gate_up, stq_down;
 };
 
 class CpuExperts final : public ExpertCpuProducts {

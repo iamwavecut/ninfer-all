@@ -9,6 +9,7 @@
 
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "core/weight_view.h"
 #include "models/expert_banks.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -31,6 +32,9 @@ struct ExpertBankFormats {
     std::int64_t gate_up_row_bytes = 0, up_row_bytes = 0, down_row_bytes = 0;
     bool split     = false;
     bool takes_stq = false; // the family's products take STQ rows
+    // STQ banks, whose experts may differ in width: every expert's formats. The members above are
+    // then the first expert's.
+    std::vector<QType> stq_gate_up, stq_down;
 
     // Throws for a format that is neither blocks nor BF16, nor STQ in both banks of a family that
     // takes it.
@@ -55,6 +59,8 @@ struct ExpertBankFormats {
         up_row_bytes      = std::int64_t(banks.up_row_bytes);
         down_row_bytes    = std::int64_t(banks.down_row_bytes);
         split             = banks.split;
+        stq_gate_up       = banks.stq_gate_up;
+        stq_down          = banks.stq_down;
     }
 
     // Resident banks (`up` null: joined with the gate rows). A second call, another device's share
@@ -62,7 +68,6 @@ struct ExpertBankFormats {
     void set_banks(const Weight& gate_up, const Weight* up, const Weight& down) {
         const auto row_bytes = [](const Weight& w) {
             if (w.qtype == QType::BF16) { return std::int64_t(w.k) * 2; }
-            if (is_stq(w.qtype)) { return std::int64_t(w.k) * stq_bits(w.qtype) / 8; }
             const auto block = gguf_block_shape(w.qtype);
             return std::int64_t(w.k / block.elements) * block.bytes;
         };
@@ -165,23 +170,47 @@ inline std::vector<const void*> expert_table(const ExpertBankFormats& f, const v
     return table;
 }
 
-// The pointer table of resident STQ banks, in the order of ExpertBankFormats::stq_experts.
-inline std::vector<const void*> stq_expert_table(const ExpertBankFormats& f, const Weight& gate_up,
-                                                 const Weight& down, int experts, int width,
+// Whether a resident bank holds STQ rows.
+inline bool is_stq_bank(const WeightView& bank) {
+    return !bank.parts.empty() && bank.parts.front().parent != nullptr &&
+           is_stq(bank.parts.front().parent->geometry.format);
+}
+
+// The pointer table of resident STQ banks, in the order of ExpertBankFormats::stq_experts, and the
+// formats of the experts `held`, whose rows the banks' parts hold one after the other. An expert of
+// another device has no entry, and the first held one's format.
+inline std::vector<const void*> stq_expert_table(ExpertBankFormats& f, const WeightView& gate_up,
+                                                 const WeightView& down, int experts, int width,
                                                  int hidden, std::span<const std::uint32_t> held) {
-    std::vector<const void*> table(4 * std::size_t(experts), nullptr);
-    const auto at = [](const void* bank, std::int64_t bytes) {
-        return static_cast<const std::byte*>(bank) + bytes;
+    const auto e = std::size_t(experts);
+    std::vector<const void*> table(4 * e, nullptr);
+    const auto bank = [&](const WeightView& view, int rows, std::size_t norms, std::size_t tiles) {
+        std::vector<QType> formats;
+        std::size_t i = 0;
+        for (const WeightRegion& part : view.parts) {
+            const WeightRowPlanes planes = weight_row_planes(part);
+            const QType format           = part.parent->geometry.format;
+            if (!is_stq(format) || planes.row_count % std::uint64_t(rows) != 0) {
+                throw std::invalid_argument("STQ experts: a part of a bank is whole STQ experts");
+            }
+            formats.resize(e, format);
+            for (std::uint64_t row = 0; row < planes.row_count; row += std::uint64_t(rows), ++i) {
+                const std::uint32_t x = held[i];
+                formats[x]            = format;
+                table[norms * e + x]  = planes.scales + row * planes.scale_row_bytes;
+                table[tiles * e + x]  = planes.codes + row * planes.code_row_bytes;
+            }
+        }
+        return formats;
     };
-    const std::size_t e = std::size_t(experts);
-    for (std::size_t i = 0; i < held.size(); ++i) {
-        const std::uint32_t x   = held[i];
-        const std::int64_t gate = std::int64_t(i) * 2 * width, row = std::int64_t(i) * hidden;
-        table[x]         = at(gate_up.scales, gate * 2);
-        table[e + x]     = at(down.scales, row * 2);
-        table[2 * e + x] = at(gate_up.qdata, gate * f.gate_up_row_bytes);
-        table[3 * e + x] = at(down.qdata, row * f.down_row_bytes);
+    if (gate_up.shape.at(0) != held.size() * 2 * std::size_t(width) ||
+        down.shape.at(0) != held.size() * std::size_t(hidden)) {
+        throw std::invalid_argument("STQ experts: a bank holds other experts than its device");
     }
+    f.stq_gate_up = bank(gate_up, 2 * width, 0, 2);
+    f.stq_down    = bank(down, hidden, 1, 3);
+    f.set_formats(f.stq_gate_up.front(), f.stq_down.front());
+    f.split = false;
     return table;
 }
 

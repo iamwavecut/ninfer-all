@@ -41,29 +41,41 @@ inline double half_sum(std::uint32_t hash) {
 }
 
 struct Trellis {
-    int fresh, window;      // bits a step adds, bits of a window
-    std::uint32_t hash;     // the window times this
-    std::uint32_t masks[2]; // of the first and, for two weights a window, the second hash
-    double unit;            // codebook units to weights of unit variance
-    double int8;            // codebook units to INT8 codes
+    int rate, window, values; // bits per 16 weights, bits of a window, weights of one
+    std::uint32_t hash;       // the window times this
+    std::uint32_t masks[2];   // of the first and, for two weights a window, the second hash
+    int turn;                 // the second hash is the first one rotated left by this
+    double unit;              // codebook units to weights of unit variance
+    double int8;              // codebook units to INT8 codes
 };
 
-// sushi's pair1-w16-v1 (2 bits) and spec1-w15 (3 and 4 bits) tables, with OrbitQuant's two scales.
-inline Trellis trellis(int bits) {
-    switch (bits) {
-    case 2:
-        return {4, 16, 0x3B22BE15U, {0x8ED78C13U, 0x8ECE8C03U}, 1.0325839, 46.545};
-    case 3:
-        return {3, 15, 0x84181FB5U, {0x8FE08F80U, 0U}, 0.867, 32.0};
+// The formats by rate, bits per 16 weights: sushi's pair1-w16-v1 (up to 2.5 bits) and spec1-w15 (3
+// and 4 bits) tables, with OrbitQuant's two scales.
+inline constexpr std::pair<int, QType> kFormats[] = {
+    {24, QType::STQ1_5_ROW_BF16}, {28, QType::STQ1_75_ROW_BF16}, {32, QType::STQ2_ROW_BF16},
+    {40, QType::STQ2_5_ROW_BF16}, {48, QType::STQ3_ROW_BF16},    {64, QType::STQ4_ROW_BF16}};
+
+inline Trellis trellis(int rate) {
+    switch (rate) {
+    case 24:
+        return {24, 16, 2, 0x58F41BF3U, {0x8ED78C13U, 0x8EEE8C03U}, 3, 0.985, 46.545};
+    case 28:
+        return {28, 16, 2, 0x7AA2BE15U, {0x8ED78C13U, 0x8ECE8C03U}, 3, 1.0, 46.545};
+    case 32:
+        return {32, 16, 2, 0x3B22BE15U, {0x8ED78C13U, 0x8ECE8C03U}, 3, 1.0325839, 46.545};
+    case 40:
+        return {40, 16, 2, 0x46C63E17U, {0x8F9A8E6EU, 0x8E258FFEU}, 19, 0.925, 32.0};
+    case 48:
+        return {48, 15, 1, 0x84181FB5U, {0x8FE08F80U, 0U}, 0, 0.867, 32.0};
     default:
-        return {4, 15, 0x3FED4CEFU, {0x8FF08FF0U, 0U}, 0.8897471, 32.0};
+        return {64, 15, 1, 0x3FED4CEFU, {0x8FF08FF0U, 0U}, 0, 0.8897471, 32.0};
     }
 }
 
 // The 256 values of one tile in codebook units, [output][input].
-inline std::vector<double> decode_tile(const std::uint8_t* tile, int bits) {
-    const Trellis t = trellis(bits);
-    const int total = 256 * bits, values = t.fresh / bits;
+inline std::vector<double> decode_tile(const std::uint8_t* tile, int rate) {
+    const Trellis t = trellis(rate);
+    const int total = 16 * rate, values = t.values;
     std::vector<int> stream(static_cast<std::size_t>(total));
     for (int at = 0; at < total; ++at) {
         // Little-endian 32-bit words, read from the most significant bit.
@@ -72,14 +84,14 @@ inline std::vector<double> decode_tile(const std::uint8_t* tile, int bits) {
     }
     std::vector<double> out(256);
     for (int slot = 0; slot < 256; ++slot) {
-        const int end        = (slot / values + 1) * t.fresh;
+        const int end        = (slot / values + 1) * values * rate / 16;
         std::uint32_t window = 0;
         for (int b = t.window; b > 0; --b) {
             window = window << 1 | std::uint32_t(stream[std::size_t((end - b + total) % total)]);
         }
         const std::uint32_t hash = window * t.hash;
         const double value       = slot % values == 0 ? half_sum(hash & t.masks[0])
-                                                      : half_sum(std::rotl(hash, 3) & t.masks[1]);
+                                                      : half_sum(std::rotl(hash, t.turn) & t.masks[1]);
         // A tensor core's operand: lane slot / 8 holds two outputs and four inputs.
         const int lane = slot / 8, j = slot % 8;
         const int output                      = lane / 4 + 8 * (j / 4);
@@ -212,7 +224,7 @@ inline Activation quantize(const Basis& b, const std::vector<double>& x) {
 
 struct Matrix {
     std::int32_t n = 0, k = 0;
-    int bits = 0;
+    int rate = 0;
     std::vector<std::uint8_t> payload; // tiles, then the norms at the geometry's offset
     WeightGeometry geometry;
     // Decoded on demand for the compared rows: value in codebook units.
@@ -225,19 +237,17 @@ struct Matrix {
     }
 };
 
-inline QType stq_format(int bits) {
-    return bits == 2   ? QType::STQ2_ROW_BF16
-           : bits == 3 ? QType::STQ3_ROW_BF16
-                       : QType::STQ4_ROW_BF16;
+inline QType stq_format(int rate) {
+    return std::ranges::find(kFormats, rate, &std::pair<int, QType>::first)->second;
 }
 
-inline Matrix make_matrix(std::mt19937& rng, std::int32_t n, std::int32_t k, int bits,
-                   std::vector<std::int32_t> rows) {
+inline Matrix make_matrix(std::mt19937& rng, std::int32_t n, std::int32_t k, int rate,
+                          std::vector<std::int32_t> rows) {
     Matrix m;
     m.n        = n;
     m.k        = k;
-    m.bits     = bits;
-    m.geometry = weight_geometry(stq_format(bits), QuantLayout::TrellisTiles,
+    m.rate     = rate;
+    m.geometry = weight_geometry(stq_format(rate), QuantLayout::TrellisTiles,
                                  std::vector<std::uint64_t>{std::uint64_t(n), std::uint64_t(k)});
     m.payload.resize(m.geometry.bytes);
     for (std::size_t i = 0; i + 4 <= m.geometry.code_bytes; i += 4) {
@@ -255,8 +265,8 @@ inline Matrix make_matrix(std::mt19937& rng, std::int32_t n, std::int32_t k, int
         const std::int32_t band = m.rows[i] / 16;
         for (std::int32_t tile = 0; tile < k / 16; ++tile) {
             const std::size_t at = (std::size_t(band) * std::size_t(k / 16) + std::size_t(tile)) *
-                                   std::size_t(32 * bits);
-            const auto decoded   = decode_tile(m.payload.data() + at, bits);
+                                   std::size_t(2 * rate);
+            const auto decoded   = decode_tile(m.payload.data() + at, rate);
             for (int j = 0; j < 16; ++j) {
                 m.values[i * std::size_t(k) + std::size_t(tile * 16 + j)] =
                     decoded[std::size_t((m.rows[i] % 16) * 16 + j)];
@@ -284,7 +294,7 @@ struct Products {
 };
 
 inline Products oracle(const Matrix& m, const std::vector<Activation>& x) {
-    const Trellis t        = trellis(m.bits);
+    const Trellis t        = trellis(m.rate);
     const std::size_t rows = m.rows.size(), k = std::size_t(m.k);
     Products out{std::vector<double>(rows * x.size()), std::vector<double>(rows * x.size())};
     std::vector<int> codes(m.values.size());

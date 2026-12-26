@@ -75,8 +75,9 @@ void CpuExperts::gate_rows(const CpuExpertLayer& layer, Job& job, bool up, int b
     float* const out = (up ? job.up : job.gate).data();
     if (is_stq(layer.gate_up)) {
         const std::uint16_t* norms = job.gate_up_norms + (up ? width_ : 0);
-        return ops::stq_cpu_rows({layer.gate_up, up ? job.up_rows : job.gate_up, norms, latent_,
-                                  layer.gate_up_factor},
+        const auto& stq            = layer.stq_gate_up[std::size_t(job.expert)];
+        return ops::stq_cpu_rows({stq.format, up ? job.up_rows : job.gate_up, norms, latent_,
+                                  stq.factor},
                                  job.stq_input, begin, end, out, std::size_t(width_), backend_);
     }
     const bool own = up && layer.split;
@@ -88,7 +89,8 @@ void CpuExperts::gate_rows(const CpuExpertLayer& layer, Job& job, bool up, int b
 
 void CpuExperts::down_rows(const CpuExpertLayer& layer, Job& job, int begin, int end) const {
     if (is_stq(layer.down)) {
-        return ops::stq_cpu_rows({layer.down, job.down, job.down_norms, width_, layer.down_factor},
+        const auto& stq = layer.stq_down[std::size_t(job.expert)];
+        return ops::stq_cpu_rows({stq.format, job.down, job.down_norms, width_, stq.factor},
                                  job.stq_middle, begin, end, job.rows.data(), std::size_t(latent_),
                                  backend_);
     }
@@ -130,8 +132,11 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             throw std::invalid_argument("Hy4-Flash CPU experts: an expert without pairs or blobs");
         }
         job.gate_up = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
+        const std::int64_t row_bytes =
+            stq ? stq_row_bytes(layer.stq_gate_up[std::size_t(job.expert)].format, latent_)
+                : layer.gate_up_row_bytes;
         job.up_rows = layer.split ? reinterpret_cast<const std::uint8_t*>(work.blobs[i][1])
-                                  : job.gate_up + std::size_t(width_) * layer.gate_up_row_bytes;
+                                  : job.gate_up + std::size_t(width_) * row_bytes;
         job.down    = reinterpret_cast<const std::uint8_t*>(work.blobs[i][layer.split ? 2 : 1]);
         const std::size_t n = job.pairs.size();
         if (stq) {

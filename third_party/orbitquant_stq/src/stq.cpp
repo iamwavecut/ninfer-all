@@ -31,11 +31,26 @@ constexpr int kClosingValues = 64;
 
 void check(std::int64_t outputs, std::int64_t inputs, int bits) {
   if (!supported(bits)) {
-    throw std::invalid_argument("STQ supports 2, 3 and 4 bits per weight");
+    throw std::invalid_argument("STQ widths are 2, 3, 4, and 24, 28, 40 for 1.5, 1.75, 2.5 bits");
   }
   if (outputs <= 0 || inputs <= 0 || outputs % kTile != 0 || inputs % kTile != 0) {
     throw std::invalid_argument("STQ dimensions must be positive multiples of 16");
   }
+}
+
+// Constants of a width that only the host needs.
+struct Row {
+  int bits;
+  double unit_scale;
+  float int8_factor;
+};
+constexpr Row kRows[] = {{2, 1.0325839, 46.545f}, {3, 0.867, 32.0f},   {4, 0.8897471, 32.0f},
+                         {24, 0.985, 46.545f},    {28, 1.0, 46.545f}, {40, 0.925, 32.0f}};
+
+std::size_t row_of(int bits) {
+  std::size_t row = 0;
+  while (kRows[row].bits != bits) ++row;
+  return row;
 }
 
 std::int64_t tile_index(std::int64_t output, std::int64_t input, std::int64_t outputs,
@@ -68,13 +83,14 @@ bool has_avx2() {
 // Prefixes that the search handles together.
 constexpr int kRun = 16;
 
-// The codebook in unit variance, in the order in which the search reads it: for each run of
-// prefixes and each branch, kRun numbers per value of a window. Read in the order of the windows,
-// the table would miss the first-level cache all the time.
-const std::vector<float>& search_values(int bits) {
-  static const auto build = [](int width) {
+// The codebook in unit variance, in the order in which the search reads it at an even or an odd
+// step: for each run of prefixes and each branch, kRun numbers per value of a window. Read in the
+// order of the windows, the table would miss the first-level cache all the time.
+const std::vector<float>& search_values(int bits, int odd) {
+  static const auto build = [](int width, int parity) {
     const Format f = format(width);
-    const int branches = 1 << f.fresh_bits(), prefixes = 1 << (f.window_bits - f.fresh_bits());
+    const int next = f.fresh_bits(parity + 1);
+    const int branches = 1 << next, prefixes = 1 << (f.window_bits - next);
     const auto& values = codebook(width);
     const float scale = float(unit_scale(width));
     std::vector<float> ordered;
@@ -91,9 +107,17 @@ const std::vector<float>& search_values(int bits) {
     }
     return ordered;
   };
-  static const std::vector<float> tables[] = {build(2), build(3), build(4)};
-  return tables[bits - 2];
+  static const std::vector<std::vector<float>> tables = [] {
+    std::vector<std::vector<float>> all;
+    for (const Row& row : kRows) all.push_back(build(row.bits, 0));
+    all.push_back(build(28, 1));  // the only width whose steps differ
+    return all;
+  }();
+  return bits == 28 && odd != 0 ? tables.back() : tables[row_of(bits)];
 }
+
+// Costs that a step can hand on: one per prefix, the bits of a window without those it adds.
+constexpr int max_prefixes(Format f) { return 1 << (f.window_bits - f.fresh_bits(0)); }
 
 struct Workspace {
   std::vector<float> cost, next;
@@ -124,18 +148,17 @@ namespace avx2 {
 
 std::size_t packed_bytes(std::int64_t outputs, std::int64_t inputs, int bits) {
   check(outputs, inputs, bits);
-  return std::size_t(outputs) * std::size_t(inputs) * std::size_t(bits) / 8;
+  return std::size_t(outputs / kTile) * std::size_t(inputs / kTile) * format(bits).tile_bytes();
 }
 
 double unit_scale(int bits) {
   check(kTile, kTile, bits);
-  constexpr double kScales[] = {1.0325839, 0.867, 0.8897471};
-  return kScales[bits - 2];
+  return kRows[row_of(bits)].unit_scale;
 }
 
 float int8_factor(int bits) {
   check(kTile, kTile, bits);
-  return bits == 2 ? 46.545f : 32.0f;
+  return kRows[row_of(bits)].int8_factor;
 }
 
 double int8_scale(int bits) { return unit_scale(bits) / double(int8_factor(bits)); }
@@ -151,14 +174,18 @@ const std::vector<float>& codebook(int bits) {
     }
     return values;
   };
-  static const std::vector<float> books[] = {build(2), build(3), build(4)};
-  return books[bits - 2];
+  static const std::vector<std::vector<float>> books = [] {
+    std::vector<std::vector<float>> all;
+    for (const Row& row : kRows) all.push_back(build(row.bits));
+    return all;
+  }();
+  return books[row_of(bits)];
 }
 
 // Everything that is computed once is ready when the library is loaded: a fork() during a first use
 // would leave the child waiting for ever.
 [[maybe_unused]] static const bool loaded = [] {
-  search_values(2);
+  search_values(2, 0);
 #if defined(ORBITQUANT_STQ_X86)
   has_avx2();
 #endif

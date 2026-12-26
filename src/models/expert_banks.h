@@ -25,11 +25,13 @@ namespace ninfer::models {
 
 struct ExpertBanks {
     // gate_up: the [gate; up] rows, or the gate rows alone of a layer with `split` banks. up is the
-    // same bank's without `split`.
+    // same bank's without `split`. STQ experts may differ in width: these are the first one's.
     QType gate_up_type{}, up_type{}, down_type{};
     std::uint64_t gate_up_row_bytes = 0, up_row_bytes = 0, down_row_bytes = 0;
     bool split      = false;
     bool down_tiles = false; // the down rows in column tiles (QuantLayout::ColumnTiles)
+    // Every expert's own formats, of STQ banks only.
+    std::vector<QType> stq_gate_up, stq_down;
     ExpertDeliveryLayer delivery;
 };
 

@@ -189,7 +189,7 @@ class TensorOutput:
         elif isinstance(self.format, TrellisFormat):
             # Tiles and norms as the source stores them, a row's share of its 16 rows' tiles a row.
             g = trellis_tiles_geometry(self.format, obj.shape)
-            row_bytes = k * self.format.bits // 8
+            row_bytes = self.format.row_bytes(k)
             if row_begin % TRELLIS_TILE_ROWS or rows % TRELLIS_TILE_ROWS:
                 raise ValueError(f"{obj.id}: trellis tiles take whole tiles of rows")
             if codes.dtype != torch.uint8 or tuple(codes.shape) != (rows, row_bytes):

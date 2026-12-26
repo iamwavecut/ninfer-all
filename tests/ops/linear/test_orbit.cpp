@@ -152,8 +152,8 @@ constexpr std::int32_t kWidths[] = {1, 3, 8, 9, 16, 17, 33, 100, 256, 300, 512, 
 constexpr std::int32_t kColumns  = 600;
 
 int linear_case(const std::string& label, std::mt19937& rng, const Basis& b, std::int32_t n,
-                int bits, double cell, double quantization) {
-    const Matrix m = make_matrix(rng, n, b.k, bits, sample(n));
+                int rate, double cell, double quantization) {
+    const Matrix m = make_matrix(rng, n, b.k, rate, sample(n));
     const Input x(rng, b, kColumns);
     const Products want = oracle(m, x.activations);
     const DeviceBasis basis(b);
@@ -205,9 +205,9 @@ int linear_case(const std::string& label, std::mt19937& rng, const Basis& b, std
     return failures;
 }
 
-int add_case(const std::string& label, std::mt19937& rng, const Basis& b, std::int32_t n, int bits,
+int add_case(const std::string& label, std::mt19937& rng, const Basis& b, std::int32_t n, int rate,
              double cell, double quantization) {
-    const Matrix m = make_matrix(rng, n, b.k, bits, sample(n));
+    const Matrix m = make_matrix(rng, n, b.k, rate, sample(n));
     const Input x(rng, b, kColumns);
     const Products product = oracle(m, x.activations);
     const DeviceBasis basis(b);
@@ -248,12 +248,12 @@ int add_case(const std::string& label, std::mt19937& rng, const Basis& b, std::i
 }
 
 int swiglu_case(const std::string& label, std::mt19937& rng, const Basis& b, std::int32_t n,
-                int bits, double cell, double quantization) {
+                int rate, double cell, double quantization) {
     // Gate rows, then up rows; the compared rows are the same of both halves.
     const auto half = sample(n);
     auto rows       = half;
     for (const std::int32_t row : half) { rows.push_back(n + row); }
-    const Matrix m = make_matrix(rng, 2 * n, b.k, bits, rows);
+    const Matrix m = make_matrix(rng, 2 * n, b.k, rate, rows);
     const Input x(rng, b, kColumns);
     const Products product = oracle(m, x.activations);
     const auto activate    = [&](const std::vector<double>& plane) {
@@ -297,7 +297,7 @@ int swiglu_case(const std::string& label, std::mt19937& rng, const Basis& b, std
 // The inputs of a mixer: query and gate as two halves of one matrix, key and value of their own, or
 // one matrix of all GDN rows.
 int projection_case(const std::string& label, std::mt19937& rng, const Basis& b, bool attention,
-                    std::array<int, 3> bits, double cell, double quantization) {
+                    std::array<int, 3> rates, double cell, double quantization) {
     const Input x(rng, b, kColumns);
     const DeviceBasis basis(b);
 
@@ -320,7 +320,7 @@ int projection_case(const std::string& label, std::mt19937& rng, const Basis& b,
     std::vector<DeviceMatrix> devices;
     std::vector<Products> products;
     for (std::size_t i = 0; i < heights.size(); ++i) {
-        matrices.push_back(make_matrix(rng, heights[i], b.k, bits[i], sample(heights[i])));
+        matrices.push_back(make_matrix(rng, heights[i], b.k, rates[i], sample(heights[i])));
         devices.emplace_back(matrices.back());
         products.push_back(oracle(matrices.back(), x.activations));
     }
@@ -407,18 +407,19 @@ int main() {
         if (cuda_unavailable()) { return failures ? 1 : 77; }
         // INT8 activations by absmax: a code is a 127th of the largest value.
         failures += linear_case("mixer output 5120x6144 4 bits", rng,
-                                make_basis(rng, 6144, 2048, 1, 0), 5120, 4, 2e-3, 0.05);
+                                make_basis(rng, 6144, 2048, 1, 0), 5120, 64, 2e-3, 0.05);
         failures += swiglu_case("gate_up 34816x5120 4 bits", rng, make_basis(rng, 5120, 1024, 1, 0),
-                                17408, 4, 4e-3, 0.08);
+                                17408, 64, 4e-3, 0.08);
         failures += projection_case("attention 5120 4/2/3 bits", rng,
-                                    make_basis(rng, 5120, 1024, 1, 0), true, {4, 2, 3}, 2e-3, 0.05);
+                                    make_basis(rng, 5120, 1024, 1, 0), true, {64, 32, 48}, 2e-3,
+                                    0.05);
         // Two rotations and a codebook of 16 cells.
         failures += projection_case("gdn 16384x5120 2 bits", rng, make_basis(rng, 5120, 256, 2, 16),
-                                    false, {2, 0, 0}, 2e-2, 0.4);
+                                    false, {32, 0, 0}, 2e-2, 0.4);
         // A column of 17,408 values is wider than the shared memory of a block on GPUs before
         // Ampere.
         failures += add_case("down 5120x17408 3 bits", rng, make_basis(rng, 17408, 1024, 1, 64),
-                             5120, 3, 1e-2, 0.2);
+                             5120, 48, 1e-2, 0.2);
         if (failures) { std::cerr << failures << " STQ product check(s) failed\n"; }
         return failures ? 1 : 0;
     } catch (const std::exception& error) {

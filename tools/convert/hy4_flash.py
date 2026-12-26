@@ -26,8 +26,9 @@ and an output head reduction):
 `chat_template.jinja` and `generation_config.json` (no weights are read from it).
 
 `--source experts=FOLDER` takes the routed experts from OrbitQuant's calibration of the same model
-(`sources/orbitquant.py`, `ExpertPack`) in place of the GGUF's: STQ rows of 2, 3 or 4 bits, imported
-as stored. It needs the `orbitquant` package for the tables of the experts' input basis.
+(`sources/orbitquant.py`, `ExpertPack`) in place of the GGUF's: STQ rows of 1.5 to 4 bits, of one
+width or of several in a layer, imported as stored. It needs the `orbitquant` package for the tables
+of the experts' input basis.
 """
 
 from __future__ import annotations
@@ -42,12 +43,11 @@ import numpy as np
 import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
-from tools.artifact.layouts import TRELLIS_TILE_ROWS
 
 from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, refuse_rotated,
                           table_digest, table_source as gguf_table_source,
                           with_stored_experts)
-from .methods import cast_direct, import_encoded
+from .methods import cast_direct
 from .orbitquant import input_basis
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
@@ -564,9 +564,9 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
             matrix(m + "routed_up", g + "ffn_routed_up.weight", (h, lat), (m + "routed_out",))
             if experts is not None:
                 matrix(m + "gate_up", None, (e * 2 * w, lat), (m + "routed_in",),
-                       experts.matrix(i, "gate_up", e, (2 * w, lat)))
+                       experts.matrix(i, "gate_up", (e * 2 * w, lat)))
                 matrix(m + "down", None, (e * lat, w), (m + "product",),
-                       experts.matrix(i, "down", e, (lat, w)))
+                       experts.matrix(i, "down", (e * lat, w)))
             else:
                 for name, rows, source in expert_banks(gguf, i, e, w, lat):
                     matrix(m + name, None, (e * rows, lat), (m + "routed_in",), source)
@@ -602,9 +602,10 @@ def hy4_flash_gguf(model, recipe, sources):
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
             continue
         if experts is not None and name.endswith(("/moe/gate_up", "/moe/down")):
-            stored = parameter.source.read_encoded(0, TRELLIS_TILE_ROWS).format
-            recipe.assign(name, format=stored, method=import_encoded, source=parameter.source,
-                          activation_policy="AllowA8")
+            _, _, layer, _, bank = name.split("/")
+            recipe.scatter(name, [(rows.format, rows.source, rows.runs())
+                                  for rows in experts.bank(int(layer), bank, parameter.shape)])
+            recipe.assign(name, activation_policy="AllowA8")
             for input_name in parameter.inputs:
                 recipe.use(name, input_name, auxiliaries=basis(parameter.shape[1]))
             continue

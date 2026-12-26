@@ -400,8 +400,8 @@ def test_gate_and_up_in_different_formats_are_banks_of_their_own(tmp_path: Path)
 
 
 def test_orbitquant_experts_replace_the_ggufs(tmp_path: Path):
-    """Files of OrbitQuant's calibration become the banks byte for byte; the Uses of both banks carry
-    the tables of their input's basis, and every other matrix is the GGUF's."""
+    """Files of OrbitQuant's calibration become the banks byte for byte, an object a width; the Uses of
+    both banks carry the tables of their input's basis, and every other matrix is the GGUF's."""
 
     pytest.importorskip("orbitquant")
     torch = pytest.importorskip("torch")
@@ -423,18 +423,25 @@ def test_orbitquant_experts_replace_the_ggufs(tmp_path: Path):
                 "permutation_sha256": digest(rotation.permutation, "<i4"),
                 "signs_sha256": digest(rotation.signs, "i1")}
     generator = torch.Generator().manual_seed(7)
-    layers = {}
-    for layer in (1, 2):
-        def codes(rows, k):
-            return torch.randint(0, 256, (EXPERTS, rows // 16, k * 16 * 2 // 8), dtype=torch.uint8,
-                                 generator=generator)
+    banks = {"gate_up": (2 * EXP_FF, EXP_LAT), "down": (EXP_LAT, EXP_FF)}
 
-        def norms(rows):
-            return (torch.rand(EXPERTS, rows, generator=generator) + 0.5).to(torch.bfloat16)
+    def codes(count, rate, rows, k):
+        return torch.randint(0, 256, (count, rows // 16, k * rate // 8), dtype=torch.uint8,
+                             generator=generator)
 
-        layers[layer] = {"gate_up_codes": codes(2 * EXP_FF, EXP_LAT), "gate_up_norms": norms(2 * EXP_FF),
-                         "down_codes": codes(EXP_LAT, EXP_FF), "down_norms": norms(EXP_LAT)}
-        save_file({f"layers.{layer}.{name}": value for name, value in layers[layer].items()},
+    layers = {1: {f"{name}_codes": codes(EXPERTS, 32, *shape) for name, shape in banks.items()}, 2: {}}
+    # The second layer's experts by bits per 16 weights: two of a width lie apart, two of another
+    # follow each other, and a width may have none.
+    widths = {24: [0, 3], 40: [1, 2], 48: []}
+    for rate, held in widths.items():
+        layers[2][f"experts_n{rate}"] = torch.tensor(held, dtype=torch.int32)
+        for name, shape in banks.items():
+            layers[2][f"{name}_codes_n{rate}"] = codes(len(held), rate, *shape)
+    for layer, values in layers.items():
+        for name, (rows, _) in banks.items():
+            values[f"{name}_norms"] = (torch.rand(EXPERTS, rows, generator=generator) + 0.5).to(
+                torch.bfloat16)
+        save_file({f"layers.{layer}.{name}": value for name, value in values.items()},
                   pack / f"experts-layer-{layer:02d}.safetensors", metadata)
 
     out = tmp_path / "hy4.ninfer"
@@ -448,12 +455,29 @@ def test_orbitquant_experts_replace_the_ggufs(tmp_path: Path):
         for layer, values in layers.items():
             for name, used, columns in (("gate_up", "routed_in", EXP_LAT), ("down", "product", EXP_FF)):
                 parameter = f"text/layers/{layer}/moe/{name}"
-                stored = reader.object(binding_parts(directory.bindings[parameter], reader.by_id)[0][0])
-                assert (stored.format, stored.layout) == ("stq2_row_bf16", "trellis_tiles_m16_v1")
-                payload = bytes(reader.read_object(stored.id))
-                tiles = values[f"{name}_codes"].numpy().tobytes()
-                rows = values[f"{name}_norms"].reshape(-1).view(torch.uint8).numpy().tobytes()
-                assert payload.startswith(tiles) and payload.endswith(rows)
+                parts = binding_parts(directory.bindings[parameter], reader.by_id)
+                rows = banks[name][0]
+                if layer == 1:
+                    kinds = {"stq2_row_bf16": (values[f"{name}_codes"], range(EXPERTS))}
+                    assert len(parts) == 1
+                else:
+                    kinds = {format: (values[f"{name}_codes_n{rate}"], widths[rate])
+                             for rate, format in ((24, "stq1_5_row_bf16"), (40, "stq2_5_row_bf16"))}
+                    # Where the experts of each run lie among those of their width.
+                    size = rows * columns
+                    assert [(reader.object(id).format, first // size, last // size)
+                            for id, first, last in parts] == [
+                        ("stq1_5_row_bf16", 0, 1), ("stq2_5_row_bf16", 0, 2),
+                        ("stq1_5_row_bf16", 1, 2)]
+                for id in {id for id, _, _ in parts}:
+                    stored = reader.object(id)
+                    tiles, held = kinds.pop(stored.format)
+                    assert stored.layout == "trellis_tiles_m16_v1"
+                    payload = bytes(reader.read_object(stored.id))
+                    norms = values[f"{name}_norms"][list(held)].reshape(-1)
+                    assert payload.startswith(tiles.numpy().tobytes())
+                    assert payload.endswith(norms.view(torch.uint8).numpy().tobytes())
+                assert not kinds
                 use = next(use for use in directory.uses
                            if (use["parameter"], use["input"]) ==
                            (parameter, f"text/layers/{layer}/moe/{used}"))
@@ -462,8 +486,14 @@ def test_orbitquant_experts_replace_the_ggufs(tmp_path: Path):
                                              reader.by_id)[0][0])
         assert shared.format == "gguf_q8_0"
 
-    # A tensor the engine has no form for.
+    # An expert in no list of the layer's widths.
     kept = pack / "experts-layer-02.safetensors"
+    save_file({f"layers.2.{name}": value for name, value in layers[2].items()}
+              | {"layers.2.experts_n24": torch.tensor([0, 0], dtype=torch.int32)}, kept, metadata)
+    absent = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    assert absent.returncode != 0 and f"each of the {EXPERTS} once" in absent.stderr
+
+    # A tensor the engine has no form for.
     save_file({f"layers.2.{name}": value for name, value in layers[2].items()}
               | {"layers.2.outlier_channels": torch.zeros(4, dtype=torch.int32)}, kept, metadata)
     outliers = subprocess.run(cmd, cwd=root, capture_output=True, text=True)

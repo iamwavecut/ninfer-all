@@ -354,7 +354,7 @@ def trellis_tiles_geometry(
         raise ValueError(
             f"trellis_tiles_m16_v1 requires N and K divisible by {TRELLIS_TILE_ROWS}, got {(n, k)}"
         )
-    code_plane_bytes = n * k * spec.bits // 8
+    code_plane_bytes = n * spec.row_bytes(k)
     scale_plane_offset = align_up(code_plane_bytes, 256)
     return RowScaleGeometry(
         n=n,

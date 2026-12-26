@@ -190,7 +190,7 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         }
         out.group_size = k;
         // A row's share of the tiles of its 16 rows: whole tiles start on a multiple of 16 rows.
-        out.code_bytes_per_row  = mul(k, stq_bits(format)) / 8;
+        out.code_bytes_per_row  = mul(k, stq_rate(format)) / 128;
         out.scale_bytes_per_row = 2;
         out.code_bytes          = mul(n, out.code_bytes_per_row);
         out.scale_offset        = aligned(out.code_bytes, 256);

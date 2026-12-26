@@ -76,7 +76,7 @@ orbit::cuda::RotationTables rotation(const RpbhInput& basis, std::int32_t round,
 // out [columns, w.n] = the product of the quantized columns.
 void multiply(const Weight& w, std::int32_t columns, const Buffers& buffers, void* out,
               orbit::ValueType type, cudaStream_t stream) {
-    const int bits = stq_bits(w.qtype);
+    const int bits = stq_width(w.qtype);
     orbit::cuda::Product product{};
     product.x                  = buffers.codes;
     product.x_scales           = buffers.scales;
@@ -97,7 +97,7 @@ void multiply(const Weight& w, std::int32_t columns, const Buffers& buffers, voi
 } // namespace
 
 float orbit_factor(QType format, std::int32_t k, float code_scale) {
-    return static_cast<float>(double(orbit::int8_scale(stq_bits(format))) / std::sqrt(double(k)) *
+    return static_cast<float>(double(orbit::int8_scale(stq_width(format))) / std::sqrt(double(k)) *
                               double(code_scale));
 }
 

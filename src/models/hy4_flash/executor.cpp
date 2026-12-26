@@ -86,12 +86,6 @@ LinearMatrix bind_linear(const Model& model, WeightId id, bool has_use = true) {
     return m;
 }
 
-// A resident bank of routed experts, which may also be STQ rows.
-Weight bind_experts(const Model& model, WeightId id) {
-    const Weight whole = native_weight(model.weight(id).view);
-    return is_stq(whole.qtype) ? whole : bind_linear(model, id).w;
-}
-
 std::vector<float> rope_freq(int dim, float base) {
     std::vector<float> f(std::size_t(dim) / 2);
     for (std::size_t i = 0; i < f.size(); ++i) {
@@ -159,8 +153,13 @@ struct PreparedLayer {
     LinearMatrix routed_down, routed_up;
     LinearMatrix shared_gate, shared_up, shared_down;
     models::ExpertBankFormats exp;
-    // STQ experts: the input bases of the [gate; up] and the down rows, by device rank.
+    // STQ experts, by device rank: the input bases and the widths of the [gate; up] and the down
+    // rows.
+    struct StqWidths {
+        ops::StqExpertWidths gate_up, down;
+    };
     std::vector<RpbhInput> gate_up_basis, down_basis;
+    std::vector<StqWidths> stq_widths;
     DeviceBuffer exp_tables; // device-resident single GPU: [4 * E] (gate, up, gate_up, down)
     // Expert-parallel per rank tables and held masks
     std::vector<DeviceBuffer> rank_tables;
@@ -476,27 +475,37 @@ struct Executor::Impl {
                         pl.down_basis.push_back(model.input_basis(*mw.down_basis, r));
                     }
                 }
-                const auto require_stq_form = [&pl](bool split) {
-                    if (pl.exp.stq_experts() && (split || pl.gate_up_basis.empty())) {
+                // Of STQ banks, on the current device.
+                const auto keep_widths = [&pl] {
+                    if (!pl.exp.stq_experts()) { return; }
+                    if (pl.exp.split || pl.gate_up_basis.empty()) {
                         throw std::invalid_argument(
                             "Hy4-Flash STQ experts need joined gate and up rows and the RPBH tables "
                             "of both banks' inputs");
                     }
+                    pl.stq_widths.push_back({ops::StqExpertWidths(pl.exp.stq_gate_up),
+                                             ops::StqExpertWidths(pl.exp.stq_down)});
                 };
                 // The pointer table of the experts `held`, in that order in the banks.
                 const auto bank_table = [&](WeightId gate_up, std::optional<WeightId> up,
                                             WeightId down, std::span<const std::uint32_t> held) {
-                    const Weight gu = bind_experts(model, gate_up), dn = bind_experts(model, down);
-                    const auto apart = up ? std::optional(bind_experts(model, *up)) : std::nullopt;
-                    pl.exp.set_banks(gu, apart ? &*apart : nullptr, dn);
-                    require_stq_form(up.has_value());
                     const int e = int(cfg.num_experts), w = int(cfg.moe_intermediate),
                               lat = int(cfg.expert_latent_size);
-                    const auto ptrs =
-                        pl.exp.stq_experts()
-                            ? models::stq_expert_table(pl.exp, gu, dn, e, w, lat, held)
-                            : models::expert_table(pl.exp, gu.qdata, apart ? apart->qdata : nullptr,
-                                                   dn.qdata, e, w, lat, held);
+                    std::vector<const void*> ptrs;
+                    if (const auto& bank = model.weight(gate_up).view; models::is_stq_bank(bank)) {
+                        ptrs = models::stq_expert_table(pl.exp, bank, model.weight(down).view, e, w,
+                                                        lat, held);
+                        pl.exp.split = up.has_value();
+                        keep_widths();
+                    } else {
+                        const Weight gu = bind_linear(model, gate_up).w,
+                                     dn = bind_linear(model, down).w;
+                        const auto apart =
+                            up ? std::optional(bind_linear(model, *up).w) : std::nullopt;
+                        pl.exp.set_banks(gu, apart ? &*apart : nullptr, dn);
+                        ptrs = models::expert_table(pl.exp, gu.qdata, apart ? apart->qdata : nullptr,
+                                                    dn.qdata, e, w, lat, held);
+                    }
                     DeviceBuffer table(ptrs.size() * sizeof(void*));
                     table.copy_from_host(ptrs.data(), ptrs.size() * sizeof(void*));
                     return table;
@@ -504,7 +513,7 @@ struct Executor::Impl {
                 if (offload) {
                     const auto& bank = model.expert_banks()[std::size_t(pl.moe_idx)];
                     pl.exp.set_banks(bank);
-                    require_stq_form(false);
+                    keep_widths();
                 } else if (model.expert_parallel()) {
                     const std::size_t nr = device.size();
                     pl.rank_tables.resize(nr);
@@ -776,9 +785,12 @@ struct Executor::Impl {
                 }
                 CpuExpertLayer& cpu = cpu_layers.back();
                 cpu.down_basis      = found->second;
-                cpu.gate_up_factor  = ops::stq_expert_factor(bank.gate_up_type, lat,
-                                                             pl.gate_up_basis.front());
-                cpu.down_factor     = ops::stq_expert_factor(bank.down_type, width, basis);
+                for (std::size_t e = 0; e < bank.stq_down.size(); ++e) {
+                    const QType up = bank.stq_gate_up[e], down = bank.stq_down[e];
+                    cpu.stq_gate_up.push_back(
+                        {up, ops::stq_expert_factor(up, lat, pl.gate_up_basis.front())});
+                    cpu.stq_down.push_back({down, ops::stq_expert_factor(down, width, basis)});
+                }
             }
             bool any_cpu = false;
             for (const auto& cl : cpu_layers) {
@@ -953,18 +965,20 @@ struct Executor::Impl {
         const auto route = [&](const std::int32_t* active_ids) {
             return gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
         };
+        const auto& widths = pl.stq_widths[rank];
+        const ops::StqExpertBank gate_up_bank{tables + 2 * E, tables, &widths.gate_up};
+        const ops::StqExpertBank down_bank{tables + 3 * E, tables + E, &widths.down};
         const auto multiply_gate_up = [&](const gguf::MoeRouting& routing) {
-            ops::stq_expert_rows(tables + 2 * E, tables, pl.exp.gate_up_format, 2 * width, lat,
-                                 up_basis, routing, max_a, pairs, input, K, gate_up, st);
+            ops::stq_expert_rows(gate_up_bank, 2 * width, lat, up_basis, routing, max_a, pairs,
+                                 input, K, gate_up, st);
         };
         const auto multiply_down = [&](const gguf::MoeRouting& routing) {
             kernels::clamped_swiglu(gate_up, 2 * width, pairs, width, cfg.swiglu_limit, nullptr, K,
                                     middle, width, st);
             const auto rotated =
                 ops::stq_expert_input(middle, pairs, width, down_basis, middle_space, st);
-            ops::stq_expert_rows(tables + 3 * E, tables + E, pl.exp.down_format, lat, width,
-                                 down_basis, routing, max_a, pairs, rotated, 1,
-                                 static_cast<float*>(dn_buf.p), st);
+            ops::stq_expert_rows(down_bank, lat, width, down_basis, routing, max_a, pairs, rotated,
+                                 1, static_cast<float*>(dn_buf.p), st);
         };
         if (split == nullptr) {
             const auto routing = route(ids);

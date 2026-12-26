@@ -65,11 +65,18 @@ void sums_scalar(const std::uint8_t* tiles, const StqCpuActivation& x, std::int3
     }
 }
 
-stq_cpu_detail::Sums sums_of(int bits, [[maybe_unused]] GgufCpuBackend backend) {
+stq_cpu_detail::Sums sums_of(int width, [[maybe_unused]] GgufCpuBackend backend) {
 #if defined(NINFER_CPU_EXPERT_X86)
-    if (gguf_cpu_backend_avx2(backend)) { return stq_cpu_detail::sums_avx2(bits); }
+    if (gguf_cpu_backend_avx2(backend)) { return stq_cpu_detail::sums_avx2(width); }
 #endif
-    return bits == 2 ? sums_scalar<2> : bits == 3 ? sums_scalar<3> : sums_scalar<4>;
+    switch (width) {
+    case 24: return sums_scalar<24>;
+    case 28: return sums_scalar<28>;
+    case 2: return sums_scalar<2>;
+    case 40: return sums_scalar<40>;
+    case 3: return sums_scalar<3>;
+    default: return sums_scalar<4>;
+    }
 }
 
 template <class T>
@@ -156,8 +163,8 @@ void stq_cpu_rows(const StqCpuMatrix& w, const StqCpuActivation& x, int row_begi
         row_end % kTile != 0 || w.tiles == nullptr || w.norms == nullptr) {
         throw std::invalid_argument("STQ CPU rows: whole tiles over the activation's columns");
     }
-    const auto sums_of_tiles = sums_of(stq_bits(w.format), backend);
-    const std::size_t row_bytes = std::size_t(w.k) * std::size_t(stq_bits(w.format)) / 8;
+    const auto sums_of_tiles    = sums_of(stq_width(w.format), backend);
+    const std::size_t row_bytes = std::size_t(stq_row_bytes(w.format, w.k));
     std::vector<std::int32_t> sums(std::size_t(x.tokens()) * kTile);
     for (int first = row_begin; first < row_end; first += kTile) {
         sums_of_tiles(w.tiles + std::size_t(first) * row_bytes, x, sums.data());
