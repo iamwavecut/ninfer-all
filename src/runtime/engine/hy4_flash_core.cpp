@@ -558,6 +558,8 @@ struct Hy4FlashCore::Request {
     // expected to.
     runtime::DraftYield lookup_yield, draft_yield;
     float predicted_drafts     = 0.0F;
+    // The most drafts of a lone request's next copy, where copies grow (runtime::copy_width).
+    std::uint32_t copy_width = 0;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -635,6 +637,8 @@ struct Hy4FlashCore::Impl {
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     const std::uint32_t lookup_drafts; // a table's rows' drafts a round
     const std::uint32_t copy_drafts;   // a copy's drafts a round
+    // Whether a lone request's copies grow past copy_drafts while they are accepted whole.
+    const bool copies_grow = copy_drafts != 0 && copy_drafts < lookup_drafts;
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -2674,12 +2678,12 @@ struct Hy4FlashCore::Impl {
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
-    // output exact. The count proposed, 0 without a match.
-    std::uint32_t lookup(Request& r, std::uint32_t steps, TokenId* out) {
+    // output exact. A copy takes at most `copies` of them. The count proposed, 0 without a match.
+    std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            ledger, lookup_ngram, std::min(steps, copies), out, slots[r.slot].lookup_cursor,
             &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
@@ -2730,9 +2734,12 @@ struct Hy4FlashCore::Impl {
             }
             if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
                 std::vector<TokenId> proposal(lookup_steps);
-                std::uint32_t found = lookup_ngram != 0 && lookup_steps > 0
-                                          ? lookup(*request, lookup_steps, proposal.data())
-                                          : 0;
+                const std::uint32_t copies =
+                    decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
+                std::uint32_t found =
+                    lookup_ngram != 0 && lookup_steps > 0
+                        ? lookup(*request, lookup_steps, copies, proposal.data())
+                        : 0;
                 const bool draftable = steps > 0 && instance.executor->can_draft(request->slot);
                 // In a planned round the draft model takes the rows of a request whose lookups keep
                 // failing or pay no row, for a while (DraftYield::rests).
@@ -3224,6 +3231,11 @@ struct Hy4FlashCore::Impl {
                 } else {
                     r.draft_yield.observe(predicted, std::uint32_t(drafts_n));
                 }
+            }
+            if (copies_grow && looked_up[j] != 0 && !slots[r.slot].lookup_cursor.rows) {
+                r.copy_width = runtime::copy_width(std::max(copy_drafts, r.copy_width),
+                                                   draft_extents[j], std::uint32_t(drafts_n),
+                                                   copy_drafts, lookup_drafts);
             }
             if (looked_up[j] != 0) {
                 // Reported with the n-gram proposals as well: the context, not a model, proposed
