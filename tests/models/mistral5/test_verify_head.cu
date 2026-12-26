@@ -23,20 +23,22 @@ void cuda_check(cudaError_t error, const char* expression, const char* file, int
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
-__global__ void oracle_project_kernel(const Projection* part, const B* x, int cols, int n) {
+// Match the production project() contract: the descriptor is copied by value into the kernel
+// parameter. Passing a host Projection* here would dereference host memory on the device.
+__global__ void oracle_project_kernel(Projection part, const B* x, int cols, int n) {
     const int row = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int column = static_cast<int>(blockIdx.y);
-    if (row >= part->rows || column >= n) { return; }
-    const auto* weights = static_cast<const B*>(part->weights.data);
+    if (row >= part.rows || column >= n) { return; }
+    const auto* weights = static_cast<const B*>(part.weights.data);
     float sum = 0.0F;
     for (int k = 0; k < cols; ++k) {
         sum += __bfloat162float(weights[std::int64_t(row) * cols + k]) *
                __bfloat162float(x[std::int64_t(column) * cols + k]);
     }
-    if (part->fp32) {
-        static_cast<float*>(part->out)[std::int64_t(column) * part->rows + row] = sum;
+    if (part.fp32) {
+        static_cast<float*>(part.out)[std::int64_t(column) * part.rows + row] = sum;
     } else {
-        static_cast<B*>(part->out)[std::int64_t(column) * part->rows + row] =
+        static_cast<B*>(part.out)[std::int64_t(column) * part.rows + row] =
             __float2bfloat16_rn(sum);
     }
 }
@@ -47,7 +49,7 @@ __global__ void oracle_project_kernel(const Projection* part, const B* x, int co
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream) {
     for (int i = 0; i < count; ++i) {
         const dim3 grid((list[i].rows + 255) / 256, static_cast<unsigned>(n));
-        oracle_project_kernel<<<grid, 256, 0, stream>>>(list + i, x, cols, n);
+        oracle_project_kernel<<<grid, 256, 0, stream>>>(list[i], x, cols, n);
         ninfer::cuda_check(cudaGetLastError(), "oracle projection", __FILE__, __LINE__);
     }
 }
