@@ -173,9 +173,9 @@ turns the prompt key splits off and `N` forces N splits wherever a call may spli
 
 ## Dexter INT8 products
 
-The RTX 3060 profile sets `dexter_int8_product` to `banded` for large products on
+Both RTX 3060 profiles set `dexter_int8_product` to `banded` for large products on
 [long passes](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#int8-on-the-rtx-3060).
-This entry comes from timing whole executor steps. The calibrator does not set it.
+These entries come from timing whole executor steps. The calibrator does not set it.
 
 ## Q8_0 vector projections
 

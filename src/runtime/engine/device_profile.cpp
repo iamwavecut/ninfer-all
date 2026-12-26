@@ -5,6 +5,7 @@
 #include <cuda_runtime_api.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -121,7 +122,7 @@ std::string read_file(const std::filesystem::path& path) {
 }
 
 // The entry of the card's own bus width, else the first that records none; for a card that reports
-// no width, the first.
+// no width, the first that records none, else the first.
 const DeviceProfileEntry* find_in(const std::vector<DeviceProfileEntry>& entries,
                                   std::string_view hardware_class, int multiprocessors,
                                   int memory_bus_bits) {
@@ -132,8 +133,10 @@ const DeviceProfileEntry* find_in(const std::vector<DeviceProfileEntry>& entries
             (profile.multiprocessors != 0 && profile.multiprocessors != multiprocessors)) {
             continue;
         }
-        if (memory_bus_bits == 0 || profile.memory_bus_bits == memory_bus_bits) { return &entry; }
-        if (profile.memory_bus_bits == 0 && any == nullptr) { any = &entry; }
+        if (profile.memory_bus_bits == memory_bus_bits) { return &entry; }
+        if (any == nullptr && (memory_bus_bits == 0 || profile.memory_bus_bits == 0)) {
+            any = &entry;
+        }
     }
     return any;
 }
@@ -328,25 +331,28 @@ DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::pat
         }
     }
     const ops::DeviceRouteProfile& profile = entry.profile;
-    DeviceProfileEntry stored              = entry;
-    bool replaced                          = false;
-    for (DeviceProfileEntry& existing : entries) {
-        if (existing.profile.hardware_class != profile.hardware_class ||
-            existing.profile.multiprocessors != profile.multiprocessors ||
-            (existing.profile.memory_bus_bits != 0 &&
-             existing.profile.memory_bus_bits != profile.memory_bus_bits)) {
-            continue;
-        }
-        if (!replaced && existing.calibration && entry.calibration &&
-            existing.calibration->route_catalog == entry.calibration->route_catalog) {
-            for (const auto& [key, bands] : existing.profile.routes) {
+    const auto of_width                    = [&](int bits) {
+        return std::ranges::find_if(entries, [&](const DeviceProfileEntry& existing) {
+            return existing.profile.hardware_class == profile.hardware_class &&
+                   existing.profile.multiprocessors == profile.multiprocessors &&
+                   existing.profile.memory_bus_bits == bits;
+        });
+    };
+    // The card's own entry, else one that records no width: this one takes its place.
+    auto existing = of_width(profile.memory_bus_bits);
+    if (existing == entries.end()) { existing = of_width(0); }
+    DeviceProfileEntry stored = entry;
+    if (existing == entries.end()) {
+        entries.push_back(stored);
+    } else {
+        if (existing->calibration && entry.calibration &&
+            existing->calibration->route_catalog == entry.calibration->route_catalog) {
+            for (const auto& [key, bands] : existing->profile.routes) {
                 stored.profile.routes.try_emplace(key, bands);
             }
         }
-        existing = stored;
-        replaced = true;
+        *existing = stored;
     }
-    if (!replaced) { entries.push_back(stored); }
     const std::string serialized = serialize_device_route_profiles(entries);
     if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
     std::filesystem::path temporary = path;

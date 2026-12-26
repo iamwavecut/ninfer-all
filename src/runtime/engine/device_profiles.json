@@ -9362,6 +9362,7 @@
         "attn_parallel_tiles": [[1, ""]],
         "attn_prompt_fast": [[1, "on"]],
         "attn_pv_f16": [[1, "on"]],
+        "dexter_int8_product": [[3712, "banded"]],
         "gdn_two_stage/h32": [[2147483647, "on"]],
         "gdn_two_stage/h48": [[2147483647, "on"]],
         "q4_linear_add/5120x17408": [[24, ""], [32, "small_t_c32"]],

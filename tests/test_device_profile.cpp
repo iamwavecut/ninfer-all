@@ -499,11 +499,22 @@ void test_memory_bus_width() {
     expect(route(192) == "wide" && route(128) == "narrow",
            "cards of two bus widths keep an entry each");
     expect(route(0) == "wide", "a card that reports no width takes the first entry");
+    (void)ninfer::runtime::upsert_device_route_profile_atomic(path, width(0, "unknown"));
+    expect(route(0) == "unknown" && route(192) == "wide" && route(128) == "narrow",
+           "and its own entry once it has one");
 
     write_text(path, ninfer::runtime::serialize_device_route_profiles(
                          {width(0, "any"), width(128, "narrow")}));
     expect(route(128) == "narrow", "the entry of the card's width goes before one without a width");
     expect(route(192) == "any", "an entry without a width answers for the other cards");
+
+    // Calibrating a card that has its own entry merges into that one alone.
+    ninfer::runtime::DeviceProfileEntry again = width(128, "again");
+    again.profile.routes.erase("attn_i8_small/h24/rk8v4/w2");
+    again = ninfer::runtime::upsert_device_route_profile_atomic(path, again);
+    expect(again.profile.routes.count("attn_i8_small/h24/rk8v4/w2") == 1 && route(128) == "again" &&
+               route(192) == "any",
+           "an upsert replaces the card's own entry and leaves the one without a width");
 
     // Calibrating the card again gives an entry stored without a width the card's.
     ninfer::runtime::DeviceProfileEntry partial = width(192, "wide");
@@ -512,7 +523,7 @@ void test_memory_bus_width() {
     expect(stored.profile.memory_bus_bits == 192 &&
                stored.profile.routes.count("attn_i8_small/h24/rk8v4/w2") == 1,
            "an upsert replaces the entry without a width and keeps its other keys");
-    expect(route(192) == "wide" && route(128) == "narrow" && route(256) == "none",
+    expect(route(192) == "wide" && route(128) == "again" && route(256) == "none",
            "and leaves the entry of another width alone");
     std::filesystem::remove(path);
 
