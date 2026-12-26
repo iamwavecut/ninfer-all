@@ -22,9 +22,8 @@ checks the downloaded volumes. The inner `SHA256SUMS.txt` checks the extracted f
   - CUDA 12.9 CI package: Pascal, Volta, Turing, Ampere (including A100), Ada
   - CUDA 13.4 CI package: Turing, Ampere (including A100), Ada, consumer Blackwell
   - local packages carry the architectures selected by their builder
-- Microsoft Visual C++ 2022 runtime
 
-Everything else is in the archive: the FFmpeg DLLs, and NVIDIA's cuBLAS runtime
+Everything else is in the archive: the FFmpeg DLLs, the Microsoft Visual C++ runtime, and NVIDIA's cuBLAS runtime
 (`cublas64_12.dll` and `cublasLt64_12.dll`, or their CUDA 13 counterparts). You do **not** need the CUDA Toolkit installed.
 Packages built with `kernel_dll: true` in `BUILD-INFO.json` also require the included
 `ninfer_kernels.dll`. Keep it in its backend directory; it contains NInfer's GGML and INT8
@@ -33,7 +32,8 @@ attention CUDA kernels for the package's full architecture set.
 **Licensing.** NInfer is Apache-2.0 (`LICENSE`). The two cuBLAS DLLs are NVIDIA's, not part of NInfer:
 they are redistributed under the terms of the NVIDIA CUDA Toolkit EULA (`backends/cuda12/NVIDIA-CUDA-EULA.txt` or `backends/cuda13/NVIDIA-CUDA-EULA.txt`,
 Attachment A), for use only with the NInfer executables in this folder, and they are not covered by the
-Apache licence.
+Apache licence. The Visual C++ runtime DLLs (`msvcp140*.dll`, `vcruntime140*.dll` and the others of
+that set) are Microsoft's, redistributed under the Visual Studio licence terms.
 
 Model artifacts are **not** included — they take from about 1 GB to over 250 GB each. The downloaders below fetch them.
 

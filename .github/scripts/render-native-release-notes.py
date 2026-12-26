@@ -89,7 +89,7 @@ def render_notes(repository, revision, packages, tag):
         lines += ['', '</details>', '']
     lines += [
         '## Requirements and package contents', '',
-        f'- **Windows x64:** install the Microsoft Visual C++ x64 runtime and a compatible NVIDIA driver. Runtime DLLs are included. [Windows instructions]({guides}/release-archive-windows.html).',
+        f'- **Windows x64:** install a compatible NVIDIA driver. The Visual C++, FFmpeg and cuBLAS DLLs are included. [Windows instructions]({guides}/release-archive-windows.html).',
         f'- **Linux x64:** extract with GNU tar and zstd. Built on Debian 13 with glibc 2.41. Install the system packages listed in `packages/multi.txt` after extraction. Other distributions also need the recorded library SONAMEs; newer glibc alone is insufficient. [Linux instructions]({guides}/release-archive-linux.html).',
         '- Each package includes six command launchers, its CUDA backend libraries, saved help, launch scripts, licences, `BUILD-INFO.json` and internal `SHA256SUMS.txt`. Keep `backends/` and `help/` beside the launchers.',
         '- Single-CUDA Linux packages include a Dockerfile that packages these binaries without compilation. The dual Linux package has no Dockerfile.',
