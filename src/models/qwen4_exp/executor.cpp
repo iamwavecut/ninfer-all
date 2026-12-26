@@ -1898,7 +1898,7 @@ struct Executor::Impl {
     // past kSpanChunks chunks. The further chunks' planes come out of the expert cache (for good,
     // or while a prompt runs when the cache takes the stack between prompts), so they may take at
     // most 1 / kLoneSpanShare of the memory the device has free when the executor starts
-    // (plan_span_chunks).
+    // (plan_span_chunks), or leave the slot pools as they were (extend_span).
     static constexpr std::uint32_t kLoneSpanChunks = 16;
     static constexpr std::uint64_t kLoneSpanShare  = 24;
     // With disk experts whose cache takes what the context lacks (context_grows), a lone
@@ -6067,37 +6067,53 @@ struct Executor::Impl {
         for (auto& rank : memory.ranks) { rank.workspace_bytes += staging_bytes(); }
     }
 
-    // One slot per expert on every rank, sized for its layers' widest banks, when half the
-    // free memory holds them, and a second such buffer when half holds both and two are wanted:
-    // --expert-prefill-buffers 2, or by default with the automatic expert cache, which holds both
-    // between prompts. The expert cache takes what is left.
-    void allocate_slot_pools() {
-        const std::size_t experts = config.num_experts;
+    // Where rank `r`'s slot pool keeps its gate, up and down banks, each as wide as the widest of
+    // the rank's layers, and the pool's bytes last; all 0 without experts there.
+    [[nodiscard]] std::array<std::uint64_t, 4> slot_pool_layout(std::size_t r) const {
+        std::array<std::uint64_t, 3> widest{};
+        for (const auto& plan : layers) {
+            if (plan.rank != r) { continue; }
+            const ExpertTable* tables[3] = {&plan.moe.gate, &plan.moe.up, &plan.moe.down};
+            for (int k = 0; k < 3; ++k) {
+                widest[k] = std::max(widest[k], tables[k]->bank_bytes());
+            }
+        }
+        if (widest[0] == 0) { return {}; }
+        const std::uint64_t up = round_up(widest[0]), down = up + round_up(widest[1]);
+        // Zeros follow the last down in its bank: the matrix kernel reads past a down.
+        return {0, up, down, down + round_up(widest[2] + kSlotTail)};
+    }
+
+    // The slot pools rank `r` takes with `free` bytes free: one when half of them holds it, two
+    // when half holds both and two are wanted: --expert-prefill-buffers 2, or by default with the
+    // automatic expert cache, which holds both between prompts.
+    [[nodiscard]] std::uint32_t slot_pool_count(std::size_t r, std::uint64_t free) const {
+        const std::uint64_t bytes = slot_pool_layout(r)[3];
+        if (bytes == 0 || bytes > free / 2) { return 0; }
         const std::uint32_t wanted =
             options.hybrid_experts.prefill_buffers != 0 ? options.hybrid_experts.prefill_buffers
             : options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache ? 2
                                                                                : 1;
+        return wanted == 2 && 2 * bytes <= free / 2 ? 2 : 1;
+    }
+
+    // One slot per expert on every rank, in slot_pool_count() buffers. The expert cache takes what
+    // is left.
+    void allocate_slot_pools() {
+        const std::size_t experts = config.num_experts;
         slot_pools.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
-            std::array<std::uint64_t, 3> widest{};
-            for (const auto& plan : layers) {
-                if (plan.rank != r) { continue; }
-                const ExpertTable* tables[3] = {&plan.moe.gate, &plan.moe.up, &plan.moe.down};
-                for (int k = 0; k < 3; ++k) {
-                    widest[k] = std::max(widest[k], tables[k]->bank_bytes());
-                }
-            }
-            if (widest[0] == 0) { continue; }
-            SlotPool& pool = slot_pools[r];
-            pool.offset    = {0, round_up(widest[0]), round_up(widest[0]) + round_up(widest[1])};
             RankBinding bind(device, r);
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-            // Zeros follow the last down in its bank: the matrix kernel reads past a down.
-            const std::uint64_t bytes = pool.offset[2] + round_up(widest[2] + kSlotTail);
-            if (bytes > free_bytes / 2) { continue; }
-            pool.slots = static_cast<std::uint32_t>(experts);
-            pool.buffers.resize(wanted == 2 && 2 * bytes <= free_bytes / 2 ? 2 : 1);
+            const std::uint32_t count = slot_pool_count(r, free_bytes);
+            if (count == 0) { continue; }
+            const auto layout         = slot_pool_layout(r);
+            const std::uint64_t bytes = layout[3];
+            SlotPool& pool            = slot_pools[r];
+            pool.offset               = {layout[0], layout[1], layout[2]};
+            pool.slots                = static_cast<std::uint32_t>(experts);
+            pool.buffers.resize(count);
             for (auto& buffer : pool.buffers) {
                 buffer.storage = DeviceBuffer(bytes);
                 CUDA_CHECK(ninfer::fill_and_wait(buffer.storage.p, 0, buffer.storage.bytes));
@@ -10322,13 +10338,11 @@ struct Executor::Impl {
         allocate_span_planes(tokens, span_group > 1 ? group_tokens(span_group) : 0);
     }
 
-    // Once the context's buffers are in: the lone disk-expert sequence's longer span (see
-    // kDiskSpanTokens), whose further planes follow the prompts (ensure_span, settle_reach). A
-    // drafter's ring takes the features of two windows of a span at most, as planned.
+    // Once the context's buffers are in: the lone sequence's longer span. A drafter's ring takes
+    // the features of two windows of a span at most, as planned.
     void extend_span() {
         const std::uint32_t kept = span_tokens;
-        if (kept == 0 || options.sequences != 1 || loops() || !context_grows() ||
-            model.options().experts != ExpertResidency::Disk ||
+        if (kept == 0 || options.sequences != 1 || loops() ||
             (drafter && 2 * std::uint64_t(drafter_window()) > kept)) {
             return;
         }
@@ -10336,6 +10350,31 @@ struct Executor::Impl {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t planes = memory.span_bytes;
+        if (model.options().experts == ExpertResidency::Host) {
+            // A card whose free memory is less than plan_span_chunks() asks for: kLoneSpanChunks
+            // where the slot pools stay as many beside the further planes. Without a pool each
+            // chunk brings its own experts, and prompts run five times slower.
+            const std::uint32_t tokens =
+                std::min(kLoneSpanChunks * options.prefill_chunk, options.max_context);
+            if (tokens <= kept || options.expert_cache_bytes == 0) { return; }
+            // What allocate_cache() takes before the pools: the calls' route records.
+            constexpr std::uint64_t kRecords = 16ULL << 20;
+            const std::uint64_t further      = planes / kept * (tokens - kept) + kRecords;
+            const std::uint32_t pools        = slot_pool_count(0, free);
+            if (pools == 0 || further >= free || slot_pool_count(0, free - further) != pools) {
+                return;
+            }
+            span_stack = ElasticBuffer();
+            span_mixed = ElasticBuffer();
+            span_rows  = ElasticBuffer();
+            memory.ranks[0].workspace_bytes -= planes;
+            span_chunks = kLoneSpanChunks;
+            allocate_span_planes(tokens, span_group_tokens);
+            return;
+        }
+        // Disk experts (see kDiskSpanTokens): the further planes follow the prompts (ensure_span,
+        // settle_reach).
+        if (!context_grows() || model.options().experts != ExpertResidency::Disk) { return; }
         for (const std::uint32_t most : {kDiskSpanTokens, kDiskSpanTokens / 2}) {
             const std::uint32_t tokens = std::min(most, options.max_context);
             if (tokens > kept && planes / kept * (tokens - kept) <= free / kDiskSpanShare) {
