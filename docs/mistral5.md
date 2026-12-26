@@ -67,7 +67,9 @@ CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the
 when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
 Pipeline stages use device, host or disk experts, with a separate expert delivery and cache on each
-rank; PP2 still requires unpaged non-sealed KV and no lookup, LoRA, structured output or fast prefill.
+rank; PP2 still requires unpaged non-sealed KV and no LoRA, structured output or fast prefill.
+Context lookup and host n-gram copy proposals verify across both ranks, with a rollback trail for
+every intermediate recurrent state.
 A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. After decode borrows the two layer
@@ -254,10 +256,13 @@ against 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them w
 BF16 matrix. A verification keeps the recurrent state after each token, so a round that rejects
 drafts continues from the last accepted one without another pass. The startup log gives the size
 of the verification trail. All slots share it. One decoding request can use the full draft width,
-two or three use at most one draft each, and four or more decode without drafts. With seven lookup
-drafts and two MTP drafts, the engine therefore reserves seven intermediate states in total,
-including at `--max-concurrency 8`. `--lookup-ngram N` sets the
-lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this drafter.
+two or three use at most one draft each, and four or more decode without drafts. Without PP2, seven
+lookup drafts and two MTP drafts therefore reserve seven intermediate states in total, including at
+`--max-concurrency 8`; PP2 reserves the widest of its lookup, MTP and n-gram rounds on each rank.
+`--lookup-ngram N` sets the
+lookup's length beside `--spec mtp` too. Without PP2 the engine ignores `--ngram-draft-tokens` for
+this drafter. PP2 instead uses it for host n-gram copy proposals, with `--ngram-min-match`; an
+explicit `--ngram-draft-tokens 0` disables them even though `--spec mtp` defaults the width to 15.
 
 ## Measurements
 

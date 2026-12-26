@@ -113,8 +113,8 @@ struct SpeculativeOptions {
     // Muse DFlash2, one slot: propose 1..31 tree nodes when context lookup supplies no copy.
     std::uint32_t draft_tree = 0;
     // Optional target-verified copy proposals, and the next rows of tables, with MTP, DFlash or
-    // DFlash2, C1 only.
-    // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
+    // DFlash2, C1 only. Mistral 5 PP2 uses this with its host n-gram index; non-PP2 Mistral
+    // ignores it. Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
     // CPU-only retention, separate from KV. Zero keeps request-local drafting.

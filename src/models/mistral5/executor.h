@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -18,6 +19,8 @@ namespace ninfer::models::mistral5 {
 
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
+    // PP2 copy proposals use the host n-gram index. Non-PP2 Mistral keeps this disabled.
+    std::uint32_t ngram_tokens{}, ngram_min_match = 12;
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
     bool checkpoints{}, cuda_graphs{};
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
@@ -173,7 +176,7 @@ public:
                std::uint32_t steps, std::span<int> drafts, std::span<float> confidence);
 
     std::uint32_t verify_tokens() const {
-        return std::max(options().lookup_tokens, options().mtp_tokens);
+        return std::max({options().lookup_tokens, options().mtp_tokens, options().ngram_tokens});
     }
 
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,

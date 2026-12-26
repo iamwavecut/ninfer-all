@@ -18,6 +18,7 @@
 #include "models/kv_storage_name.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/program/ngram_proposer.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -210,6 +211,12 @@ struct SequenceCore<Instance>::Request {
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
     runtime::LookupIndex lookup_index;
+    // PP2 Mistral's host n-gram index is prepared with the prompt. It is appended only with
+    // committed ledger tokens; speculative proposals never enter it.
+    std::shared_ptr<models::qwen3_5::detail::NgramIndexBuild> ngram_build;
+    std::unique_ptr<models::qwen3_5::detail::NgramProposer> ngram;
+    std::size_t ngram_indexed = 0;
+    bool ngram_enabled         = false;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -284,9 +291,11 @@ struct SequenceCore<Instance>::Impl {
     const std::uint32_t domain;
     const bool structured_output;
     const bool reuse_prefixes;
-    // The most drafts a round verifies per row, the drafter's or a context lookup's; 0 without
-    // speculation.
+    // The most drafts a round verifies per row from any drafting source; 0 without speculation.
     const std::uint32_t drafts;
+    // PP2 Mistral's independent host n-gram copy width and match threshold. Other SequenceCore
+    // families have no such executor options and keep zero here.
+    const std::uint32_t ngram_drafts, ngram_min_match;
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     // A context lookup's drafts a round (--lookup-draft-tokens) and the model drafter's
     // (--draft-tokens).
@@ -378,6 +387,22 @@ struct SequenceCore<Instance>::Impl {
 
     std::thread worker;
 
+    static std::uint32_t ngram_width(const Instance& i) {
+        if constexpr (requires { i.executor->options().ngram_tokens; }) {
+            return i.executor->options().ngram_tokens;
+        } else {
+            return 0;
+        }
+    }
+
+    static std::uint32_t ngram_match_width(const Instance& i) {
+        if constexpr (requires { i.executor->options().ngram_min_match; }) {
+            return i.executor->options().ngram_min_match;
+        } else {
+            return 12;
+        }
+    }
+
     Impl(Instance& i, DeviceContext& d, const EngineOptions& options)
         : instance(i), device(d), max_context(options.max_context), kv_cache(options.kv_cache),
           max_outstanding(std::size_t(options.max_concurrency) + options.max_pending_requests),
@@ -385,6 +410,7 @@ struct SequenceCore<Instance>::Impl {
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
+          ngram_drafts(ngram_width(i)), ngram_min_match(ngram_match_width(i)),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
@@ -624,7 +650,7 @@ struct SequenceCore<Instance>::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            (r.words_fed ? std::max(copy_drafts, model_drafts) : drafts) + 1,
+            (r.words_fed ? std::max({copy_drafts, model_drafts, ngram_drafts}) : drafts) + 1,
             static_cast<std::uint32_t>(r.feed.size()));
         const auto from =
             r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
@@ -901,9 +927,10 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // A sequence that goes back to its first `n` tokens keeps the image spans that begin there.
-    static void shorten(Slot& slot, std::size_t n) {
+    void shorten(Slot& slot, std::size_t n) {
         slot.fed.resize(n);
         std::erase_if(slot.media, [n](const MediaMark& mark) { return mark.begin >= n; });
+        if (slot.request) { reset_ngram(*slot.request, slot.fed); }
     }
 
     // Whether sequence `s`, or an image, holds a state computed with the LoRA scales `prompt` runs
@@ -2450,6 +2477,43 @@ struct SequenceCore<Instance>::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
+    // Rebuild a request's n-gram index after a ledger rewind. The prompt's proposal-only tool
+    // sources are retained, while the live ledger is the new committed prefix.
+    void reset_ngram(Request& r, const std::vector<TokenId>& ledger) {
+        if (!r.ngram_enabled) { return; }
+        const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
+        r.ngram.reset();
+        r.ngram_build = models::qwen3_5::detail::NgramIndexBuild::start(
+            data.ngram_boundaries, ledger, data.ngram_sources);
+        r.ngram_indexed = ledger.size();
+    }
+
+    // A host n-gram copy proposal for one request. The anchor is temporary history, just as for
+    // context lookup; only tokens already committed to the slot enter the index.
+    std::vector<TokenId> ngram_proposal(Request& r, std::uint32_t steps) {
+        if (!r.ngram_enabled || steps == 0) { return {}; }
+        auto& ledger = slots[r.slot].fed;
+        if (r.ngram_indexed > ledger.size()) { reset_ngram(r, ledger); }
+        if (r.ngram_build) {
+            r.ngram = r.ngram_build->take();
+            r.ngram_build.reset();
+        }
+        if (!r.ngram) { reset_ngram(r, ledger); }
+        while (r.ngram_indexed < ledger.size()) {
+            r.ngram->append(ledger[r.ngram_indexed++]);
+        }
+        ledger.push_back(r.feed.front());
+        models::qwen3_5::detail::NgramProposer::Match match;
+        try {
+            match = r.ngram->propose_for_round(ledger, steps, model_drafts, ngram_min_match);
+        } catch (...) {
+            ledger.pop_back();
+            throw;
+        }
+        ledger.pop_back();
+        return std::move(match.tokens);
+    }
+
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
     // output exact. The count proposed, 0 without a match.
@@ -2532,6 +2596,7 @@ struct SequenceCore<Instance>::Impl {
         // The drafter's drafts a round, and a context lookup's.
         const std::uint32_t steps        = round_drafts(decoding, model_drafts);
         const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
+        const std::uint32_t ngram_steps  = round_drafts(decoding, ngram_drafts);
         const std::uint32_t copy_steps   = std::min(lookup_steps, copy_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
@@ -2551,20 +2616,33 @@ struct SequenceCore<Instance>::Impl {
                 alone.push_back(request);
                 continue;
             }
-            if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+            if ((steps > 0 || lookup_steps > 0 || ngram_steps > 0) && speculates(*request)) {
                 // While a banned word may be under way a table's rows take a copy's width: a
                 // wider round could move the word's first token out of reach (allow_rewinds).
-                const std::uint32_t room =
-                    std::min<std::uint32_t>(request->words_fed ? copy_steps : lookup_steps,
-                                            max_context - request->position - 1);
-                std::vector<TokenId> proposal(room);
-                const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
+                const std::uint32_t context_room = max_context - request->position - 1;
+                const std::uint32_t lookup_room = std::min<std::uint32_t>(
+                    request->words_fed ? copy_steps : lookup_steps, context_room);
+                const std::uint32_t ngram_room = std::min<std::uint32_t>(
+                    request->words_fed ? std::min(ngram_steps, copy_steps) : ngram_steps,
+                    context_room);
+                std::vector<TokenId> proposal(std::max(lookup_room, ngram_room));
+                const std::uint32_t found =
+                    lookup_room != 0 ? lookup(*request, lookup_room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
                     model_prefix.push_back(0);
                     continue;
+                }
+                if (ngram_room != 0) {
+                    auto copied = ngram_proposal(*request, ngram_room);
+                    if (!copied.empty()) {
+                        proposals.push_back(std::move(copied));
+                        speculative.push_back(request);
+                        model_prefix.push_back(0);
+                        continue;
+                    }
                 }
                 if (steps > 0 && request->position + steps + 1 <= max_context) {
                     drafting.push_back(request);
@@ -3396,6 +3474,11 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
         const auto& identity = data.identity;
+        request->ngram_build = data.ngram_index;
+        request->ngram_enabled =
+            impl_->ngram_drafts != 0 && request->ngram_build &&
+            options.execution.speculative_drafting;
+        request->ngram_indexed = request->prompt_tokens.size();
         if constexpr (!requires { impl_->instance.executor->set_media(0, data); }) {
             if (data.has_media()) { throw std::invalid_argument("This model reads text prompts only"); }
         }

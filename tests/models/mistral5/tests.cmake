@@ -6,6 +6,10 @@ ninfer_add_test(ninfer_mistral5_pipeline_graph_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_graph.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_mistral5_lookup_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lookup.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_mistral5_pipeline_cache_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_cache.cpp"
   LIBRARIES ninfer_core)

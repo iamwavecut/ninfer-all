@@ -526,7 +526,8 @@ The drafts a context lookup proposes a round, apart from the drafter's `--draft-
 
 `--ngram-draft-tokens N` · **Default** `15` with MTP, DFlash or DFlash2, otherwise `0`
 
-Copy drafting alongside `--spec`: up to `N` tokens (1..63; with DFlash, DFlash2 or DSpine at least `--draft-tokens`) copied from earlier prompt, tool-result or output text that the last `--ngram-min-match` tokens match, verified by the target; `0` disables it; see [Ngram copy proposals](https://iamwavecut.github.io/ninfer-all/docs/ngram.html).
+Mistral 5 PP2 verifies these host copies across both ranks; non-PP2 Mistral 5 ignores this
+option and uses `--lookup-ngram` for copies. Copy drafting alongside `--spec`: up to `N` tokens (1..63; with DFlash, DFlash2 or DSpine at least `--draft-tokens`) copied from earlier prompt, tool-result or output text that the last `--ngram-min-match` tokens match, verified by the target; `0` disables it; see [Ngram copy proposals](https://iamwavecut.github.io/ninfer-all/docs/ngram.html).
 
 #### `--ngram-min-match`
 

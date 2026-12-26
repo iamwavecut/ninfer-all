@@ -94,10 +94,16 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument(
             "Mistral 5 requires --spec mtp for --draft-min-p in [0,1]");
     }
-    if (mtp && spec.ngram_draft_tokens) {
+    if (mtp && spec.ngram_draft_tokens && !pipeline) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 uses MTP. For copy proposals, use --lookup-ngram. "
-                           "This model ignores --ngram-draft-tokens.");
+                           "This model ignores --ngram-draft-tokens without PP2.");
+    }
+    if (pipeline && spec.ngram_draft_tokens != 0 &&
+        (spec.ngram_draft_tokens > 63 || spec.ngram_min_match < 4 ||
+         spec.ngram_min_match > 64)) {
+        throw std::invalid_argument(
+            "Mistral 5 PP2 ngram drafting takes drafts 1..63 and match 4..64");
     }
     if (!options.max_context || options.max_context > context || options.rope_yarn ||
         options.rope_yarn_factor > 1 || options.rope_scaling_factor > 1) {
@@ -106,13 +112,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
     if (pipeline &&
         ((spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::Mtp) ||
-         spec.ngram_draft_tokens != 0 || spec.lookup_ngram != 0 ||
-         spec.lookup_draft_tokens != 0 || spec.automatic || options.kv_page_budget_mib != 0 ||
-         form == models::mistral5::KvForm::Index || options.structured_output ||
-         !options.lora_adapters.empty() || options.fast_prefill)) {
+         options.kv_page_budget_mib != 0 || form == models::mistral5::KvForm::Index ||
+         options.structured_output || !options.lora_adapters.empty() || options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 requires unpaged non-sealed KV without lookup, adapter or fast-prefill "
-            "options");
+            "Mistral 5 PP2 requires unpaged non-sealed KV without adapter, structured-output or "
+            "fast-prefill options");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
@@ -218,6 +222,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                  .media_preprocess_threads = options.media_preprocess_threads,
                                  .vision_max_merged_tokens = cells,
                                  .thinking_budget_message  = options.thinking_budget_message,
+                                 .ngram_sources_enabled = pipeline && spec.ngram_draft_tokens != 0,
                                  .steering                 = steering}),
         .executor           = nullptr,
         .capacity           = options.max_context,
@@ -232,11 +237,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
-    run.mtp_tokens    = spec.draft_tokens;
-    run.lookup_tokens = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
-                                      "Mistral 5")
-                            .rows;
-    run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
+    run.mtp_tokens      = spec.draft_tokens;
+    run.lookup_tokens   = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+                                        "Mistral 5")
+                              .rows;
+    run.ngram_tokens    = pipeline ? spec.ngram_draft_tokens : 0;
+    run.ngram_min_match = spec.ngram_min_match;
+    run.trail_rows = verification_rows(
+        run.sequences, std::max({run.lookup_tokens, run.mtp_tokens, run.ngram_tokens}));
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());

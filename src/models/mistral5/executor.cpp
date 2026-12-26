@@ -21,6 +21,7 @@
 #include "models/mistral5/pipeline_cache.h"
 #include "models/mistral5/pipeline_experts.h"
 #include "models/mistral5/pipeline_graph.h"
+#include "models/mistral5/pipeline_trail.h"
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/kv_cache_seal.h"
@@ -574,7 +575,8 @@ struct Core {
         sealed_kv    = options.kv_form == KvForm::Index;
         context_rows = options.max_context;
         if (sealed_kv) {
-            if (std::max(options.lookup_tokens, options.mtp_tokens) >= kSealedKVStoreColumns ||
+            if (std::max({options.lookup_tokens, options.mtp_tokens, options.ngram_tokens}) >=
+                    kSealedKVStoreColumns ||
                 options.prefill_chunk <= kSealedKVStoreColumns) {
                 throw std::invalid_argument("Mistral 5: a sealed cache takes verifications of up "
                                             "to 64 tokens and prompt chunks of more");
@@ -2362,18 +2364,12 @@ struct Core {
             throw std::logic_error("Mistral 5 pipeline trail has no rank-local storage");
         }
         const auto offset = part.trail.p - static_cast<std::byte*>(verification_trail.p);
-        const auto stride = static_cast<std::ptrdiff_t>(recurrent_bytes());
-        if (stride <= 0) { throw std::logic_error("Mistral 5 pipeline trail has zero stride"); }
-        if (offset < 0 || offset % stride != 0) {
-            throw std::logic_error("Mistral 5 pipeline trail is not row-aligned");
-        }
-        const auto rows         = static_cast<std::size_t>(offset / stride);
-        const auto child_offset = rows * next->recurrent_bytes();
-        if (child_offset > next->verification_trail.bytes ||
-            next->recurrent_bytes() > next->verification_trail.bytes - child_offset) {
-            throw std::logic_error("Mistral 5 pipeline trail exceeds the rank-local capacity");
-        }
-        return next->trail_at(child_offset);
+        if (offset < 0) { throw std::logic_error("Mistral 5 pipeline trail is out of range"); }
+        const auto layout = pipeline_trail_layout(
+            static_cast<std::size_t>(offset), recurrent_bytes(), verification_trail.bytes,
+            next->recurrent_bytes(), next->verification_trail.bytes,
+            part.n > 0 ? static_cast<std::size_t>(part.n - 1) : 0);
+        return next->trail_at(layout.offset);
     }
 
     PipelineCall make_pipeline_call(Parts parts) {
@@ -2565,6 +2561,9 @@ struct Core {
     }
 
     void prepare_verification(Indices slots, Indices widths) {
+        if (slots.size() != widths.size()) {
+            throw std::logic_error("Mistral 5 verification slot and width counts differ");
+        }
         std::size_t rows = 0;
         for (std::size_t i = 0; i < slots.size(); ++i) {
             auto& sequence = sequences.at(slots[i]);
@@ -3036,10 +3035,10 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
     if (pipeline &&
         (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
          options.kv_form == KvForm::Index || options.kv_page_budget_bytes ||
-         options.expert_parallel || options.holds || options.lookup_tokens ||
-         options.share_context || options.lora || options.fast_prefill)) {
+         options.expert_parallel || options.holds || options.share_context || options.lora ||
+         options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 requires unpaged non-sealed KV without lookup, LoRA or fast prefill");
+            "Mistral 5 PP2 requires unpaged non-sealed KV without LoRA or fast prefill");
     }
     if (m.flash) {
         impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
@@ -3259,7 +3258,8 @@ void Executor::warm_up() {
                 return out;
             };
             const int limit          = int(options().max_context);
-            const auto drafts        = std::max(options().lookup_tokens, options().mtp_tokens);
+            const auto drafts = std::max(
+                {options().lookup_tokens, options().mtp_tokens, options().ngram_tokens});
             const std::uint32_t most = std::min(drafts + 1, Run::kGraphTokens);
             const auto slots = std::min(p.sequences.size(), p.graphs.size());
             for (std::size_t i = 0; i < slots; ++i) {
