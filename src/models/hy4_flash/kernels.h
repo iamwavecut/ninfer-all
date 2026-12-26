@@ -7,6 +7,7 @@
 
 #include "core/expert_route_bias.h"
 #include "core/qtype.h"
+#include "core/weight.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
@@ -34,10 +35,11 @@ void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bflo
 // BF16 strided batched GEMM with FP32 output (row-major):
 // out[h][t][n] = sum_k a[t][h][k] * b[h][n][k]
 // (when a_token_stride == heads * k, b is [heads][n][k] row-major, out is [T][heads][n] row-major).
+// `b_by_input`: b is [heads][k][n] instead.
 void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                 int a_head_stride, int a_token_stride, const __nv_bfloat16* b,
                                 float* out, int out_head_stride, int out_token_stride,
-                                cudaStream_t stream);
+                                cudaStream_t stream, bool b_by_input = false);
 // h[t][s] = h[t][0] for s = 1..streams-1.
 void expand_streams(float* h, int tokens, int streams, int hidden, cudaStream_t stream);
 
@@ -95,7 +97,10 @@ void pack_absorbed_q(const float* q_abs, const float* q_pe, int tokens, int head
                      int qk_rope, __half* out_q, cudaStream_t stream);
 
 // KV latent post: rms_norm(kv_pe[:, :kv_lora], eps) * kv_norm + rotate(kv_pe[:, kv_lora:], pos)
-// written as F16 [kv_lora + qk_rope] into cache[seq][slot] (slot = pos % ring if ring > 0 else pos).
+// written as F16 [kv_lora + qk_rope] into cache[seq][slot] (slot = pos % ring if ring > 0 else
+// pos). With `basis` the normed latent is stored in that basis, where the rows of STQ key and value
+// matrices lie. The turn is orthogonal, so the attention's products of two such vectors are the
+// same.
 struct MlaKvPostArgs {
     const float* kv_pe = nullptr; // [T][kv_lora + qk_rope]
     int tokens = 0, kv_lora = 512, qk_rope = 64;
@@ -108,6 +113,7 @@ struct MlaKvPostArgs {
     std::int64_t seq_stride       = 0;       // elements (__half) between sequences
     const std::int32_t* sequences = nullptr; // null -> single `sequence`
     int sequence = 0, ring = 0;              // ring == 0 -> direct index by pos/slot
+    RpbhInput basis;                         // of kv_lora values; empty: as they are
 };
 void mla_kv_post(const MlaKvPostArgs& args, cudaStream_t stream);
 

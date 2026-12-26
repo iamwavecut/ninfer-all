@@ -8,6 +8,7 @@
 #include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/linear/stq/orbit_hadamard.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -387,6 +388,7 @@ __global__ void pack_absorbed_q_kernel(const float* __restrict__ q_abs,
     }
 }
 
+template <bool Turned>
 __global__ void mla_kv_post_kernel(MlaKvPostArgs a) {
     const int t = blockIdx.x;
     if (t >= a.tokens) { return; }
@@ -404,8 +406,33 @@ __global__ void mla_kv_post_kernel(MlaKvPostArgs a) {
     const int raw_slot  = a.slots ? a.slots[t] : pos;
     const int slot      = a.ring > 0 ? (raw_slot % a.ring) : raw_slot;
     __half* dst         = a.cache + std::int64_t(seq) * a.seq_stride + std::int64_t(slot) * lat_dim;
-    for (int i = threadIdx.x; i < a.kv_lora; i += blockDim.x) {
-        dst[i] = __float2half(src[i] * inv_rms * a.kv_norm[i]);
+    if constexpr (Turned) {
+        extern __shared__ float shared[]; // behind smem
+        float* values = shared;
+        float* turned = shared + a.kv_lora;
+        for (int i = threadIdx.x; i < a.kv_lora; i += blockDim.x) {
+            values[i] = src[i] * inv_rms * a.kv_norm[i];
+        }
+        const float unit = rsqrtf(float(a.basis.block));
+        for (int round = 0; round < a.basis.rounds; ++round) {
+            const std::int32_t* permutation = a.basis.permutation + std::int64_t(round) * a.kv_lora;
+            const std::int8_t* signs        = a.basis.signs + std::int64_t(round) * a.kv_lora;
+            __syncthreads();
+            for (int i = threadIdx.x; i < a.kv_lora; i += blockDim.x) {
+                turned[i] = values[permutation[i]] * float(signs[i]) * unit;
+            }
+            ops::detail::hadamard_blocks(turned, a.kv_lora, a.basis.block);
+            float* const last = values;
+            values            = turned;
+            turned            = last;
+        }
+        for (int i = threadIdx.x; i < a.kv_lora; i += blockDim.x) {
+            dst[i] = __float2half(values[i]);
+        }
+    } else {
+        for (int i = threadIdx.x; i < a.kv_lora; i += blockDim.x) {
+            dst[i] = __float2half(src[i] * inv_rms * a.kv_norm[i]);
+        }
     }
     const int pairs = a.qk_rope >> 1;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
@@ -1152,18 +1179,20 @@ void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bflo
 void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                 int a_head_stride, int a_token_stride, const __nv_bfloat16* b,
                                 float* out, int out_head_stride, int out_token_stride,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, bool b_by_input) {
     if (tokens <= 0 || heads <= 0) { return; }
-    // Column-major view: B_h is [k, n] (stored row-major [n, k] => OP_T, lda=k),
+    // Column-major view: B_h is [k, n] (stored row-major [n, k] => OP_T, lda=k), or with
+    // `b_by_input` [n, k] (row-major [k, n] => OP_N, lda=n),
     // A_h is [k, tokens] (lda=a_token_stride, strideA=a_head_stride),
     // C_h is [n, tokens] (ldc=out_token_stride, strideC=out_head_stride).
     const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
-    if (cublasGemmStridedBatchedEx(
-            blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, n, tokens, k, &alpha, b, CUDA_R_16BF, k,
-            std::int64_t(n) * k, a, CUDA_R_16BF, a_token_stride, a_head_stride, &beta, out,
-            CUDA_R_32F, out_token_stride, out_head_stride, heads, CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+    if (cublasGemmStridedBatchedEx(blas.handle(), b_by_input ? CUBLAS_OP_N : CUBLAS_OP_T,
+                                   CUBLAS_OP_N, n, tokens, k, &alpha, b, CUDA_R_16BF,
+                                   b_by_input ? n : k, std::int64_t(n) * k, a, CUDA_R_16BF,
+                                   a_token_stride, a_head_stride, &beta, out, CUDA_R_32F,
+                                   out_token_stride, out_head_stride, heads, CUBLAS_COMPUTE_32F,
+                                   CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasGemmStridedBatchedEx failed");
     }
 }
@@ -1263,7 +1292,12 @@ void pack_absorbed_q(const float* q_abs, const float* q_pe, int tokens, int head
 }
 
 void mla_kv_post(const MlaKvPostArgs& args, cudaStream_t stream) {
-    mla_kv_post_kernel<<<args.tokens, 256, 0, stream>>>(args);
+    if (args.basis.rounds > 0) {
+        const std::size_t shared = 2 * sizeof(float) * std::size_t(args.kv_lora);
+        mla_kv_post_kernel<true><<<args.tokens, 256, shared, stream>>>(args);
+    } else {
+        mla_kv_post_kernel<false><<<args.tokens, 256, 0, stream>>>(args);
+    }
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

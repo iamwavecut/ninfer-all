@@ -32,7 +32,8 @@ its first prefill step a request can reuse a longer prefix that another request 
   expert (`[3072, 1536]`).
 - **Engram:** 4 blocks at 0-based layers `[1, 11, 21, 31]` (`ngram_size = 3`, `heads_per_ngram = 8`,
   `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in the GGUF's
-  own rows (`Q4_0`, `IQ4_NL`, `Q8_0` and other blocks that fill a row, FP8 or BF16), read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
+  own rows (`Q4_0`, `IQ4_NL`, `Q8_0` and other blocks that fill a row, FP8 or BF16) or in OrbitQuant's
+  [rows of unequal length](#a-whole-model-from-orbitquant), read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
   The rows stay in the file by default, so prefer a `Q8_0` Engram shard where one is available; the
   4-bit ones are for machines short of disk space
   ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
@@ -188,6 +189,39 @@ STQ experts gain where the bus carries most misses and lose where the CPU comput
 21.2 ms against 29.3 with every miss copied, 7.7 against 4.4 with every miss on the CPU, and 8.4 to 8.9
 against 5.0 to 5.3 with the default share.
 
+### A whole model from OrbitQuant
+
+A calibration of the whole text model needs no GGUF. The recipe `hy4_flash_orbitquant` takes one folder:
+
+| Files | Contents |
+|---|---|
+| `experts-layer-NN.safetensors` | the routed experts, as [above](#stq-experts) |
+| `trunk-*.safetensors`, `embed.safetensors` | the other matrices, the output head and the token table: STQ tiles `NAME.codes_nR` of `R` bits per 16 weights (24, 28, 32, 40, 48, 64 or 80) and the rows' BF16 norms `NAME.norms` |
+| `engram-layer-N.safetensors` | the Engram table in [rows of unequal length](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#311-engram-rows-of-unequal-length) |
+| `rest.safetensors` | the other text tensors as the checkpoint has them |
+
+```bash
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_orbitquant \
+  --source orbitquant=/path/to/Hy4.1-flash-orbitquant \
+  --components text,engram --device cpu --out models/hy4.1-flash-stq.ninfer
+```
+
+`$hf` needs the checkpoint's `config.json`, tokenizer files, chat template and `generation_config.json`,
+no weights. `--components text` and `--components engram` write the model and its table as two
+artifacts. Tiles, norms, table rows and BF16 tensors are copied as they are.
+
+The multipliers of the n-gram hash are drawn from the seed in `config.json`, as the checkpoint's own
+code draws them, and the token map is the checkpoint's `lookup_table`. As there, a token past the map
+counts as the padding token, and the padding token owns no n-gram. The GGUFs map those tokens
+to themselves.
+
+The checkpoint's image encoder and draft layers stay out of the artifact: the engine has no code for
+either on this family.
+
+The attention keeps its latent keys and values in the rotated basis of `kv_b_proj`, so queries and sums
+are multiplied by its decoded rows without another rotation. The latents are not quantized, while a
+PyTorch model of the same files rounds them to INT8.
+
 ## Serving and Placements
 
 To change the number of routed experts per token, see
@@ -202,6 +236,10 @@ To change the number of routed experts per token, see
 # Two GPUs that hold the model together, routed experts divided, Engram in the model artifact.
 ./build/apps/ninfer-serve models/hy4-flash-q2km.ninfer \
   --tensor-parallel --devices 0,1 --max-context 32768
+
+# Two GPUs that divide the routed experts of host memory, where the experts do not fit them together.
+./build/apps/ninfer-serve models/hy4-flash-q2km.ninfer \
+  --tensor-parallel --devices 0,1 --expert-residency host --max-context 32768
 ```
 
 A prompt runs in chunks of 2,048 tokens, or of 1,024 or 512 where the device memory is short. With every
@@ -215,6 +253,12 @@ The span's residual streams and Engram rows, 822 MiB for 16,384 tokens with a Q4
 automatic expert cache while the span runs and go back to it for decoding; beside a fixed
 `--expert-cache-mib` they stay on the device, in at most half the memory left. The startup log names the
 span. It is one prompt step: other requests decode before and after it, not between its chunks.
+
+With `--tensor-parallel`, experts in host memory or files are divided too: each device serves a run of
+consecutive experts of every block from its own cache, over its own bus and with its own CPU threads
+([expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)). Without
+`--tensor-split` the shares follow each device's free memory and bus. On random three-layer models of
+every STQ width the logits equal one device's bit for bit.
 
 A chunk's length changes how its products round. In a prompt of more than 1,024 tokens the engine may keep a
 checkpoint. A chunk ends there with the experts on the devices, while host and disk experts move the
@@ -340,6 +384,48 @@ With the experts divided over two cards, in host memory and on disk, the model r
 probabilities for 18,672 prompt tokens, bit for bit. So it did for the 288 tokens of three greedy answers to
 short prompts, also with none, half or all of the experts that the cache lacked computed by the CPU. After
 a longer prompt the placements [may answer differently](#serving-and-placements).
+
+### Hy4.1-flash from OrbitQuant alone
+
+A [conversion without a GGUF](#a-whole-model-from-orbitquant) that is not published: experts of 1.5 to 3
+bits, 2.37 on average (44.2 GB), the other matrices and the token table in 5 bits (4.2 GB), and an Engram table
+in rows of unequal length. Its model takes 49.1 GB and its table 25.0 GB, against 45.4 and 35.6 GB of the
+published artifact. Measured on RTX 4090 cards (450 W, PCIe 4.0 x16, driver 595.99.02, CUDA 13.4) with two
+EPYC 7532 and 503 GB of RAM, December 26, 2026.
+
+The loss over 95 answers that the original model wrote (130,077 tokens), in nats a token, and how often the
+most likely token is the original's:
+
+| Model | Run by | Loss | Same first choice |
+|---|---|---:|---:|
+| Original | PyTorch | 0.3707 | |
+| This conversion | PyTorch | 0.4143 | 93.69 % |
+| This conversion, experts in host memory, on one card and on two | NInfer | 0.4148 | 93.51 % |
+
+NInfer and PyTorch choose the same first token at 97.60 % of the positions, and their losses differ by 0.043 a
+token in the mean of the absolute values. One card and two gave the same 154,954 log probabilities, bit for
+bit. PyTorch rounds the attention's latents to INT8, NInfer does not.
+
+One greedy request through `ninfer`, 256 tokens, `--max-context 66000 --spec none`; the lower and the higher of
+two runs, or one run:
+
+| Cards | Experts | Prompt | Model | First token | Prefill | Decode |
+|---:|---|---:|---|---:|---:|---:|
+| 1 | `host` | 4,089 | This conversion | 2.4 s | 1,680 to 1,690 tok/s | 40.1 to 40.4 tok/s |
+| 1 | `host` | 4,089 | Published | 2.3 to 2.4 s | 1,680 to 1,740 tok/s | 37.0 to 37.7 tok/s |
+| 1 | `host` | 63,989 | This conversion | 25.4 to 25.5 s | 2,510 to 2,520 tok/s | 35.8 to 37.9 tok/s |
+| 1 | `host` | 63,989 | Published | 24.3 to 25.8 s | 2,480 to 2,630 tok/s | 35.7 to 35.9 tok/s |
+| 2 | `host`, divided | 4,089 | This conversion | 2.5 s | 1,630 tok/s | 39.9 tok/s |
+| 2 | `host`, divided | 63,989 | This conversion | 26.2 s | 2,450 tok/s | 38.7 tok/s |
+| 2 | on the devices, divided | 4,089 | Published | 1.8 s | 2,220 tok/s | 52.8 tok/s |
+| 2 | on the devices, divided | 63,989 | Published | 23.3 s | 2,750 tok/s | 50.3 tok/s |
+
+Two 24 GB cards do not hold every expert of this conversion beside its state: a start with
+`--tensor-parallel` alone fails at 4,096 tokens of context already. With `--expert-residency host` their caches held
+17,992 of the 20,992 experts at 66,000 tokens and 16,543 at 262,144, where a prompt of 63,989 tokens decoded at
+38.5 tok/s. Nearly every block then still waits for a copy, so two cards decode no faster than one. A server's
+repeated request, whose experts the caches had seen, decoded at 39.4 to 41.7 tok/s. The process took 43 GiB of
+host memory in `ninfer` and 51 GiB in `ninfer-serve`; the table stays on disk.
 
 ## Drafts by context lookup
 

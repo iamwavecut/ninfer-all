@@ -19,21 +19,28 @@ AuxiliaryReplicas::AuxiliaryReplicas(std::span<const BoundWeight> bound, DeviceC
     for (const auto& weight : bound) {
         for (const auto& use : weight.uses) {
             for (const WeightId auxiliary : use.auxiliaries()) {
-                const BoundWeight& source = bound[auxiliary.index];
-                if (source.rank == weight.rank ||
-                    copies_.contains({auxiliary.index, weight.rank})) {
-                    continue;
-                }
-                const Tensor tensor = auxiliary_tensor(source);
-                RankBinding bind(device, weight.rank);
-                DeviceBuffer copy(tensor.bytes());
-                CUDA_CHECK(ninfer::copy_between_devices_and_wait(
-                    copy.p, device.rank(weight.rank).device, tensor.data,
-                    device.rank(source.rank).device, tensor.bytes()));
-                copies_.emplace(std::pair{auxiliary.index, weight.rank}, std::move(copy));
+                copy(bound, auxiliary, weight.rank, device);
             }
         }
     }
+}
+
+void AuxiliaryReplicas::add(std::span<const BoundWeight> bound, const RpbhUse& basis,
+                            std::size_t rank, DeviceContext& device) {
+    for (const WeightId table : basis.tables()) { copy(bound, table, rank, device); }
+}
+
+void AuxiliaryReplicas::copy(std::span<const BoundWeight> bound, WeightId id, std::size_t rank,
+                             DeviceContext& device) {
+    const BoundWeight& source = bound[id.index];
+    if (source.rank == rank || copies_.contains({id.index, rank})) { return; }
+    const Tensor tensor = auxiliary_tensor(source);
+    RankBinding bind(device, rank);
+    DeviceBuffer replica(tensor.bytes());
+    CUDA_CHECK(ninfer::copy_between_devices_and_wait(replica.p, device.rank(rank).device,
+                                                     tensor.data, device.rank(source.rank).device,
+                                                     tensor.bytes()));
+    copies_.emplace(std::pair{id.index, rank}, std::move(replica));
 }
 
 Tensor AuxiliaryReplicas::on_rank(std::span<const BoundWeight> bound, WeightId id,

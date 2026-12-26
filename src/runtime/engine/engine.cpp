@@ -107,9 +107,11 @@ EngineOptions with_family_context_cache(EngineOptions options) {
 }
 
 // The host token embedding is a load placement of Qwen3.5, of Flash-Next's family, of Mistral 5
-// Nano and of Muse Glimmer; the other families bind their own tables on the device, which `auto`
-// selects for them and for Flash-Next. Nano's 1.5 GiB table goes beside its host or disk experts,
-// whose device cache takes the memory, and Muse Glimmer's BF16 table of 2.5 GiB to the host.
+// Nano, of Muse Glimmer and of Hy4-Flash; the other families bind their own tables on the device,
+// which `auto` selects for them and for Flash-Next. Nano's 1.5 GiB table goes beside its host or
+// disk experts, whose device cache takes the memory, and Muse Glimmer's BF16 table of 2.5 GiB to
+// the host. Hy4-Flash's goes there beside such experts and where devices divide the experts: the
+// first of them also holds every other matrix, the caches and the workspace.
 EngineOptions with_family_embedding(EngineOptions options) {
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
@@ -118,13 +120,15 @@ EngineOptions with_family_embedding(EngineOptions options) {
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     const bool mistral5   = runtime::is_mistral5_artifact(options.artifact_path);
     const bool muse       = runtime::is_muse_glimmer_artifact(options.artifact_path);
+    const bool hy4        = runtime::is_hy4_flash_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
-        if (flash_next || mistral5 || muse) { return options; }
+        if (flash_next || mistral5 || muse || hy4) { return options; }
         throw std::invalid_argument(
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
-            "Qwen3.8-Flash-Next's family, Mistral 5 Nano and Muse Glimmer");
+            "Qwen3.8-Flash-Next's family, Mistral 5 Nano, Muse Glimmer and Hy4-Flash");
     }
-    const bool host = (mistral5 && options.expert_residency != ExpertResidency::Device) ||
+    const bool host = ((mistral5 || hy4) && options.expert_residency != ExpertResidency::Device) ||
+                      (hy4 && options.tensor_parallel) ||
                       (muse && runtime::muse_glimmer_host_embedding(options.artifact_path));
     options.embedding_residency = host ? EmbeddingResidency::Host : EmbeddingResidency::Device;
     return options;

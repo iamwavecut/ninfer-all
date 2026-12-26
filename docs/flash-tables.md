@@ -43,6 +43,9 @@ by default. For example, `--ngram-ram-mib 4096` enables a 4 GiB budget. For tabl
 4,294,967,295 rows, each tag holds both the row key and a storage index. New entries fill adjacent
 storage, and replacements reuse the evicted entry's space. Larger tables use the full tag for the
 row key and keep each entry at its slot. Both layouts use the same budget and replacement policy.
+Every residency holds the row index of a table of [rows of unequal
+length](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#311-engram-rows-of-unequal-length) in RAM, 69 bytes per 64 rows, and
+a budget covers it with the rows.
 
 The index and rows use demand-paged memory. Linux avoids huge pages here so a single short row
 does not fault 2 MiB. RSS depends on the pages touched. Buffered and mapped reads can also use the
@@ -178,12 +181,12 @@ fit in RAM.
 ## Another table of the same shape
 
 A model reads any n-gram table artifact of its hash constants, row count and row width, in any row
-format the runtime decodes (BF16, FP8 with an FP16 row scale, or a [GGUF block
+format the runtime decodes (BF16, FP8 with an FP16 row scale, a [GGUF block
 type](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats) whose blocks fill the row, the trellis-coded ones excepted):
 the table its `ngram` component names, or another one. The engine checks the table's shape against the model's
 configuration, not its values; for another table it warns at startup with both tables' formats and
 digests. A table of the same shape with other values starts too and degrades the output, as a wrong
-table would.
+table would. Hy4-Flash takes only the table its artifact names.
 
 Flash-Next's IQ4_NL table and [Edge0's](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) FP8 table are two quantizations of one BF16
 table, so each model family reads either. Over three of the HF checkpoint's 128 BF16 table shards

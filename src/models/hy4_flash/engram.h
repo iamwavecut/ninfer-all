@@ -1,7 +1,8 @@
 #pragma once
 
 // The Engram table and n-gram hasher of Tencent Hy4-Flash. Reuses qwen4_exp::NgramTableReader
-// for SSD/RAM/hot-row reads; ops::ngram_embed_rows decodes the rows in any format it supports.
+// for SSD/RAM/hot-row reads; ops::ngram_embed_rows decodes the rows in any format it supports, and
+// ops::ngram_embed_step_rows those of unequal length (kEngramSteps, docs/hy4-flash.md).
 
 #include "artifact/reader.h"
 #include "core/qtype.h"
@@ -14,13 +15,19 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::models::hy4_flash {
 
+// The stored format of a table whose rows differ in length.
+inline constexpr std::string_view kEngramSteps = "engram_steps_1";
+
 struct EngramTableSource {
     qwen4_exp::NgramTableLayout layout;
-    QType row_format = QType::GGUF_Q4_0;
+    QType row_format = QType::GGUF_Q4_0; // of rows of one length
+    // kEngramSteps: the ops::ngram_step_table of each Engram block, one after another.
+    std::vector<std::uint32_t> step_tables;
     std::optional<qwen4_exp::NgramProfile> hot_profile;
 };
 
