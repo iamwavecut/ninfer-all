@@ -5,7 +5,8 @@
 // runs what is left of the oldest batch on the calling thread too, waits for the rest and rethrows
 // its first failure. A pool made for several batches takes the next one while the last reads of the
 // one before are under way, so its threads do not wait for each batch's slowest read. Extra threads
-// read along while widen(true) holds: a drive wants more requests than copies from RAM do.
+// read along while widen(true) holds: a drive wants more requests than copies from RAM do. The
+// threads keep to the CPUs `cpus`, where given.
 
 #include <condition_variable>
 #include <cstddef>
@@ -22,7 +23,7 @@ class ReadPool {
 public:
     // The name says which pool a misuse came from; nothing reads it otherwise.
     explicit ReadPool(std::size_t threads, const char* name = "read pool", std::size_t batches = 1,
-                      std::size_t extra = 0);
+                      std::size_t extra = 0, std::vector<int> cpus = {});
     ~ReadPool();
     ReadPool(const ReadPool&)            = delete;
     ReadPool& operator=(const ReadPool&) = delete;
@@ -45,7 +46,7 @@ private:
         std::exception_ptr failure;
     };
 
-    void work(bool extra);
+    void work(bool extra, const std::vector<int>& cpus);
     // The oldest batch with reads not begun; none: null.
     [[nodiscard]] Batch* open();
     // Runs the batch's next read without the lock.

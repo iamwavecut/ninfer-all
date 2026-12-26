@@ -21,7 +21,7 @@ std::span<std::uint8_t> bytes_at(std::byte* at, std::size_t bytes) {
 } // namespace
 
 #ifdef _WIN32
-// An A3B IQ4 projection (544 or 576 KiB) fits in a single overlapped read.
+// An A3B IQ4 projection (544 or 576 KiB) fits in a single overlapped read of a wide call.
 const std::size_t ExpertReader::kPiece = 1ULL << 20;
 #else
 const std::size_t ExpertReader::kPiece = 512ULL << 10;

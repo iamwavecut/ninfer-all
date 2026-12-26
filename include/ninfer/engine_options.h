@@ -566,7 +566,7 @@ struct HybridExpertOptions {
     // GPU's bit for bit (GGUF and Qwen3.5/3.6 MoE experts), each call splits its misses by
     // measured CPU and bus times; Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
-    std::uint32_t cpu_threads = 0; // automatic (pool_cpu_count), or 1..256 within Windows affinity
+    std::uint32_t cpu_threads = 0; // automatic (cpu_spin_pool.h), or 1..256 within Windows affinity
     // GGUF banks: copy missing experts into device staging while the cached ones run (staged), or
     // let the expert kernels read host experts across the bus (mapped; host experts only).
     bool mapped_misses = false;

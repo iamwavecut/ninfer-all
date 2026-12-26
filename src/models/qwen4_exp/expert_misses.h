@@ -129,7 +129,7 @@ struct MissOptions {
     // Instead of a fixed share, each request gives the CPU the experts that make its copies and
     // its CPU products end soonest, by times fitted to the earlier requests.
     bool cpu_balance             = false;
-    std::uint32_t cpu_threads    = 0;    // 0: one per physical core (pool_cpu_count())
+    std::uint32_t cpu_threads    = 0; // 0: pool_cpu_count(), of disk experts file_pool_place()
     // Device staging per rank, two halves. Disk experts also take pinned file staging of two
     // halves, each the larger of a device half and a narrow call's every missing expert.
     std::uint64_t staging_bytes = 128ULL << 20;

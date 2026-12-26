@@ -521,7 +521,8 @@ struct ExpertDelivery::Impl {
         if (options.banks < 1 || options.banks > 2) {
             throw std::invalid_argument("expert delivery: one or two layer banks");
         }
-        bool disk = false, held = false; // `held`: some extent lies in host memory
+        // `held`: some extent lies in host memory; `in_memory`: some expert or extent does.
+        bool disk = false, held = false, in_memory = false;
         std::vector<std::uint64_t> largest, largest_tail;
         for (const auto& layer : specs) {
             expert_count += layer.experts.size();
@@ -562,6 +563,7 @@ struct ExpertDelivery::Impl {
                     largest_tail[b] = std::max(largest_tail[b], blob.zero_tail);
                     disk |= !blob.extents.empty();
                     for (const auto& extent : blob.extents) { held |= extent.memory != nullptr; }
+                    in_memory |= held || blob.pinned != nullptr;
                 }
                 for (const auto& alias : layer.aliases) {
                     if (alias.blob >= expert.size() || alias.offset >= expert[alias.blob].bytes) {
@@ -679,13 +681,19 @@ struct ExpertDelivery::Impl {
             layer.tables.fill();
             allocation.metadata_bytes += layer.tables.backing_bytes();
         }
+        FilePoolPlace place{options.cpu.threads != 0 ? options.cpu.threads : pool_cpu_count(), {}};
         if (disk) {
             part_bytes = aligned(std::max<std::uint64_t>(options.staging_bytes / kStagingParts, 256));
             const auto mirror = expert_mirror_files(paths, options.disk.mirror);
             artifact_files    = mirror.empty() ? 0 : paths.size();
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
-            files = std::make_unique<FileReadPool>(all);
+            // The CPU share computes from the bytes these threads read. Experts in host memory want
+            // every core.
+            if (options.cpu.products && !in_memory) {
+                place = file_pool_place(options.cpu.threads, options.cpu.first_core);
+            }
+            files = std::make_unique<FileReadPool>(all, place.readers);
             // Direct reads fill two parts of whole blocks and a round area that holds the largest
             // expert's covers; host staging is then unused.
             const std::uint64_t direct_part =
@@ -886,9 +894,7 @@ struct ExpertDelivery::Impl {
             products.fill();
             cpu_flag.fill();
             allocation.metadata_bytes += products.backing_bytes() + cpu_flag.backing_bytes();
-            pool = std::make_unique<CpuSpinPool>(
-                options.cpu.threads != 0 ? options.cpu.threads : pool_cpu_count(), true,
-                options.cpu.first_core);
+            pool = std::make_unique<CpuSpinPool>(place.threads, true, options.cpu.first_core);
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(max_experts * 4)));

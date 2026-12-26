@@ -1,15 +1,18 @@
 #include "core/read_pool.h"
 
+#include "core/cpu_spin_pool.h"
+
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace ninfer {
 
-ReadPool::ReadPool(std::size_t threads, const char* name, std::size_t batches, std::size_t extra)
+ReadPool::ReadPool(std::size_t threads, const char* name, std::size_t batches, std::size_t extra,
+                   std::vector<int> cpus)
     : threads_(threads), name_(name), most_(batches) {
     for (std::size_t i = 0; i < threads + extra; ++i) {
-        workers_.emplace_back([this, i] { work(i >= threads_); });
+        workers_.emplace_back([this, i, cpus] { work(i >= threads_, cpus); });
     }
 }
 
@@ -85,7 +88,8 @@ void ReadPool::take(Batch& batch, std::unique_lock<std::mutex>& lock) {
     if (--batch.remaining == 0) { done_.notify_all(); }
 }
 
-void ReadPool::work(bool extra) {
+void ReadPool::work(bool extra, const std::vector<int>& cpus) {
+    if (!cpus.empty()) { keep_on(cpus); }
     std::unique_lock lock(mutex_);
     for (;;) {
         Batch* batch = nullptr;

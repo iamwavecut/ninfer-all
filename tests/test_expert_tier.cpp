@@ -645,6 +645,53 @@ void pool() {
         }
     }
     require(!physical_core_cpus().empty(), "every machine has a core");
+    {
+        // Two dies of eight cores with two threads each.
+        const auto cache = [](long package, int from, int cores) {
+            CoreCache out{package, {}};
+            for (const int at : {from, from + 32}) {
+                for (int i = 0; i < cores; ++i) { out.cpus.push_back(at + i); }
+            }
+            return out;
+        };
+        const auto die = [&](int k, int cores) { return cache(0, k * cores, cores); };
+        const auto of  = [](std::initializer_list<CoreCache> caches, int cores) {
+            std::vector<CoreCache> out;
+            for (const auto& one : caches) { out.insert(out.end(), std::size_t(cores), one); }
+            return out;
+        };
+        const auto place = [](const std::vector<CoreCache>& caches, std::uint32_t threads,
+                              std::uint32_t first) {
+            const auto out = file_pool_place(caches, 14, threads, first);
+            return std::pair{out.threads, out.readers};
+        };
+        using Place     = std::pair<std::uint32_t, std::vector<int>>;
+        const auto dies = of({die(0, 8), die(1, 8)}, 8);
+        require(place(dies, 0, 0) == Place{8, die(0, 8).cpus} &&
+                    place(dies, 0, 8) == Place{8, die(1, 8).cpus},
+                "by default the workers and the readers stay under one cache");
+        require(place(dies, 6, 0) == Place{6, die(0, 8).cpus} &&
+                    place(dies, 12, 0) == Place{12, {}} && place(dies, 8, 4) == Place{8, {}},
+                "a given count stands, and workers under two caches leave the readers free");
+        const auto fours = of({die(0, 4), die(1, 4), die(2, 4), die(3, 4)}, 4);
+        require(place(fours, 0, 0) == Place{14, {}} && place(dies, 0, 3) == Place{14, {}} &&
+                    place(fours, 4, 0) == Place{4, die(0, 4).cpus},
+                "fewer cores than kCacheCores do not bound the default");
+        // Without second hardware threads the spinning workers leave the readers no CPU there.
+        const std::vector<int> low{0, 1, 2, 3, 4, 5, 6, 7}, high{8, 9, 10, 11, 12, 13, 14, 15};
+        const auto single = of({CoreCache{0, low}, CoreCache{0, high}}, 8);
+        require(place(single, 0, 0) == Place{8, {}} && place(single, 4, 0) == Place{4, low},
+                "readers beside spinning workers");
+        // One cache for each of two sockets, for all, unlike caches and none known.
+        for (const auto& caches :
+             {of({cache(0, 0, 8), cache(1, 8, 8)}, 8), of({die(0, 16)}, 16),
+              of({die(0, 8), CoreCache{0, {8, 9}}}, 8), of({CoreCache{}}, 16)}) {
+            require(place(caches, 0, 0) == Place{14, {}} && place(caches, 4, 0) == Place{4, {}},
+                    "no cache to keep to");
+        }
+        const auto here = file_pool_place(0);
+        require(here.threads >= 1 && here.threads <= pool_cpu_count(), "this machine's place");
+    }
     require(parse_cpu_list("0-3,8,10-11") == std::vector<int>{0, 1, 2, 3, 8, 10, 11} &&
                 parse_cpu_list("5") == std::vector<int>{5} && parse_cpu_list("").empty(),
             "a kernel CPU list names each of its CPUs");

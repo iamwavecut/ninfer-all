@@ -528,7 +528,7 @@ requests decode, so a call's products start without a wake-up; the thread that d
 left unpinned.
 
 The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
-have no second hardware thread. Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
+have no second hardware thread. With disk experts it stays [under one L3 cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#the-cpu-threads-and-the-processors-caches). Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
 device cache, one request without drafting, on an RTX 5090 D and a Core Ultra 7 270K Plus (24 cores
 without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs, where the default
 is 19 threads):
@@ -631,9 +631,11 @@ places the gate, up and down projections of each routed expert together when you
 For buffered Flash-Next expert reads, the engine splits each projection into requests of up to 512
 KiB, or 256 KiB while a drive serves them ([how disk experts are
 read](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read)).
-The reads of a decode call's missing experts, which other threads make, always take up to 512 KiB,
-or 1 MiB on Windows. Workers can read adjacent file ranges at the same time. Each request has its
-own file offset and destination in the staging buffer.
+While the page cache holds the experts, the CPU threads that compute also read a decode call's
+missing ones, in equal parts of 64 to 512 KiB (up to 1 MiB on Windows), so that every thread has
+work. From a drive they arrive by the same threads and parts as a prompt's. Workers can read
+adjacent file ranges at the same time. Each request has its own file offset and destination in the
+staging buffer.
 
 The experiment below also used parallel workers for the combined reads. Combining adjacent
 ranges into requests of up to 2 MiB left fewer independent requests for the workers.

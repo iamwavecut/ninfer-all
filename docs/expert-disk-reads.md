@@ -94,6 +94,58 @@ The Mistral 5 Nano rows are from release 2026-12-19.10;
 [its table](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) has the same
 requests with the experts in RAM.
 
+## The CPU threads and the processor's caches
+
+Processors with several dies or core groups, such as a Ryzen 9, a Threadripper or an EPYC, give each
+of them a last-level cache (L3) of its own. The threads that read an expert's bytes leave them in
+that cache, and the threads that [compute the CPU's
+share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share) read them
+again. With disk experts both therefore stay under one L3 cache where six or more cores share it: the
+default takes at most one thread for each of those cores, and the file threads run on the same cores
+and their second hardware threads. A given `--expert-cpu-threads` keeps its count, and the file
+threads stay beside it when it fits under one cache. Without second hardware threads they may run on
+any core.
+
+The limit does not apply to host experts that partly stay in the files, to several GPUs that have a
+CPU pool each (Mistral 5 Nano, DeepSeek-V4.1), or to a processor whose system does not number the
+cores of a cache side by side. Those keep the default for host experts.
+
+Decode tok/s after about 4,500 and 17,500 tokens, one greedy request without drafts,
+`--expert-cache-mib 2048`, the file in the page cache, 2026-12-26:
+
+| Processor and card | Model | Threads | 4,500 tokens | 17,500 tokens |
+|---|---|---|---:|---:|
+| Ryzen 9 9950X (2 dies of 8 cores), RTX 5080 | Qwen4-35B-A3B UD-IQ4_XS | 16, the earlier default | 69.4 to 71.1 | 68.4 |
+| | | 8 on one die (default) | 89.8 to 93.4 | 90.0 to 90.4 |
+| | | 6 on one die | 87.9 to 89.6 | 88.2 |
+| | | 4 on each die | 65.2 to 68.2 | 65.4 |
+| | Gemma 4 26B-A4B QAT Q4_0 | 16, the earlier default | 77.8 to 78.4 | 61.0 |
+| | | 8 on one die (default) | 83.5 to 84.6 | 64.0 |
+| EPYC 7443P (4 groups of 6 cores, a quota of 11.5 CPUs), RTX PRO 4000 | Qwen4-35B-A3B UD-IQ4_XS | 9, the earlier default | 48.4 to 49.8 | 46.1 to 46.3 |
+| | | 6 in one group (default) | 53.2 to 54.7 | 50.5 |
+| | | 5 in one group | 52.3 to 53.9 | 49.4 |
+| | | 8 | 49.3 to 50.5 | 47.0 |
+| | Gemma 4 26B-A4B QAT Q4_0 | 9, the earlier default | 39.8 to 45.6 | 39.5 |
+| | | 6 in one group (default) | 47.4 to 55.2 | 46.4 |
+| EPYC 7502 (8 groups of 4 cores, a quota of 30.7 CPUs), Tesla V100 | Qwen4-35B-A3B UD-IQ4_XS | 4 in one group | 32.0 to 32.3 | 31.8 |
+| | | 12 | 37.7 to 38.4 | 37.6 |
+| | | 24 (default) | 38.4 to 38.6 | 38.6 |
+| | Gemma 4 26B-A4B QAT Q4_0 | 4 in one group | 39.9 to 40.9 | 31.3 |
+| | | 24 (default) | 50.3 to 50.9 | 35.4 |
+
+Gemma's first token of 4,500 tokens came after 0.49 to 0.50 s instead of 0.56 to 0.58. The answers
+do not depend on the threads.
+
+Qwen3.8-Flash-Next and Qwen4-35B-A3B read a decode call's experts on the CPU threads while the page
+cache holds them, and hand the reads to the sixteen file threads when they come from a drive. With
+the file kept out of the page cache Qwen4-35B-A3B then decoded 20.6 to 21.2 tok/s after 4,500 tokens
+and 20.5 after 17,500 on the Ryzen, against 18.0 to 19.1 and 18.0 with 16 CPU threads that also
+read. Eight CPU threads that also read were slower still (16.8 to 17.8 and 17.0).
+
+Experts in host memory (`--expert-residency host`) keep a thread for each core: nothing writes them
+while the model runs, and on the Ryzen 8 and 16 threads were level (190.4 to 191.2 and 189.2 tok/s),
+while the EPYC 7502 decoded 98.5 tok/s with 24 and 82.4 with 8.
+
 ## A second drive: `--expert-mirror DIR`
 
 `DIR` holds a copy of each of the artifact's files, under the same file name, on another drive.
