@@ -43,13 +43,24 @@ using ExpertOwners = std::vector<std::vector<std::vector<std::uint32_t>>>;
 // split_shares gives them). Without `counts`: experts [ends[r], ends[r + 1]). With a routing
 // profile's counts (counts[layer][expert], one row per layer): each layer's experts ranked by count,
 // the higher id after on a tie, dealt in rank order, so rank 0 holds the layer's most routed.
+// With the experts' sizes (bytes[layer][expert]) the shares are of each layer's bytes instead: a
+// rank takes the experts, in the same order, whose bytes come nearest to its share, which is the
+// same count where a layer's experts are equal.
 [[nodiscard]] ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,
                                          std::span<const std::uint64_t> ends,
-                                         std::span<const std::vector<std::uint64_t>> counts);
+                                         std::span<const std::vector<std::uint64_t>> counts,
+                                         std::span<const std::vector<std::uint64_t>> bytes = {});
+
+// The stored bytes of each of a layer's `experts` experts in the parameters `names`, each of which
+// holds every expert's rows in order, in objects of one format or of several.
+[[nodiscard]] std::vector<std::uint64_t> expert_bytes(const artifact::Reader& reader,
+                                                      std::span<const std::string> names,
+                                                      std::uint32_t experts);
 
 // The ranks' experts for the startup line: "0-25, 26-127" for runs of consecutive experts, else
 // each rank's count a layer and the share of the profile's routes it holds ("26 (51.3% of the
-// profile's routes), 102 (48.7%)").
+// profile's routes), 102 (48.7%)"), or without a profile the counts alone ("60 to 66, 62 to 68 a
+// block").
 [[nodiscard]] std::string describe_expert_owners(
     const ExpertOwners& owners, std::span<const std::vector<std::uint64_t>> counts);
 

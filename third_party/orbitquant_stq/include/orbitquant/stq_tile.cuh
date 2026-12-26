@@ -12,6 +12,11 @@
 
 namespace orbitquant::stq::cuda {
 
+// 1024 * int8_factor as binary16: 47648 for 46.545, 32768 for 32.
+__host__ __device__ constexpr unsigned short code_factor(int bits) {
+  return bits == 2 || bits == 24 || bits == 28 ? 0x79D1 : 0x7800;
+}
+
 // round(4096 * int8_factor * (binary16 sum of the halves of a hash)) as the low byte of the result:
 // 384 + n / 4 has the integer n in the low bits of its mantissa. With these binary16 factors the
 // codes are those of decode_window for every window. The FP16 units pick the halves of a register
@@ -19,8 +24,7 @@ namespace orbitquant::stq::cuda {
 // rearranged first.
 template <int kBits>
 __device__ __forceinline__ unsigned short code_of(std::uint32_t hash) {
-  constexpr unsigned short kFactor = kBits == 2 ? 0x79D1 : 0x7800;  // 47648, 32768
-  constexpr unsigned short kRound = 0x5E00;                         // 384
+  constexpr unsigned short kFactor = code_factor(kBits), kRound = 0x5E00;  // 384
   unsigned short low, high, value;
   asm("mov.b32 {%0, %1}, %2;" : "=h"(low), "=h"(high) : "r"(hash));
   asm("add.rn.f16 %0, %1, %2;" : "=h"(value) : "h"(low), "h"(high));
@@ -61,11 +65,12 @@ __device__ __forceinline__ void slot_hashes(std::uint32_t bits, int late,
   constexpr Codebook c = codebook_constants(kBits);
 #pragma unroll
   for (int i = 0; i < 4; i += f.values_per_window) {
-    const int shift = (3 - i) / f.values_per_window * f.fresh_bits() + late;
+    // From an even window to the odd one after it: 4 bits at 1.75 bits too.
+    const int shift = (3 - i) / f.values_per_window * f.fresh_bits(1) + late;
     const std::uint32_t hash = window_at<kBits>(bits, shift) * c.multiplier;
     hashes[i] = hash & c.masks[0];
     if constexpr (f.values_per_window == 2) {
-      hashes[i + 1] = __funnelshift_l(hash, hash, 3) & c.masks[1];
+      hashes[i + 1] = __funnelshift_l(hash, hash, c.turn) & c.masks[1];
     }
   }
 }
@@ -74,13 +79,15 @@ __device__ __forceinline__ void slot_hashes(std::uint32_t bits, int late,
 // lane / 4 and lane / 4 + 8 for the inputs i, i + 1, i + 8 and i + 9 with i = 2 * (lane % 4).
 template <int kBits>
 struct LaneWindow {
+  static_assert(supported(kBits), "STQ has no such width");
   int first, second, offset;
 
   __device__ __forceinline__ explicit LaneWindow(int lane) {
     constexpr int kWords = format(kBits).tile_words(), kTotal = 32 * kWords;
-    // 32 bits hold the windows of four slots, at 2 bits those of all eight.
-    constexpr int kSpan = kBits == 2 ? 32 : kBits == 3 ? 39 : 48;
-    const int start = (lane * 8 * kBits + 8 * kBits - kSpan + kTotal) % kTotal;
+    constexpr int kLaneBits = format(kBits).rate() / 2;
+    // 32 bits hold the windows of four slots, up to 2.5 bits those of all eight.
+    constexpr int kSpan = kBits == 3 ? 39 : kBits == 4 ? 48 : 32;
+    const int start = (lane * kLaneBits + kLaneBits - kSpan + kTotal) % kTotal;
     first = start / 32;
     second = first + 1 == kWords ? 0 : first + 1;
     offset = start % 32;
@@ -98,11 +105,11 @@ struct LaneWindow {
       slot_hashes<4>(words.y, 0, high);
     } else {
       const std::uint32_t bits = __funnelshift_l(words.y, words.x, offset);
-      slot_hashes<kBits>(bits, kBits == 2 ? 8 : 5, low);
-      if constexpr (kBits == 2) {
-        slot_hashes<2>(bits, 0, high);
-      } else {
+      slot_hashes<kBits>(bits, kBits == 3 ? 5 : format(kBits).rate() / 4, low);
+      if constexpr (kBits == 3) {
         slot_hashes<3>(__funnelshift_lc(words.y, words.x, offset + 7), 0, high);
+      } else {
+        slot_hashes<kBits>(bits, 0, high);
       }
     }
   }
@@ -126,14 +133,16 @@ struct LaneWindow {
 // capability 7.5 decodes as LaneWindow does.
 template <int kBits>
 struct WarpWindow : LaneWindow<kBits> {
+  // Tensor cores do not round the sum of the halves before they scale it. At 3 and 4 bits the codes
+  // are the same, the other widths scale in a second step.
+  static constexpr bool kScaleLater = format(kBits).values_per_window == 2;
   std::uint32_t even, odd;  // the lane's part of the second operand
 
   // The first operand holds the four hashes of a result in its columns 2 * p, 2 * p + 1, 2 * p + 8
   // and 2 * p + 9, with p = lane % 4. Column 2 * p of the product adds up the first two of these
   // columns, column 2 * p + 1 the last two.
   __device__ __forceinline__ explicit WarpWindow(int lane) : LaneWindow<kBits>(lane) {
-    // 32768, or 1 at 2 bits, where scaling in the same step would round other codes.
-    constexpr std::uint32_t kFactors = kBits == 2 ? 0x3C003C00 : 0x78007800;
+    constexpr std::uint32_t kFactors = kScaleLater ? 0x3C003C00 : 0x10001u * code_factor(kBits);
     const int column = lane / 4, first = lane % 4 * 2;
     even = column == first ? kFactors : 0;
     odd = column == first + 1 ? kFactors : 0;
@@ -154,7 +163,7 @@ struct WarpWindow : LaneWindow<kBits> {
 
  private:
   __device__ __forceinline__ std::uint32_t four_codes(const std::uint32_t (&hashes)[4]) const {
-    constexpr std::uint32_t kRound = kBits == 2 ? 0 : 0x5E005E00;  // 384 as in code_of
+    constexpr std::uint32_t kRound = kScaleLater ? 0 : 0x5E005E00;  // 384 as in code_of
     std::uint32_t first, second;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, "
@@ -170,16 +179,18 @@ struct WarpWindow : LaneWindow<kBits> {
         : "+r"(first), "+r"(second)
         : "r"(hashes[1]), "r"(hashes[3]), "r"(odd));
 #endif
-    if constexpr (kBits == 2) {
+    if constexpr (kScaleLater) {
       first = scale_two(first);
       second = scale_two(second);
     }
     return __byte_perm(first, second, 0x6420);
   }
 
-  // The last step of code_of<2> for the two halves of `sums`.
+  // The last step of code_of for the two halves of `sums`.
   __device__ __forceinline__ static std::uint32_t scale_two(std::uint32_t sums) {
-    asm("fma.rn.f16x2 %0, %0, %1, %2;" : "+r"(sums) : "r"(0x79D179D1), "r"(0x5E005E00));
+    asm("fma.rn.f16x2 %0, %0, %1, %2;"
+        : "+r"(sums)
+        : "r"(0x10001u * code_factor(kBits)), "r"(0x5E005E00));
     return sums;
   }
 };

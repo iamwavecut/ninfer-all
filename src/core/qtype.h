@@ -100,9 +100,10 @@ enum class QType : std::uint16_t {
     GGUF_TQP5  = 46,
     GGUF_TQP6  = 47,
     GGUF_TQP7  = 48,
-    // OrbitQuant's STQ weights (TrellisTiles only): 16 x 16 tiles of 2, 3 or 4 bits a weight whose
+    // OrbitQuant's STQ weights (TrellisTiles only): 16 x 16 tiles of 1.5 to 4 bits a weight whose
     // trellis windows hash to unit-variance values (orbitquant/stq_format.h), times one BF16 norm
     // per row over sqrt(K). They multiply an input in the matrix's own rotated basis (RpbhInput).
+    // STQ1_5, STQ1_75 and STQ2_5 below are the widths that only routed experts have.
     STQ2_ROW_BF16 = 49,
     STQ3_ROW_BF16 = 50,
     STQ4_ROW_BF16 = 51,
@@ -117,16 +118,36 @@ enum class QType : std::uint16_t {
     // One bank mixes experts of both (ops::GgufExpertTable).
     GGUF_T3_2 = 54,
     GGUF_P5_1 = 55,
+    STQ1_5_ROW_BF16  = 56,
+    STQ1_75_ROW_BF16 = 57,
+    STQ2_5_ROW_BF16  = 58,
 };
 
-// Bits a weight of an STQ format; 0 for every other one.
-[[nodiscard]] constexpr int stq_bits(QType format) {
-    return format >= QType::STQ2_ROW_BF16 && format <= QType::STQ4_ROW_BF16
-               ? int(format) - int(QType::STQ2_ROW_BF16) + 2
-               : 0;
+// Bits per 16 weights of an STQ format; 0 for every other one.
+[[nodiscard]] constexpr int stq_rate(QType format) {
+    switch (format) {
+    case QType::STQ1_5_ROW_BF16: return 24;
+    case QType::STQ1_75_ROW_BF16: return 28;
+    case QType::STQ2_ROW_BF16: return 32;
+    case QType::STQ2_5_ROW_BF16: return 40;
+    case QType::STQ3_ROW_BF16: return 48;
+    case QType::STQ4_ROW_BF16: return 64;
+    default: return 0;
+    }
 }
 
-[[nodiscard]] constexpr bool is_stq(QType format) { return stq_bits(format) != 0; }
+[[nodiscard]] constexpr bool is_stq(QType format) { return stq_rate(format) != 0; }
+
+// The library's name of an STQ format's width (`bits` of orbitquant::stq): bits a weight, or for a
+// fraction bits per 16 weights.
+[[nodiscard]] constexpr int stq_width(QType format) {
+    return stq_rate(format) % 16 == 0 ? stq_rate(format) / 16 : stq_rate(format);
+}
+
+// The share of a row of k values in the tiles of its 16 rows.
+[[nodiscard]] constexpr std::int64_t stq_row_bytes(QType format, std::int64_t k) {
+    return k * stq_rate(format) / 128;
+}
 
 [[nodiscard]] constexpr bool is_fractional_q4(QType q) {
     return q == QType::FRACTIONAL_Q4_G256 || q == QType::FRACTIONAL_Q4_G256_MMA;

@@ -20,6 +20,23 @@ struct Search {
   static constexpr int kFresh = kFormat.fresh_bits(), kWindow = kFormat.window_bits;
   static constexpr int kPrefixes = 1 << (kWindow - kFresh), kSteps = kFormat.steps();
   static constexpr int kValues = kFormat.values_per_window;
+  // 1.75 bits: 8192 costs before a step of 3 bits, 4096 before one of 4 bits. Two such buffers fill
+  // the shared memory; the targets and the path go to unused room behind the choices.
+  static constexpr bool kTurns = kFormat.fresh_bits(1) != kFresh;
+  // 1.5 bits: 8192 costs before every step. Two buffers do not fit, so the steps run in place.
+  static constexpr bool kInPlace = kPrefixes > 4096 && !kTurns;
+
+  __device__ static constexpr int fresh(int step) {
+    return kTurns ? kFresh + (step & 1) : kFresh;
+  }
+
+  // Where the cost of a prefix is before step `k` of a pass in place: a step reads the prefixes
+  // (b << kWindow - 2 * kFresh) | q and writes (q << kFresh) | r, the same bits rotated by kFresh.
+  __device__ static int place(int prefix, int k) {
+    constexpr int kBitsOfPrefix = kWindow - kFresh;
+    const int turn = (k * kFresh) % kBitsOfPrefix;
+    return ((prefix >> turn) | (prefix << (kBitsOfPrefix - turn))) & (kPrefixes - 1);
+  }
 
   __device__ static float distance(std::uint32_t window, float x0, float x1) {
     const float d0 = decode_window(kFormat, window, 0) - x0;
@@ -28,8 +45,9 @@ struct Search {
     return d0 * d0 + d1 * d1;
   }
 
-  // Runs `count` steps from `first`; `closing` >= 0 pins the window right before the first step
-  // and at the last one. Leaves the windows in `path`, which thread 0 alone writes and reads.
+  // Runs `count` steps from `first`, an even one; `closing` >= 0 pins the window right before the
+  // first step and at the last one. Leaves the windows in `path`, which thread 0 alone writes and
+  // reads.
   __device__ static void run(const float* targets, int first, int count, int closing, float* cost,
                              float* next, float* reduce_cost, int* reduce_window,
                              std::uint8_t* choices, std::uint32_t* path) {
@@ -41,12 +59,37 @@ struct Search {
     for (int k = 0; k + 1 < count; ++k) {
       const float* x = targets + ((first + k) % kSteps) * kValues;
       const float x0 = x[0], x1 = x[kValues - 1];
-      for (int p = thread; p < kPrefixes; p += kThreads) {
+      if constexpr (kInPlace) {
+        constexpr int kBranches = 1 << kFresh, kRest = kPrefixes >> kFresh;
+        for (int q = thread; q < kRest; q += kThreads) {
+          float before[kBranches];
+          for (int b = 0; b < kBranches; ++b) before[b] = cost[place(b * kRest + q, k)];
+          for (int r = 0; r < kBranches; ++r) {
+            const int p = (q << kFresh) | r;
+            float best = 1e30f;
+            int choice = 0;
+            for (int b = 0; b < kBranches; ++b) {
+              const std::uint32_t window = (std::uint32_t(b) << (kWindow - kFresh)) | p;
+              const float total = before[b] + distance(window, x0, x1);
+              if (total < best) {
+                best = total;
+                choice = b;
+              }
+            }
+            cost[place(r * kRest + q, k)] = best;
+            choices[k * kPrefixes + p] = std::uint8_t(choice);
+          }
+        }
+        __syncthreads();
+        continue;
+      }
+      const int now = fresh(first + k), then = fresh(first + k + 1);
+      for (int p = thread; p < (1 << (kWindow - then)); p += kThreads) {
         float best = 1e30f;
         int choice = 0;
-        for (int b = 0; b < (1 << kFresh); ++b) {
-          const std::uint32_t window = (std::uint32_t(b) << (kWindow - kFresh)) | p;
-          const float total = cost[window >> kFresh] + distance(window, x0, x1);
+        for (int b = 0; b < (1 << then); ++b) {
+          const std::uint32_t window = (std::uint32_t(b) << (kWindow - then)) | p;
+          const float total = cost[window >> now] + distance(window, x0, x1);
           if (total < best) {
             best = total;
             choice = b;
@@ -66,7 +109,8 @@ struct Search {
       float best = 1e30f;
       int best_window = 0;
       for (int w = thread; w < (1 << kWindow); w += kThreads) {
-        const float total = cost[w >> kFresh] + distance(w, x0, x1);
+        const int from = kInPlace ? place(w >> kFresh, count - 1) : w >> fresh(first + count - 1);
+        const float total = cost[from] + distance(w, x0, x1);
         if (total < best) {
           best = total;
           best_window = w;
@@ -89,8 +133,9 @@ struct Search {
       std::uint32_t window = std::uint32_t(closing);
       path[count - 1] = window;
       for (int k = count - 2; k >= 0; --k) {
-        const std::uint32_t prefix = window >> kFresh;
-        window = (std::uint32_t(choices[k * kPrefixes + prefix]) << (kWindow - kFresh)) | prefix;
+        const int then = fresh(first + k + 1);
+        const std::uint32_t prefix = window >> then;
+        window = (std::uint32_t(choices[k * kPrefixes + prefix]) << (kWindow - then)) | prefix;
         path[k] = window;
       }
     }
@@ -103,34 +148,41 @@ __global__ void encode_kernel(const float* weight, std::int64_t stride, std::int
                               std::int64_t columns, std::int64_t first_tile, bool output_major,
                               float inverse_scale, std::uint32_t* packed, std::uint8_t* choices) {
   using S = Search<kBits>;
-  __shared__ float cost[S::kPrefixes], next[S::kPrefixes], targets[kTileValues];
+  constexpr int kLeast = 2 * kThreads, kCosts = S::kPrefixes < kLeast ? kLeast : S::kPrefixes;
+  __shared__ float cost[kCosts], next[S::kInPlace ? kLeast : S::kTurns ? kCosts / 2 : kCosts];
+  __shared__ float shared_targets[S::kTurns ? 1 : kTileValues];
+  float* reduce = S::kInPlace ? next : cost;
   // The closing reduction reuses `next`, which its pass no longer needs.
-  static_assert(S::kPrefixes >= 2 * kThreads);
-  __shared__ std::uint32_t path[S::kSteps];
+  __shared__ std::uint32_t shared_path[S::kTurns ? 1 : S::kSteps];
   const std::int64_t tile = first_tile + blockIdx.x;
   const std::int64_t output = tile / columns, input = tile % columns;
   const int thread = threadIdx.x;
+  std::uint8_t* tile_choices = choices + std::size_t(blockIdx.x) * S::kSteps * S::kPrefixes;
+  // The last step of a pass has no choices.
+  auto* spare = reinterpret_cast<float*>(tile_choices + (S::kSteps - 1) * S::kPrefixes);
+  float* targets = S::kTurns ? spare : shared_targets;
+  auto* path = S::kTurns ? reinterpret_cast<std::uint32_t*>(spare + kTileValues) : shared_path;
   if (thread < kTileValues) {
     targets[thread] = weight[(output * kTile + slot_output(thread)) * stride + input * kTile +
                              slot_input(thread)] *
                       inverse_scale;
   }
-  std::uint8_t* tile_choices = choices + std::size_t(blockIdx.x) * S::kSteps * S::kPrefixes;
   constexpr int kMargin = kClosingValues / S::kValues;
   // 2 * kMargin - 1 buffer swaps leave the last costs in `next`, so the reduction takes `cost`.
   static_assert((2 * kMargin - 1) % 2 == 1);
-  S::run(targets, S::kSteps - kMargin, 2 * kMargin, -1, cost, next, cost,
-         reinterpret_cast<int*>(cost + kThreads), tile_choices, path);
+  S::run(targets, S::kSteps - kMargin, 2 * kMargin, -1, cost, next, reduce,
+         reinterpret_cast<int*>(reduce + kThreads), tile_choices, path);
   const int closing = int(path[kMargin - 1]);
   __syncthreads();
   S::run(targets, 0, S::kSteps, closing, cost, next, nullptr, nullptr, tile_choices, path);
   constexpr int kWords = S::kFormat.tile_words();
   if (thread < kWords) {
-    // Bit `at` of the stream is bit (at % kFresh) of step at / kFresh, oldest first.
+    // Bit `at` of the stream belongs to the step that ends after it, oldest first.
     std::uint32_t word = 0;
     for (int bit = 0; bit < 32; ++bit) {
       const int at = 32 * thread + bit;
-      word = (word << 1) | ((path[at / S::kFresh] >> (S::kFresh - 1 - at % S::kFresh)) & 1u);
+      const int step = S::kTurns ? at / 7 * 2 + (at % 7 >= 3) : at / S::kFresh;
+      word = (word << 1) | ((path[step] >> (format(kBits).end(step) - 1 - at)) & 1u);
     }
     const std::int64_t index = output_major ? tile : input * rows + output;
     packed[index * kWords + thread] = word;

@@ -375,6 +375,7 @@ __global__ void __launch_bounds__(kRowWarps * 64, 8 / kRowWarps) staged_product_
     const uint4* __restrict__ x, Tiles tiles, int first_row, Epilogue epilogue) {
   constexpr int kBandWarps = 2, kWarps = kRowWarps * kBandWarps, kOctets = 8, kWarpBands = 2;
   constexpr int kBands = kBandWarps * kWarpBands, kUnits = format(kBits).tile_words() / 4;
+  static_assert(format(kBits).tile_words() % 4 == 0, "tiles of 1.75 bits are no whole uint4");
   constexpr int kRowOctets = kRowWarps * kOctets;
   __shared__ uint4 raw[2][kBands][kGroupTiles][kUnits];
   __shared__ uint4 inputs[2][kRowOctets][32];

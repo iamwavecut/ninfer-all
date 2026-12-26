@@ -134,6 +134,12 @@ public:
 
     [[nodiscard]] WeightUseId use(WeightId id, std::string_view input) const;
 
+    // The input basis that `name`'s Use of `input` brings, `width` values wide; none where it brings
+    // no RPBH tables. For a matrix that no parameter() or piece() binds, such as routed experts
+    // that are streamed.
+    [[nodiscard]] std::optional<RpbhUse> input_basis(const std::string& name,
+                                                     const std::string& input, std::uint64_t width);
+
     // Requests that every stored object behind a parameter be materialized in `target` instead
     // (see artifact/transcode.h). Returns false, leaving the objects alone, when they already
     // store `target`; throws std::invalid_argument when they are not transcodable Q8.

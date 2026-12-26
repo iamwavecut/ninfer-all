@@ -20,22 +20,7 @@ Model::Model(Config config, LoadOptions options, ModelWeights weights,
 Model::~Model() = default;
 
 RpbhInput Model::rpbh_input(const WeightUse& use, std::size_t rank) const {
-    if (!use.rpbh) { return {}; }
-    const RpbhUse& basis = *use.rpbh;
-    const auto table     = [&](WeightId id) { return replicas_.on_rank(bound_, id, rank).data; };
-    RpbhInput out;
-    out.permutation = static_cast<const std::int32_t*>(table(basis.permutation));
-    out.signs       = static_cast<const std::int8_t*>(table(basis.signs));
-    out.rounds      = basis.rounds;
-    out.block       = basis.block;
-    if (basis.codebook) {
-        out.boundaries = static_cast<const float*>(table(*basis.codebook));
-        out.codes      = static_cast<const std::int8_t*>(table(*basis.codes));
-        out.levels     = basis.levels;
-        out.code_scale = basis.code_scale;
-        out.eps        = basis.eps;
-    }
-    return out;
+    return use.rpbh ? replicas_.rpbh_input(bound_, *use.rpbh, rank) : RpbhInput{};
 }
 
 ops::WeightInput Model::input(WeightUseId id) const {

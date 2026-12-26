@@ -201,6 +201,9 @@ The recipe takes one or two rotation rounds, and INT8 activations with one scale
 with `outlier_channels`. Several GPUs can take whole layers of such a model (`--devices`);
 `--tensor-parallel` is refused, because the rotation mixes all columns of a matrix.
 
+`hy4_flash_gguf` takes the routed experts of an OrbitQuant calibration as the source `experts`
+([STQ experts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#stq-experts)).
+
 `qwen3_8_27b_q6` differs from `qwen3_8_27b` in one place: the MLP gate and up projections carry Q6
 instead of Q4. Those two parameters are 43% of the text weights, and at 4.25 bits per weight Q4
 leaves precision unused there (11.5% relative weight error against 2.6% for Q6 at 6.25 bits per

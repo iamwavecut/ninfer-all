@@ -41,6 +41,13 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
 
     add("moe_route/bf16/2048", {"two_columns"});
     add("moe_route/bf16/2560", {"two_columns"});
+    // Routed experts over STQ rows (ops/moe_experts/stq_rows.h) per call width in pairs: the
+    // kernel of a few pairs against the one that decodes the rows once for 64.
+    if (pre_turing) {
+        add("moe_stq_rows", {"simt", "wide"});
+    } else {
+        add("moe_stq_rows", {"simt", "mma"});
+    }
     add("gguf_projection/q5_k/12288x2048", {"static_k"});
     for (const auto& shape : ops::gguf::kQ8Projections) {
         add(std::string(shape.key), {"static_k", "aligned_r2", "aligned_r4"});

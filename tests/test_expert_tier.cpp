@@ -134,26 +134,44 @@ void tier_admission() {
     for (std::int32_t e = 0; e < 4; ++e) { tier.set(0, e, State::Held); }
     tier.route(0, std::vector<std::int32_t>{0, 0, 0, 1, 2, 2});
     std::vector<unsigned char> busy(8, 0);
-    require(tier.admission_victim(0, busy).expert < 0, "no order before the first pass ends");
+    require(tier.admission_victim(0, 0, busy).expert < 0, "no order before the first pass ends");
     require(tier.end_pass().empty(), "every = 0 runs no rounds");
     // Coldest first: 3 (0 routes), 1 (1), 2 (2), 0 (3), all of one age.
-    require(tier.admission_victim(0, busy).expert == 3, "the coldest expert leaves");
+    require(tier.admission_victim(0, 0, busy).expert == 3, "the coldest expert leaves");
     busy[3] = 1;
-    require(tier.admission_victim(0, busy).expert == 1,
+    require(tier.admission_victim(0, 0, busy).expert == 1,
             "the coldest expert the call does not route leaves");
     tier.set(0, 1, State::Out);
-    require(tier.admission_victim(0, busy).expert == 2, "an expert that left is not offered again");
+    require(tier.admission_victim(0, 0, busy).expert == 2, "an expert that left is not offered again");
     tier.set(0, 2, State::Out);
     busy[0] = 1;
-    require(tier.admission_victim(0, busy).expert < 0, "a call that holds every slot takes none");
+    require(tier.admission_victim(0, 0, busy).expert < 0, "a call that holds every slot takes none");
     require(tier.end_pass().empty(), "a pass ends");
     std::fill(busy.begin(), busy.end(), 0);
     // Expert 0 scores 3 / 3 by now; expert 3, routed twice since the pass began, 2.
-    require(tier.admission_victim(0, busy).expert == 3, "an unrouted expert is the coldest");
+    require(tier.admission_victim(0, 0, busy).expert == 3, "an unrouted expert is the coldest");
     tier.route(0, std::vector<std::int32_t>{3, 3});
-    require(tier.admission_victim(0, busy).expert == 0, "a scan passes an expert routed since");
+    require(tier.admission_victim(0, 0, busy).expert == 0, "a scan passes an expert routed since");
     tier.route(0, 0, 1);
-    require(tier.admission_victim(0, busy).expert == 3, "of experts routed since, the coldest");
+    require(tier.admission_victim(0, 0, busy).expert == 3, "of experts routed since, the coldest");
+
+    // A layer's experts in two pools: a miss takes a slot of its own pool.
+    ExpertTier sized({{0, 1, 0, 1}, {1, 1, 0, 0}}, plain(1));
+    for (std::int32_t e = 0; e < 2; ++e) {
+        sized.set(0, e, State::Held);
+        sized.set(1, e, State::Held);
+    }
+    sized.route(0, std::vector<std::int32_t>{0, 0, 0, 1, 1});
+    sized.route(1, std::vector<std::int32_t>{0, 0, 0, 0, 0});
+    require(sized.end_pass().empty(), "a pass ends");
+    const std::vector<unsigned char> idle(4, 0);
+    const auto narrow = sized.admission_victim(1, 2, idle), wide = sized.admission_victim(0, 3, idle);
+    require(narrow.layer == 0 && narrow.expert == 0 && wide.layer == 1 && wide.expert == 1,
+            "a miss takes the coldest slot of its own pool");
+    sized.route(0, 2, 20);
+    const auto swaps = sized.end_pass();
+    require(swaps.size() == 1 && swaps[0].in == 2 && swaps[0].out_layer == 0 && swaps[0].out == 0,
+            "a round swaps within a pool");
 
     // One pool for two layers: the victim may be another layer's.
     ExpertTier shared({4, 4}, {0, 0}, plain(0));
@@ -161,7 +179,7 @@ void tier_admission() {
     shared.set(0, 1, State::Held);
     shared.route(0, std::vector<std::int32_t>{1, 1, 1});
     require(shared.end_pass().empty(), "a pass ends");
-    const auto other = shared.admission_victim(0, std::vector<unsigned char>(4, 0));
+    const auto other = shared.admission_victim(0, 0, std::vector<unsigned char>(4, 0));
     require(other.layer == 1 && other.expert == 2, "a shared pool's coldest expert may be another layer's");
 }
 
@@ -184,7 +202,7 @@ void tier_settle() {
     require(close(tier.count(0, 0), 96) && close(tier.count(0, 1), 32) && close(tier.count(0, 2), 0),
             "a seed takes the profile's shares of the steady sum");
     const std::vector<unsigned char> busy(4, 0);
-    require(tier.admission_victim(0, busy).expert == 1, "the coldest seeded expert leaves first");
+    require(tier.admission_victim(0, 0, busy).expert == 1, "the coldest seeded expert leaves first");
 
     // A short prompt joins as is; a long one scales the layer down to the steady sum.
     tier.prompt(0, std::vector<std::uint32_t>{0, 0, 0, 0}, 8);
@@ -194,7 +212,7 @@ void tier_settle() {
     require(close(tier.count(0, 0), 96 * scale) && close(tier.count(0, 1), 32 * scale) &&
                 close(tier.count(0, 2), 1000 * scale),
             "a long prompt scales the layer down to the steady sum");
-    require(tier.admission_victim(0, busy).expert == 1, "a prompt keeps the cold order current");
+    require(tier.admission_victim(0, 0, busy).expert == 1, "a prompt keeps the cold order current");
     // A prompt's routes end the age of the experts it routed to, and of no other.
     require(tier.end_pass().empty(), "a pass ends");
     tier.prompt(0, std::vector<std::uint32_t>{0, 1, 0, 0}, 8);
@@ -414,7 +432,7 @@ void tier_matches_plain_search() {
                 layer_busy[routed % kExperts] = 1;
             }
             const auto expected = plain.victim(plain.pool_of[miss], busy);
-            const auto got      = tier.admission_victim(l, layer_busy);
+            const auto got      = tier.admission_victim(l, at(miss).second, layer_busy);
             const std::int64_t got_entry =
                 got.expert < 0 ? -1 : std::int64_t(got.layer) * kExperts + got.expert;
             require(got_entry == expected, "pass " + std::to_string(pass) + ": admission victim " +
@@ -430,7 +448,7 @@ void tier_matches_plain_search() {
         // Pool 1's misses enter themselves from the tenth pass on.
         const std::uint32_t entered_pool = pass < 10 ? 0 : std::uint32_t(random(2));
         if (entered != 0) {
-            tier.admitted(entered_pool * 2, entered);
+            tier.admitted(entered_pool, entered);
             plain.admitted += entered;
             plain.admits[entered_pool] = true;
         }
@@ -680,7 +698,7 @@ void miss_costs() {
         require(tier.count(0, 1) == 5 && tier.weight(0, 1) == 5 * kFileMissCost &&
                     tier.score(0, 3) == 5 * kStagedMissCost,
                 "a cost weighs the score and leaves the count");
-        const auto victim = tier.admission_victim(0, std::vector<unsigned char>(6, 0));
+        const auto victim = tier.admission_victim(0, 0, std::vector<unsigned char>(6, 0));
         require(victim.expert == 0, "the expert that pinned memory holds leaves first");
         std::vector<ExpertTier::Swap> round;
         for (int pass = 0; pass < 4; ++pass) { round = tier.end_pass(); }

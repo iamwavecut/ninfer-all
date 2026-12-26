@@ -296,15 +296,17 @@ struct ExpertDelivery::Impl {
         bool dirty      = false;
         std::vector<std::int32_t> slot_of;
         std::uint32_t cached = 0; // slots holding this layer's experts
-        std::uint32_t pool   = 0; // the pool of slots its experts fit
-        // Bank stride of each blob: the blob's bytes when every expert's are equal (the resident
-        // layout, one copy per run of experts), else its aligned maximum.
-        std::vector<std::uint64_t> stride;
+        std::vector<std::uint32_t> pool; // of each expert: the pool of slots it fits
+        // Where each expert's blob b lies in a bank's region of that blob, [blob][expert]: one after
+        // another, unpadded when every expert's are equal (the resident layout, one copy per run of
+        // experts), else 256-byte aligned.
+        std::vector<std::vector<std::uint64_t>> place;
         // The other layer whose wide call followed this layer's last wide call; before the first
         // pass the next layer, or none (-1) after the last.
         std::int64_t successor = -1;
         std::vector<std::uint64_t> total; // the narrow calls' routes of each expert
         bool cpu = false;                 // the family computes its experts on the CPU
+        double megabytes = 0;             // of an expert, on average (ExpertSplit)
         // Where each expert's entries point besides a cache slot: the lent slot holding it, and
         // the bank whose layout they address (-1: none).
         std::vector<std::int32_t> lent_of;
@@ -330,8 +332,8 @@ struct ExpertDelivery::Impl {
         std::vector<std::uint64_t> written;
     };
 
-    // The cache slots of the layers whose experts' blobs need the same room (each blob's largest
-    // bytes and tail in those layers, 256-byte aligned): the tier's pools (core/expert_tier.h). A
+    // The cache slots of the experts whose blobs need the same room (each blob's bytes and tail,
+    // 256-byte aligned), of whatever layers: the tier's pools (core/expert_tier.h). A
     // pool's slots are ids [first, first + capacity), the first `count` of them backed, at `base`
     // in the cache one after another; an elastic cache reserves `span` bytes for each, a whole
     // number of granules.
@@ -339,7 +341,7 @@ struct ExpertDelivery::Impl {
         std::vector<std::uint64_t> offset, size; // per blob, within a slot
         std::uint64_t slot_bytes = 0, base = 0, span = 0;
         std::int32_t first     = 0;
-        std::uint32_t capacity = 0, count = 0, layers = 0;
+        std::uint32_t capacity = 0, count = 0; // capacity: the experts that fit
         std::vector<std::int32_t> free; // popped lowest first
     };
     // The next layer's bank, which post work fills in batches on a stream of its own while the call's
@@ -506,8 +508,6 @@ struct ExpertDelivery::Impl {
         }
         bool disk = false, held = false; // `held`: some extent lies in host memory
         std::vector<std::uint64_t> largest, largest_tail;
-        // Per layer and blob: the room a slot needs (its largest blob and tail, aligned).
-        std::vector<std::vector<std::uint64_t>> rooms;
         for (const auto& layer : specs) {
             expert_count += layer.experts.size();
             if (layer.experts.empty() || layer.aliases.empty()) {
@@ -518,7 +518,6 @@ struct ExpertDelivery::Impl {
             }
             max_experts = std::max(max_experts, std::uint32_t(layer.experts.size()));
             const std::size_t blobs = layer.experts.front().size();
-            std::vector<std::uint64_t> layer_largest(blobs, 0), layer_tail(blobs, 0);
             for (const auto& expert : layer.experts) {
                 if (expert.empty() || expert.size() != blobs) {
                     throw std::invalid_argument("expert delivery: every expert of a layer needs its blobs");
@@ -546,8 +545,6 @@ struct ExpertDelivery::Impl {
                     }
                     largest[b]      = std::max(largest[b], blob.bytes);
                     largest_tail[b] = std::max(largest_tail[b], blob.zero_tail);
-                    layer_largest[b] = std::max(layer_largest[b], blob.bytes);
-                    layer_tail[b]    = std::max(layer_tail[b], blob.zero_tail);
                     disk |= !blob.extents.empty();
                     for (const auto& extent : blob.extents) { held |= extent.memory != nullptr; }
                 }
@@ -556,10 +553,6 @@ struct ExpertDelivery::Impl {
                         throw std::invalid_argument("expert delivery: alias outside blob");
                     }
                 }
-            }
-            auto& room = rooms.emplace_back(blobs);
-            for (std::size_t b = 0; b < blobs; ++b) {
-                room[b] = aligned(checked_add(layer_largest[b], layer_tail[b]));
             }
         }
         for (std::size_t b = 0; b < largest.size(); ++b) {
@@ -586,25 +579,30 @@ struct ExpertDelivery::Impl {
                         cover += direct_cover(extent.offset, extent.bytes);
                     }
                 }
+                layer.megabytes += double(bytes) / 1e6 / double(spec.experts.size());
                 largest_expert = std::max(largest_expert, bytes);
                 largest_cover  = std::max(largest_cover, cover);
             }
             layer.total.assign(spec.experts.size(), 0);
             layer.cpu = options.cpu.products != nullptr && options.cpu.products->supports(index);
-            layer.pool = std::uint32_t(
-                std::find_if(pools.begin(), pools.end(),
-                             [&](const Pool& pool) { return pool.size == rooms[index]; }) -
-                pools.begin());
-            if (layer.pool == pools.size()) {
-                auto& pool = pools.emplace_back();
-                pool.size  = rooms[index];
-                for (const auto size : pool.size) {
-                    pool.offset.push_back(pool.slot_bytes);
-                    pool.slot_bytes = checked_add(pool.slot_bytes, size);
+            for (const auto& expert : spec.experts) {
+                std::vector<std::uint64_t> room;
+                for (const auto& blob : expert) {
+                    room.push_back(aligned(checked_add(blob.bytes, blob.zero_tail)));
                 }
+                auto found = std::ranges::find(pools, room, &Pool::size);
+                if (found == pools.end()) {
+                    auto& pool = pools.emplace_back();
+                    for (const auto size : room) {
+                        pool.offset.push_back(pool.slot_bytes);
+                        pool.slot_bytes = checked_add(pool.slot_bytes, size);
+                    }
+                    pool.size = std::move(room);
+                    found     = pools.end() - 1;
+                }
+                ++found->capacity;
+                layer.pool.push_back(std::uint32_t(found - pools.begin()));
             }
-            pools[layer.pool].capacity += std::uint32_t(spec.experts.size());
-            ++pools[layer.pool].layers;
             const auto count = spec.experts.size();
             const auto blobs = spec.experts.front().size();
             for (std::size_t b = 0; b < blobs; ++b) {
@@ -613,9 +611,13 @@ struct ExpertDelivery::Impl {
                     [&](const auto& expert) { return expert[b].bytes == first; });
                 // Kernels read these planes as the resident bank: every expert at its index.
                 const bool resident = equal && first % 4 == 0;
-                layer.stride.push_back(resident ? first : aligned(largest[b]));
-                bank_size[b] = std::max(bank_size[b],
-                                        checked_add(checked_mul(count, layer.stride.back()), tail[b]));
+                auto& place         = layer.place.emplace_back();
+                std::uint64_t end   = 0;
+                for (const auto& expert : spec.experts) {
+                    place.push_back(end);
+                    end = checked_add(end, resident ? first : aligned(expert[b].bytes));
+                }
+                bank_size[b] = std::max(bank_size[b], checked_add(end, tail[b]));
             }
             layer.slot_of.assign(count, -1);
             layer.lent_of.assign(count, -1);
@@ -719,6 +721,14 @@ struct ExpertDelivery::Impl {
         while (bank_count > 1 && bank_count * physical(bank_bytes) + explicit_cache > available) {
             --bank_count;
         }
+        // A lent bank needs slots of the widest expert for half a layer (below), more than the
+        // packed experts of a layer whose sizes differ may take.
+        const auto lendable =
+            checked_mul((std::uint64_t(max_experts) + 1) / 2, slot_bytes);
+        if (options.lend_banks && lendable > bank_bytes &&
+            bank_count * physical(lendable) + explicit_cache <= available) {
+            bank_bytes = lendable;
+        }
         if (physical(bank_bytes) > available) {
             throw DeviceMemoryExhausted(short_of("a layer bank of the experts the cache lacks",
                                                  physical(bank_bytes), bank_room, options));
@@ -807,7 +817,8 @@ struct ExpertDelivery::Impl {
         call_routed.assign(max_experts, 0);
         call_cpu.assign(max_experts, 0);
         call_count.assign(max_experts, 0);
-        std::vector<std::uint32_t> widths, layer_pools;
+        std::vector<std::uint32_t> widths;
+        std::vector<std::vector<std::uint32_t>> layer_pools;
         for (const auto& layer : layers) {
             widths.push_back(std::uint32_t(layer.source.experts.size()));
             allocation.experts += widths.back();
@@ -820,7 +831,7 @@ struct ExpertDelivery::Impl {
             rule.swaps, std::uint64_t(rule.every) * layers.size() *
                             std::max<std::uint64_t>(
                                 kRoundBytes / std::max<std::uint64_t>(largest_expert, 1), 1)));
-        tier                   = std::make_unique<ExpertTier>(widths, layer_pools, rule);
+        tier                   = std::make_unique<ExpertTier>(layer_pools, rule);
         for (std::size_t li = 0; li < layers.size(); ++li) {
             for (std::size_t e = 0; e < widths[li]; ++e) {
                 float cost = 1.0F;
@@ -998,7 +1009,9 @@ struct ExpertDelivery::Impl {
         return slot_base(slot) + pools[slots[std::size_t(slot)].pool].offset[b];
     }
 
-    [[nodiscard]] Pool& pool_of(std::size_t li) { return pools[layers[li].pool]; }
+    [[nodiscard]] Pool& pool_of(std::size_t li, std::int32_t e) {
+        return pools[layers[li].pool[std::size_t(e)]];
+    }
 
     // The bytes that back n slots of `pool` (`unit`).
     [[nodiscard]] std::uint64_t backing(const Pool& pool, std::uint64_t n) const {
@@ -1065,17 +1078,18 @@ struct ExpertDelivery::Impl {
         return message;
     }
 
-    // Whether na slots of pool a give its layers fewer each than nb of pool b give b's (the lower
-    // pool first among equals).
+    // Whether na slots hold a smaller share of pool a's experts than nb slots of pool b's (the
+    // lower pool first among equals).
     [[nodiscard]] bool fewer(std::size_t a, std::uint32_t na, std::size_t b,
                              std::uint32_t nb) const {
-        const auto x = std::uint64_t(na) * pools[b].layers, y = std::uint64_t(nb) * pools[a].layers;
+        const auto x = std::uint64_t(na) * pools[b].capacity,
+                   y = std::uint64_t(nb) * pools[a].capacity;
         return x != y ? x < y : a < b;
     }
 
-    // From `counts` (each pool's slots), one slot at a time to the pool whose layers hold the
-    // fewest each, among those with experts left whose next slot keeps the backing within
-    // `bytes`: every layer about as many slots as any other, whatever its experts' size.
+    // From `counts` (each pool's slots), one slot at a time to the pool whose slots hold the
+    // smallest share of its experts, among those with experts left whose next slot keeps the
+    // backing within `bytes`: about the same share of every layer, whatever its experts' size.
     [[nodiscard]] std::vector<std::uint32_t> fill_pools(std::uint64_t bytes,
                                                         std::vector<std::uint32_t> counts) const {
         std::uint64_t used = 0;
@@ -1094,8 +1108,8 @@ struct ExpertDelivery::Impl {
         }
     }
 
-    // From `counts`, one slot at a time from the pool whose layers hold the most each, until the
-    // backing is within `bytes`.
+    // From `counts`, one slot at a time from the pool whose slots hold the largest share of its
+    // experts, until the backing is within `bytes`.
     [[nodiscard]] std::vector<std::uint32_t> trim_pools(std::uint64_t bytes,
                                                         std::vector<std::uint32_t> counts) const {
         std::uint64_t used = 0;
@@ -1116,7 +1130,7 @@ struct ExpertDelivery::Impl {
     }
     [[nodiscard]] std::byte* bank_blob(int bank, std::size_t li, std::int32_t e, std::size_t b) const {
         return static_cast<std::byte*>(banks[std::size_t(bank)].p) + bank_offset[b] +
-               std::uint64_t(e) * layers[li].stride[b];
+               layers[li].place[b][std::size_t(e)];
     }
 
     // The table entries of (li, e) point at base(b) for each alias's blob, or at nothing.
@@ -1270,7 +1284,7 @@ struct ExpertDelivery::Impl {
         }
         point_lent(li, e, l);
         ++delta.lent_admissions;
-        tier->admitted(li, 1);
+        tier->admitted(layers[li].pool[std::size_t(e)], 1);
     }
 
     // One copy per changed table, from a pinned copy no earlier upload still reads.
@@ -1487,11 +1501,12 @@ struct ExpertDelivery::Impl {
         ++delta.evictions;
     }
 
-    // A free slot for a missing expert of the served call of layer li, else that of the coldest
+    // A free slot for the missing expert e of the served call of layer li, else that of the coldest
     // expert the call does not route. -1: none, or the lent slot `lent` (next_lent) is free or
     // holds a colder expert.
-    std::int32_t admit_slot(std::size_t li, std::int32_t lent, ExpertDeliveryStats& delta) {
-        auto& free = pool_of(li).free;
+    std::int32_t admit_slot(std::size_t li, std::int32_t e, std::int32_t lent,
+                            ExpertDeliveryStats& delta) {
+        auto& free = pool_of(li, e).free;
         if (!free.empty()) {
             const auto s = free.back();
             free.pop_back();
@@ -1499,7 +1514,7 @@ struct ExpertDelivery::Impl {
         }
         const auto* other = lent < 0 ? nullptr : &lent_slots[std::size_t(lent)];
         if (other != nullptr && other->layer < 0) { return -1; }
-        const auto victim = tier->admission_victim(li, call_routed);
+        const auto victim = tier->admission_victim(li, e, call_routed);
         if (victim.expert < 0 ||
             (other != nullptr && tier->score(std::size_t(other->layer), other->expert) <=
                                      tier->score(victim.layer, victim.expert))) {
@@ -1585,7 +1600,7 @@ struct ExpertDelivery::Impl {
             if (layer.slot_of[std::size_t(swap.in)] >= 0) { continue; }
             std::int32_t s = -1;
             if (swap.out < 0) {
-                auto& free = pools[layer.pool].free;
+                auto& free = pool_of(swap.layer, swap.in).free;
                 if (free.empty()) { continue; }
                 s = free.back();
                 free.pop_back();
@@ -1739,7 +1754,7 @@ struct ExpertDelivery::Impl {
             for (const auto e : experts) {
                 const auto next = std::size_t(e) + 1;
                 if (next < layer.source.experts.size() && bank.valid[next]) { continue; }
-                const auto end = std::uint64_t(e) * layer.stride[b] +
+                const auto end = layer.place[b][std::size_t(e)] +
                                  layer.source.experts[std::size_t(e)][b].bytes;
                 const auto room = bank_size[b] - std::min(bank_size[b], end);
                 if (room) {
@@ -1781,7 +1796,7 @@ struct ExpertDelivery::Impl {
             std::vector<int> pairs;
             pairs.reserve(order.size());
             for (const auto& [n, e] : order) { pairs.push_back(n); }
-            count = split.cpu_count(pairs, megabytes(li));
+            count = split.cpu_count(pairs, layer.megabytes);
         } else {
             count = std::min(order.size(),
                              std::size_t(std::lround(double(order.size()) * options.cpu.share)));
@@ -1793,12 +1808,6 @@ struct ExpertDelivery::Impl {
             call_cpu[std::size_t(order[i].second)] = 1;
         }
         return out;
-    }
-
-    [[nodiscard]] double megabytes(std::size_t li) const {
-        double bytes = 0;
-        for (const auto& blob : layers[li].source.experts.front()) { bytes += double(blob.bytes); }
-        return bytes / 1e6;
     }
 
     // The CPU's products of `cpu` for the served call of `pairs` pairs after this thread issues
@@ -1912,7 +1921,7 @@ struct ExpertDelivery::Impl {
         for (const auto e : cpu) {
             const int n = int(needed[e] & kCountMask);
             delta.cpu_pairs += std::uint64_t(n);
-            work_done += ExpertSplit::cpu_work(megabytes(li), n);
+            work_done += ExpertSplit::cpu_work(layers[li].megabytes, n);
         }
         delta.cpu_experts += cpu.size();
         delta.read_bytes += file_bytes;
@@ -2020,8 +2029,8 @@ struct ExpertDelivery::Impl {
             // A round's candidate whose copy is still in flight is served from the bank.
             std::int32_t l = -1;
             if (!wide && s < 0) {
-                if (lent && pool_of(li).free.empty()) { l = next_lent(li, lent_taken); }
-                const auto slot = admit_slot(li, l, delta);
+                if (lent && pool_of(li, e).free.empty()) { l = next_lent(li, lent_taken); }
+                const auto slot = admit_slot(li, e, l, delta);
                 if (slot >= 0) {
                     occupy(slot, li, e, false);
                     for (std::size_t b = 0; b < layer.source.experts[std::size_t(e)].size(); ++b) {
@@ -2030,7 +2039,7 @@ struct ExpertDelivery::Impl {
                         slot_written(slot, b, blob.bytes);
                     }
                     ++delta.admissions;
-                    tier->admitted(li, 1);
+                    tier->admitted(layers[li].pool[std::size_t(e)], 1);
                     point_slot(li, e, slot);
                     continue;
                 }
@@ -2143,13 +2152,13 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
-        if (options.top_k != 0 && pool_of(li).count != 0) {
+        if (options.top_k != 0 && cache_slots() != 0) {
             std::lock_guard lock(mutex);
             tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
                          float(options.top_k));
             settle_pending = true;
         }
-        if (pool_of(li).count != 0 && call_bank >= 0) {
+        if (cache_slots() != 0 && call_bank >= 0) {
             const auto& bank = bank_state[std::size_t(call_bank)];
             std::vector<std::int32_t> candidates;
             for (std::size_t e = 0; e < layer.source.experts.size(); ++e) {
@@ -2161,12 +2170,14 @@ struct ExpertDelivery::Impl {
                 const auto ca = call_count[std::size_t(a)], cb = call_count[std::size_t(b)];
                 return ca != cb ? ca > cb : a < b;
             });
-            auto& pool       = pool_of(li);
-            const auto share = std::max<std::size_t>(1, pool.count / pool.layers);
+            const auto share = std::max<std::uint64_t>(
+                1, cache_slots() * layer.source.experts.size() / expert_count);
             for (const auto e : candidates) {
-                if (pool.free.empty() || layer.cached >= share) { break; }
-                const auto s = pool.free.back();
-                pool.free.pop_back();
+                if (layer.cached >= share) { break; }
+                auto& free = pool_of(li, e).free;
+                if (free.empty()) { continue; }
+                const auto s = free.back();
+                free.pop_back();
                 occupy(s, li, e, true);
                 promote(s, li, e, call_bank, delta);
                 deferred.push_back({li, e, s});
@@ -2353,7 +2364,7 @@ struct ExpertDelivery::Impl {
     }
 
     // An elastic cache, quiesced and locked: gives back at least `bytes` of whole granules, or
-    // every slot, taking slots from the pools whose layers hold the most each (trim_pools). Each
+    // every slot, taking slots from the pools that hold the largest shares (trim_pools). Each
     // pool keeps the warmest experts it holds (the tier's scores, then the routes since
     // prime()), moved into its remaining slots when they sat past them; the others leave, and so
     // do a round's candidates whose copies were not issued yet.
@@ -2428,7 +2439,7 @@ struct ExpertDelivery::Impl {
 
     // An elastic cache, quiesced and locked: empty slots in the free device memory beyond
     // keep_free_bytes, up to every expert (or an explicit cache size), as much of it as the device
-    // supplies, to the pools whose layers hold the fewest each (fill_pools).
+    // supplies, to the pools that hold the smallest shares of their experts (fill_pools).
     std::uint64_t grow() {
         const std::uint64_t before = cache.growable.mapped_bytes();
         const std::uint64_t g      = cache.growable.granule();
@@ -2546,7 +2557,8 @@ bool ExpertDelivery::alias_aligned(std::size_t layer, std::size_t alias,
     }
     const auto& l = impl_->layers.at(layer);
     const auto& a = l.source.aliases.at(alias);
-    return a.offset % bytes == 0 && l.stride.at(a.blob) % bytes == 0;
+    return a.offset % bytes == 0 &&
+           std::ranges::all_of(l.place.at(a.blob), [&](auto at) { return at % bytes == 0; });
 }
 void ExpertDelivery::check() const { impl_->check(); }
 void ExpertDelivery::drain() {
@@ -2696,7 +2708,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     std::lock_guard lock(p.mutex);
     ExpertDeliveryStats delta;
     for (const auto& [count, li, e] : ranked) {
-        auto& free = p.pool_of(li).free;
+        auto& free = p.pool_of(li, e).free;
         if (free.empty()) { continue; }
         const auto s = free.back();
         free.pop_back();
@@ -2756,8 +2768,8 @@ bool ExpertDelivery::preload_all() {
         ExpertDeliveryStats delta;
         for (std::size_t li = 0; li < p.layers.size(); ++li) {
             auto& layer = p.layers[li];
-            auto& free  = p.pool_of(li).free;
             for (std::size_t e = 0; e < layer.source.experts.size(); ++e) {
+                auto& free   = p.pool_of(li, std::int32_t(e)).free;
                 const auto s = free.back();
                 free.pop_back();
                 p.occupy(s, li, std::int32_t(e), false);

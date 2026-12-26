@@ -44,6 +44,9 @@ class Selection:
     method: object
     source: LogicalSource
     parameters: dict
+    # The logical elements that the rows of `source` are, one run after the other, where they are not
+    # [begin, end) of it (Recipe.scatter).
+    runs: tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +199,11 @@ class Recipe:
                 for value in (format, layout, method, source, parameters)
             )
             if physical:
+                if any(previous.runs for previous in self.selections[name]):
+                    raise ValueError(
+                        f"{name}: its rows are in objects of several formats, which an "
+                        "assignment cannot change"
+                    )
                 self.aliases.pop(name, None)
                 updated = []
                 for previous in self.selections[name]:
@@ -226,6 +234,22 @@ class Recipe:
             if activation_policy is not None:
                 for input_name in parameter.inputs:
                     self.use(name, input_name, activation_policy=activation_policy)
+
+    def scatter(self, name: str, parts, *, method=import_encoded) -> None:
+        """Stores a matrix as one object a part, of formats of their own. A part is its format, the
+        source of its rows and the runs ``(first, last)`` of the matrix's rows that they are."""
+        rows, columns = self.model.parameters[name].shape
+        covered = sorted(run for _, _, runs in parts for run in runs)
+        if [first for first, _ in covered] != [0, *(last for _, last in covered[:-1])] or (
+            covered[-1][1] != rows
+        ):
+            raise ValueError(f"{name}: the parts do not hold every row once")
+        self.aliases.pop(name, None)
+        self.selections[name] = [
+            Selection(0, prod(source.shape), format, None, method, source, {},
+                      tuple((first * columns, last * columns) for first, last in runs))
+            for format, source, runs in parts
+        ]
 
     def use(
         self,
@@ -411,9 +435,9 @@ class Recipe:
             )
             cursor = 0
             for name, value in items:
-                count = value.end - value.begin
-                fragments[name].append((value.begin, spec.id, cursor, cursor + count))
-                cursor += count
+                for begin, end in value.runs or ((value.begin, value.end),):
+                    fragments[name].append((begin, spec.id, cursor, cursor + end - begin))
+                    cursor += end - begin
 
         for names, chosen in self.explicit_groups:
             if any(name in used or name in self.aliases for name in names):

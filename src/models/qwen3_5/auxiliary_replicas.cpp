@@ -44,4 +44,22 @@ Tensor AuxiliaryReplicas::on_rank(std::span<const BoundWeight> bound, WeightId i
     return tensor;
 }
 
+RpbhInput AuxiliaryReplicas::rpbh_input(std::span<const BoundWeight> bound, const RpbhUse& basis,
+                                        std::size_t rank) const {
+    const auto table = [&](WeightId id) { return on_rank(bound, id, rank).data; };
+    RpbhInput out;
+    out.permutation = static_cast<const std::int32_t*>(table(basis.permutation));
+    out.signs       = static_cast<const std::int8_t*>(table(basis.signs));
+    out.rounds      = basis.rounds;
+    out.block       = basis.block;
+    if (basis.codebook) {
+        out.boundaries = static_cast<const float*>(table(*basis.codebook));
+        out.codes      = static_cast<const std::int8_t*>(table(*basis.codes));
+        out.levels     = basis.levels;
+        out.code_scale = basis.code_scale;
+        out.eps        = basis.eps;
+    }
+    return out;
+}
+
 } // namespace ninfer::models::qwen3_5

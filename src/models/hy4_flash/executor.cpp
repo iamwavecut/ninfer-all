@@ -19,6 +19,7 @@
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/dense_rows.h"
+#include "ops/moe_experts/stq_rows.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -152,6 +153,13 @@ struct PreparedLayer {
     LinearMatrix routed_down, routed_up;
     LinearMatrix shared_gate, shared_up, shared_down;
     models::ExpertBankFormats exp;
+    // STQ experts, by device rank: the input bases and the widths of the [gate; up] and the down
+    // rows.
+    struct StqWidths {
+        ops::StqExpertWidths gate_up, down;
+    };
+    std::vector<RpbhInput> gate_up_basis, down_basis;
+    std::vector<StqWidths> stq_widths;
     DeviceBuffer exp_tables; // device-resident single GPU: [4 * E] (gate, up, gate_up, down)
     // Expert-parallel per rank tables and held masks
     std::vector<DeviceBuffer> rank_tables;
@@ -460,48 +468,73 @@ struct Executor::Impl {
                 pl.shared_gate = bind_linear(model, mw.shared_gate);
                 pl.shared_up   = bind_linear(model, mw.shared_up);
                 pl.shared_down = bind_linear(model, mw.shared_down);
+                pl.exp.takes_stq = true;
+                if (mw.gate_up_basis && mw.down_basis) {
+                    for (std::size_t r = 0; r < device.size(); ++r) {
+                        pl.gate_up_basis.push_back(model.input_basis(*mw.gate_up_basis, r));
+                        pl.down_basis.push_back(model.input_basis(*mw.down_basis, r));
+                    }
+                }
+                // Of STQ banks, on the current device.
+                const auto keep_widths = [&pl] {
+                    if (!pl.exp.stq_experts()) { return; }
+                    if (pl.exp.split || pl.gate_up_basis.empty()) {
+                        throw std::invalid_argument(
+                            "Hy4-Flash STQ experts need joined gate and up rows and the RPBH tables "
+                            "of both banks' inputs");
+                    }
+                    pl.stq_widths.push_back({ops::StqExpertWidths(pl.exp.stq_gate_up),
+                                             ops::StqExpertWidths(pl.exp.stq_down)});
+                };
+                // The pointer table of the experts `held`, in that order in the banks.
+                const auto bank_table = [&](WeightId gate_up, std::optional<WeightId> up,
+                                            WeightId down, std::span<const std::uint32_t> held) {
+                    const int e = int(cfg.num_experts), w = int(cfg.moe_intermediate),
+                              lat = int(cfg.expert_latent_size);
+                    std::vector<const void*> ptrs;
+                    if (const auto& bank = model.weight(gate_up).view; models::is_stq_bank(bank)) {
+                        ptrs = models::stq_expert_table(pl.exp, bank, model.weight(down).view, e, w,
+                                                        lat, held);
+                        pl.exp.split = up.has_value();
+                        keep_widths();
+                    } else {
+                        const Weight gu = bind_linear(model, gate_up).w,
+                                     dn = bind_linear(model, down).w;
+                        const auto apart =
+                            up ? std::optional(bind_linear(model, *up).w) : std::nullopt;
+                        pl.exp.set_banks(gu, apart ? &*apart : nullptr, dn);
+                        ptrs = models::expert_table(pl.exp, gu.qdata, apart ? apart->qdata : nullptr,
+                                                    dn.qdata, e, w, lat, held);
+                    }
+                    DeviceBuffer table(ptrs.size() * sizeof(void*));
+                    table.copy_from_host(ptrs.data(), ptrs.size() * sizeof(void*));
+                    return table;
+                };
                 if (offload) {
                     const auto& bank = model.expert_banks()[std::size_t(pl.moe_idx)];
                     pl.exp.set_banks(bank);
+                    keep_widths();
                 } else if (model.expert_parallel()) {
                     const std::size_t nr = device.size();
                     pl.rank_tables.resize(nr);
                     pl.rank_held.resize(nr);
                     for (std::size_t r = 0; r < nr; ++r) {
                         device.activate_rank(r);
-                        const auto gu   = bind_linear(model, mw.gate_up_shares[r]);
-                        const auto dn   = bind_linear(model, mw.down_shares[r]);
-                        const auto up   = mw.up_shares.empty()
-                                              ? std::nullopt
-                                              : std::optional(bind_linear(model, mw.up_shares[r]));
-                        pl.exp.set_banks(gu.w, up ? &up->w : nullptr, dn.w);
                         const auto held = model.experts_held(std::size_t(pl.moe_idx), r);
                         std::vector<std::int32_t> mask(cfg.num_experts, 0);
                         for (const std::uint32_t e : held) { mask[e] = 1; }
-                        const auto ptrs = models::expert_table(
-                            pl.exp, gu.w.qdata, up ? up->w.qdata : nullptr, dn.w.qdata,
-                            int(cfg.num_experts), int(cfg.moe_intermediate),
-                            int(cfg.expert_latent_size), held);
-                        pl.rank_tables[r] = DeviceBuffer(ptrs.size() * sizeof(void*));
-                        pl.rank_tables[r].copy_from_host(ptrs.data(), ptrs.size() * sizeof(void*));
+                        pl.rank_tables[r] = bank_table(
+                            mw.gate_up_shares[r],
+                            mw.up_shares.empty() ? std::nullopt : std::optional(mw.up_shares[r]),
+                            mw.down_shares[r], held);
                         pl.rank_held[r] = DeviceBuffer(mask.size() * sizeof(std::int32_t));
                         pl.rank_held[r].copy_from_host(mask.data(), mask.size() * sizeof(std::int32_t));
                     }
                     device.activate_rank(0);
                 } else {
-                    const auto gu = bind_linear(model, *mw.gate_up);
-                    const auto dn = bind_linear(model, *mw.down);
-                    const auto up =
-                        mw.up ? std::optional(bind_linear(model, *mw.up)) : std::nullopt;
-                    pl.exp.set_banks(gu.w, up ? &up->w : nullptr, dn.w);
                     std::vector<std::uint32_t> all(cfg.num_experts, 0U);
                     std::iota(all.begin(), all.end(), 0U);
-                    const auto ptrs = models::expert_table(
-                        pl.exp, gu.w.qdata, up ? up->w.qdata : nullptr, dn.w.qdata,
-                        int(cfg.num_experts), int(cfg.moe_intermediate),
-                        int(cfg.expert_latent_size), all);
-                    pl.exp_tables = DeviceBuffer(ptrs.size() * sizeof(void*));
-                    pl.exp_tables.copy_from_host(ptrs.data(), ptrs.size() * sizeof(void*));
+                    pl.exp_tables = bank_table(*mw.gate_up, mw.up, *mw.down, all);
                 }
             }
         }
@@ -625,6 +658,7 @@ struct Executor::Impl {
             gguf::moe_matrix_activation_bytes(int(std::max(cfg.expert_latent_size, cfg.moe_intermediate)),
                                               max_pairs),
             gguf::vector_activation_bytes(max_k, max_t),
+            stq_activation_bytes(),
         });
         d_mat_act = alloc(act_b);
         d_mat_fixup = alloc(gguf::matrix_fixup_capacity_bytes());
@@ -726,23 +760,42 @@ struct Executor::Impl {
             }
             device.activate_rank(0);
         }
+        if (!offload) { require_launch_reserve(); }
 
         // Host / Disk ExpertDelivery + CPU experts
         if (offload) {
             std::vector<ExpertDeliveryLayer> del_layers;
             std::vector<CpuExpertLayer> cpu_layers;
+            // The layers of one input basis share its tables in host memory.
+            std::vector<std::pair<RpbhInput, std::shared_ptr<const ops::StqCpuBasis>>> cpu_bases;
+            const int lat = int(cfg.expert_latent_size), width = int(cfg.moe_intermediate);
             for (const auto& bank : model.expert_banks()) {
                 del_layers.push_back(bank.delivery);
                 cpu_layers.push_back({bank.gate_up_type, bank.down_type,
                                       std::int64_t(bank.gate_up_row_bytes),
                                       std::int64_t(bank.down_row_bytes), bank.split, bank.up_type,
                                       std::int64_t(bank.up_row_bytes)});
+                if (!is_stq(bank.gate_up_type)) { continue; }
+                const PreparedLayer& pl = layers[cfg.dense_layers + del_layers.size() - 1];
+                const RpbhInput& basis  = pl.down_basis.front();
+                if (!ops::stq_cpu_supported(bank.down_type, width, basis)) { continue; }
+                auto found = std::ranges::find(cpu_bases, basis, [](const auto& b) { return b.first; });
+                if (found == cpu_bases.end()) {
+                    cpu_bases.emplace_back(basis, std::make_shared<ops::StqCpuBasis>(basis, width));
+                    found = cpu_bases.end() - 1;
+                }
+                CpuExpertLayer& cpu = cpu_layers.back();
+                cpu.down_basis      = found->second;
+                for (std::size_t e = 0; e < bank.stq_down.size(); ++e) {
+                    const QType up = bank.stq_gate_up[e], down = bank.stq_down[e];
+                    cpu.stq_gate_up.push_back(
+                        {up, ops::stq_expert_factor(up, lat, pl.gate_up_basis.front())});
+                    cpu.stq_down.push_back({down, ops::stq_expert_factor(down, width, basis)});
+                }
             }
             bool any_cpu = false;
             for (const auto& cl : cpu_layers) {
-                if (CpuExperts::computes(cl, int(cfg.expert_latent_size), int(cfg.moe_intermediate))) {
-                    any_cpu = true;
-                }
+                if (CpuExperts::computes(cl, lat, width)) { any_cpu = true; }
             }
             ExpertDeliveryOptions dopts;
             dopts.pair_capacity = static_cast<std::uint32_t>(max_pairs);
@@ -751,8 +804,7 @@ struct Executor::Impl {
             dopts.disk          = options.expert_disk;
             if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
                 cpu_experts = std::make_unique<CpuExperts>(
-                    std::move(cpu_layers), int(cfg.expert_latent_size), int(cfg.moe_intermediate),
-                    int(cfg.top_k_experts), cfg.swiglu_limit);
+                    std::move(cpu_layers), lat, width, int(cfg.top_k_experts), cfg.swiglu_limit);
                 dopts.cpu.products      = cpu_experts.get();
                 dopts.cpu.input_bytes   = cpu_experts->input_bytes();
                 dopts.cpu.product_bytes = cpu_experts->product_bytes();
@@ -773,6 +825,23 @@ struct Executor::Impl {
         if (engram_reader && model.expert_residency() != ExpertResidency::Disk) {
             (void)engram_reader->warm(qwen4_exp::NgramTableReader::kWarmReserve);
         }
+    }
+
+    // Refuses a start that leaves the first device less than its CUDA graphs and the kernels loaded
+    // at their first launch take. An expert cache keeps its own reserve. The first of two RTX 4090
+    // holding Hy4.1-flash with experts of 1.5 to 3 bits had 47 MiB left beside the workspace of
+    // 2,048-token chunks and could not create the graph of its first decode step.
+    void require_launch_reserve() const {
+        const std::size_t reserve = std::size_t(options.cuda_graphs ? 320 : 256) << 20;
+        std::size_t free = 0, total = 0;
+        check_cuda(cudaMemGetInfo(&free, &total), "free memory");
+        if (free >= reserve) { return; }
+        throw InsufficientMemory(
+            "Hy4-Flash: the caches and the workspace of " + std::to_string(workspace_bytes_total >> 20) +
+            " MiB for prompt chunks of " + std::to_string(options.prefill_chunk) + " tokens leave " +
+            std::to_string(free >> 20) + " MiB of the " + std::to_string(reserve >> 20) +
+            " MiB kept free for CUDA graphs and kernel loading; lower --max-concurrency or "
+            "--max-context");
     }
 
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T
@@ -869,6 +938,94 @@ struct Executor::Impl {
         return static_cast<const __nv_bfloat16*>(d_dequant.p);
     }
 
+    // The activation buffer of STQ experts for calls of max_t tokens: the tokens' inputs and then
+    // the pairs' middles, each in its bank's basis. 0 without STQ experts.
+    std::size_t stq_activation_bytes() const {
+        const int lat = int(cfg.expert_latent_size), width = int(cfg.moe_intermediate);
+        std::size_t bytes = 0;
+        for (const PreparedLayer& pl : layers) {
+            if (!pl.exp.stq_experts()) { continue; }
+            bytes = std::max(bytes, ops::stq_expert_input_bytes(max_t, lat, pl.gate_up_basis[0]) +
+                                        ops::stq_expert_input_bytes(max_t * int(cfg.top_k_experts),
+                                                                    width, pl.down_basis[0]));
+        }
+        return bytes;
+    }
+
+    // The tokens' inputs of a layer's STQ experts in the basis of rank `rank`'s [gate; up] rows, at
+    // the start of `act_buf`.
+    static ops::StqExpertInput stq_input(const PreparedLayer& pl, std::size_t rank,
+                                         const __nv_bfloat16* x_bf16, int T, int lat,
+                                         DeviceBuffer& act_buf, cudaStream_t st) {
+        return ops::stq_expert_input(x_bf16, T, lat, pl.gate_up_basis[rank], act_buf.p, st);
+    }
+
+    // run_experts_gpu of a layer whose banks are STQ rows, with rank `rank`'s tables of their input
+    // bases and `input` from stq_input. A pair's rows are the same bits whatever route or split its
+    // call takes.
+    void run_stq_experts(const PreparedLayer& pl, std::size_t rank, const void* const* tables,
+                         const std::int32_t* ids, const float* weights,
+                         const ops::StqExpertInput& input, int T, bool is_wide,
+                         DeviceBuffer& route_buf, DeviceBuffer& act_buf, DeviceBuffer& gu_buf,
+                         DeviceBuffer& mid_buf, DeviceBuffer& dn_buf,
+                         unsigned long long* fixed_sums, cudaStream_t st,
+                         const ExpertDelivery::Call* split) {
+        const int E = int(cfg.num_experts), K = int(cfg.top_k_experts);
+        const int lat = int(cfg.expert_latent_size), width = int(cfg.moe_intermediate);
+        const int pairs = T * K, max_a = std::min(pairs, E);
+        const RpbhInput& up_basis   = pl.gate_up_basis[rank];
+        const RpbhInput& down_basis = pl.down_basis[rank];
+        auto* gate_up               = static_cast<float*>(gu_buf.p);
+        auto* middle                = static_cast<__nv_bfloat16*>(mid_buf.p);
+        auto* const middle_space =
+            static_cast<std::byte*>(act_buf.p) + ops::stq_expert_input_bytes(T, lat, up_basis);
+
+        const auto route = [&](const std::int32_t* active_ids) {
+            return gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
+        };
+        const auto& widths = pl.stq_widths[rank];
+        const ops::StqExpertBank gate_up_bank{tables + 2 * E, tables, &widths.gate_up};
+        const ops::StqExpertBank down_bank{tables + 3 * E, tables + E, &widths.down};
+        const auto multiply_gate_up = [&](const gguf::MoeRouting& routing) {
+            ops::stq_expert_rows(gate_up_bank, 2 * width, lat, up_basis, routing, max_a, pairs,
+                                 input, K, gate_up, st);
+        };
+        const auto multiply_down = [&](const gguf::MoeRouting& routing) {
+            kernels::clamped_swiglu(gate_up, 2 * width, pairs, width, cfg.swiglu_limit, nullptr, K,
+                                    middle, width, st);
+            const auto rotated =
+                ops::stq_expert_input(middle, pairs, width, down_basis, middle_space, st);
+            ops::stq_expert_rows(down_bank, lat, width, down_basis, routing, max_a, pairs, rotated,
+                                 1, static_cast<float*>(dn_buf.p), st);
+        };
+        if (split == nullptr) {
+            const auto routing = route(ids);
+            multiply_gate_up(routing);
+            multiply_down(routing);
+        } else if (is_wide) {
+            // The middles of a prompt call are many rows: quantize them once, for both sets.
+            multiply_gate_up(route(split->cached_ids));
+            delivery->await(st);
+            multiply_gate_up(route(split->missing_ids));
+            multiply_down(route(ids));
+        } else {
+            // The pairs the CPU computes are in neither set: their rows add nothing below.
+            if (split->products != nullptr) {
+                check_cuda(cudaMemsetAsync(dn_buf.p, 0, std::size_t(pairs) * lat * 4, st),
+                           "zero the CPU's rows");
+            }
+            const auto cached = route(split->cached_ids);
+            multiply_gate_up(cached);
+            multiply_down(cached);
+            delivery->await(st);
+            const auto missing = route(split->missing_ids);
+            multiply_gate_up(missing);
+            multiply_down(missing);
+        }
+        gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
+                                fixed_sums, st);
+    }
+
     // Run routed experts on one GPU (ids [T * top_k], weights [T * top_k], tables [4 * E])
     // accumulating weighted latent outputs into `fixed_sums` [T][exp_lat] (2^-32 fixed-point).
     void run_experts_gpu(const PreparedLayer& pl, const void* const* tables,
@@ -876,7 +1033,13 @@ struct Executor::Impl {
                          const float* x_guard, int T, bool is_wide, DeviceBuffer& route_buf,
                          DeviceBuffer& act_buf, DeviceBuffer& gu_buf, DeviceBuffer& mid_buf,
                          DeviceBuffer& dn_buf, unsigned long long* fixed_sums, cudaStream_t st,
-                         const ExpertDelivery::Call* split = nullptr) {
+                         const ExpertDelivery::Call* split = nullptr, std::size_t rank = 0) {
+        if (pl.exp.stq_experts()) {
+            const auto input = stq_input(pl, rank, x_bf16, T, int(cfg.expert_latent_size), act_buf, st);
+            run_stq_experts(pl, rank, tables, ids, weights, input, T, is_wide, route_buf, act_buf,
+                            gu_buf, mid_buf, dn_buf, fixed_sums, st, split);
+            return;
+        }
         const int E     = int(cfg.num_experts);
         const int K     = int(cfg.top_k_experts);
         const int lat   = int(cfg.expert_latent_size);
@@ -1252,7 +1415,7 @@ struct Executor::Impl {
                                      std::int64_t(T) * lat, stream);
                 bool need_guard = false;
                 for (const auto& bank : pl.exp.gate_up_products(1, 1)) {
-                    need_guard = need_guard || (bank.format != QType::BF16 &&
+                    need_guard = need_guard || (is_gguf(bank.format) &&
                                                 (gguf::vector_activation_f16_sums(bank.type) ||
                                                  gguf::matrix_activation_f16_sums(bank.type)));
                 }
@@ -1271,27 +1434,45 @@ struct Executor::Impl {
 
                 if (offload) {
                     const int pairs = T * top_k;
+                    const bool stq  = pl.exp.stq_experts();
+                    const auto* x   = static_cast<const __nv_bfloat16*>(d_routed_bf16.p);
+                    const ops::StqExpertInput stq_x =
+                        stq ? stq_input(pl, 0, x, T, lat, d_mat_act, stream) : ops::StqExpertInput{};
                     std::vector<ExpertDelivery::Input> cpu_in;
                     if (cpu_experts != nullptr && !pl.exp.bf16_experts() && !wide && T <= CpuExperts::kMaxTokens &&
                         cpu_experts->supports(std::size_t(pl.moe_idx))) {
-                        gguf::quantize_vector_activation(
-                            static_cast<const __nv_bfloat16*>(d_routed_bf16.p), lat, T, nullptr,
-                            d_cpu_input_buf.p, stream,
-                            gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
-                        cpu_in.push_back({d_cpu_input_buf.p, cpu_experts->activation_bytes(T)});
+                        if (stq) {
+                            cpu_in.push_back({stq_x.codes, std::size_t(T) * lat});
+                            cpu_in.push_back({stq_x.scales, std::size_t(T) * sizeof(float)});
+                        } else {
+                            gguf::quantize_vector_activation(
+                                x, lat, T, nullptr, d_cpu_input_buf.p, stream,
+                                gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
+                            cpu_in.push_back(
+                                {d_cpu_input_buf.p,
+                                 cpu_experts->activation_bytes(std::size_t(pl.moe_idx), T)});
+                        }
                         cpu_in.push_back({d_exp_wt.p, cpu_experts->weight_bytes(T)});
-                        cpu_in.push_back({exp_guard ? static_cast<void*>(exp_guard) : d_ones.p,
-                                          CpuExperts::scale_bytes(T)});
+                        if (!stq) {
+                            cpu_in.push_back({exp_guard ? static_cast<void*>(exp_guard) : d_ones.p,
+                                              CpuExperts::scale_bytes(T)});
+                        }
                     }
                     auto call = delivery->begin(std::size_t(pl.moe_idx),
                                                 static_cast<const std::int32_t*>(d_exp_ids.p),
                                                 std::uint32_t(pairs), stream, cpu_in);
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
-                    run_experts_gpu(pl, tables, static_cast<const std::int32_t*>(d_exp_ids.p),
-                                    static_cast<const float*>(d_exp_wt.p),
-                                    static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard,
-                                    T, wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
-                                    d_moe_dn_out, fixed_sums, stream, &call);
+                    const auto* ids    = static_cast<const std::int32_t*>(d_exp_ids.p);
+                    const auto* wt     = static_cast<const float*>(d_exp_wt.p);
+                    if (stq) {
+                        run_stq_experts(pl, 0, tables, ids, wt, stq_x, T, wide, d_moe_route,
+                                        d_mat_act, d_moe_gu_out, d_moe_mid_bf16, d_moe_dn_out,
+                                        fixed_sums, stream, &call);
+                    } else {
+                        run_experts_gpu(pl, tables, ids, wt, x, exp_guard, T, wide, d_moe_route,
+                                        d_mat_act, d_moe_gu_out, d_moe_mid_bf16, d_moe_dn_out,
+                                        fixed_sums, stream, &call);
+                    }
                     if (call.products != nullptr) {
                         kernels::add_fixed(fixed_sums, call.products, call.cpu,
                                            std::int64_t(T) * lat, stream);
@@ -1329,7 +1510,7 @@ struct Executor::Impl {
                                             ? reinterpret_cast<const float*>(in + input.guard)
                                             : nullptr,
                                         T, wide, rank_route[r], rank_act[r], rank_gu[r],
-                                        rank_mid[r], rank_dn[r], fixed, rst);
+                                        rank_mid[r], rank_dn[r], fixed, rst, nullptr, r);
                         expert_exchange->reply(r, part, slot, rst);
                     }
                     auto* ids = static_cast<std::int32_t*>(own_ids.p);

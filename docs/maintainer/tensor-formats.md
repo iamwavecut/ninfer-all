@@ -63,7 +63,10 @@ The trellis formats hold OrbitQuant's STQ weights ([3.9](#39-stq-trellis-tiles))
 
 | Canonical name | Code | Row scale | Stored bits/weight |
 |---|---|---|---:|
+| `stq1_5_row_bf16` | 16 × 16 tiles, 1.5 bits/weight | one BF16 norm per row | 1.5 |
+| `stq1_75_row_bf16` | 16 × 16 tiles, 1.75 bits/weight | one BF16 norm per row | 1.75 |
 | `stq2_row_bf16` | 16 × 16 tiles, 2 bits/weight | one BF16 norm per row | 2 |
+| `stq2_5_row_bf16` | 16 × 16 tiles, 2.5 bits/weight | one BF16 norm per row | 2.5 |
 | `stq3_row_bf16` | 16 × 16 tiles, 3 bits/weight | one BF16 norm per row | 3 |
 | `stq4_row_bf16` | 16 × 16 tiles, 4 bits/weight | one BF16 norm per row | 4 |
 
@@ -502,9 +505,10 @@ FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a gro
 
 ### 3.9 STQ trellis tiles
 
-`stq2_row_bf16`, `stq3_row_bf16` and `stq4_row_bf16` are the weights of an
-[OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package at 2, 3 and 4 bits. Both dimensions of
-`[N,K]` are multiples of 16. A tile of 16 rows and 16 columns is one circular bit stream; a window of
+The `stq*_row_bf16` formats are the weights of an
+[OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package at 1.5, 1.75, 2, 2.5, 3 and 4 bits. Dense
+matrices take 2, 3 and 4 bits; the other three widths have products as routed experts only, where the
+experts of one layer may differ in width. Both dimensions of `[N,K]` are multiples of 16. A tile of 16 rows and 16 columns is one circular bit stream; a window of
 15 or 16 bits hashes to a value `v[n,k]` of unit variance, as `orbitquant/stq_format.h` of the
 `orbitquant_stq` library defines it. Each row has a finite BF16 norm `r[n]`, and
 

@@ -43,6 +43,14 @@ struct OrbitProduct {
 [[nodiscard]] std::size_t orbit_workspace_bytes(std::int32_t rows, std::int32_t k,
                                                 std::int32_t max_tokens);
 
+// The factor of an STQ product beside its column's scale and its row's norm.
+[[nodiscard]] float orbit_factor(QType format, std::int32_t k, float code_scale);
+
+// `columns` BF16 columns of x [columns, K] in the basis: INT8 codes [columns, K] and one FP32 scale
+// a column. `rotated` holds BF16 [columns, K] between two rounds and may be null for one.
+void orbit_quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::int32_t columns,
+                    void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream);
+
 // Every product against one BF16 activation [K,T], quantized once for consecutive weights of one
 // input basis.
 void orbit_project(const Tensor& x, std::span<const OrbitProduct> products,

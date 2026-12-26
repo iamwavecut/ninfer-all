@@ -1,6 +1,7 @@
 # OrbitQuant's kernels, compiled from the library's own sources with this project's CUDA runtime,
 # architectures and code generation options. One plain archive: its headers stay out of other units.
 add_library(ninfer_orbitquant_stq STATIC
+  "${NINFER_ORBITQUANT_STQ_DIR}/src/rpbh.cpp"
   "${NINFER_ORBITQUANT_STQ_DIR}/src/rpbh.cu"
   "${NINFER_ORBITQUANT_STQ_DIR}/src/stq.cpp"
   "${NINFER_ORBITQUANT_STQ_DIR}/src/stq_product.cu")

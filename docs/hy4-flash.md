@@ -93,8 +93,100 @@ accepts the tensors of these files:
 | [AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) `IQ2_CH`, `IQ2_AH`, `Q3_K`, `Q4_K_M` | 62.7 to 105.0 GB | FP8, 63.4 GB |
 | AngelSlim `SPARK-4Bit` (NVFP4 experts) | 162.5 GB with the table | `Q8_0` |
 
-This was checked on the files' tensor directories. No Hy4.1-flash artifact has been run yet, so the
-measurements below are Hy4-Flash's.
+This was checked on the files' tensor directories. Xylolabs' `IQ2_M` has also been converted and run,
+with its own experts and with [STQ experts](#hy41-flash-with-stq-experts).
+
+### STQ experts
+
+The routed experts can come from an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration
+of the checkpoint in place of the GGUF's: rows of
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 1.5, 1.75, 2, 2.5, 3 or
+4 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may differ in
+width. All other matrices stay the GGUF's. The 20,992 experts take 37.3 GB at 2 bits, 55.9 GB at 3 and
+74.5 GB at 4; `IQ2_S` gate and up rows with `IQ3_S` down rows take 53.0 GB.
+
+Name the folder with the calibration's `experts-layer-NN.safetensors` files as the source `experts`.
+Install `orbitquant` in the converter's environment: it draws the rotation from the seed that the
+files name. The conversion compares its rounds, Hadamard block, permutation and signs with the
+calibration's, whose digests the files hold, and stops if they differ.
+
+```bash
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
+  --source gguf="$weights" --source engram="$table" \
+  --source experts=/path/to/Hy4.1-flash-experts \
+  --components text,engram --device cpu --out models/hy4.1-flash-stq2.ninfer
+```
+
+The files must hold every expert layer, with INT8 activations of one scale a row (`absmax_int8`). A
+layer of one width has the tensors `gate_up_codes` and `down_codes`. A layer of several has
+`experts_nR`, the numbers of its experts of `R` bits per 16 weights (24, 28, 32, 40, 48 or 64), with
+their tiles in that order in `gate_up_codes_nR` and `down_codes_nR`. The norms are every expert's, in
+order. The artifact stores each width of a layer as an object of its own, and an expert keeps its
+number.
+
+The artifact runs with every placement below: experts on the GPU, in host memory or in the artifact's
+files, a CPU share of the decode misses, and `--tensor-parallel`. The cache of host and disk experts
+gives each width slots for the same share of its experts. `--tensor-parallel` divides the bytes of
+each layer's experts, so a device's count may differ between layers. On random three-layer models at
+2, 3 and 4 bits all placements returned the same logits bit for bit.
+`src/ops/moe_experts/stq_expert_cpu.h` computes the products of `stq_rows.h`; a change to either keeps
+their bits equal. CPUs with AVX-512 run the AVX2 code.
+
+STQ rows decode more slowly than IQ blocks on the CPU and take fewer bytes over the bus. One expert's
+4,608 rows on a Ryzen 5 5600G (AVX2, random weights, microseconds). Each value is the lower of two
+runs. The host ran other services, and the runs differed by up to 28 %:
+
+| Tokens | Threads | STQ 2 bits | STQ 3 bits | STQ 4 bits | IQ2_S |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 1,663 | 1,625 | 1,585 | 558 |
+| 1 | 6 | 288 | 286 | 284 | 104 |
+| 1 | 12 | 244 | 263 | 259 | 97 |
+| 4 | 1 | 1,995 | 2,021 | 1,965 | 977 |
+| 4 | 6 | 398 | 412 | 370 | 205 |
+| 4 | 12 | 305 | 335 | 320 | 171 |
+
+A layer's expert products, sixteen experts a token, with the rotation of their inputs, in microseconds
+by the number of tokens (random weights, stock power limits, December 26, 2026). The experts of 1.5 to
+3 bits have the widths of the [calibration below](#hy41-flash-with-stq-experts) in its proportions:
+
+| Card | Experts | 1 | 4 | 8 | 32 | 128 | 512 | 2,048 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| GeForce GTX 1080 Ti, 250 W | IQ2_S, IQ3_S | 628 | 1,305 | 2,501 | 7,645 | 13,356 | 19,048 | 37,415 |
+|  | STQ, 1.5 to 3 bits | 3,555 | 13,084 | 23,929 | 63,364 | 127,429 | 159,487 | 247,285 |
+|  | STQ, 2 bits | 3,523 | 12,743 | 23,293 | 61,711 | 119,702 | 144,766 | 221,782 |
+| Tesla V100-SXM2-32GB, 300 W | IQ2_S, IQ3_S | 104 | 398 | 800 | 9,806 | 17,096 | 20,966 | 21,260 |
+|  | STQ, 1.5 to 3 bits | 178 | 606 | 1,129 | 3,451 | 8,223 | 13,208 | 25,487 |
+|  | STQ, 2 bits | 178 | 587 | 1,074 | 3,324 | 8,234 | 13,264 | 25,596 |
+| GeForce RTX 2080 Ti, 260 W | IQ2_S, IQ3_S | 123 | 437 | 868 | 3,559 | 6,318 | 8,730 | 17,743 |
+|  | STQ, 1.5 to 3 bits | 162 | 602 | 1,120 | 3,398 | 5,584 | 6,804 | 10,849 |
+|  | STQ, 2 bits | 156 | 568 | 1,075 | 3,283 | 5,766 | 7,024 | 10,862 |
+| GeForce RTX 3090, 350 W | IQ2_S, IQ3_S | 78 | 265 | 486 | 1,842 | 3,266 | 5,158 | 11,646 |
+|  | STQ, 1.5 to 3 bits | 122 | 418 | 760 | 2,244 | 3,693 | 4,396 | 7,434 |
+|  | STQ, 2 bits | 112 | 384 | 716 | 2,212 | 3,612 | 4,318 | 7,388 |
+| GeForce RTX 4060 Ti, 165 W | IQ2_S, IQ3_S | 139 | 596 | 1,106 | 3,068 | 5,451 | 8,420 | 18,324 |
+|  | STQ, 1.5 to 3 bits | 158 | 660 | 1,214 | 3,614 | 7,589 | 9,092 | 13,902 |
+|  | STQ, 2 bits | 136 | 634 | 1,218 | 3,784 | 6,978 | 8,408 | 13,320 |
+| GeForce RTX 4090, 450 W | IQ2_S, IQ3_S | 33 | 183 | 333 | 935 | 1,632 | 2,431 | 5,661 |
+|  | STQ, 1.5 to 3 bits | 51 | 192 | 344 | 1,022 | 2,284 | 2,737 | 4,085 |
+|  | STQ, 2 bits | 46 | 178 | 332 | 1,026 | 2,170 | 2,613 | 3,959 |
+| GeForce RTX 5090, 575 W | IQ2_S, IQ3_S | 37 | 118 | 206 | 676 | 1,209 | 1,724 | 3,228 |
+|  | STQ, 1.5 to 3 bits | 38 | 142 | 288 | 922 | 1,627 | 1,926 | 3,026 |
+|  | STQ, 2 bits | 34 | 131 | 276 | 873 | 1,597 | 1,902 | 3,014 |
+| RTX PRO 6000 Blackwell, 600 W | IQ2_S, IQ3_S | 32 | 102 | 208 | 650 | 1,154 | 1,655 | 3,106 |
+|  | STQ, 1.5 to 3 bits | 36 | 120 | 266 | 840 | 1,567 | 1,861 | 2,880 |
+|  | STQ, 2 bits | 32 | 115 | 257 | 798 | 1,534 | 1,830 | 2,860 |
+
+At 128 tokens and fewer STQ rows mostly take longer than IQ blocks: 1.7 times as long for one token on a
+Tesla V100, 1.4 times at 128 tokens on an RTX 4090. At 512 tokens they are faster on the V100, the
+RTX 2080 Ti and the RTX 3090, and at 2,048 tokens on every card from the RTX 2080 Ti on, while the V100
+takes 20 % longer there. On a GTX 1080 Ti they take 6 to 10 times as long: decoding them takes FP16
+instructions, which GTX 10 cards run at 1/64 of the FP32 rate. Experts of 2 bits alone take from 14 % less to
+5 % more time than those of several widths.
+
+STQ experts gain where the bus carries most misses and lose where the CPU computes them. On an RTX 4060 Ti
+(PCIe 3.0 x4) with a six-core Ryzen 5 5600G, a decode step of a random three-layer model at 2 bits took
+21.2 ms against 29.3 with every miss copied, 7.7 against 4.4 with every miss on the CPU, and 8.4 to 8.9
+against 5.0 to 5.3 with the default share.
 
 ## Serving and Placements
 
@@ -111,6 +203,15 @@ To change the number of routed experts per token, see
 ./build/apps/ninfer-serve models/hy4-flash-q2km.ninfer \
   --tensor-parallel --devices 0,1 --max-context 32768
 ```
+
+A prompt runs in chunks of 2,048 tokens, or of 1,024 or 512 where the device memory is short. With every
+expert on the devices, the first keeps at least 320 MiB for CUDA graphs and kernels, or 256 MiB with
+`--no-cuda-graph`.
+
+A chunk's length changes how its products round. In a prompt of more than 1,024 tokens the engine may keep a
+checkpoint. A chunk ends there with the experts on the devices, while host and disk experts move the
+checkpoint to the end of a whole chunk. So a greedy answer after such a prompt may differ between these
+placements, and between chunk sizes. Over equal chunks two cards and one gave the same bits.
 
 The full Q2_K_M model with the Q4_0 table produced the same total negative log-likelihood,
 379.2275899511633, on one RTX 3090 with host experts and on four that divide the experts, across 135
@@ -146,6 +247,47 @@ Prompt attention and the ranking of the experts have become faster since this ru
 |---:|---:|---:|---:|
 | 4,074 | 5.7 s | 717 tok/s | 22.8 tok/s |
 | 63,807 | 90 s | 707 tok/s | 19.0 tok/s |
+
+### Hy4.1-flash with STQ experts
+
+An OrbitQuant calibration of Hy4.1-flash, which is not published, gives every expert 1.5, 1.75, 2, 2.5 or
+3 bits within the size of 2 bits for all, 37.3 GB. The other matrices and the table are those of Xylolabs'
+`IQ2_M`, whose own experts are `IQ2_S` and `IQ3_S` blocks. Measured on RTX 4090 cards (450 W, PCIe 4.0
+x16, driver 610.57.04, CUDA 13.4) with two EPYC 7742 and 1,007 GB of RAM, December 26, 2026.
+
+The loss over 95 answers that the original model wrote (130,077 tokens, at most 2,048 a row), in nats a
+token, and how often the most likely token is the original's:
+
+| Experts | Run by | Model without the table | Loss | Same first choice |
+|---|---|---:|---:|---:|
+| Original | PyTorch | | 0.3702 | |
+| STQ, 1.5 to 3 bits | PyTorch | | 0.4502 | 92.09 % |
+| STQ, 1.5 to 3 bits | NInfer | 45.4 GB | 0.4507 | 91.99 % |
+| `IQ2_S`, `IQ3_S` | NInfer | 56.3 GB | 0.4508 | 91.76 % |
+
+The two artifacts do not differ measurably here: the loss by -0.0001 (95 % interval over the answers -0.005
+to 0.005), the first choice by 0.23 points (-0.01 to 0.45). The calibration read other answers of the same
+model, so these texts favour it.
+
+One greedy request through `ninfer`, 256 tokens, `--max-context 66000 --spec none`, one run a cell. One card
+keeps the experts in host memory (`--expert-residency host`), two divide them (`--tensor-parallel`):
+
+| Cards | Prompt | Experts | First token | Prefill | Decode |
+|---:|---:|---|---:|---:|---:|
+| 1 | 4,089 | STQ, 1.5 to 3 bits | 3.4 s | 1,200 tok/s | 35.9 tok/s |
+| 1 | 4,089 | `IQ2_S`, `IQ3_S` | 4.2 s | 969 tok/s | 34.7 tok/s |
+| 1 | 63,989 | STQ, 1.5 to 3 bits | 37.5 s | 1,710 tok/s | 34.6 tok/s |
+| 1 | 63,989 | `IQ2_S`, `IQ3_S` | 48.8 s | 1,310 tok/s | 35.5 tok/s |
+| 2 | 4,089 | STQ, 1.5 to 3 bits | 1.9 s | 2,100 tok/s | 53.3 tok/s |
+| 2 | 63,989 | STQ, 1.5 to 3 bits | 23.5 s | 2,720 tok/s | 51.4 tok/s |
+
+The device cache of one card held 6,416 STQ experts in 9.2 GiB and 5,184 of the others in 8.9 GiB. Two
+cards run the prompt in chunks of 1,024 tokens; the other artifact does not fit on them.
+
+With the experts divided over two cards, in host memory and on disk, the model returned the same log
+probabilities for 18,672 prompt tokens, bit for bit. So it did for the 288 tokens of three greedy answers to
+short prompts, also with none, half or all of the experts that the cache lacked computed by the CPU. After
+a longer prompt the placements [may answer differently](#serving-and-placements).
 
 ## Drafts by context lookup
 

@@ -303,7 +303,8 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             instance->executor =
                 std::make_unique<models::hy4_flash::Executor>(*model, device, executor);
             break;
-        } catch (const models::hy4_flash::InsufficientMemory&) {
+        } catch (const DeviceMemoryExhausted&) {
+            device.activate_rank(0); // the allocation may have failed on another device
             if (chunk == 512) { throw; }
         }
     }

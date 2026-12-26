@@ -16,7 +16,7 @@ The storage registry contains exactly these identities:
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `row_interleaved_v1` | tensor layout | `fp8_e4m3fn_row_fp16` | rank 2 `[N,K]` | 256 bytes |
-| `trellis_tiles_m16_v1` | tensor layout | `stq2_row_bf16`, `stq3_row_bf16`, `stq4_row_bf16` | rank 2 `[N,K]`, `N % 16 == 0`, `K % 16 == 0` | 256 bytes |
+| `trellis_tiles_m16_v1` | tensor layout | `stq1_5_row_bf16`, `stq1_75_row_bf16`, `stq2_row_bf16`, `stq2_5_row_bf16`, `stq3_row_bf16`, `stq4_row_bf16` | rank 2 `[N,K]`, `N % 16 == 0`, `K % 16 == 0` (`K % 32 == 0` in `stq1_75_row_bf16`) | 256 bytes |
 | `gguf_blocks_v1` | tensor layout | the thirty-one `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `row_blocks_v1` | tensor layout | `bf16_c12_g256`, `bf16_c12_g320`, `fractional_q4_g256`, `fractional_q4_g256_mma` | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `column_tiles_m64_v1` | tensor layout | `gguf_mxfp4` | rank 2 `[N,K]`, `N % 64 == 0`, `K % 32 == 0` | 256 bytes |
@@ -363,7 +363,8 @@ For the Flash-Next table `K=160`, each record is 162 bytes; for Qwen4-35B-A3B's 
 ### 5.2 `trellis_tiles_m16_v1`
 
 This layout stores STQ tiles as an OrbitQuant package does. Tiles are in output-major order
-`[n / 16][k / 16]`, each of `32 * bits` bytes, so 16 consecutive rows are one span:
+`[n / 16][k / 16]`, each of `32 * bits` bytes (48 at 1.5 bits, 56 at 1.75, 80 at 2.5), so 16
+consecutive rows are one span:
 
 ```text
 row_bytes          = K * bits / 8

@@ -87,14 +87,18 @@ class CodedBf16Format(RowBlockFormat):
 
 @dataclass(frozen=True, slots=True)
 class TrellisFormat:
-    """OrbitQuant's STQ weights: 16 x 16 tiles of `bits` a weight and one BF16 norm per row.
+    """OrbitQuant's STQ weights: 16 x 16 tiles of `rate` bits per 16 weights and a BF16 norm per row.
 
     A tile is a circular bit stream whose windows hash to weights of unit variance; a row's weights
     are those times its norm over sqrt(K), in the basis its Use's RPBH tables name.
     """
 
     name: str
-    bits: int
+    rate: int
+
+    def row_bytes(self, k: int) -> int:
+        """The share of a row of k values in the tiles of its 16 rows."""
+        return k * self.rate // 128
 
 
 NumericFormat: TypeAlias = (
@@ -188,9 +192,12 @@ GGUF_T3_2 = GgufFormat("gguf_t3_2", 67, 512, 108)
 GGUF_P5_1 = GgufFormat("gguf_p5_1", 64, 128, 40)
 BF16_C12_G256 = CodedBf16Format("bf16_c12_g256", 256, 400)
 BF16_C12_G320 = CodedBf16Format("bf16_c12_g320", 320, 496)
-STQ2_ROW_BF16 = TrellisFormat("stq2_row_bf16", 2)
-STQ3_ROW_BF16 = TrellisFormat("stq3_row_bf16", 3)
-STQ4_ROW_BF16 = TrellisFormat("stq4_row_bf16", 4)
+STQ1_5_ROW_BF16 = TrellisFormat("stq1_5_row_bf16", 24)
+STQ1_75_ROW_BF16 = TrellisFormat("stq1_75_row_bf16", 28)
+STQ2_ROW_BF16 = TrellisFormat("stq2_row_bf16", 32)
+STQ2_5_ROW_BF16 = TrellisFormat("stq2_5_row_bf16", 40)
+STQ3_ROW_BF16 = TrellisFormat("stq3_row_bf16", 48)
+STQ4_ROW_BF16 = TrellisFormat("stq4_row_bf16", 64)
 
 
 DIRECT_FORMATS = MappingProxyType(
@@ -268,7 +275,8 @@ ROW_BLOCK_FORMATS = MappingProxyType({
     FRACTIONAL_Q4_G256.name: FRACTIONAL_Q4_G256,
 })
 TRELLIS_FORMATS = MappingProxyType(
-    {item.name: item for item in (STQ2_ROW_BF16, STQ3_ROW_BF16, STQ4_ROW_BF16)}
+    {item.name: item for item in (STQ1_5_ROW_BF16, STQ1_75_ROW_BF16, STQ2_ROW_BF16,
+                                  STQ2_5_ROW_BF16, STQ3_ROW_BF16, STQ4_ROW_BF16)}
 )
 NUMERIC_FORMATS = MappingProxyType(
     {

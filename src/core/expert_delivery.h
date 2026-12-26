@@ -222,9 +222,9 @@ struct ExpertDeliveryMemory {
 // One Program, rank and serial compute stream. Sources outlive this object. All device addresses
 // stay fixed until destruction. The caller drains graph users before destroying their graphs.
 //
-// The cache's slots form pools, one for the layers whose experts need the same room (each blob's
-// largest bytes and tail): every layer holds about as many slots as any other whatever its
-// experts' size, and an expert enters only a slot of its own pool.
+// The cache's slots form pools, one for the experts that need the same room (each blob's bytes and
+// tail), of whatever layers: every pool has slots for about the same share of its experts, and an
+// expert enters only a slot of its own pool.
 //
 // Each call splits its routes into experts the persistent cache holds and the rest. A call that
 // comes with the CPU's operands (decode, verification) leaves a share of its missing experts to the
@@ -326,10 +326,10 @@ public:
 
     // An elastic cache (ExpertDeliveryOptions::elastic), after the compute stream's last call:
     // shrink_cache gives at least `bytes` of whole granules back to the device, or every slot when
-    // the cache has fewer, from the pools whose layers hold the most slots each, keeping each
-    // pool's most routed experts (moved into its remaining slots when they sat past them);
+    // the cache has fewer, from the pools that hold the largest shares of their experts, keeping
+    // each pool's most routed ones (moved into its remaining slots when they sat past them);
     // grow_cache takes free device memory, beyond keep_free_bytes, for empty slots, to the pools
-    // whose layers hold the fewest. Both return the device bytes they freed or took. Graphs stay
+    // that hold the smallest shares. Both return the device bytes they freed or took. Graphs stay
     // valid.
     std::uint64_t shrink_cache(std::uint64_t bytes);
     std::uint64_t grow_cache();
