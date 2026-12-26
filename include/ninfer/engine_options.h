@@ -106,7 +106,8 @@ struct SpeculativeOptions {
     // (up to 63 when explicitly requested, for sustained copies from the prompt).
     // Otherwise kAutomaticLookupDraftTokens on this family, Gemma 4 and Flint,
     // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash.
-    // A table's rows (runtime/contract/series_draft.h) take 31 on Muse Glimmer and 7 on those three.
+    // A table's rows (runtime/contract/series_draft.h) take 31 on Muse Glimmer, 14 on Mistral 5 Nano
+    // and 7 on those three; a lone request's copy grows to the first two while it is accepted whole.
     // Muse Glimmer uses 7 by default. At 16..127 (up to 63 with sealed KV),
     // a lookup may extend a full
     // DFlash2 proposal up to this limit when its suffix matches the context.
