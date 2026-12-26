@@ -876,6 +876,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (plan.persistent.draft_sampling_config) {
         draft_sampling_config = plan.persistent.draft_sampling_config->bind(backing);
     }
+    if (plan.persistent.kv_recall_index) {
+        kv_recall = std::make_unique<KvRecallStore>(plan.persistent.kv_recall_index->bind(backing),
+                                                    plan.persistent.kv_recall_pages->bind(backing),
+                                                    plan.kv_recall);
+    }
     if (plan.persistent.grammar_masks) {
         structured_round = std::make_unique<qwen3_5::StructuredRound>(
             plan.persistent.grammar_masks->bind(backing),
@@ -1411,6 +1416,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.kv_payload_bytes             = kv_payload_bytes;
     out.kv_host_tier_bytes           = kv_arena ? kv_arena->host_bytes() : 0;
     out.kv_host_tier_pages           = kv_host_pages;
+    out.kv_recall_index_bytes        = kv_recall ? kv_recall->index_bytes() : 0;
     out.host_state_image_bytes       = state_images->host_layout().image_bytes;
     out.host_kv_page_group_bytes     = text_host_kv_page_stride;
     out.host_cache_budget_bytes      = context_cache.host_cache_budget_bytes.value_or(0);

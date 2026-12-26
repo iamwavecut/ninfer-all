@@ -134,6 +134,10 @@ two-stage GDN prefill, parallel query tiles, MX FP8 MMA and Minnnn's column-band
   the single-precision polynomial of Stephen L. Moshier's Cephes Math Library.
 - llama.cpp's GGUF block kernels are vendored in `third_party/ggml-quants` under their MIT license;
   its `README.ninfer.md` lists NInfer's changes to them.
+- KV recall (`--kv-recall`, `ops/kv_recall`) follows Ash Hart's
+  [HorizonKV](https://github.com/ashhart/HKV) (MIT): decode steps that read a few old blocks of the
+  cache, chosen by an INT8 index that stays on the device. Its index of means and variances, the
+  estimate and the kernels are NInfer's own.
 - [OrbitQuant](https://github.com/iamwavecut/OrbitQuant)'s `orbitquant_stq` library, vendored in
   `third_party/orbitquant_stq` under its Apache-2.0 license, runs the STQ weights. Their trellis code
   is that of [sushi](https://github.com/beamivalice/sushi) (MIT).

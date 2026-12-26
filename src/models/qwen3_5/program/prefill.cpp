@@ -1500,6 +1500,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 hybrid_settle_taps(sequence, staged.cursor, nominal,
                                    staged.prompt_tokens + (request.branches != nullptr ? 1U : 0U));
             }
+            raise_read_pages(sequence, staged.cursor + nominal);
             mark_workspace_usage(staged.prepare_mtp ? workspace_plan.mtp_prefill
                                                     : workspace_plan.text_prefill);
             if (is_masked_draft_backend(speculative_backend)) {
@@ -2064,6 +2065,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
             const RequestControl::Prefill& staged = *request.prefill;
             LanePass& pass                        = passes[row];
             bind_sequence_kv(sequence);
+            raise_read_pages(sequence, staged.prompt_tokens);
             pass.selectors = state_selectors(sequence);
             pass.prompt    = staged.prompt_tokens - staged.cursor;
             pass.first_row = outputs;

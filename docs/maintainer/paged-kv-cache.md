@@ -121,6 +121,11 @@ The virtual address, block table, graph and stored bits stay the same. Kernels a
 Keep boundary granules on the GPU. Reserve up to two granules per plane for alignment.
 Allocate device groups first. Lend only device-backed granules to vision or expert caches.
 
+`raise_pages` moves a sequence's newest pages back to the device, each in exchange for its oldest device
+page past page 0 or for a page that no running sequence maps. The displaced page goes to a free page
+first, so the exchange needs one. Both leases follow their content, and every bound row is published
+again. MTP's windowed cache uses it, and the text cache under `--kv-recall`.
+
 This tier requires one GPU, device experts, native Linux and no full-attention DFlash pool.
 Windows and WSL2 use WDDM accounting. Longer host-backed prefixes increase traffic on every decode.
 Check [context settings](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory) before enabling it.
