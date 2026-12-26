@@ -18,7 +18,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4090, 24 GB | not given | Qwen3.8-27B UD-Q3_K_XL, GSQ-RCO IQ3_S | llmprobe's hard suite, 50 questions | [RTX 4090: llmprobe](#rtx-4090-llmprobe-hard-suite) |
 | RTX 5060 Ti, 16 GB, two and four | Linux | Qwen3.8-27B NVFP4 | `--tensor-parallel` prompts to 28.8K tokens, KV capacity | [RTX 5060 Ti](#rtx-5060-ti-two-and-four-cards) |
 | RTX 5060 Ti, 16 GB, two | Linux | Qwen4-35B-A3B UD-Q4_K_XL | `--tensor-parallel` without peer access, DFlash2: decode over restarts and releases | [RTX 5060 Ti: Qwen4-35B-A3B](#rtx-5060-ti-qwen4-35b-a3b-on-two-cards) |
-| RTX 5060 Ti, 16 GB, two | Linux | Muse Glimmer 1.5 30B NVFP4 | `--tensor-parallel` without peer access: the default DFlash2 drafts for one, two and four clients | [RTX 5060 Ti: Muse Glimmer](#rtx-5060-ti-muse-glimmer-on-two-cards) |
+| RTX 5060 Ti, 16 GB, two | Linux | Muse Glimmer 1.5 30B NVFP4 | `--tensor-parallel` without peer access: the default DFlash2 drafts for one, two and four clients, a restart with `--prefix-cache-file` | [RTX 5060 Ti: Muse Glimmer](#rtx-5060-ti-muse-glimmer-on-two-cards) |
 | Tesla T10, 16 GB, two | Linux | Inkling 2 Mini UD-IQ4_XS | `--tensor-parallel` without peer access, retrieval prompts to 261,760 tokens, against llama.cpp | [Tesla T10](#tesla-t10-two-cards) |
 | RTX 3070 Ti, 8 GB | Windows 11 | Inkling 2 Mini UD-IQ4_XS | experts in host memory, the largest context with `rk4v4`, a 168K-token retrieval prompt | [RTX 3070 Ti](#rtx-3070-ti-windows-11) |
 | RTX 3060, 12 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ2_S | a 3,038-token prompt with experts in host memory, two releases | [RTX 3060](#rtx-3060-wsl2) |
@@ -557,6 +557,23 @@ Two runs of one cell differed by up to about 12%. Images, tool calls and a direc
 reporter wrote the prompt exchange in pieces and the fixed draft caps, which this release carries;
 their build of `2026-12-23.4` with those patches read an 11,846-token prompt at 3,629 tok/s with
 `--tensor-parallel-prompt-partials int8`, against 967 before them.
+
+### A restart with the prefix cache in a file
+
+The same machine and package with `--prefix-cache-file` and a direction LoRA,
+[26 December 2026](https://github.com/iamwavecut/ninfer-all/issues/1249#issuecomment-8089343477). Time
+to the first token of a chat's second turn after the server restarted:
+
+| Prompt tokens | Without the file | With it | Tokens reused |
+|---:|---:|---:|---:|
+| 6,071 | 1.91 s | 0.13 s | 6,040 |
+| 47,317 | 15.2 s | 0.21 s | 47,286 |
+| 79,805 | about 28 s | 0.26 s | 79,774 |
+
+A stop with SIGTERM took 2.2 to 3.0 s with the save of 2.8 to 6.1 GiB, a start 13.5 s without a file
+and about 21 s with 6.1 GiB. A restart without the LoRA reused nothing of the file and kept it for the
+next start with the LoRA. After a SIGKILL during the save the previous file was whole and worked.
+Image prompts were not tested.
 
 ## Tesla T10, two cards
 
