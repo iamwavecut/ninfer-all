@@ -15,6 +15,7 @@
 #include "core/weight_view.h"
 #include "core/cpu_spin_pool.h"
 #include "core/host_copy.h"
+#include "core/prompt_span.h"
 #include "models/deepseek_v41/cpu_experts.h"
 #include "models/deepseek_v41/first_token_experts.h"
 #include "models/deepseek_v41/kernels.h"
@@ -2396,20 +2397,22 @@ struct Executor::Impl {
 
     // The tokens of a prompt span (0: spans off): with host or disk experts, the most chunks
     // (kSpanChunks, 4 or 2, within max_context) whose span buffers (in rank 0's workspace, or
-    // borrowed from its elastic cache for each span) and staging take no more than the memory
-    // rank 0's expert cache would get beside two whole-layer banks, and at most an eighth of that
-    // memory and the banks together, so the cache keeps most of its slots while a span runs.
+    // borrowed from its elastic cache for each span) and staging fit the device beside two
+    // whole-layer banks and save more copies than they cost (core/prompt_span.h).
     [[nodiscard]] std::uint32_t plan_span() const {
-        if (model.expert_banks().empty()) { return 0; }
+        const auto& banks = model.expert_banks();
+        if (banks.empty()) { return 0; }
         const bool empty_root     = !expert_ranges.empty() && expert_ranges[0].second == 0;
         const std::uint64_t chunk = plan_workspace(0), bank = empty_root ? 0 : bank_bytes();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t fixed =
-            chunk + launch_reserve() + growable() + (growing ? kKvHeadroom : 0) +
+            chunk + launch_reserve() + growable() + (growing ? kKvHeadroom : 0) + 2 * bank +
             (empty_root ? 0 : delivery_metadata() + options.expert_cache_bytes.value_or(0));
-        if (free <= fixed + 2 * bank) { return 0; }
-        const std::uint64_t room = free - fixed - 2 * bank;
+        if (free <= fixed) { return 0; }
+        const std::uint64_t room = free - fixed;
+        const PromptSpanMemory memory =
+            span_memory(growing, options.expert_cache_bytes, room, bank * banks.size());
         const std::uint64_t row  = 12 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) *
                                                                     engram_row_bytes : 0);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
@@ -2418,7 +2421,11 @@ struct Executor::Impl {
             if (tokens <= options.prefill_chunk) { continue; }
             const std::uint64_t extra =
                 plan_workspace(tokens) - chunk + std::uint64_t(tokens - options.prefill_chunk) * row;
-            if (extra <= room && 8 * extra <= room + 2 * bank) { return tokens; }
+            // A first device without experts has no cache to weigh the span against.
+            if (empty_root ? extra <= room
+                           : span_pays(memory, extra, (tokens - 1) / options.prefill_chunk)) {
+                return tokens;
+            }
         }
         return 0;
     }

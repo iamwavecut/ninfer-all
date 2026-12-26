@@ -13,6 +13,7 @@
 #include "core/tensor_split.h"
 #include "core/cpu_spin_pool.h"
 #include "core/host_copy.h"
+#include "core/prompt_span.h"
 #include "core/vmm.h"
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
@@ -1116,30 +1117,27 @@ struct Core {
 
     static constexpr std::size_t span_row = 3 * hidden * sizeof(float); // a token's residual
 
-    // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit beside two
-    // whole-layer banks: beside an automatic expert cache in an eighth of its memory, which the
-    // span's other chunks must save in copies, beside a fixed one in half the memory left.
+    // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit the device
+    // beside two whole-layer banks and save more copies than they cost (core/prompt_span.h).
     std::uint32_t plan_span() const {
         const std::uint32_t chunk = options.prefill_chunk;
         if (chunk < 64) { return chunk; }
         if (model.banks.empty()) { return coded_span(); }
         const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-        const std::uint64_t bank = transfer_slot() * held, all = expert_slots() * held;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t fixed = launch_reserve() + (growing ? kKvHeadroom : 0) +
-                                    chunk * span_row + 2 * bank +
+        // A wide chunk borrows its workspace with its rows (borrowed_bytes()).
+        const std::uint64_t borrowed =
+            growing ? borrowed_bytes(chunk) + kKvHeadroom : chunk * std::uint64_t(span_row);
+        const std::uint64_t fixed = launch_reserve() + borrowed + 2 * transfer_slot() * held +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
-        const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
-        if (cache >= all) { return chunk; }
+        const PromptSpanMemory memory =
+            span_memory(growing, options.expert_cache_bytes, free - fixed, expert_slots() * held);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
             if (tokens <= chunk) { continue; }
-            const std::uint64_t extra  = std::uint64_t(tokens - chunk) * span_row;
-            const std::uint64_t others = (tokens + chunk - 1) / chunk - 1;
-            if (options.expert_cache_bytes ? 2 * extra <= room
-                                           : 8 * extra <= room && others * (all - cache) > extra) {
+            if (span_pays(memory, std::uint64_t(tokens - chunk) * span_row, (tokens - 1) / chunk)) {
                 return tokens;
             }
         }
@@ -2475,15 +2473,18 @@ struct Core {
                                             "for the experts of a prompt chunk; lower "
                                             "--prefill-chunk");
             }
+            if (!borrowed.p && input.size() > options.prefill_chunk) {
+                // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
+                // rows it may lend, down to chunk by chunk, which compute the same bits.
+                const std::size_t chunk = options.prefill_chunk;
+                const std::size_t half  = (input.size() / 2 + chunk - 1) / chunk * chunk;
+                step(slot, input.first(half), 0);
+                step(slot, input.subspan(half), rows, first, verifies);
+                return;
+            }
             if (!borrowed.p && kept_tokens < options.prefill_chunk) {
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left for the workspace "
                                             "of a prompt chunk; lower --prefill-chunk");
-            }
-            // The cache cannot lend a span's rows now: its chunks one after another, which
-            // compute the same bits.
-            for (; !borrowed.p && input.size() > options.prefill_chunk;
-                 input = input.subspan(options.prefill_chunk)) {
-                step(slot, input.first(options.prefill_chunk), 0);
             }
         }
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
