@@ -888,6 +888,35 @@ void check_extreme_dots() {
     }
 }
 
+// NVFP4 rows whose scale bytes take all 256 values (zero, the subnormals, 0x7F and a set bit 7 among
+// them): every vector backend gives the scalar products' bits.
+void check_nvfp4_scales(std::mt19937& rng) {
+    const int k = 640, rows = 64, tokens = 3;
+    const std::int64_t row_bytes = std::int64_t(k / 64) * 36;
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<std::uint8_t> bytes(std::size_t(rows) * std::size_t(row_bytes));
+    int scale = 0;
+    for (std::size_t at = 0; at < bytes.size(); ++at) {
+        bytes[at] = static_cast<std::uint8_t>(at % 36 < 4 ? scale++ : byte(rng));
+    }
+    std::vector<std::uint16_t> x(std::size_t(tokens) * k);
+    for (auto& v : x) { v = bf16(normal(rng)); }
+    GgufCpuActivation a(tokens, k);
+    a.prepare_bf16(QType::GGUF_NVFP4, x.data(), k, tokens);
+    const GgufCpuMatrix w{QType::GGUF_NVFP4, bytes.data(), row_bytes, rows, k};
+    std::vector<float> scalar(std::size_t(tokens) * rows), y(scalar.size());
+    gguf_cpu_rows(w, a, 0, rows, scalar.data(), rows, GgufCpuBackend::Scalar);
+    for (const auto backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
+                               GgufCpuBackend::Avx512Vnni}) {
+        if (!gguf_cpu_backend_available(backend)) { continue; }
+        gguf_cpu_rows(w, a, 0, rows, y.data(), rows, backend);
+        require(std::memcmp(y.data(), scalar.data(), y.size() * sizeof(float)) == 0,
+                std::string(gguf_cpu_backend_name(backend)) + ": an NVFP4 scale byte differs");
+        std::cout << gguf_cpu_backend_name(backend) << ": all NVFP4 scale bytes equal the scalar's\n";
+    }
+}
+
 void check_silu(std::mt19937& rng) {
     // Within four units of FP64 (the exponential's polynomial, the sum and the quotient); where
     // e^-x passes the float range silu is a zero of x's sign.
@@ -1013,6 +1042,7 @@ int main() {
         std::mt19937 rng(20261009);
         check_silu(rng);
         check_extreme_dots();
+        check_nvfp4_scales(rng);
         check_q8_reduction(1024, 2048);
         check_q8_reduction(2048, 512);
         for (const QType format : {QType::GGUF_Q2_0, QType::GGUF_Q8_0, QType::GGUF_IQ4_NL}) {
@@ -1119,6 +1149,16 @@ int main() {
         for (const auto& [rows, k] : {std::pair{2048, 512}, {512, 2048}, {640, 2560}, {256, 2304}}) {
             const Matrix m = make(QType::GGUF_Q2_K, rows, k, rng);
             for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) { check(m, tokens, rng); }
+        }
+        // The 512-bit rows take 512 values at a time: a last piece of more than half of them, and
+        // IQ4_XS's odd number of blocks.
+        for (const int tokens : {1, 3, 8, 9}) {
+            for (const QType format :
+                 {QType::GGUF_Q4_0, QType::GGUF_Q4_1, QType::GGUF_IQ4_NL, QType::GGUF_Q5_0,
+                  QType::GGUF_NVFP4}) {
+                check(make(format, 96, 960, rng), tokens, rng);
+            }
+            check(make(QType::GGUF_IQ4_XS, 256, 2304, rng), tokens, rng);
         }
         require(!gguf_cpu_supported(QType::GGUF_MXFP4), "an unimplemented format is supported");
         bool refused = false;

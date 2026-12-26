@@ -1344,6 +1344,26 @@ void test_thinking_control_and_loop() {
 
 } // namespace
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = inkling_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : joined({{kModelId, kThinkingId},
+                                               bytes("ab"),
+                                               {kEndId, kModelId, kTextId},
+                                               bytes("OK"),
+                                               {kEndId}})) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == "abOK", "plain text: [" + text + "]");
+}
+
 int main() {
     try {
         test_pretokenizer();
@@ -1352,6 +1372,7 @@ int main() {
         test_chat_template();
         test_prompt_and_output();
         test_reasoning_closed();
+        test_plain_text();
         test_tool_calls();
         test_image_processing();
         test_image_prompt();

@@ -62,7 +62,6 @@ private:
 
     int latent_, width_, routes_;
     ops::GgufCpuBackend backend_;
-    ops::GgufCpuBackend blocks_backend_;
     bool tiled_;
     std::vector<Formats> formats_;
     std::vector<Job> jobs_;

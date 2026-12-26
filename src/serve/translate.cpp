@@ -492,6 +492,8 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.prompt_logprobs = request.prompt_logprobs;
     options.execution.speculative_drafting = request.speculative_drafting;
     options.output.raw                     = request.raw_output;
+    options.output.plain_text =
+        request.raw_prompt && request.structured_output.kind == StructuredOutputKind::None;
     options.output.preserve_special_tokens =
         request.structured_output.kind == StructuredOutputKind::None &&
         (request.uses_tools() || request.has_tool_history());

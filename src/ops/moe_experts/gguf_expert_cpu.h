@@ -39,11 +39,13 @@
 
 namespace ninfer::ops {
 
-// AVX2 (with FMA and F16C) takes its integer dots by vpmaddubsw and vpmaddwd; AvxVnni and
-// Avx512Vnni run the same AVX2 code with one vpdpbusd per dot instead, from AVX-VNNI or from
-// AVX512-VNNI with AVX512VL on 256-bit vectors, and the middles of AVX2; the formats whose VNNI
-// rows measured no faster run AVX2's rows (gguf_cpu_rows_backend). Automatic takes the first of
-// AvxVnni, Avx512Vnni, Avx2, Avx and Scalar that the CPU (and this build) has; all give the same bits.
+// AVX2 (with FMA and F16C) takes its integer dots by vpmaddubsw and vpmaddwd; AvxVnni runs the same
+// code with one vpdpbusd per dot instead. Avx512Vnni has rows of its own on 512-bit vectors for the
+// K-quants, the i-quants, Q4_0, Q4_1 and IQ4_NL (AVX512BW, AVX512DQ, AVX512VL and AVX512-VNNI) and
+// AvxVnni's code for the other formats. Both take the middles of AVX2, and AVX2's rows for the
+// formats whose own rows measured no faster (gguf_cpu_rows_backend). Automatic takes the first of
+// Avx512Vnni, AvxVnni, Avx2, Avx and Scalar that the CPU (and this build) has; all give the same
+// bits.
 enum class GgufCpuBackend { Automatic, Scalar, Avx, Avx2, AvxVnni, Avx512Vnni };
 [[nodiscard]] bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept;
 [[nodiscard]] const char* gguf_cpu_backend_name(GgufCpuBackend backend) noexcept;

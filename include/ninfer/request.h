@@ -251,6 +251,10 @@ struct ExecutionOptions {
 struct OutputOptions {
     bool raw                     = false;
     bool preserve_special_tokens = false;
+    // Every generated token is content, as text without special tokens: the family's reasoning and
+    // tool-call markers open and close nothing. For the output of a prompt without a chat template;
+    // refused beside structured output, whose grammar follows those markers.
+    bool plain_text = false;
     // Presentation constraint supplied by the protocol adapter. It bounds only Qwen's emitted
     // function-name grammar; it does not require the name to match a currently declared tool.
     std::uint32_t tool_name_max_length = 128;

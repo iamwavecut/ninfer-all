@@ -2424,8 +2424,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (structured.kind != StructuredOutputKind::None || strict_tools) {
         if (structured.kind != StructuredOutputKind::None &&
             (!caller_stop.token_ids.empty() || !caller_stop.strings.empty() ||
-             !caller_stop.include_model_defaults || output.raw || output.preserve_special_tokens ||
-             caller_stop.publish_stop_token)) {
+             !caller_stop.include_model_defaults || output.raw || output.plain_text ||
+             output.preserve_special_tokens || caller_stop.publish_stop_token)) {
             throw std::invalid_argument(
                 "structured output requires default stops and decoded text output");
         }
