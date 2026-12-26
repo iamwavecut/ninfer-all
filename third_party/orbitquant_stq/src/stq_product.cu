@@ -240,15 +240,29 @@ struct Launcher {
     return two < four ? 2 : 4;
   }
 
-  // The same without tensor cores.
+  // The same without tensor cores. The shapes for compute capability 6.1 are the fastest or close
+  // to it by the times of all shapes for six matrices on GTX 1080 Ti.
+  template <int kOctets, int kOctetRows = kOctet>
+  void run_dot_octets(std::int64_t rows) const {
+    const int warps = grid(Shape{kOctets, 1}, rows) <= 2 * processors ? 8 : 4;
+    run<DotOctets<kOctets, kOctetRows>>(0, rows, 1, warps);
+  }
   void run_dots(std::int64_t rows) const {
-    const bool few = rows <= kOctet;
-    const int warps = grid(Shape{few ? 1 : 4, 1}, rows) <= 2 * processors ? 8 : 4;
-    if (few) {
-      run<DotOctets<1>>(0, rows, 1, warps);
-    } else {
-      run<DotOctets<4>>(0, rows, 1, warps);
+    if (rows <= kOctet / 2 && version < 70) return run_dot_octets<1, kOctet / 2>(rows);
+    if (rows <= kOctet) return run_dot_octets<1>(rows);
+    if (version == 61) {
+      if (rows <= 2 * kOctet) return run_dot_octets<2>(rows);
+      if (rows > 8 * kOctet) return run_pascal<16>(rows);
+      if (rows > 4 * kOctet) return run_pascal<8>(rows);
     }
+    run_dot_octets<4>(rows);
+  }
+
+  template <int kWarps>
+  void run_pascal(std::int64_t rows) const {
+    const dim3 blocks_of(blocks(tiles.bands, 4), blocks(rows, kWarps * kOctet));
+    pascal_product_kernel<kBits, kWarps><<<blocks_of, unsigned(kWarps * 32), 0, stream>>>(
+        x, tiles, epilogue);
   }
 };
 

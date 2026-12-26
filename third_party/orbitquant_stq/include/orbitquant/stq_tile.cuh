@@ -42,6 +42,66 @@ __device__ __forceinline__ std::uint32_t two_codes(std::uint32_t first, std::uin
   return value;
 }
 
+// GPUs of compute capability 6.1 run FP16 instructions at 1/64 of the rate of FP32. Those of 6.0
+// run them at twice the rate of FP32 and take the same way as newer GPUs.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+inline constexpr bool kPascalCode = true;
+#else
+inline constexpr bool kPascalCode = false;
+#endif
+
+// code_of(hash & mask) as the low byte of the result, without FP16 instructions. The bits of a
+// binary16 number below 2, moved to their places in a binary32 number, make that number times
+// 2^-112.
+template <int kBits>
+__device__ __forceinline__ std::uint32_t code_of_fp32(std::uint32_t hash, std::uint32_t mask) {
+  // The shifts repeat the sign in the three highest bits of the exponent.
+  const std::uint32_t low_bits = 0x80000000u | (mask & 0x7FFFu) << 13;
+  const std::uint32_t high_bits = 0x80000000u | (mask >> 16 & 0x7FFFu) << 13;
+  const float low = __uint_as_float(std::uint32_t(std::int32_t(hash << 16) >> 3) & low_bits);
+  const float high = __uint_as_float(std::uint32_t(std::int32_t(hash) >> 3) & high_bits);
+  float sum = __fadd_rn(low, high);
+  if constexpr (format(kBits).values_per_window == 2) {
+    // Rounds the sum to the 11 bits of a binary16 number. At 3 and 4 bits this changes no code.
+    const float wide = __fmul_rn(sum, 8193.0f);
+    sum = __fsub_rn(wide, __fsub_rn(wide, sum));
+  }
+  constexpr float kFactor = (code_factor(kBits) == 0x7800 ? 32768.0f : 47648.0f) * 0x1p112f;
+  return __float_as_uint(__fmaf_rn(sum, kFactor, 0x1.8p21f));
+}
+
+__device__ __forceinline__ std::uint32_t insert_byte(std::uint32_t into, std::uint32_t byte,
+                                                     int shift) {
+  asm("bfi.b32 %0, %1, %0, %2, 8;" : "+r"(into) : "r"(byte), "r"(shift));
+  return into;
+}
+
+// The codes of slot_hashes(bits, late), one byte each, for Pascal. It multiplies 16 by 16 bits in
+// one instruction and 32 by 32 bits in three.
+template <int kBits>
+__device__ __forceinline__ std::uint32_t pascal_slot_codes(std::uint32_t bits, int late) {
+  constexpr Format f = format(kBits);
+  constexpr Codebook c = codebook_constants(kBits);
+  std::uint32_t codes = 0;
+#pragma unroll
+  for (int i = 0; i < 4; i += f.values_per_window) {
+    const int shift = (3 - i) / f.values_per_window * f.fresh_bits(1) + late;
+    const auto window = static_cast<unsigned short>(bits >> shift & ((1u << f.window_bits) - 1));
+    std::uint32_t hash, upper;
+    asm("mul.wide.u16 %0, %1, %2;"
+        : "=r"(hash) : "h"(window), "h"(static_cast<unsigned short>(c.multiplier & 0xFFFFu)));
+    asm("mul.wide.u16 %0, %1, %2;"
+        : "=r"(upper) : "h"(window), "h"(static_cast<unsigned short>(c.multiplier >> 16)));
+    hash += upper << 16;
+    codes = insert_byte(codes, code_of_fp32<kBits>(hash, c.masks[0]), 8 * i);
+    if constexpr (f.values_per_window == 2) {
+      hash = __funnelshift_l(hash, hash, c.turn);
+      codes = insert_byte(codes, code_of_fp32<kBits>(hash, c.masks[1]), 8 * i + 8);
+    }
+  }
+  return codes;
+}
+
 // 2^i, in memory: the compiler would turn a multiplication by a constant into a shift.
 static __constant__ const std::uint32_t kPowersOfTwo[18] = {
     0x1,   0x2,   0x4,   0x8,    0x10,   0x20,   0x40,   0x80,   0x100,
@@ -116,6 +176,14 @@ struct LaneWindow {
 
   // The codes of outputs lane / 4 (x) and lane / 4 + 8 (y), one byte for each of the four inputs.
   __device__ __forceinline__ uint2 codes(uint2 words) const {
+    if constexpr (kPascalCode) {
+      const std::uint32_t bits = __funnelshift_l(words.y, words.x, kBits == 4 ? 16 : offset);
+      constexpr int kLate = kBits == 4 ? 0 : kBits == 3 ? 5 : format(kBits).rate() / 4;
+      const std::uint32_t last = kBits == 4 ? words.y
+                                 : kBits == 3 ? __funnelshift_lc(words.y, words.x, offset + 7)
+                                              : bits;
+      return make_uint2(pascal_slot_codes<kBits>(bits, kLate), pascal_slot_codes<kBits>(last, 0));
+    }
     std::uint32_t low[4], high[4];
     hashes(words, low, high);
     return make_uint2(__byte_perm(two_codes<kBits>(low[0], low[1]),
