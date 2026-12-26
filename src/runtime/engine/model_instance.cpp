@@ -1082,18 +1082,26 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // tokens route to and the device does not hold over the bus or off the drive once, so steps of
     // several pieces (TextParameters::prompt_piece) carry them for more tokens. The pieces keep the
     // arithmetic and its workspace; the Engine holds the steps to a few seconds (PromptStepPacing).
-    // Where the longer chunk's rows do not fit beside the KV asked for it stays one piece.
+    // Where the longer chunk's rows would push the context asked for off the device it stays one
+    // piece; an automatic KV capacity that is short of the context without them only yields a
+    // little.
     if (requested.prefill_chunk == 0 && options.expert_residency != ExpertResidency::Device &&
         options.max_concurrency == 1 && free_by_rank.size() == 1 &&
         instance->parameters.text.prompt_piece() != 0) {
+        const auto holds_context = [&] {
+            const auto& curve = planner->capacity_curve();
+            return kv_capacity_spare(options.kv_capacity, curve,
+                                     (options.max_context + curve.main_page_tokens - 1U) /
+                                         curve.main_page_tokens,
+                                     free_by_rank.front())
+                       .front() >= 0;
+        };
+        const bool held            = holds_context();
         const std::uint32_t narrow = std::exchange(options.prefill_chunk, 16384U);
         plan_sequences();
-        const auto& curve = planner->capacity_curve();
-        if (kv_capacity_spare(options.kv_capacity, curve,
-                              (options.max_context + curve.main_page_tokens - 1U) /
-                                  curve.main_page_tokens,
-                              free_by_rank.front())
-                .front() < 0) {
+        if ((held && !holds_context()) ||
+            !kv_capacity_fits(options.kv_capacity, planner->capacity_curve(),
+                              free_by_rank.front())) {
             options.prefill_chunk = narrow;
             plan_sequences();
         }
