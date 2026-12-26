@@ -2166,9 +2166,9 @@ struct Core {
         ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
     }
 
-    // `steps` drafts of each of up to draft_rows() sequences and their probabilities, a sequence's
-    // side by side.
-    void propose(Indices slots, Tokens anchors, int steps, int* result, float* confidence) {
+    // Executor::draft() for up to draft_rows() sequences.
+    void propose(Indices slots, Tokens anchors, int steps, int* result, float* confidence,
+                 float floor, bool joint) {
         const int n = int(slots.size());
         std::array<Part, kernels::projection_tokens> parts;
         std::vector<int> at(std::size_t(steps) * n);
@@ -2185,6 +2185,13 @@ struct Core {
             cudaMemcpyAsync(ids, anchors.data(), n * sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), at.size() * sizeof(int),
                                    cudaMemcpyHostToDevice, stream));
+        std::fill_n(result, at.size(), 0);
+        std::fill_n(confidence, at.size(), 0.0F);
+        auto* token = static_cast<int*>(drafted->data());
+        auto* log   = static_cast<float*>(drafted->data()) + at.size();
+        std::vector<float> chance(std::size_t(n), 1.0F);
+        std::vector<bool> open(std::size_t(n), true);
+        int read = 0; // steps whose drafts are on the host
         for (int j = 0; j < steps; ++j) {
             if (n == 1 && slots[0] < graphs.size() &&
                 std::size_t(j) < graphs[slots[0]].draft.size()) {
@@ -2192,22 +2199,26 @@ struct Core {
             } else {
                 draft_step(Parts(parts).first(n), j, longest + j);
             }
-        }
-        // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
-        // the expert service, whose copies the graphs wait for, could then create no event.
-        const std::size_t drafts = at.size();
-        auto* token              = static_cast<int*>(drafted->data());
-        auto* log                = static_cast<float*>(drafted->data()) + drafts;
-        CUDA_CHECK(
-            cudaMemcpyAsync(token, ids + n, sizeof(int) * drafts, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * drafts,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        for (int i = 0; i < n; ++i) {
-            for (int j = 0; j < steps; ++j) {
-                result[i * steps + j]     = token[j * n + i];
-                confidence[i * steps + j] = std::exp(log[j * n + i]);
+            if (floor <= 0 && j + 1 < steps) { continue; }
+            // A copy to pageable memory waits for the stream inside the driver, with the driver's
+            // lock: the expert service, whose copies the graphs wait for, could then create no
+            // event.
+            const std::size_t first = std::size_t(read) * n, count = std::size_t(j + 1 - read) * n;
+            CUDA_CHECK(cudaMemcpyAsync(token + first, ids + n + first, sizeof(int) * count,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(log + first, static_cast<float*>(draft_probs.p) + first,
+                                       sizeof(float) * count, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            for (; read <= j; ++read) {
+                for (int i = 0; i < n; ++i) {
+                    const float p                = std::exp(log[read * n + i]);
+                    result[i * steps + read]     = token[read * n + i];
+                    confidence[i * steps + read] = p;
+                    chance[i]                    = joint ? chance[i] * p : p;
+                    open[i]                      = open[i] && chance[i] > floor;
+                }
             }
+            if (floor > 0 && std::ranges::find(open, true) == open.end()) { break; }
         }
     }
 
@@ -3008,13 +3019,13 @@ Tensor Executor::logits(std::uint32_t rows) const {
 }
 
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
-                     std::span<float> confidence) {
+                     std::span<float> confidence, float floor, bool joint) {
     (*impl_)([&](auto& p) {
         const std::size_t most = p.draft_rows();
         for (std::size_t i = 0; i < slots.size(); i += most) {
             const std::size_t n = std::min(most, slots.size() - i);
             p.propose(slots.subspan(i, n), anchors.subspan(i, n), int(steps),
-                      drafts.data() + i * steps, confidence.data() + i * steps);
+                      drafts.data() + i * steps, confidence.data() + i * steps, floor, joint);
         }
     });
 }

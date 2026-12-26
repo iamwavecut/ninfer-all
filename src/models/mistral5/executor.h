@@ -177,8 +177,12 @@ public:
 
     std::uint32_t draft_tokens() const { return options().mtp_tokens; }
 
+    // `steps` drafts after each anchor and their probabilities, a sequence's side by side. With a
+    // floor the chain ends once every row holds a draft at or below it (`joint`: whose probability
+    // times those of the drafts before it is); the drafts after are 0 with probability 0.
     void draft(std::span<const std::uint32_t> slots, std::span<const int> anchors,
-               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence);
+               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence,
+               float floor = 0.0F, bool joint = false);
 
     std::uint32_t verify_tokens() const {
         return std::max(options().lookup_tokens, options().mtp_tokens);
