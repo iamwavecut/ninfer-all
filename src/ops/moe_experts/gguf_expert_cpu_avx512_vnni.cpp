@@ -1,5 +1,5 @@
 // The GGUF CPU experts' rows with AVX512-VNNI: the AVX2 rows' bits (gguf_expert_cpu_x86_rows.h),
-// sixteen slices at a time on 512-bit vectors for the K-quants, the i-quants, Q4_0, Q4_1 and
+// sixteen slices at a time on 512-bit vectors for the K-quants, the i-quants, NVFP4, Q4_0, Q4_1 and
 // IQ4_NL; the other formats take the AVX2 code with vpdpbusd on 256-bit vectors.
 //
 // A piece is two groups, 512 values: slices 16 p .. 16 p + 15. A vector of codes holds the same 16
@@ -284,6 +284,43 @@ struct Block32Rows {
         if constexpr (kOffset) {
             factor[1] = _mm256_xor_ps(halves_at(block + 2, kBytes, 0, 8), _mm256_set1_ps(-0.0F));
         }
+    }
+};
+
+// NVFP4: blocks of two slices, four scale bytes before 32 of codes. A slice's first eight code
+// bytes hold values 0..7 in their low nibbles and 8..15 in the high ones, the other eight its
+// second half.
+struct Nvfp4Rows {
+    static constexpr Form kForm    = Form::SixK;
+    static constexpr int kBytes    = 36;
+    static constexpr int kBlocks   = 4;
+    static constexpr int kHeader   = 4;
+    static constexpr int kBias     = 128;
+    static constexpr int kFactors  = 2;
+    static constexpr bool kSwapped = false;
+
+    NINFER_ROW_LOOP_INLINE static void codes(const std::uint8_t* block, __m512i* first,
+                                             __m512i* second) {
+        const __m512i table = biased_table(kvalues_mxfp4);
+        const auto two      = [&](int b) { // blocks b and b + 1
+            const auto at = [&](int i) {
+                return _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(block + std::size_t(i) * kBytes + kHeader));
+            };
+            return _mm512_inserti64x4(_mm512_castsi256_si512(at(b)), at(b + 1), 1);
+        };
+        for (int i = 0; i < 2; ++i) {
+            const __m512i bytes = two(2 * i);
+            const __m512i low   = _mm512_shuffle_epi8(table, low_nibbles(bytes));
+            const __m512i high  = _mm512_shuffle_epi8(table, high_nibbles(bytes));
+            first[i]            = _mm512_unpacklo_epi64(low, high);
+            second[i]           = _mm512_unpackhi_epi64(low, high);
+        }
+    }
+
+    NINFER_ROW_LOOP_INLINE static void factors(const std::uint8_t* block, __m256* factor) {
+        const auto scales = [&](int b) { return static_cast<int>(load32(block + b * kBytes)); };
+        nvfp4_factors(_mm_setr_epi32(scales(0), scales(1), scales(2), scales(3)), factor);
     }
 };
 
@@ -607,11 +644,12 @@ void piece_rows(const GgufCpuMatrix& w, const PieceActivation* x, int count, int
             const std::uint8_t* piece = r + std::size_t(whole) * kPieceBytes;
             if constexpr (R::kBlocks > 1) {
                 if (left != kPieceBytes / 2) {
-                    // Blocks of 32 values, each field as it is read: a wider copy would hold up
-                    // the loads behind it.
+                    // Blocks of 32 or 64 values, each field as it is read: a wider copy would hold
+                    // up the loads behind it.
                     for (std::size_t at = 0; at < left; at += R::kBytes) {
                         std::memcpy(tail + at, piece + at, R::kHeader);
-                        std::memcpy(tail + at + R::kHeader, piece + at + R::kHeader, 16);
+                        std::memcpy(tail + at + R::kHeader, piece + at + R::kHeader,
+                                    R::kBytes - R::kHeader);
                     }
                     piece = tail;
                 }
@@ -673,6 +711,8 @@ void rows_avx512_vnni(const GgufCpuMatrix& w, const GgufCpuActivation& x, int ro
         return rows_in_pieces<Q2KRows>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_IQ4_XS:
         return rows_in_pieces<Iq4XsRows>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_NVFP4:
+        return rows_in_pieces<Nvfp4Rows>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_IQ4_NL:
         return rows_in_pieces<Block32Rows<QType::GGUF_IQ4_NL>>(w, x, row_begin, row_end, y,
                                                                y_stride);
