@@ -259,7 +259,7 @@ run. Release 2026-12-26.8 ran the prompts chunk by chunk and gave the same answe
 | `host`, `--expert-cache-mib 4096` | 56,931 | 40.7 s | 20.3 s | 1,400 tok/s | 2,810 tok/s |
 | `disk`, the file in the page cache | 56,961 | 79.3 s | 21.9 s | 719 tok/s | 2,600 tok/s |
 
-Decode keeps its rate: the two builds in turn gave 22.6 to 23.8 and 22.7 to 23.4 tok/s after 3,700
+Decode keeps its rate: the two builds in turn gave 22.3 to 23.8 and 22.3 to 24.0 tok/s after 3,700
 tokens with `host`. The log probabilities of 14,418 tokens in windows of 12,288 have the same sum
 with and without spans, 45253.24294351161. A span holds up the other requests for longer than a
 chunk: with two clients, the longest pause of a stream grew from 1.6 to 6.3 s while the other
