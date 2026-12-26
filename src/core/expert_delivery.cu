@@ -453,7 +453,6 @@ struct ExpertDelivery::Impl {
     struct StagingPart {
         cudaEvent_t copied = nullptr;   // its last copies left
         std::vector<StagedCopy> copies; // copy i takes the bytes of read i
-        double staged = 0, share = 0;   // bytes read for the copies and for the CPU share
     };
     std::vector<StagingPart> parts;
     std::uint64_t part_bytes = 0;
@@ -462,9 +461,11 @@ struct ExpertDelivery::Impl {
     std::uint64_t staging_cursor = 0;
     std::vector<FileRead> batch_reads;
     std::vector<StagedCopy> batch_copies;
-    std::chrono::steady_clock::time_point oldest_since; // the oldest part's reads run alone from here
+    // The reads since none was under way: their start, their bytes and the CPU share's among them.
+    std::chrono::steady_clock::time_point reads_since;
+    double read_amount = 0, share_amount = 0;
     // A decode call's CPU share: its experts' file reads, which the call's last staged reads take
-    // along (compute_cpu), and their part of that submission's time once read.
+    // along (compute_cpu), and their part of the call's read time, by bytes.
     std::vector<FileRead>* share_reads = nullptr;
     double share_read_us = -1;
     std::unique_ptr<FileReadPool> files; // the artifact's, then a drive mirror's
@@ -1396,11 +1397,13 @@ struct ExpertDelivery::Impl {
     // not wait for the last reads of each part, and its copies leave when it lands (land_reads).
     // With `share`, the CPU share's reads join this submission after the staged ones: they overlap
     // the copies' reads instead of starting when the last copy is queued, and share_read_us takes
-    // their part of its time by bytes.
+    // their part of the call's read time, by bytes.
     void submit_reads(cudaStream_t stream, std::vector<FileRead>* share = nullptr) {
         if (batch_reads.empty() && direct_reads.empty()) { return; }
-        auto& part = parts[filling];
+        auto& part         = parts[filling];
+        const auto waiting = std::chrono::steady_clock::now();
         CUDA_CHECK(ninfer::wait_for_event(part.copied));
+        reads_since += std::chrono::steady_clock::now() - waiting; // the bus's time, not the reads'
         if (direct) {
             direct->read(direct_reads);
             for (const auto& copy : batch_copies) {
@@ -1408,14 +1411,16 @@ struct ExpertDelivery::Impl {
             }
             record(part.copied, stream);
         } else {
-            part.staged = part.share = 0;
-            for (const auto& read : batch_reads) { part.staged += double(read.destination.size()); }
+            if (reading == 0) {
+                reads_since = std::chrono::steady_clock::now();
+                read_amount = share_amount = 0;
+            }
             if (share != nullptr) {
-                for (const auto& read : *share) { part.share += double(read.destination.size()); }
+                for (const auto& read : *share) { share_amount += double(read.destination.size()); }
                 batch_reads.insert(batch_reads.end(), share->begin(), share->end());
             }
+            for (const auto& read : batch_reads) { read_amount += double(read.destination.size()); }
             part.copies.swap(batch_copies);
-            if (reading == 0) { oldest_since = std::chrono::steady_clock::now(); }
             files->begin(on_drives(batch_reads));
             ++reading;
         }
@@ -1441,12 +1446,12 @@ struct ExpertDelivery::Impl {
             record(part.copied, stream); // the copies that left still read this part
             throw;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (part.share > 0) {
-            share_read_us = std::chrono::duration<double, std::micro>(now - oldest_since).count() *
-                            part.share / (part.staged + part.share);
+        if (reading == 0 && share_amount > 0) {
+            share_read_us = std::chrono::duration<double, std::micro>(
+                                std::chrono::steady_clock::now() - reads_since)
+                                .count() *
+                            share_amount / read_amount;
         }
-        oldest_since = now;
         record(part.copied, stream);
     }
 

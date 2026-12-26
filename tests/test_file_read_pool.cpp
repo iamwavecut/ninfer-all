@@ -1,6 +1,7 @@
 #include "core/file_read_pool.h"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cstdint>
 #include <exception>
@@ -11,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -164,7 +166,13 @@ void run() {
         }
         // A failed batch leaves the next one alone, and drop() ends those under way.
         clear();
-        pool.begin(past);
+        std::vector<ninfer::FileRead> failing(past.begin(), past.end());
+        std::vector<std::vector<std::uint8_t>> elsewhere;
+        for (auto& read : failing) {
+            elsewhere.emplace_back(read.destination.size());
+            read.destination = elsewhere.back();
+        }
+        pool.begin(failing);
         pool.begin(batch(5));
         refused<std::runtime_error>([&] { pool.land(); });
         pool.land();
@@ -172,11 +180,12 @@ void run() {
             require(same(i), "a failed batch spoiled the one behind it");
         }
         pool.begin(reads);
-        pool.begin(past);
+        pool.begin(failing);
         pool.begin({});
         pool.drop();
         pool.drop();
         for (auto& output : outputs) { std::fill(output.begin(), output.end(), 0xa5); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
         for (const auto& output : outputs) {
             require(std::all_of(output.begin(), output.end(), [](auto v) { return v == 0xa5; }),
                     "a dropped batch wrote to its outputs");
