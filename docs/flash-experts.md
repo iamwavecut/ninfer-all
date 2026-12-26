@@ -203,7 +203,8 @@ starts always fits, then gives the memory past what each sequence holds to the c
 pass runs past what its sequence has reached, the cache returns the memory of the next 4,096
 positions: the warmest experts in those slots move into the slots of colder ones, the rest
 leave. A reset sequence's memory goes back to the cache with its next short pass, which fills the
-slots with the warmest experts the cache lacks. Disk experts neither move nor come ahead: the
+slots with the warmest experts the cache lacks, or before a prompt that borrows a
+[prefill buffer](#a-prefill-buffer-from-unused-context-memory). Disk experts neither move nor come ahead: the
 slots the cache returns are emptied, and later calls read what they route to into the slots it gets.
 With several sequences, one that has been idle for ten seconds while another decodes moves to the
 [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) in host memory, and the next prompt
@@ -259,7 +260,7 @@ A layer of a prompt span copies its missing experts once, so a longer span copie
 token. At `--max-concurrency 1` with host experts the limit is sixteen chunks. A card with little
 free memory at startup takes sixteen only while its [prefill buffers](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution) stay as many beside
 them, and keeps eight otherwise. A buffer holds a whole layer's experts and may take half of the
-free memory. Without one every chunk brings its own experts, and prompts run about five times
+free memory. Without one every chunk brings its own experts, and prompts run three to five times
 slower.
 
 One request on an RTX 5060 Ti 8 GB (PCIe 4.0 x8), Qwen4-35B-A3B with host experts and 65,536 tokens
@@ -267,8 +268,32 @@ of context, prompt tokens per second with eight and with sixteen chunks:
 
 | Artifact | 9,252 tokens | 29,820 tokens |
 |---|---:|---:|
-| NVFP4 | 2,574 -> 3,274 | 3,532 -> 3,897 |
-| UD-IQ4_XS | 2,915 -> 3,898 | 4,134 -> 4,186 |
+| NVFP4 | 2,574 -> 3,619 | 3,532 -> 3,943 |
+| UD-IQ4_XS | 2,915 -> 3,879 | 4,134 -> 4,176 |
+
+### A prefill buffer from unused context memory
+
+Startup plans for full contexts, and several request slots or a long BF16 context can leave no room
+for a prefill buffer beside them. A long prompt then takes the buffer from
+[the context memory that no conversation has reached](#experts-in-unused-context-memory). Contexts
+come first: as the prompt fills its own context, the buffer gives way, and the rest of the prompt
+runs without one. The expert cache gets the memory back at the next decode step. INT8 KV
+(`--kv-dtype int8`) takes about half the memory of BF16 KV and leaves more room for the buffer.
+
+The same card with four slots of 32,768 tokens (`--max-concurrency 4`), UD-IQ4_XS and BF16 KV,
+without and with this buffer:
+
+| Load | Without | With |
+|---|---:|---:|
+| one prompt of 9,252 tokens, tokens/s | 850 | 2,828 |
+| one prompt of 29,820 tokens, tokens/s | 869 | 4,132 |
+| four requests of 5,100 tokens and 200 of output each, all done in | 32.1 s | 20.4 s |
+| four requests of 23,400 tokens and 200 of output each, all done in | 126.0 s | 48.7 s |
+
+A card with 6 GB gains less on long prompts. With 2 GiB of this card taken and one slot of 32,768
+tokens, the prompt of 9,252 tokens goes from 775 to 2,478 tokens/s, but the one of 29,820 tokens only
+from 787 to 988, since its own context soon needs the memory. With INT8 KV the buffer fits at startup,
+and that prompt runs at 3,946.
 
 ## Long prompts with disk experts
 

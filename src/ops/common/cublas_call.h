@@ -6,7 +6,7 @@
 // until it goes out of scope. Let one live over the launches it serves and no longer, and open no
 // second one for the same device meanwhile.
 
-#include "core/device_buffer.h"
+#include "../../core/device_buffer.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -94,8 +94,11 @@ private:
         if (created == CUBLAS_STATUS_SUCCESS) { return; }
         device.handle = nullptr;
         if (required && created == CUBLAS_STATUS_ALLOC_FAILED) {
-            throw DeviceMemoryExhausted(std::string("cuBLAS: cublasCreate failed (") +
-                                        cublasGetStatusString(created) + ")");
+            (void)cudaGetLastError();
+            device.given_up = false; // a caller with less in memory may try again
+            throw DeviceMemoryExhausted(
+                std::string("cuBLAS: no device memory left for its handle (cublasCreate: ") +
+                cublasGetStatusString(created) + "); lower --max-context or --max-concurrency");
         }
         if (required) { check(created, "cublasCreate"); }
         device.given_up = true;
