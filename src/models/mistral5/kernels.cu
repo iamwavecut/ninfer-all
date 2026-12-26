@@ -674,6 +674,95 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     }
 }
 
+// Online-softmax fallback for the unrotated BF16 and exact E4M3 rows. Each warp keeps its own
+// maxima, sums and value accumulators, so a position's keys and values are read once and no
+// [head][index_top] score matrix is needed. The two heads share a cache row: heads_sum returns
+// head 0 in lanes 0-15 and head 1 in lanes 16-31; broadcast those scores before updating both
+// heads' accumulators. The pieces and their workspace are the attention_kernel layout, so the
+// existing merge and the fixed split count keep decode/draft results width-independent.
+template <class G, KvForm F>
+__global__ void __launch_bounds__(256) attention_online_kernel(Attention a, const void* cache,
+                                                               const int* position, float* parts) {
+    static_assert(F == KvForm::Bf16 || F == KvForm::Exact);
+    constexpr int H = kHeads, QH = G::query_heads;
+    constexpr int row_bytes = row_layout(F).bytes;
+    __shared__ float value_sums[8][H][256];
+    __shared__ float maxima[8][H], totals[8][H];
+    const int t = blockIdx.x / (QH / H), head = blockIdx.x % (QH / H) * H, tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid / 32;
+    const int end = *position + t + 1, count = min(end, index_top);
+    const int span = index_top / int(gridDim.y), first = int(blockIdx.y) * span;
+    const int last = min(count, first + span);
+    const int* top = end > index_top ? a.top + std::int64_t(t) * index_top : nullptr;
+    const auto* base = static_cast<const unsigned char*>(cache);
+    float q[H][8];
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { q[h][i] = get(a.q, (t * QH + head + h) * 256 + 8 * lane + i); }
+    }
+    float high[H] = {-FLT_MAX, -FLT_MAX}, sum[H] = {}, acc[H][8] = {};
+    for (int p = first + warp; p < last; p += 8) {
+        const unsigned char* r = base + std::int64_t(top ? top[p] : p) * row_bytes;
+        float k[8];
+        widen8<F, 0>(r, lane, k);
+        float dot[H];
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            dot[h] = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { dot[h] += q[h][i] * k[i]; }
+        }
+        float z = heads_sum(dot[0], dot[1]) * (1.f / 16.f);
+        float score[H];
+        score[0] = __shfl_sync(0xffffffff, z, 0);
+        score[1] = __shfl_sync(0xffffffff, z, 16);
+        float v[8];
+        widen8<F, 1>(r, lane, v);
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float next   = fmaxf(high[h], score[h]);
+            const float decay  = expf(high[h] - next);
+            const float weight = expf(score[h] - next);
+            high[h]            = next;
+            sum[h]             = sum[h] * decay + weight;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { acc[h][i] = acc[h][i] * decay + weight * v[i]; }
+        }
+    }
+    if (!lane) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) { maxima[warp][h] = high[h], totals[warp][h] = sum[h]; }
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { value_sums[warp][h][8 * lane + i] = acc[h][i]; }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        float high = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { high = fmaxf(high, maxima[w][h]); }
+        float total = 0.f, out = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const float weight = expf(maxima[w][h] - high);
+            total += weight * totals[w][h];
+            out += weight * value_sums[w][h][tid];
+        }
+        const int row = t * QH + head + h;
+        if (gridDim.y == 1) {
+            a.out[row * 256 + tid] = __float2bfloat16_rn(total > 0.f ? out / total : 0.f);
+        } else {
+            float* part = parts + ((t * int(gridDim.y) + int(blockIdx.y)) * QH + head + h) * 258;
+            part[tid] = out;
+            if (!tid) { part[256] = high, part[257] = total; }
+        }
+    }
+}
+
 template <class G>
 __global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, const B* current,
                             Weight norm_e, Weight norm_h, B* paired) {
@@ -1060,9 +1149,14 @@ void attend(Attention a, void* cache, const int* position, int limit, int rows, 
         // The same pieces at every such width keep a token's result the same with and without
         // drafts.
         const int pieces  = n <= piece_tokens ? attention_pieces : 1;
+        const dim3 grid(n * (G::query_heads / kHeads), pieces);
         with_form(a.form, [&](auto form) {
-            attention_kernel<G, form()><<<dim3(n * (G::query_heads / kHeads), pieces), 256, 0,
-                                          stream>>>(a, cache, position, parts);
+            constexpr auto F = form();
+            if constexpr (F == KvForm::Bf16 || F == KvForm::Exact) {
+                attention_online_kernel<G, F><<<grid, 256, 0, stream>>>(a, cache, position, parts);
+            } else {
+                attention_kernel<G, F><<<grid, 256, 0, stream>>>(a, cache, position, parts);
+            }
         });
         if (pieces > 1) { merge_pieces<G>(a, parts, n, pieces, stream); }
     }

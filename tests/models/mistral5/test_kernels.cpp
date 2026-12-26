@@ -1682,6 +1682,7 @@ void geometry(bool wide_calls) {
     products<G>(190, 14, true, 4);
     const std::pair<bool, bool> rows[] = {{true, true}, {false, true}, {false, false}};
     for (const auto [fp8, round_kv] : rows) {
+        attention<G>(0, 1, fp8, round_kv);   // the first position and empty split pieces
         attention<G>(100, 2, fp8, round_kv); // pieces past the positions stay empty
         attention<G>(index_top + 500, 1, fp8, round_kv);
         attention<G>(30000, 3, fp8, round_kv);
