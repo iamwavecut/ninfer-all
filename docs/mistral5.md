@@ -38,7 +38,10 @@ one or two layers' experts, and a cache sized from free memory. The 1.5 GiB toke
 stays in mapped RAM, where the GPU reads the rows it needs; `--embedding-residency device` puts it
 on the GPU. The GPU copies and runs part of the
 experts a decode step misses in the cache while CPU threads compute the others from the host
-copy, bit for bit as the GPU would. Each sequence's attention and indexer rows then take device
+copy, bit for bit as the GPU would. Prompt chunks at or above the grouped-pair boundary request
+the streamed layer-bank path for their missing experts; shorter chunks keep the CPU split. The
+delivery's profile and prompt route counts promote likely-needed experts into its cache,
+independently on each PP2 rank. Each sequence's attention and indexer rows then take device
 memory only as far as its position reaches, in 2 MiB pages, beside an expert cache that returns
 experts to make room for them and takes the room back when a sequence ends; the start log reports
 the rows' upper bound. Where the sequences' rows cannot all reach `--max-context` even with the

@@ -283,8 +283,11 @@ public:
     // Neither set drops or renormalizes routes; an expert's pairs all fall in one set. `inputs`
     // (device ranges, ExpertCpuOptions::input_bytes in all) reach the CPU's products; a call
     // without them leaves nothing to the CPU (call.products and call.cpu stay null).
+    // `force_stream` selects the wide layer-bank path even when the call routes fewer than half
+    // the layer's experts. Mistral uses it for prompt chunks at the streaming threshold.
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
-                             cudaStream_t stream, std::span<const Input> inputs = {});
+                             cudaStream_t stream, std::span<const Input> inputs = {},
+                             bool force_stream = false);
     void await(cudaStream_t stream);
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;

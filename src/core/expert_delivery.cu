@@ -78,8 +78,10 @@ constexpr std::uint64_t kAheadBytes = 32ULL << 20;
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
 // lies in the persistent cache.
 constexpr std::uint32_t kCountMask = (1u << 30) - 1;
-// Request flag: begin() received the family's CPU inputs, so the call may leave misses to the CPU.
+// Request flags: begin() received the family's CPU inputs, or explicitly requested the wide
+// layer-bank path even when the call routes fewer than half the layer's experts.
 constexpr std::uint32_t kCpuCall = 1;
+constexpr std::uint32_t kStreamCall = 2;
 constexpr std::uint32_t kHit     = 1u << 30;
 constexpr std::uint32_t kMiss    = 1u << 31;
 // The split's shared count of an expert whose table entry hits.
@@ -195,7 +197,7 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
         if (counts[e]) { atomicAdd(&routes, 1u); }
     }
     __syncthreads();
-    const bool wide = 2 * routes >= std::uint32_t(experts);
+    const bool wide = 2 * routes >= std::uint32_t(experts) || (flags & kStreamCall);
     const std::uintptr_t lent_low[2]{lent[0], lent[2]}, lent_high[2]{lent[1], lent[3]};
     const auto hit = [&](const void* entry) {
         const auto address = reinterpret_cast<std::uintptr_t>(entry);
@@ -1926,7 +1928,7 @@ struct ExpertDelivery::Impl {
             }
         }
         delta.routes = routes;
-        const bool wide = 2 * routes >= std::uint32_t(experts);
+        const bool wide = 2 * routes >= std::uint32_t(experts) || (request.flags & kStreamCall);
         step("serving, copies by kernel: querying earlier copies' events",
              "serving, copies by the copy engine: querying earlier copies' events");
         land(!wide);
@@ -2449,7 +2451,7 @@ ExpertDelivery::~ExpertDelivery() = default;
 
 ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t* ids,
                                            std::uint32_t pairs, cudaStream_t stream,
-                                           std::span<const Input> inputs) {
+                                           std::span<const Input> inputs, bool force_stream) {
     auto& p = *impl_;
     p.check();
     if (p.released) { throw std::logic_error("expert delivery: device backing is released"); }
@@ -2491,7 +2493,8 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),
         static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
         p.cached_experts, p.missing_experts, static_cast<std::uint32_t*>(p.needed_mapped), copies,
-        p.handshake->device(), std::uint32_t(index), cpu ? kCpuCall : 0);
+        p.handshake->device(), std::uint32_t(index),
+        (cpu ? kCpuCall : 0) | (force_stream ? kStreamCall : 0));
     CUDA_CHECK(cudaGetLastError());
     return call;
 }
