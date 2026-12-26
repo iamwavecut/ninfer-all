@@ -412,45 +412,58 @@ rounds to BF16, and RPBH quantizes the FP32 values, so neither replaces the othe
 The parts of a GDN or attention input projection may differ in bit width but share one basis: the
 input is quantized once for all of them, and contiguous rows of one parent run as one product. FFN
 gate and up are one parent. The product ignores the Use's activation policy, because the format fixes
-its INT8 arithmetic. The input goes through in chunks of 512 columns. Calls wider than 4 columns use
-tensor cores on Ampere and newer; older GPUs decode the tiles again for every 4 columns.
+its INT8 arithmetic. The input goes through in chunks of 512 columns, which bound the workspace: whole
+calls of 2,048 columns would take 3 % less time on the RTX 4060 Ti, 9 % on the RTX 3090 and 14 % on
+the RTX 4090 and 5090, and four times the workspace. One column runs on integer dot products and more
+columns on INT8 tensor cores from Turing on. Volta takes its FP16 tensor cores past 32 columns where
+they are faster and dot products otherwise, and Pascal has dot products only.
 
 The kernels round the values `v` of the tiles to INT8. OrbitQuant's CPU layers multiply by the
 unrounded values, so a column of their output differs from the engine's by up to 1.3 % of its norm (13
 projections of two Qwen3.8-27B layers at 2, 3 and 4 bits).
 
 Time of the four products of one GDN layer of Qwen3.8-27B (input projection, mixer output, FFN gate
-and up, FFN down), in microseconds, the mean of two runs. The packages have one rotation round and
-INT8 activations; Q4_0 is the GGUF format with the routes of each card's built-in profile. RTX 3090 at
-390 W:
+and up, FFN down) by the columns of the call, in microseconds, the mean of two runs with the weights
+read from device memory. The packages have one rotation round and INT8 activations; Q4_0 is the GGUF
+format with the routes of each card's built-in profile. Every card ran at its default power limit:
 
-| Columns | Q4_0 | STQ 4 bits | STQ 3 bits | STQ 2 bits |
-|---:|---:|---:|---:|---:|
-| 1 | 269 | 322 | 321 | 287 |
-| 4 | 284 | 770 | 734 | 624 |
-| 8 | 384 | 574 | 593 | 550 |
-| 32 | 538 | 648 | 653 | 616 |
-| 128 | 1,040 | 1,203 | 1,207 | 1,163 |
-| 512 | 3,715 | 2,754 | 2,750 | 2,712 |
-| 2,048 | 14,580 | 11,592 | 11,520 | 11,466 |
+| Card | Weights | 1 | 4 | 8 | 32 | 128 | 512 | 2,048 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Tesla V100 SXM2, 300 W | Q4_0 | 301 | 397 | 665 | 1,170 | 6,981 | 9,328 | 23,862 |
+|  | STQ 4 bits | 400 | 518 | 523 | 1,056 | 2,184 | 8,132 | 32,656 |
+|  | STQ 3 bits | 399 | 521 | 525 | 1,149 | 2,144 | 8,074 | 32,376 |
+|  | STQ 2 bits | 364 | 488 | 490 | 1,093 | 2,088 | 7,880 | 31,722 |
+| GeForce RTX 2080 Ti, 260 W | Q4_0 | 383 | 428 | 734 | 894 | 2,274 | 7,990 | 31,526 |
+|  | STQ 4 bits | 421 | 473 | 479 | 658 | 1,668 | 5,723 | 22,783 |
+|  | STQ 3 bits | 384 | 470 | 473 | 666 | 1,648 | 5,736 | 22,826 |
+|  | STQ 2 bits | 364 | 436 | 440 | 634 | 1,590 | 5,557 | 22,076 |
+| GeForce RTX 3090, 390 W | Q4_0 | 269 | 291 | 394 | 538 | 1,061 | 3,842 | 14,803 |
+|  | STQ 4 bits | 283 | 321 | 324 | 470 | 1,117 | 2,742 | 11,334 |
+|  | STQ 3 bits | 283 | 320 | 323 | 458 | 1,060 | 2,742 | 11,327 |
+|  | STQ 2 bits | 253 | 290 | 293 | 427 | 1,041 | 2,706 | 11,152 |
+| GeForce RTX 4060 Ti, 165 W | Q4_0 | 813 | 831 | 850 | 967 | 1,494 | 6,064 | 23,615 |
+|  | STQ 4 bits | 740 | 759 | 766 | 824 | 1,436 | 4,327 | 17,305 |
+|  | STQ 3 bits | 574 | 586 | 592 | 670 | 1,522 | 4,399 | 17,650 |
+|  | STQ 2 bits | 408 | 438 | 443 | 628 | 1,397 | 4,353 | 17,350 |
+| GeForce RTX 4090, 450 W | Q4_0 | 244 | 248 | 267 | 326 | 491 | 1,656 | 6,376 |
+|  | STQ 4 bits | 238 | 241 | 242 | 263 | 504 | 1,340 | 5,403 |
+|  | STQ 3 bits | 192 | 196 | 197 | 215 | 491 | 1,327 | 5,452 |
+|  | STQ 2 bits | 147 | 156 | 158 | 204 | 496 | 1,332 | 5,352 |
+| GeForce RTX 5090, 600 W | Q4_0 | 155 | 159 | 181 | 209 | 379 | 1,241 | 4,902 |
+|  | STQ 4 bits | 161 | 162 | 163 | 187 | 370 | 1,018 | 4,079 |
+|  | STQ 3 bits | 136 | 137 | 138 | 187 | 359 | 1,003 | 3,994 |
+|  | STQ 2 bits | 116 | 118 | 120 | 163 | 346 | 996 | 3,989 |
+| RTX PRO 6000 Blackwell, 600 W | Q4_0 | 148 | 154 | 171 | 195 | 384 | 1,225 | 4,835 |
+|  | STQ 4 bits | 152 | 154 | 155 | 180 | 346 | 966 | 3,844 |
+|  | STQ 3 bits | 124 | 127 | 129 | 174 | 344 | 949 | 3,780 |
+|  | STQ 2 bits | 100 | 106 | 110 | 152 | 323 | 942 | 3,752 |
 
-RTX 4060 Ti at 165 W:
-
-| Columns | Q4_0 | STQ 4 bits | STQ 3 bits | STQ 2 bits |
-|---:|---:|---:|---:|---:|
-| 1 | 763 | 731 | 526 | 428 |
-| 4 | 790 | 852 | 780 | 758 |
-| 8 | 822 | 823 | 735 | 576 |
-| 32 | 953 | 876 | 850 | 689 |
-| 128 | 1,493 | 1,516 | 1,502 | 1,445 |
-| 512 | 6,072 | 4,578 | 4,594 | 4,531 |
-| 2,048 | 23,938 | 18,599 | 18,522 | 18,234 |
-
-The tiles take fewer bytes than Q4_0 blocks and more arithmetic to read. On the RTX 4060 Ti they take at
-most 8 % longer than Q4_0 (4 bits at 4 columns) and less time at most widths. The RTX 3090, with three
-times the memory bandwidth, reads Q4_0 sooner than it decodes tiles in calls of up to 128 columns, most
-of all at 4, the last width that runs without tensor cores. From 512 columns both cards are faster with
-STQ.
+The tiles take fewer bytes than Q4_0 blocks and more arithmetic to read. At 2 bits they take less time
+than Q4_0 at nearly every width on Ada and Blackwell cards, and half of it for one column on the RTX
+4060 Ti, whose memory is the slowest for its arithmetic. At 4 bits calls of up to 4 columns take from
+9 % less (RTX 4060 Ti) to 10 % more time (RTX 2080 Ti and 3090). At 512 columns every card is faster
+with STQ, by 13 to 30 %. The Tesla V100 takes a third longer than with Q4_0 for one column at 3 and 4
+bits and at 2,048 columns, where Q4_0 runs through cuBLAS.
 
 The tables of one basis are uploaded once for all matrices that share it, and once to each further
 device whose layers read them. A tensor-parallel rank can hold rows of an STQ matrix, not columns, so
