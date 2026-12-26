@@ -685,6 +685,41 @@ probabilities. Every answer differs from `c04ea310`'s, whose GPU computed SiLU w
 `expf` (an approximate hardware exponential); the current kernels compute it from correctly rounded
 operations, as the CPU does. Startup took 1.2-1.7 s longer and device memory was unchanged (22,860 MiB).
 
+### Prompt chunks with host and disk experts
+
+With experts in host memory or files a prompt step brings every expert that its tokens route to onto
+the GPU once, so the same transfer serves more tokens in a wider step. One request on one GPU takes
+steps of up to 16,384 tokens, which each layer runs in pieces of 4,096 (`--prefill-chunk`, [how it
+works](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#routed-expert-residency)).
+Qwen3.6-35B-A3B, the official `groupwise-int` artifact, `ninfer-serve --max-concurrency 1
+--max-context 70000`, the default MTP drafts, greedy answers of 128 tokens after prompts of 4,519 and
+69,931 tokens, December 26, 2026; `--prefill-chunk 4096` → the default, first token in seconds and
+decode in tok/s after each prompt:
+
+| GPU, experts, expert cache | First token, 4,519 | First token, 69,931 | Decode, 4,519 | Decode, 69,931 |
+|---|---:|---:|---:|---:|
+| RTX 3070 8 GB, PCIe 3.0, host, automatic | 2.88 → 1.94 s | 40.51 → 26.24 s | 53.5 → 55.4 | 39.0 → 37.1 |
+| RTX 3070 8 GB, PCIe 3.0, disk, automatic | 2.84 → 1.96 s | 39.72 → 25.88 s | 28.5 → 26.5 | 19.9 → 19.5 |
+| RTX 3060 12 GB, host, automatic | 1.67 → 1.53 s | 40.42 → 40.27 s | 103.4 → 101.9 | 79.3 → 81.6 |
+| RTX 3060 12 GB, disk, automatic | 2.12 → 1.73 s | 41.41 → 41.27 s | 45.1 → 44.0 | 28.9 → 27.4 |
+| RTX 5080 16 GB, host, automatic | 0.39 → 0.33 s | 8.74 → 8.68 s | 329.5 → 335.1 | 232.9 → 240.4 |
+| RTX 5080 16 GB, host, 3 GiB | 0.53 → 0.35 s | 9.43 → 8.69 s | 194.0 → 195.3 | 147.5 → 152.2 |
+| RTX 5080 16 GB, disk, 3 GiB | 0.85 → 0.51 s | 11.86 → 9.02 s | 88.9 → 98.3 | 72.5 → 75.2 |
+
+Every answer has the same token ids with both steps; without drafts, so do the log probabilities of
+prompts of 9,000 to 40,000 tokens. The gain is that of the transfer: it is largest where the expert
+cache is small, the bus is slow or the experts come from a drive, and small where the GPU's own
+arithmetic takes most of the step (the RTX 3060) or most experts are on the card already. Of the
+decode speeds, one run each, the median moves by 1%, and the experts of a drive on the two smaller
+cards lose 2 to 4% over the three prompts of a run: the step's longer rows take 96 MiB that the
+expert cache holds with steps of 4,096.
+
+A prompt that ends fewer than 32 tokens behind a whole piece reads them in a step of its own, as
+before. An edited turn resumes from the same snapshots of the history. Where the longer rows would
+cost the expert cache a bank of a whole layer, or push the context asked for off the card, the engine
+keeps 4,096. It holds a step to about six seconds, so a cancelled request waits for the end of one
+step.
+
 ### Up to 64 requests with host experts
 
 `ninfer-serve --max-concurrency 64 --max-context 2048 --kv-dtype rk8v4 --expert-residency host

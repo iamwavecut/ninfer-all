@@ -361,7 +361,9 @@ text nor what a later turn resumes from depends on the width of the steps. One r
 takes chunks of 16384 where the context asked for and the banks of whole layers still fit. Its steps
 hold the pieces that run in about six seconds, or, where the experts' copies or reads alone take
 most of that, as many as at most double their time (`PromptStepPacing`): a cancellation waits for one
-step. A pass that several prompts or branches share stays within one piece
+step, and a tail shorter than the experts a layer has for each one a token takes (32 for 8 of 256)
+runs in a step of its own, since a narrow call has few expert misses to share with the piece before
+it. A pass that several prompts or branches share stays within one piece
 ([measurements](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#prompt-chunks-with-host-and-disk-experts)).
 
 MTP has its own MoE source and gets every selected expert through the same full delivery path.
