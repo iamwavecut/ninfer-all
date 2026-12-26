@@ -552,6 +552,10 @@ by columns. The only layout is
 [`trellis_tiles_m16_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#52-trellis_tiles_m16_v1).
 The converter copies tiles and norms and does not encode them.
 
+A Hadamard block is transformed in the shared memory of a CUDA block. Turing and Pascal have too little
+of it for a block of 16,384 FP32 values, the width of Hy4-Flash's attention output. There each half
+of a block is transformed on its own, after the additions that join the halves.
+
 A token table in this format is read by rows. The rows of a prompt's tokens are decoded, turned back
 with the inverse rotation `R^T` and rounded to BF16, so the table acts as a BF16 one. A matrix whose
 input the model already keeps in the rotated basis, as Hy4-Flash keeps its attention latents, is used as
