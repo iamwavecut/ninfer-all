@@ -8,8 +8,8 @@
 #include "orbitquant/stq.h"
 #include "orbitquant/stq_product.cuh"
 
-// The widest weights that `multiply` takes, 4 or 5 bits. Without the kernels for 5 bits the library is
-// smaller.
+// The widest weights with kernels of their own, 4 or 5 bits. Without those for 5 bits the library
+// is smaller, and 5 bits take the kernels for any width.
 #ifndef ORBITQUANT_STQ_PRODUCT_BITS
 #define ORBITQUANT_STQ_PRODUCT_BITS 5
 #endif
@@ -78,8 +78,11 @@ std::int64_t cost(Shape shape, std::int64_t blocks, std::int64_t processors, con
 
 template <int kBits>
 struct Launcher {
+  // The kernels for any width decode slower. They have fewer shapes: none that would need another
+  // kernel.
+  static constexpr bool kAny = kBits == kAnyWidth;
   const void* x;
-  Tiles tiles;
+  typename Decoder<kBits, false>::Tiles tiles;
   Epilogue epilogue;
   cudaStream_t stream;
   int version = code_version();
@@ -158,8 +161,10 @@ struct Launcher {
   // 9 to 16 rows of the blocks of interleave_kernel, on tensor cores.
   void run_two_octets(int first, std::int64_t rows) const {
     const int bands = blackwell && at_most(4, 1) ? 1 : full_bands(2, 86);
-    if (kBits == 2 && bands == 2 && !turing) {
-      return run<Octets<2>, 2>(first, rows, 1, at_most(5, 2) ? 16 : 8);
+    if constexpr (kBits == 2) {
+      if (bands == 2 && !turing) {
+        return run<Octets<2>, 2>(first, rows, 1, at_most(5, 2) ? 16 : 8);
+      }
     }
     if (bands == 2 && (blackwell || at_most(2, 2))) {
       return run<Octets<2>>(first, rows, 2, blackwell ? 8 : 16);
@@ -181,9 +186,12 @@ struct Launcher {
 
   template <int kRowWarps, bool kTileByTile>
   void run_staged(int first, std::int64_t rows) const {
-    const dim3 blocks_of(blocks(rows, kRowWarps * 64), blocks(tiles.bands, 4));
-    staged_product_kernel<kBits, kRowWarps, kTileByTile><<<blocks_of, kRowWarps * 64u, 0, stream>>>(
-        static_cast<const uint4*>(x), tiles, first, epilogue);
+    if constexpr (!kAny) {
+      const dim3 blocks_of(blocks(rows, kRowWarps * 64), blocks(tiles.bands, 4));
+      staged_product_kernel<kBits, kRowWarps, kTileByTile>
+          <<<blocks_of, kRowWarps * 64u, 0, stream>>>(static_cast<const uint4*>(x), tiles, first,
+                                                      epilogue);
+    }
   }
 
   // More rows.
@@ -197,7 +205,7 @@ struct Launcher {
                                         // Slower on Blackwell, and no faster on RTX 4060 Ti.
                                         {16, 4, Shape::kTileByTile},
                                         {32, 4, Shape::kTileByTile}};
-    const int count = version < 80 ? 5 : blackwell || processors < 64 ? 7 : 9;
+    const int count = version < 80 || kAny ? 5 : blackwell || processors < 64 ? 7 : 9;
     const Shape shape = cheapest(kShapes, count, rows);
     if (shape.kind == Shape::kStaged) {
       return shape.octets == 16 ? run_staged<2, false>(first, rows)
@@ -220,12 +228,15 @@ struct Launcher {
   // Rows of the blocks of volta_interleave_kernel.
   template <int kRowWarps>
   void run_volta(std::int64_t rows) const {
-    const auto kernel = volta_product_kernel<kBits, kRowWarps>;
-    constexpr std::size_t kShared = sizeof(VoltaShared<kRowWarps>);
-    check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kShared)));
-    const dim3 blocks_of(blocks(rows, kRowWarps * 32), blocks(tiles.bands, kVoltaBands));
-    kernel<<<blocks_of, kRowWarps * kVoltaBands * 32u, kShared, stream>>>(
-        static_cast<const uint4*>(x), tiles, epilogue);
+    if constexpr (!kAny) {
+      const auto kernel = volta_product_kernel<kBits, kRowWarps>;
+      constexpr std::size_t kShared = sizeof(VoltaShared<kRowWarps>);
+      check(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kShared)));
+      const dim3 blocks_of(blocks(rows, kRowWarps * 32), blocks(tiles.bands, kVoltaBands));
+      kernel<<<blocks_of, kRowWarps * kVoltaBands * 32u, kShared, stream>>>(
+          static_cast<const uint4*>(x), tiles, epilogue);
+    }
   }
 
   // How many warps for rows a block of volta_product_kernel should have, 2 or 4, or 0 if integer
@@ -233,7 +244,7 @@ struct Launcher {
   // one block of 64 rows and of two at a time in a multiprocessor, of one of 128 rows, and of a
   // block of run_dots.
   int volta_row_warps(std::int64_t rows) const {
-    if (version < 70 || version >= 75 || rows <= 32) return 0;
+    if (version < 70 || version >= 75 || rows <= 32 || kAny) return 0;
     const auto rounds = [&](int octets, int bands) {
       return (grid(Shape{octets, bands}, rows) + processors - 1) / processors;
     };
@@ -256,33 +267,43 @@ struct Launcher {
   void run_dots(std::int64_t rows) const {
     if (rows <= kOctet / 2 && version < 70) return run_dot_octets<1, kOctet / 2>(rows);
     if (rows <= kOctet) return run_dot_octets<1>(rows);
-    if (version == 61) {
-      if (rows <= 2 * kOctet) return run_dot_octets<2>(rows);
-      if (rows > 8 * kOctet) return run_pascal<16>(rows);
-      if (rows > 4 * kOctet) return run_pascal<8>(rows);
+    if constexpr (!kAny) {
+      if (version == 61) {
+        if (rows <= 2 * kOctet) return run_dot_octets<2>(rows);
+        if (rows > 8 * kOctet) return run_pascal<16>(rows);
+        if (rows > 4 * kOctet) return run_pascal<8>(rows);
+      }
     }
     run_dot_octets<4>(rows);
   }
 
   template <int kWarps>
   void run_pascal(std::int64_t rows) const {
-    const dim3 blocks_of(blocks(tiles.bands, 4), blocks(rows, kWarps * kOctet));
-    pascal_product_kernel<kBits, kWarps><<<blocks_of, unsigned(kWarps * 32), 0, stream>>>(
-        x, tiles, epilogue);
+    if constexpr (!kAny) {
+      const dim3 blocks_of(blocks(tiles.bands, 4), blocks(rows, kWarps * kOctet));
+      pascal_product_kernel<kBits, kWarps><<<blocks_of, unsigned(kWarps * 32), 0, stream>>>(
+          x, tiles, epilogue);
+    }
   }
 };
 
 template <int kBits>
 void launch(const Product& p, void* workspace, cudaStream_t stream) {
-  constexpr std::int64_t kWords = format(kBits).tile_words();
+  const std::int64_t words = format(p.bits).tile_words();
   const std::int64_t bands = p.outputs / kTile, columns = p.inputs / kTile;
   const bool major = p.order == TileOrder::kOutputMajor;
   const Tiles tiles{reinterpret_cast<const std::uint32_t*>(p.packed),
-                    major ? columns * kWords : kWords, major ? kWords : bands * kWords, int(bands),
+                    major ? columns * words : words, major ? words : bands * words, int(bands),
                     int(columns)};
   const Epilogue epilogue{p.out,   p.x_scales,  p.output_scales, p.bias, p.type, p.output_scales_type,
                           p.scale, int(p.rows), int(p.outputs)};
-  Launcher<kBits> launcher{p.x, tiles, epilogue, stream};
+  Launcher<kBits> launcher = [&] {
+    if constexpr (kBits == kAnyWidth) {
+      return Launcher<kBits>{p.x, AnyTiles{tiles, AnyWidth(p.bits)}, epilogue, stream};
+    } else {
+      return Launcher<kBits>{p.x, tiles, epilogue, stream};
+    }
+  }();
   if (p.rows == 1) return launcher.template run_few<OneRow>(1);
   if (launcher.version >= 75 && p.rows <= kOctet) {
     return launcher.template run_few<FewRows>(p.rows);
@@ -314,25 +335,19 @@ std::size_t product_workspace_bytes(std::int64_t rows, std::int64_t inputs) {
 
 void multiply(const Product& p, void* workspace, cudaStream_t stream) {
   packed_bytes(p.outputs, p.inputs, p.bits);  // validates
-  if (p.bits > ORBITQUANT_STQ_PRODUCT_BITS) {
-    throw std::invalid_argument("STQ products take 2 to " +
-                                std::to_string(ORBITQUANT_STQ_PRODUCT_BITS) + " bits");
-  }
   if (p.rows <= 0) return;
   // Not every GPU uses it for a few rows: a missing one must not depend on the GPU.
   if (p.rows > kRowsWithoutWorkspace && workspace == nullptr) {
     throw std::invalid_argument("more than one row needs a workspace");
   }
-  if (p.bits == 2) {
-    launch<2>(p, workspace, stream);
-  } else if (p.bits == 3) {
-    launch<3>(p, workspace, stream);
-  } else if (p.bits == 4) {
-    launch<4>(p, workspace, stream);
-  } else {
+  switch (format(p.bits).bits) {
+    case 2: launch<2>(p, workspace, stream); break;
+    case 3: launch<3>(p, workspace, stream); break;
+    case 4: launch<4>(p, workspace, stream); break;
 #if ORBITQUANT_STQ_PRODUCT_BITS >= 5
-    launch<5>(p, workspace, stream);
+    case 5: launch<5>(p, workspace, stream); break;
 #endif
+    default: launch<kAnyWidth>(p, workspace, stream);
   }
   check(cudaGetLastError());
 }

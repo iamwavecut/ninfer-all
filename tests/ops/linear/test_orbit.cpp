@@ -539,9 +539,10 @@ int published_tile() {
 
 int decoded_rows(std::mt19937& rng) {
     int failures = published_tile();
-    for (const auto& [rate, format] : kFormats) { failures += decoded_rows_case(rng, rate); }
+    for (const Trellis& t : kTrellises) { failures += decoded_rows_case(rng, t.rate); }
     failures += table_case(rng, 80, make_basis(rng, 3072, 1024, 1, 0));
     failures += table_case(rng, 32, make_basis(rng, 1536, 512, 2, 0));
+    failures += table_case(rng, 102, make_basis(rng, 1536, 512, 1, 0));
     return failures;
 }
 
@@ -574,6 +575,18 @@ int main() {
                                 2048, 40, 4e-3, 0.08);
         failures += add_case("down 2560x2048 1.75 bits", rng, make_basis(rng, 2048, 1024, 1, 64),
                              2560, 28, 1e-2, 0.2);
+        // Widths that share one decoder.
+        failures += linear_case("output 1024x1536 1 bit", rng, make_basis(rng, 1536, 512, 1, 0),
+                                1024, 16, 2e-3, 0.05);
+        failures += linear_case("output 1024x1536 2.375 bits", rng,
+                                make_basis(rng, 1536, 512, 1, 0), 1024, 38, 2e-3, 0.05);
+        failures += swiglu_case("gate_up 4096x2560 3.5 bits", rng, make_basis(rng, 2560, 512, 1, 0),
+                                2048, 56, 4e-3, 0.08);
+        failures += add_case("down 2560x2048 6.625 bits", rng, make_basis(rng, 2048, 1024, 1, 64),
+                             2560, 106, 1e-2, 0.2);
+        failures +=
+            projection_case("attention 5120 8/2/1.125 bits", rng, make_basis(rng, 5120, 1024, 1, 0),
+                            true, {128, 32, 18}, 2e-3, 0.05);
         failures += projection_case("attention 5120 4/2/3 bits", rng,
                                     make_basis(rng, 5120, 1024, 1, 0), true, {64, 32, 48}, 2e-3,
                                     0.05);

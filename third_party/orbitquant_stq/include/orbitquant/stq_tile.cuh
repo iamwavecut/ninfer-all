@@ -12,9 +12,13 @@
 
 namespace orbitquant::stq::cuda {
 
-// 1024 * int8_factor as binary16: 47648 for 46.545, 32768 for 32.
+// 1024 * int8_factor as binary16, for factors from 16 to less than 64: 47648 for 46.545, 32768 for
+// 32.
 __host__ __device__ constexpr unsigned short code_factor(int bits) {
-  return bits == 2 || bits == 24 || bits == 28 ? 0x79D1 : 0x7800;
+  const float value = 1024.0f * width_constants(bits).int8_factor;
+  return value < 32768.0f
+             ? static_cast<unsigned short>(0x7400 + int((value - 16384.0f) / 16.0f + 0.5f))
+             : static_cast<unsigned short>(0x7800 + int((value - 32768.0f) / 32.0f + 0.5f));
 }
 
 // round(4096 * int8_factor * (binary16 sum of the halves of a hash)) as the low byte of the result:
@@ -22,14 +26,18 @@ __host__ __device__ constexpr unsigned short code_factor(int bits) {
 // codes are those of decode_window for every window. The FP16 units pick the halves of a register
 // themselves, so this is faster than the packed instructions, which need the halves of two hashes
 // rearranged first.
-template <int kBits>
-__device__ __forceinline__ unsigned short code_of(std::uint32_t hash) {
-  constexpr unsigned short kFactor = code_factor(kBits), kRound = 0x5E00;  // 384
+__device__ __forceinline__ unsigned short code_of(std::uint32_t hash, unsigned short factor) {
+  constexpr unsigned short kRound = 0x5E00;  // 384
   unsigned short low, high, value;
   asm("mov.b32 {%0, %1}, %2;" : "=h"(low), "=h"(high) : "r"(hash));
   asm("add.rn.f16 %0, %1, %2;" : "=h"(value) : "h"(low), "h"(high));
-  asm("fma.rn.f16 %0, %1, %2, %3;" : "=h"(value) : "h"(value), "h"(kFactor), "h"(kRound));
+  asm("fma.rn.f16 %0, %1, %2, %3;" : "=h"(value) : "h"(value), "h"(factor), "h"(kRound));
   return value;
+}
+template <int kBits>
+__device__ __forceinline__ unsigned short code_of(std::uint32_t hash) {
+  constexpr unsigned short kFactor = code_factor(kBits);
+  return code_of(hash, kFactor);
 }
 
 // The codes of two hashes, as the low bytes of the halves of the result.
@@ -53,21 +61,25 @@ inline constexpr bool kPascalCode = false;
 // code_of(hash & mask) as the low byte of the result, without FP16 instructions. The bits of a
 // binary16 number below 2, moved to their places in a binary32 number, make that number times
 // 2^-112.
-template <int kBits>
-__device__ __forceinline__ std::uint32_t code_of_fp32(std::uint32_t hash, std::uint32_t mask) {
+template <bool kRoundSum>
+__device__ __forceinline__ std::uint32_t code_of_fp32(std::uint32_t hash, std::uint32_t low_bits,
+                                                      std::uint32_t high_bits, float factor) {
   // The shifts repeat the sign in the three highest bits of the exponent.
-  const std::uint32_t low_bits = 0x80000000u | (mask & 0x7FFFu) << 13;
-  const std::uint32_t high_bits = 0x80000000u | (mask >> 16 & 0x7FFFu) << 13;
   const float low = __uint_as_float(std::uint32_t(std::int32_t(hash << 16) >> 3) & low_bits);
   const float high = __uint_as_float(std::uint32_t(std::int32_t(hash) >> 3) & high_bits);
   float sum = __fadd_rn(low, high);
-  if constexpr (!exact_sums(kBits)) {
+  if constexpr (kRoundSum) {
     // Rounds the sum to the 11 bits of a binary16 number.
     const float wide = __fmul_rn(sum, 8193.0f);
     sum = __fsub_rn(wide, __fsub_rn(wide, sum));
   }
+  return __float_as_uint(__fmaf_rn(sum, factor, 0x1.8p21f));
+}
+template <int kBits>
+__device__ __forceinline__ std::uint32_t code_of_fp32(std::uint32_t hash, std::uint32_t mask) {
   constexpr float kFactor = (code_factor(kBits) == 0x7800 ? 32768.0f : 47648.0f) * 0x1p112f;
-  return __float_as_uint(__fmaf_rn(sum, kFactor, 0x1.8p21f));
+  return code_of_fp32<!exact_sums(kBits)>(hash, 0x80000000u | (mask & 0x7FFFu) << 13,
+                                          0x80000000u | (mask >> 16 & 0x7FFFu) << 13, kFactor);
 }
 
 __device__ __forceinline__ std::uint32_t insert_byte(std::uint32_t into, std::uint32_t byte,
@@ -140,7 +152,7 @@ __device__ __forceinline__ void slot_hashes(std::uint32_t bits, int late,
 // i = 2 * (lane % 4).
 template <int kBits>
 struct LaneWindow {
-  static_assert(supported(kBits), "STQ has no such width");
+  static_assert(has_own_code(kBits), "AnyWindow decodes this width");
   int first, second, offset;
   int third, half;  // only at 5 bits
 
@@ -283,6 +295,110 @@ struct WarpWindow : LaneWindow<kBits> {
         : "+r"(sums)
         : "r"(0x10001u * code_factor(kBits)), "r"(0x5E005E00));
     return sums;
+  }
+};
+
+// What AnyWindow needs to know about a width. Make it on the host and pass it to the kernel.
+struct AnyWidth {
+  std::uint32_t multiplier, first_mask, second_mask, window_mask;
+  int turn, tile_words, lane_bits;
+  // The windows of the slots 2 * i and 2 * i + 1 of a lane lie in the 32 bits that end after its
+  // bit ends[i]. The first of them ends `early[i]` bits before the second one.
+  int ends[4], early[4];
+  unsigned short factor;
+  // For code of compute capability 6.1: the two halves of the masks and the factor for binary32.
+  std::uint32_t first_low, first_high, second_low, second_high;
+  float wide_factor;
+
+  __host__ __device__ constexpr explicit AnyWidth(int bits)
+      : multiplier(codebook_constants(bits).multiplier),
+        first_mask(codebook_constants(bits).masks[0]),
+        second_mask(codebook_constants(bits).masks[1]),
+        window_mask((1u << format(bits).window_bits) - 1u),
+        turn(codebook_constants(bits).turn),
+        tile_words(format(bits).tile_words()),
+        lane_bits(format(bits).rate() / 2),
+        ends{},
+        early{},
+        factor(code_factor(bits)),
+        first_low(wide_mask(first_mask)),
+        first_high(wide_mask(first_mask >> 16)),
+        second_low(wide_mask(second_mask)),
+        second_high(wide_mask(second_mask >> 16)),
+        wide_factor(half_value(factor) * 0x1p112f) {
+    const int rate = format(bits).rate();
+    for (int i = 0; i < 4; ++i) {
+      ends[i] = (2 * i + 2) * rate / 16;
+      early[i] = format(bits).values_per_window == 2 ? 0 : ends[i] - (2 * i + 1) * rate / 16;
+    }
+  }
+
+ private:
+  // The mask of half a hash after code_of_fp32 has moved it.
+  __host__ __device__ static constexpr std::uint32_t wide_mask(std::uint32_t half) {
+    return 0x80000000u | (half & 0x7FFFu) << 13;
+  }
+  __host__ __device__ static constexpr float half_value(unsigned short factor) {
+    return factor < 0x7800 ? 16384.0f + 16.0f * float(factor - 0x7400)
+                           : 32768.0f + 32.0f * float(factor - 0x7800);
+  }
+};
+
+// LaneWindow for a width that the kernel gets at its launch. It decodes every width, with more
+// instructions than the code for one.
+struct AnyWindow {
+  AnyWidth width;
+  int at[4], offset;  // the words from the first bit on that the lane needs
+
+  __device__ __forceinline__ AnyWindow(int lane, const AnyWidth& width) : width(width) {
+    const int total = 32 * width.tile_words;
+    const int start = (lane * width.lane_bits + width.ends[0] - 32 + total) % total;
+    offset = start % 32;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int word = start / 32 + i;
+      at[i] = word < width.tile_words ? word : word - width.tile_words;
+    }
+  }
+
+  __device__ __forceinline__ uint4 words(const std::uint32_t* tile) const {
+    return make_uint4(tile[at[0]], tile[at[1]], tile[at[2]], tile[at[3]]);
+  }
+
+  __device__ __forceinline__ uint2 codes(uint4 words) const {
+    // 96 bits, of which the first 32 end after bit ends[0] of the lane.
+    const std::uint32_t a = __funnelshift_l(words.y, words.x, offset);
+    const std::uint32_t b = __funnelshift_l(words.z, words.y, offset);
+    const std::uint32_t c = __funnelshift_l(words.w, words.z, offset);
+    const int second = width.ends[1] - width.ends[0], third = width.ends[2] - width.ends[0];
+    const int last = width.ends[3] - width.ends[0];  // up to 48
+    const bool far = last >= 32;
+    return make_uint2(
+        __byte_perm(pair_codes(a, 0), pair_codes(__funnelshift_l(b, a, second), 1), 0x6420),
+        __byte_perm(pair_codes(__funnelshift_lc(b, a, third), 2),
+                    pair_codes(__funnelshift_l(far ? c : b, far ? b : a, last), 3), 0x6420));
+  }
+  __device__ __forceinline__ uint2 codes(const std::uint32_t* tile) const {
+    return codes(words(tile));
+  }
+
+ private:
+  // The codes of the slots 2 * i and 2 * i + 1, as the low bytes of the halves of the result.
+  __device__ __forceinline__ std::uint32_t pair_codes(std::uint32_t bits, int i) const {
+    const std::uint32_t first = (bits >> width.early[i] & width.window_mask) * width.multiplier;
+    std::uint32_t second = (bits & width.window_mask) * width.multiplier;
+    second = __funnelshift_l(second, second, width.turn);
+    if constexpr (kPascalCode) {
+      return insert_byte(
+          code_of_fp32<true>(first, width.first_low, width.first_high, width.wide_factor),
+          code_of_fp32<true>(second, width.second_low, width.second_high, width.wide_factor), 16);
+    }
+    std::uint32_t value;
+    asm("mov.b32 %0, {%1, %2};"
+        : "=r"(value)
+        : "h"(code_of(first & width.first_mask, width.factor)),
+          "h"(code_of(second & width.second_mask, width.factor)));
+    return value;
   }
 };
 

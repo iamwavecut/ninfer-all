@@ -101,8 +101,8 @@ with its own experts and with [STQ experts](#hy41-flash-with-stq-experts).
 
 The routed experts can come from an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration
 of the checkpoint in place of the GGUF's: rows of
-[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 1.5, 1.75, 2, 2.5, 3, 4
-or 5 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may differ in
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) of any width
+from 1 to 8 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may differ in
 width. All other matrices stay the GGUF's. The 20,992 experts take 37.3 GB at 2 bits, 55.9 GB at 3 and
 74.5 GB at 4; `IQ2_S` gate and up rows with `IQ3_S` down rows take 53.0 GB.
 
@@ -120,7 +120,7 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
 
 The files must hold every expert layer, with INT8 activations of one scale a row (`absmax_int8`). A
 layer of one width has the tensors `gate_up_codes` and `down_codes`. A layer of several has
-`experts_nR`, the numbers of its experts of `R` bits per 16 weights (24, 28, 32, 40, 48, 64 or 80), with
+`experts_nR`, the numbers of its experts of `R` bits per 16 weights (an even number from 16 to 128), with
 their tiles in that order in `gate_up_codes_nR` and `down_codes_nR`. The norms are every expert's, in
 order. The artifact stores each width of a layer as an object of its own, and an expert keeps its
 number.
@@ -184,6 +184,22 @@ longer there. On a GTX 1080 Ti they take 5 % less time for one token and up to 3
 at 512 tokens. Experts of 2 bits alone take from 14 % less to 5 % more time than those of several widths,
 and up to 28 % less on the GTX 1080 Ti.
 
+1.5, 1.75, 2, 2.5, 3, 4 and 5 bits have decoders of their own. The other widths share one, which takes longer.
+The gate and up products of a layer on an RTX 4080 SUPER, sixteen experts a token on the faster route, in
+microseconds by the number of tokens:
+
+| Bits | Decoder | 1 | 8 | 64 | 512 |
+|---:|---|---:|---:|---:|---:|
+| 2 | own | 42 | 205 | 323 | 739 |
+| 5 | own | 48 | 296 | 513 | 1,092 |
+| 1 | shared | 56 | 228 | 274 | 1,028 |
+| 2.25 | shared | 56 | 262 | 454 | 1,050 |
+| 3.625 | shared | 56 | 285 | 487 | 1,066 |
+| 8 | shared | 114 | 403 | 517 | 1,089 |
+
+One expert's 4,608 rows on one thread of a Ryzen 9 5950X take 1.4 to 1.7 ms at the first seven widths and 1.6
+to 1.9 ms at the others.
+
 STQ experts gain where the bus carries most misses and lose where the CPU computes them. On an RTX 4060 Ti
 (PCIe 3.0 x4) with a six-core Ryzen 5 5600G, a decode step of a random three-layer model at 2 bits took
 21.2 ms against 29.3 with every miss copied, 7.7 against 4.4 with every miss on the CPU, and 8.4 to 8.9
@@ -196,7 +212,7 @@ A calibration of the whole text model needs no GGUF. The recipe `hy4_flash_orbit
 | Files | Contents |
 |---|---|
 | `experts-layer-NN.safetensors` | the routed experts, as [above](#stq-experts) |
-| `trunk-*.safetensors`, `embed.safetensors` | the other matrices, the output head and the token table: STQ tiles `NAME.codes_nR` of `R` bits per 16 weights (24, 28, 32, 40, 48, 64 or 80) and the rows' BF16 norms `NAME.norms` |
+| `trunk-*.safetensors`, `embed.safetensors` | the other matrices, the output head and the token table: STQ tiles `NAME.codes_nR` of `R` bits per 16 weights (an even number from 16 to 128) and the rows' BF16 norms `NAME.norms` |
 | `engram-layer-N.safetensors` | the Engram table in [rows of unequal length](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#311-engram-rows-of-unequal-length) |
 | `rest.safetensors` | the other text tensors as the checkpoint has them |
 
@@ -257,8 +273,9 @@ span. It is one prompt step: other requests decode before and after it, not betw
 With `--tensor-parallel`, experts in host memory or files are divided too: each device serves a run of
 consecutive experts of every block from its own cache, over its own bus and with its own CPU threads
 ([expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)). Without
-`--tensor-split` the shares follow each device's free memory and bus. On random three-layer models of
-every STQ width the logits equal one device's bit for bit.
+`--tensor-split` the shares follow each device's free memory and bus. On eight random
+three-layer models, with matrices of 1.5 to 7.875 bits and layers of mixed widths, the logits equal one device's
+bit for bit.
 
 A chunk's length changes how its products round. In a prompt of more than 1,024 tokens the engine may keep a
 checkpoint. A chunk ends there with the experts on the devices, while host and disk experts move the

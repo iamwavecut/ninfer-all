@@ -356,7 +356,7 @@ def trellis_tiles_geometry(
     if not isinstance(spec, TrellisFormat):
         raise ValueError("trellis_tiles_m16_v1 requires an STQ format")
     n, k = _shape(shape, rank=2)
-    # A row's share of its tiles is whole bytes: at 1.75 bits, of two tiles.
+    # A row's share of its tiles is whole bytes: at 1.75 bits of two tiles, at 1.125 of four.
     columns = max(TRELLIS_TILE_ROWS, 128 // gcd(128, spec.rate))
     if n % TRELLIS_TILE_ROWS or k % columns:
         raise ValueError(

@@ -100,10 +100,10 @@ enum class QType : std::uint16_t {
     GGUF_TQP5  = 46,
     GGUF_TQP6  = 47,
     GGUF_TQP7  = 48,
-    // OrbitQuant's STQ weights (TrellisTiles only): 16 x 16 tiles of 1.5 to 5 bits a weight whose
+    // OrbitQuant's STQ weights (TrellisTiles only): 16 x 16 tiles of 1 to 8 bits a weight whose
     // trellis windows hash to unit-variance values (orbitquant/stq_format.h), times one BF16 norm
     // per row over sqrt(K). They multiply an input in the matrix's own rotated basis (RpbhInput).
-    // STQ1_5, STQ1_75, STQ2_5 and STQ5 are below.
+    // STQ1_5, STQ1_75, STQ2_5 and STQ5 are below, and STQ_ROW_BF16 for the other widths.
     STQ2_ROW_BF16 = 49,
     STQ3_ROW_BF16 = 50,
     STQ4_ROW_BF16 = 51,
@@ -136,7 +136,12 @@ enum class QType : std::uint16_t {
     NF4_G128_FP16    = 65,
     NF5_G64_FP16     = 66,
     STQ5_ROW_BF16    = 67,
+    // Plus n: the STQ width of n bits per 16 weights, an even number from 16 to 128 that has no
+    // name above. stq_format(n) is the type of any width.
+    STQ_ROW_BF16 = 1024,
 };
+
+inline constexpr int kStqMinRate = 16, kStqMaxRate = 128;
 
 // Bits per 16 weights of an STQ format; 0 for every other one.
 [[nodiscard]] constexpr int stq_rate(QType format) {
@@ -149,7 +154,32 @@ enum class QType : std::uint16_t {
     case QType::STQ4_ROW_BF16: return 64;
     case QType::STQ5_ROW_BF16:
         return 80;
-    default: return 0;
+    default:
+        break;
+    }
+    const int rate = int(format) - int(QType::STQ_ROW_BF16);
+    return rate >= kStqMinRate && rate <= kStqMaxRate && rate % 2 == 0 ? rate : 0;
+}
+
+// The STQ format of `rate` bits per 16 weights, an even number from 16 to 128.
+[[nodiscard]] constexpr QType stq_format(int rate) {
+    switch (rate) {
+    case 24:
+        return QType::STQ1_5_ROW_BF16;
+    case 28:
+        return QType::STQ1_75_ROW_BF16;
+    case 32:
+        return QType::STQ2_ROW_BF16;
+    case 40:
+        return QType::STQ2_5_ROW_BF16;
+    case 48:
+        return QType::STQ3_ROW_BF16;
+    case 64:
+        return QType::STQ4_ROW_BF16;
+    case 80:
+        return QType::STQ5_ROW_BF16;
+    default:
+        return QType(int(QType::STQ_ROW_BF16) + rate);
     }
 }
 
