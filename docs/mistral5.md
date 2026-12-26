@@ -71,7 +71,10 @@ when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
 Pipeline stages use device, host or disk experts, with a separate expert delivery and cache on each
 rank; PP2 supports sealed KV, per-rank paged or growing KV, structured output and per-request LoRA
-scales (with rank-local holds, directions and graph families).
+scales (with rank-local holds, directions and graph families). The host-side ownership and
+layout contracts for a future cross-rank KV share are in
+[the PP2 KV-sharing safety note](maintainer/mistral5-pp2-kv-share.md); they do not enable physical
+cross-GPU KV sharing.
 `--fast-prefill` uses each rank's own dense and expert workspaces, while StageLink carries the
 residual between the ranks.
 Context lookup and host n-gram copy proposals verify across both ranks, with a rollback trail for
