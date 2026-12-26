@@ -228,7 +228,10 @@ int repeated(int d, int kv_heads, int slots, int rows) {
     constexpr int heads = 16;
     const auto value = [](int i) {
         constexpr float values[] = {19.58f, -22.67f, 5.36f, -1.75f, 64.0f};
-        return __float2half(values[i % 5]);
+        if (i < 5) { return __float2half(values[i]); }
+        // Then a mantissa of its own for each channel: half sums round each one differently.
+        const float mantissa = 1.f + float(i % 512) / 512.f;
+        return __float2half(std::ldexp(i % 2 == 0 ? mantissa : -mantissa, i % 5));
     };
     const std::size_t count = std::size_t(slots) * kv_heads * d;
     std::vector<__half> v(count);
@@ -276,7 +279,8 @@ int repeated(int d, int kv_heads, int slots, int rows) {
         worst = std::max(worst, relative);
     }
     std::cout << "Repeated values D=" << d << " slots=" << slots << " worst=" << worst << '\n';
-    return worst > kRowRelative ? 1 : 0;
+    // The mean of equal values is the value: only the last rounding to half may remain, one unit.
+    return worst > 1e-3 ? 1 : 0;
 }
 
 } // namespace
@@ -324,10 +328,13 @@ int main(int argc, char** argv) {
                     failures += run(128, 2, 5, slots - 9, rng, slots, limit_kv, true);
                 }
             }
+            // A full tile of query rows past 4,096 slots: each of its columns has a query.
+            failures += run(512, 2, 13, 16371, rng, 16384, true);
             failures += run(256, 8, 3, 8187, rng, 8192, true, true);
             failures += repeated(128, 2, 131072, 511);
             failures += repeated(256, 8, 8192, 53);
             failures += repeated(512, 2, 16384, 37);
+            failures += repeated(512, 2, 30720, 1);
             // Sliding windows over a staging ring (Flint's 512 at width 128 with sinks, Gemma's
             // 1024 at width 256), a chunk whose rows wrap past the ring's end, with and without
             // the windows.

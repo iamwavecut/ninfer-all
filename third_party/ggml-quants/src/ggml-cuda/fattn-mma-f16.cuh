@@ -1276,12 +1276,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int ncols = ncols1 * ncols2;
-    using     T_A_KQ    = typename mma_tile_sizes<DKQ, ncols>::T_A_KQ;
-    using     T_B_KQ    = typename mma_tile_sizes<DKQ, ncols>::T_B_KQ;
-    using     T_C_KQ    = typename mma_tile_sizes<DKQ, ncols>::T_C_KQ;
-    using     T_A_VKQ   = typename mma_tile_sizes<DKQ, ncols>::T_A_VKQ;
-    using     T_B_VKQ   = typename mma_tile_sizes<DKQ, ncols>::T_B_VKQ;
-    using     T_C_VKQ   = typename mma_tile_sizes<DKQ, ncols>::T_C_VKQ;
+    // NInfer: the float numerators of a wide tile at DV == 512 would take 256 registers of a thread
+    // with 16 columns a warp. With the 8 columns of the 32-column tile they take half and fit, for
+    // the same count of matrix products.
+    constexpr bool ninfer_thin = wide && DV > 256 && ncols == 64 && nwarps >= 8;
+    using ninfer_tiles = mma_tile_sizes<DKQ, ninfer_thin ? 32 : ncols>;
+    using     T_A_KQ    = typename ninfer_tiles::T_A_KQ;
+    using     T_B_KQ    = typename ninfer_tiles::T_B_KQ;
+    using     T_C_KQ    = typename ninfer_tiles::T_C_KQ;
+    using     T_A_VKQ   = typename ninfer_tiles::T_A_VKQ;
+    using     T_B_VKQ   = typename ninfer_tiles::T_B_VKQ;
+    using     T_C_VKQ   = typename ninfer_tiles::T_C_VKQ;
 
     constexpr int  cols_per_warp   = T_B_KQ::I;
     constexpr int  cols_per_thread = get_cols_per_thread();
