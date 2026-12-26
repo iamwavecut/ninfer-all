@@ -195,6 +195,10 @@ struct Attention {
     int* top;
     KvForm form   = KvForm::Exact; // the cache's rows
     bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
+    // With host NUMA KV, `cache` is the compact device index row and this is the separate host K/V
+    // row. Null keeps the original combined row layout. The pointer is only a kernel operand; the
+    // host allocation remains owned by the executor.
+    void* host_cache = nullptr;
 };
 
 // The MTP cache for token t uses its embedding and the hidden row of t-1.

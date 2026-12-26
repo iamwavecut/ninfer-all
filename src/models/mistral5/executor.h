@@ -81,12 +81,16 @@ struct Options {
     // attention rows on each rank (0: none; --kv-page-budget). PP2 owns one pool per rank; the
     // budget is per rank. It takes the place of growing caches.
     std::uint64_t kv_page_budget_bytes{};
+    // Mistral 5 PP2 only: keep K/V rows in pinned memory on the NUMA node nearest each rank's GPU
+    // and indexer rows on that GPU. Unsupported modes fall back to the combined device rows.
+    bool host_numa_kv = false;
 };
 
 struct Memory {
     // kv_backed_bytes: what the device backs now, of kv_bytes at most. Beside an elastic expert
     // cache the attention caches grow with their sequences (kv_grows).
     std::uint64_t kv_bytes{}, kv_backed_bytes{}, workspace_bytes{}, drafter_bytes{};
+    std::uint64_t host_kv_bytes{}; // pinned NUMA K/V rows, separate from device kv_bytes
     std::uint64_t trail_bytes{}; // included in kv_bytes
     // The image encoder's activations (in workspace_bytes) and, streamed, its window of two
     // block slots on the device (in workspace_bytes too) and its blocks in pinned host memory.

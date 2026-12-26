@@ -1111,6 +1111,9 @@ public:
                 "--kv-page-budget pools the KV of the families with a core of their own; "
                 "Qwen3.5-family models size their paged KV with --kv-capacity");
         }
+        if (options.mistral5_host_numa_kv && !runtime::is_mistral5_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--mistral5-host-numa-kv requires a Mistral 5 artifact");
+        }
         const bool mistral5_pp2 =
             options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
             runtime::is_mistral5_artifact(options.artifact_path) && options.devices.size() > 1 &&

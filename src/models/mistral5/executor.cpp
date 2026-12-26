@@ -17,6 +17,7 @@
 #include "core/vmm.h"
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
+#include "models/mistral5/host_kv_layout.h"
 #include "models/mistral5/kernels.h"
 #include "models/mistral5/pipeline_cache.h"
 #include "models/mistral5/pipeline_experts.h"
@@ -40,6 +41,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
@@ -81,7 +83,11 @@ struct Caches {
     GrowableRegion region;
     void* p = nullptr;
     std::size_t bytes = 0;
-    std::uint32_t backed = 0; // positions backed in every layer
+    std::uint32_t backed = 0; // positions backed in every device layer
+    // Host NUMA mode keeps the K/V plane here, independently of the device index plane above.
+    std::unique_ptr<HostNumaRegion> numa;
+    void* host = nullptr;
+    std::size_t host_bytes = 0;
 };
 
 struct Sequence {
@@ -407,6 +413,12 @@ struct Core {
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
     DeviceBuffer verification_trail;
+    // Host NUMA K/V rows have a fixed host reservation and a compact device index row. The host
+    // allocation is per sequence and rank; its address stays fixed for graphs and image copies.
+    bool host_kv = false;
+    std::optional<vmm::HostNumaAllocation> host_allocation;
+    DeviceBuffer image_row; // one canonical combined row used to pack split rows for context images
+
     // A sealed cache (KvForm::Index, docs/maintainer/sealed-kv.md): a target layer's cache holds the
     // rows of its index keys, then the pages of its keys, then those of its values, context_rows
     // positions each; a sequence's edge store holds each layer's first page and its last three. A
@@ -445,16 +457,28 @@ struct Core {
     KvForm form(int state) const {
         return model.mtp && state == model.mtp->layer.state ? KvForm::Bf16 : options.kv_form;
     }
+    // Canonical combined-row bytes are also the persistent context-image row size. Device rows
+    // are smaller only when the split host path is active; sealed pages retain their own planes.
     std::size_t row_bytes(int state) const {
         return row_layout(form(state)).bytes +
                (form(state) == KvForm::Index ? key_row + value_row : 0);
     }
-    // Calls fn(offset, bytes) for each plane of layer `state`'s cache: its offset in the layer's
-    // and the bytes a position takes, of the rows and of a sealed layer's pages of keys and values.
+    std::size_t device_row_bytes(int state) const {
+        return host_kv && form(state) != KvForm::Index
+                   ? std::size_t(split_kv_row_layout(form(state)).index.bytes)
+                   : row_bytes(state);
+    }
+    std::size_t host_row_bytes(int state) const {
+        return host_kv && form(state) != KvForm::Index
+                   ? std::size_t(split_kv_row_layout(form(state)).host.bytes)
+                   : 0;
+    }
+    // Calls fn(offset, bytes) for each device plane of layer `state`'s cache: its offset in the
+    // layer and the bytes a position takes. Host K/V planes are addressed separately.
     template <class Fn>
     void each_plane(int state, Fn&& fn) const {
         if (form(state) != KvForm::Index) {
-            fn(std::size_t(0), row_bytes(state));
+            fn(std::size_t(0), device_row_bytes(state));
             return;
         }
         constexpr std::size_t index = row_layout(KvForm::Index).bytes;
@@ -470,8 +494,35 @@ struct Core {
         }
         return bytes;
     }
-    // The bytes of a position in the caches of the layers before `state`, of all of them by default.
+    // Device bytes of a position in the caches of the layers before `state`, of all of them by
+    // default. Host K/V bytes are not part of device growth or page-pool accounting.
     std::size_t position_bytes(int state = -1) const {
+        std::size_t bytes = 0;
+        for (int i = 0; i < (state < 0 ? model.attention : state); ++i) {
+            bytes += device_row_bytes(i);
+        }
+        return bytes;
+    }
+    std::size_t host_position_bytes(int state = -1) const {
+        std::size_t bytes = 0;
+        for (int i = 0; i < (state < 0 ? model.attention : state); ++i) {
+            const std::size_t row = host_row_bytes(i);
+            if (row > std::numeric_limits<std::size_t>::max() - bytes) {
+                throw HostNumaAllocationFailed("Mistral 5 host K/V plane size overflows");
+            }
+            bytes += row;
+        }
+        return bytes;
+    }
+    std::size_t host_cache_bytes() const {
+        const std::size_t rows = host_position_bytes();
+        if (rows != 0 && context_rows > std::numeric_limits<std::size_t>::max() / rows) {
+            throw HostNumaAllocationFailed("Mistral 5 host K/V reservation size overflows");
+        }
+        return rows * context_rows;
+    }
+    // Persistent images always use the canonical combined rows, including in split mode.
+    std::size_t image_position_bytes(int state = -1) const {
         std::size_t bytes = 0;
         for (int i = 0; i < (state < 0 ? model.attention : state); ++i) { bytes += row_bytes(i); }
         return bytes;
@@ -485,12 +536,12 @@ struct Core {
     // position and fixed parts separate lets the host layout helper account for their order.
     PipelineImageLayout image_layout(std::uint32_t position) const {
         std::array<PipelineImageRank, 2> ranks{{
-            {position_bytes(), recurrent_bytes() + edge_bytes()},
+            {image_position_bytes(), recurrent_bytes() + edge_bytes()},
             {0, 0},
         }};
         std::size_t count = 1;
         if (next) {
-            ranks[1] = {next->position_bytes(), next->recurrent_bytes() + next->edge_bytes()};
+            ranks[1] = {next->image_position_bytes(), next->recurrent_bytes() + next->edge_bytes()};
             count    = 2;
         }
         return pipeline_image_layout(std::span<const PipelineImageRank>(ranks).first(count),
@@ -499,6 +550,9 @@ struct Core {
 
     void* layer_cache(const Sequence& s, int state) const {
         return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * context_rows;
+    }
+    void* host_layer_cache(const Sequence& s, int state) const {
+        return static_cast<std::byte*>(s.kv.host) + host_position_bytes(state) * context_rows;
     }
 
     // A sealed layer's pages and edge store of `s` for a call of n tokens.
@@ -628,6 +682,27 @@ struct Core {
         forked.create();
         joined.create();
         sealed_kv    = options.kv_form == KvForm::Index;
+        if (options.host_numa_kv) {
+            if (!pipeline) {
+                throw std::invalid_argument("Mistral 5 host NUMA KV requires PP2 pipeline ranks");
+            }
+            if (!host_kv_supported(options.kv_form, options.kv_page_budget_bytes != 0)) {
+                throw std::invalid_argument(
+                    "Mistral 5 host NUMA KV does not support sealed or paged caches");
+            }
+            try {
+                host_allocation = vmm::host_numa(device.rank(rank).device);
+            } catch (const std::exception& error) {
+                throw HostNumaAllocationFailed("Mistral 5 rank " + std::to_string(rank) +
+                                               " host-NUMA query failed: " + error.what());
+            }
+            if (!host_allocation) {
+                throw HostNumaAllocationFailed(
+                    "Mistral 5 rank " + std::to_string(rank) +
+                    " has no usable host-NUMA VMM allocation");
+            }
+            host_kv = true;
+        }
         context_rows = options.max_context;
         if (sealed_kv) {
             if (std::max({options.lookup_tokens, options.mtp_tokens, options.ngram_tokens}) >=
@@ -664,6 +739,15 @@ struct Core {
                                                  device.rank(rank).device, options.sequences, 256);
         }
         for (auto& s : sequences) {
+            if (host_kv) {
+                s.kv.host_bytes = host_cache_bytes();
+                if (s.kv.host_bytes != 0) {
+                    s.kv.numa = std::make_unique<HostNumaRegion>(
+                        s.kv.host_bytes, device.rank(rank).device, *host_allocation);
+                    s.kv.host = s.kv.numa->data();
+                    memory.host_kv_bytes += s.kv.numa->reserved_bytes();
+                }
+            }
             s.recurrence = DeviceBuffer(recurrent_bytes());
             s.kv.bytes   = position_bytes() * context_rows;
             if (pages) {
@@ -717,6 +801,7 @@ struct Core {
             block = DeviceBuffer(bytes);
             memory.workspace_bytes += bytes;
         };
+        if (host_kv) { reserve(image_row, kernels::bf16_row); }
         reserve(handle_workspace, 8U << 20);
         check_blas(cublasSetStream(blas->handle, stream));
         check_blas(cublasSetWorkspace(blas->handle, handle_workspace.p, handle_workspace.bytes));
@@ -1049,7 +1134,7 @@ struct Core {
 
     ~Core() {
         RankBinding bind(device, rank);
-        if (growing) { (void)ninfer::wait_for_stream(stream); }
+        if (growing || host_kv) { (void)ninfer::wait_for_stream(stream); }
         if (next) {
             RankBinding child(device, next->rank);
             (void)ninfer::wait_for_stream(next->stream);
@@ -2012,6 +2097,7 @@ struct Core {
             reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(tmp) + 15) / 16 * 16);
         each([&](const Part& part, int row, int m, const int* at) {
             kernels::Attention rows = a;
+            if (host_kv) { rows.host_cache = host_layer_cache(*part.sequence, l.state); }
             rows.q += row * attention_width, rows.k += row * 256, rows.v += row * 256,
             rows.out += row * attention_width;
             if (indexed) { rows.idx_k += row * 128; }
@@ -2230,6 +2316,7 @@ struct Core {
         kernels::Attention a{};
         a.form     = KvForm::Bf16;
         a.round_kv = false;
+        if (host_kv) { a.host_cache = host_layer_cache(seq, l.state); }
         a.k        = projected;
         a.v      = a.k + n * 256;
         linear(l.k, tmp, a.k, 256, hidden, n);
@@ -3142,6 +3229,71 @@ struct Core {
         if (next) { next->branch_restore(slot, at, sealed); }
     }
 
+    void image_copy(void* destination, const void* source, std::size_t bytes,
+                    cudaMemcpyKind kind) const {
+        queue_host_copy(stream, [&] {
+            return cudaMemcpyAsync(destination, source, bytes, kind, stream);
+        });
+    }
+
+    // Pack one split row into the canonical combined row used by persistent context images. All
+    // copies are queued on the rank stream, so reusing image_row for the next row is ordered.
+    void pack_image_row(const Sequence& seq, int state, std::uint32_t position,
+                        void* staging) const {
+        const KvForm current = form(state);
+        const RowLayout original = row_layout(current);
+        const SplitKvRowLayout split = split_kv_row_layout(current);
+        const auto* host = static_cast<const std::byte*>(host_layer_cache(seq, state)) +
+                           std::size_t(position) * split.host.bytes;
+        const auto* device = static_cast<const std::byte*>(layer_cache(seq, state)) +
+                             std::size_t(position) * split.index.bytes;
+        auto* out = static_cast<std::byte*>(staging);
+        if (current == KvForm::Bf16) {
+            image_copy(out, host, split.host.bytes, cudaMemcpyHostToDevice);
+            image_copy(out + original.index, device, split.index.bytes, cudaMemcpyDeviceToDevice);
+            return;
+        }
+        image_copy(out, host, code_bytes(key_coding(current)), cudaMemcpyHostToDevice);
+        image_copy(out + original.values, host + split.host.values,
+                   code_bytes(value_coding(current)), cudaMemcpyHostToDevice);
+        image_copy(out + original.index, device, 128, cudaMemcpyDeviceToDevice);
+        image_copy(out + original.key_scales, host + split.host.key_scales,
+                   scale_bytes(key_coding(current)), cudaMemcpyHostToDevice);
+        image_copy(out + original.value_scales, host + split.host.value_scales,
+                   scale_bytes(value_coding(current)), cudaMemcpyHostToDevice);
+        // The compact index row has its own 16-byte alignment. Copy only the canonical tail;
+        // its padding bytes are the same zero bytes written by store_kernel.
+        image_copy(out + original.index_scale, device + split.index.scale,
+                   original.bytes - original.index_scale, cudaMemcpyDeviceToDevice);
+    }
+
+    void unpack_image_row(Sequence& seq, int state, std::uint32_t position,
+                          const void* staging) const {
+        const KvForm current = form(state);
+        const RowLayout original = row_layout(current);
+        const SplitKvRowLayout split = split_kv_row_layout(current);
+        auto* host = static_cast<std::byte*>(host_layer_cache(seq, state)) +
+                     std::size_t(position) * split.host.bytes;
+        auto* device = static_cast<std::byte*>(layer_cache(seq, state)) +
+                       std::size_t(position) * split.index.bytes;
+        const auto* in = static_cast<const std::byte*>(staging);
+        if (current == KvForm::Bf16) {
+            image_copy(host, in, split.host.bytes, cudaMemcpyDeviceToHost);
+            image_copy(device, in + original.index, split.index.bytes, cudaMemcpyDeviceToDevice);
+            return;
+        }
+        image_copy(host, in, code_bytes(key_coding(current)), cudaMemcpyDeviceToHost);
+        image_copy(host + split.host.values, in + original.values,
+                   code_bytes(value_coding(current)), cudaMemcpyDeviceToHost);
+        image_copy(device, in + original.index, 128, cudaMemcpyDeviceToDevice);
+        image_copy(host + split.host.key_scales, in + original.key_scales,
+                   scale_bytes(key_coding(current)), cudaMemcpyDeviceToHost);
+        image_copy(host + split.host.value_scales, in + original.value_scales,
+                   scale_bytes(value_coding(current)), cudaMemcpyDeviceToHost);
+        image_copy(device + split.index.scale, in + original.index_scale,
+                   original.bytes - original.index_scale, cudaMemcpyDeviceToDevice);
+    }
+
     // Copy one part of a sequence's image. `off` is the byte offset in the shared host image;
     // a block copies only that block's rows, while `std::nullopt` copies the rank's remaining rows,
     // edge stores and recurrent state. The caller supplies pages from `first_page` onward.
@@ -3149,6 +3301,9 @@ struct Core {
                     std::span<std::byte* const> pages, std::size_t page_bytes, bool load,
                     std::size_t first_page, std::size_t& off,
                     std::optional<std::uint32_t> block) {
+        // A split row is packed and unpacked as a whole. The first-page shortcut can skip only a
+        // prefix, which would leave the staging row stale; use the complete row in this mode.
+        if (host_kv) { first_page = 0; }
         auto transfer = [&](void* p, std::size_t bytes) {
             auto* data = static_cast<std::byte*>(p);
             while (bytes) {
@@ -3168,6 +3323,17 @@ struct Core {
             }
         };
         const auto rows = [&](std::size_t begin, std::size_t count) {
+            if (host_kv) {
+                for (int i = 0; i < model.attention; ++i) {
+                    const std::size_t bytes = row_bytes(i);
+                    for (std::size_t p = begin; p < begin + count; ++p) {
+                        if (!load) { pack_image_row(seq, i, std::uint32_t(p), image_row.p); }
+                        transfer(image_row.p, bytes);
+                        if (load) { unpack_image_row(seq, i, std::uint32_t(p), image_row.p); }
+                    }
+                }
+                return;
+            }
             for (int i = 0; i < model.attention; ++i) {
                 auto* base = static_cast<std::byte*>(layer_cache(seq, i));
                 each_plane(i, [&](std::size_t plane, std::size_t row) {
@@ -3428,6 +3594,7 @@ Memory Executor::memory() const {
             const auto peer = rank_memory(1);
             out.kv_bytes            += peer.kv_bytes;
             out.kv_backed_bytes     += peer.kv_backed_bytes;
+            out.host_kv_bytes       += peer.host_kv_bytes;
             out.workspace_bytes     += peer.workspace_bytes;
             out.drafter_bytes       += peer.drafter_bytes;
             out.trail_bytes         += peer.trail_bytes;

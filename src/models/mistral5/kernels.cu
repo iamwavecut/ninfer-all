@@ -463,6 +463,51 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
         }
     }
     const std::int64_t at = *position + t + shift;
+    if (a.host_cache != nullptr) {
+        if constexpr (F != KvForm::Index) {
+            constexpr SplitKvRowLayout S = split_kv_row_layout(F);
+            if constexpr (F == KvForm::Bf16) {
+                if (part < 4) {
+                    static_cast<B*>(a.host_cache)[at * (S.host.bytes / sizeof(B)) + part * 128 + i] =
+                        __float2bfloat16_rn(x);
+                } else {
+                    static_cast<B*>(cache)[at * (S.index.bytes / sizeof(B)) + i] =
+                        __float2bfloat16_rn(x);
+                }
+            } else {
+                auto* host_row = static_cast<unsigned char*>(a.host_cache) + at * S.host.bytes;
+                auto* index    = static_cast<unsigned char*>(cache) + at * S.index.bytes;
+                const int half = part % 2;
+                const Coding c = part < 2 ? key_coding(F) : part < 4 ? value_coding(F) : Coding::Exact;
+                if (part == 4) {
+                    index[i] = s ? __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3) : 0;
+                    if (!i) { index[S.index.scale] = static_cast<unsigned char>(__float_as_uint(s) >> 23); }
+                    if (i < S.index.bytes - S.index.scale - 1) { index[S.index.scale + 1 + i] = 0; }
+                } else {
+                    const int code = part < 2 ? 128 * part : S.host.values + 128 * half;
+                    const int scale = part < 2 ? S.host.key_scales + part
+                                               : S.host.value_scales + half;
+                    if (c == Coding::Exact) {
+                        host_row[code + i] =
+                            s ? __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3) : 0;
+                        if (!i) { host_row[scale] = static_cast<unsigned char>(__float_as_uint(s) >> 23); }
+                    } else if (part < 2) {
+                        store_block<key_coding(F)>(
+                            x, host_row + half * code_bytes(key_coding(F)) / 2,
+                            host_row + S.host.key_scales + half * scale_bytes(key_coding(F)) / 2,
+                            rotated(F));
+                    } else {
+                        store_block<value_coding(F)>(
+                            x, host_row + S.host.values + half * code_bytes(value_coding(F)) / 2,
+                            host_row + S.host.value_scales +
+                                half * scale_bytes(value_coding(F)) / 2,
+                            false);
+                    }
+                }
+            }
+            return;
+        }
+    }
     if constexpr (F == KvForm::Bf16) {
         static_cast<B*>(cache)[at * cache_width + part * 128 + i] = __float2bfloat16_rn(x);
     } else {
@@ -504,7 +549,8 @@ void store(Attention a, void* cache, const int* position, int n, int parts, int 
 // Chunk `lane` (values 8 lane .. 8 lane + 7) of a row's keys (Part 0) or values (1), widened to
 // FP32: BF16 values, or the codes of the form's coding with their scales (chunk_values).
 template <KvForm F, int Part>
-__device__ __forceinline__ void widen8(const unsigned char* r, int lane, float (&v)[8]) {
+__device__ __forceinline__ void widen8(const unsigned char* r, int lane, float (&v)[8],
+                                       bool host = false) {
     if constexpr (F == KvForm::Bf16) {
         const uint4 c        = *reinterpret_cast<const uint4*>(r + 2 * (256 * Part + 8 * lane));
         const unsigned w[4] = {c.x, c.y, c.z, c.w};
@@ -515,10 +561,14 @@ __device__ __forceinline__ void widen8(const unsigned char* r, int lane, float (
         }
     } else {
         constexpr RowLayout L = row_layout(F);
+        const SplitKvRowLayout split = split_kv_row_layout(F);
+        const int values = host ? split.host.values : L.values;
+        const int key_scales = host ? split.host.key_scales : L.key_scales;
+        const int value_scales = host ? split.host.value_scales : L.value_scales;
         if constexpr (Part) {
-            chunk_values<value_coding(F)>(r + L.values, r + L.value_scales, lane, v);
+            chunk_values<value_coding(F)>(r + values, r + value_scales, lane, v);
         } else {
-            chunk_values<key_coding(F)>(r, r + L.key_scales, lane, v);
+            chunk_values<key_coding(F)>(r, r + key_scales, lane, v);
         }
     }
 }
@@ -550,14 +600,15 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     constexpr int H = kHeads, QH = G::query_heads;
     __shared__ float score[H][index_top]; // the turned queries, the weights, the warps' value sums
     __shared__ float warps[8][H];
-    constexpr int row_bytes = row_layout(F).bytes;
+    const SplitKvRowLayout split = split_kv_row_layout(F);
+    const int row_bytes = a.host_cache ? split.host.bytes : row_layout(F).bytes;
     const int t = blockIdx.x / (QH / H), head = blockIdx.x % (QH / H) * H, tid = threadIdx.x;
     const int lane = tid & 31, warp = tid / 32;
     const int end = *position + t + 1, count = min(end, index_top);
     const int span = index_top / int(gridDim.y), first = int(blockIdx.y) * span;
     const int last = min(count, first + span);
     const int* top = a.top + t * index_top;
-    const auto* base = static_cast<const unsigned char*>(cache);
+    const auto* base = static_cast<const unsigned char*>(a.host_cache ? a.host_cache : cache);
     float q[H][8], high[H], sum[H], mine = -FLT_MAX;
     if constexpr (rotated(F)) {
         float* turned = &score[0][0]; // [head][256]
@@ -596,7 +647,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     for (int p = first + warp; p < last; p += 8) {
         const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
         float k[8];
-        widen8<F, 0>(r, lane, k);
+        widen8<F, 0>(r, lane, k, a.host_cache != nullptr);
         float dot[H];
 #pragma unroll
         for (int h = 0; h < H; ++h) {
@@ -641,7 +692,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     for (int p = first + warp; p < last; p += 8) {
         const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
         float v[8];
-        widen8<F, 1>(r, lane, v);
+        widen8<F, 1>(r, lane, v, a.host_cache != nullptr);
 #pragma unroll
         for (int h = 0; h < H; ++h) {
             const float w = score[h][p - first];

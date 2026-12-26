@@ -435,7 +435,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for every request to reach\n"
            "                                --max-context, within the host's free memory\n"
-           "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
+           "  --mistral5-host-numa-kv       Mistral 5 PP2: K/V rows in pinned NUMA-local host memory,\n"
+            "                                indexer rows on the GPU; unsupported modes use device KV\n"
+            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
            "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
@@ -1627,6 +1629,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "invariant-attention", [&](bool on) { options.invariant_attention = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "mistral5-host-numa-kv", [&](bool on) {
+                options.mistral5_host_numa_kv = on;
+            })) {
             continue;
         }
         if (arg == "--kv-dtype") {

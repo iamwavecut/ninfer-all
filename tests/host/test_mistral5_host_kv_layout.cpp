@@ -48,6 +48,11 @@ int main() {
     expect_eq(bf16.index.bytes, 256, "BF16 device index row bytes");
     expect_eq(bf16.original_bytes, 1280, "BF16 original row bytes");
 
+    expect_eq(host_kv_supported(KvForm::Exact, false), true, "ordinary rows support the split path");
+    expect_eq(host_kv_supported(KvForm::Index, false), false, "sealed rows stay in their pages");
+    expect_eq(host_kv_supported(KvForm::Exact, true), false,
+              "the device page pool keeps combined rows");
+
     const auto sealed = split_kv_row_layout(KvForm::Index);
     expect_eq(sealed.host.values, -1, "sealed host row has no values");
     expect_eq(sealed.host.bytes, 0, "sealed host row bytes");
@@ -65,7 +70,14 @@ int main() {
         expect_eq(split.index.bytes % 16, 0, "index row alignment");
         if (form == KvForm::Index) {
             expect_eq(split.host.bytes, 0, "sealed K/V stays in pages");
-        } else if (split.host.bytes <= 0 || split.index.bytes <= 0) {
+        } else {
+            const int canonical_tail = form == KvForm::Bf16
+                                           ? split.index.bytes
+                                           : row_layout(form).bytes - row_layout(form).index_scale;
+            expect_eq(canonical_tail <= split.index.bytes - split.index.scale, true,
+                      "compact index row holds the canonical scale and padding");
+        }
+        if (form != KvForm::Index && (split.host.bytes <= 0 || split.index.bytes <= 0)) {
             std::fprintf(stderr, "split row has an empty plane\n");
             ++failures;
         }

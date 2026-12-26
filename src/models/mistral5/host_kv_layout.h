@@ -1,8 +1,8 @@
 #pragma once
 
 // Split storage for a Mistral 5 attention row when large K/V rows move to pinned host memory.
-// The current executor still uses row_layout directly. This helper defines the compact layouts a
-// host-backed execution path must use; it does not change that path yet.
+// The executor uses these compact layouts only when host NUMA residency is active; ordinary rows
+// keep row_layout directly.
 
 #include "models/mistral5/kv_rows.h"
 
@@ -28,6 +28,12 @@ struct SplitKvRowLayout {
 
 NINFER_KV_ROW_HOST_DEVICE constexpr int align_row_bytes(int bytes) {
     return (bytes + 15) / 16 * 16;
+}
+
+// The split path has no host plane for sealed Index rows and cannot share the device page pool's
+// combined-row granules. Those configurations keep the ordinary device layout.
+NINFER_KV_ROW_HOST_DEVICE constexpr bool host_kv_supported(KvForm form, bool paged) {
+    return form != KvForm::Index && !paged;
 }
 
 // The host row contains only keys, values and their scales. The device row contains only indexer

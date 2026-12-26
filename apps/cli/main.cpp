@@ -438,6 +438,7 @@ int main(int argc, char** argv) {
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.kv_cache_automatic       = cli.kv_cache_automatic;
+        engine_options.mistral5_host_numa_kv    = cli.mistral5_host_numa_kv;
         engine_options.loop_kv                  = cli.loop_kv;
         engine_options.loop_depth               = cli.loop_depth;
         engine_options.speculative              = cli.speculative;

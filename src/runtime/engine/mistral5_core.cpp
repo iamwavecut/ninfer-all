@@ -2,8 +2,10 @@
 
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "core/vmm.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
+#include "models/mistral5/host_kv_layout.h"
 #include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -250,6 +252,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.kv_form       = form;
     run.sealed_kv     = options.kv_cache;
     run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
+    run.host_numa_kv = options.mistral5_host_numa_kv && pipeline &&
+                       host_kv_supported(form, options.kv_page_budget_mib != 0);
+    if (options.mistral5_host_numa_kv && !run.host_numa_kv) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5 host NUMA KV requested but unsupported for this configuration; "
+                           "using combined device rows");
+    }
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens      = spec.draft_tokens;
@@ -302,26 +311,43 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // (--kv-page-budget) takes the place of the growing caches, and its budget is the room.
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
-    std::string unshared;
-    for (run.share_context = false;; run.share_context = true) {
-        for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
-            run.prefill_chunk = chunk;
-            try {
-                instance->executor = std::make_unique<Executor>(*model, device, run);
-                break;
-            } catch (const DeviceMemoryExhausted& error) {
-                if (chunk > 256) { continue; }
-                // PP2 can retry with independent shared growing caches on both ranks. The second
-                // pass has run.share_context set and is not retried again.
-                const bool can_share = !run.share_context && !chosen_drafts &&
-                                       run.sequences >= 2 && !model->banks.empty() &&
-                                       !options.expert_cache_bytes && !options.kv_page_budget_mib;
-                if (!can_share) { throw; }
-                unshared = error.what();
-                break;
+    std::string unshared, host_fallback;
+    for (;;) {
+        bool host_failed = false;
+        for (run.share_context = false;; run.share_context = true) {
+            for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+                run.prefill_chunk = chunk;
+                try {
+                    instance->executor = std::make_unique<Executor>(*model, device, run);
+                    break;
+                } catch (const HostNumaAllocationFailed& error) {
+                    if (!run.host_numa_kv) { throw; }
+                    // A rank can fail after its peer was constructed. Retry the complete executor
+                    // with the same combined-row layout on both ranks; no partial mode survives.
+                    run.host_numa_kv = false;
+                    host_fallback    = error.what();
+                    host_failed      = true;
+                    break;
+                } catch (const DeviceMemoryExhausted& error) {
+                    if (chunk > 256) { continue; }
+                    // PP2 can retry with independent shared growing caches on both ranks. The second
+                    // pass has run.share_context set and is not retried again.
+                    const bool can_share = !run.share_context && !chosen_drafts &&
+                                           run.sequences >= 2 && !model->banks.empty() &&
+                                           !options.expert_cache_bytes && !options.kv_page_budget_mib;
+                    if (!can_share) { throw; }
+                    unshared = error.what();
+                    break;
+                }
             }
+            if (instance->executor || host_failed) { break; }
         }
-        if (instance->executor) { break; }
+        if (instance->executor || !host_failed) { break; }
+    }
+    if (!host_fallback.empty()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5 host NUMA KV fell back to combined device rows: %s",
+                           host_fallback.c_str());
     }
     program.complete();
     StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
@@ -339,6 +365,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (memory.host_kv_bytes) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 host NUMA K/V rows: %.0f MiB pinned across PP2 ranks; "
+                           "indexer rows remain on the GPUs",
+                           double(memory.host_kv_bytes) / 1048576);
+    }
     if (run.trail_rows) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 verification trail, %u rows shared across slots, %.1f MiB",

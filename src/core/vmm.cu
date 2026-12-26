@@ -4,6 +4,7 @@
 #include "core/device_wait.h"
 
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -224,6 +225,67 @@ namespace {
 constexpr std::size_t kDefaultPieceBytes = 256ULL * 1024ULL * 1024ULL;
 
 } // namespace
+
+HostNumaRegion::HostNumaRegion(std::size_t bytes, int device,
+                               const vmm::HostNumaAllocation& host)
+    : bytes_(bytes), host_(host) {
+    if (bytes == 0) { throw std::invalid_argument("a host NUMA region must not be empty"); }
+    if (device < 0) { throw std::invalid_argument("a host NUMA region needs a CUDA device"); }
+    if (!host.valid()) {
+        throw std::invalid_argument("a host NUMA region needs a known node and granularity");
+    }
+    if (bytes > std::numeric_limits<std::size_t>::max() - (host.granularity - 1)) {
+        throw HostNumaAllocationFailed("host NUMA region size overflows its granule alignment");
+    }
+    reserved_ = (bytes + host.granularity - 1) / host.granularity * host.granularity;
+    try {
+        vmm::ensure_driver_initialized();
+        NINFER_CU_CHECK(cuMemAddressReserve(&base_, reserved_, host.granularity, 0, 0));
+        handle_     = vmm::create_host_numa(reserved_, host_);
+        created_    = true;
+        vmm::map_host_numa(base_, reserved_, handle_, std::span(&device, 1), host_);
+        mapped_ = true;
+    } catch (const std::exception& error) {
+        const std::string message = error.what();
+        reset();
+        throw HostNumaAllocationFailed("host NUMA allocation failed: " + message);
+    }
+}
+
+HostNumaRegion::~HostNumaRegion() { reset(); }
+
+HostNumaRegion::HostNumaRegion(HostNumaRegion&& other) noexcept
+    : base_(std::exchange(other.base_, 0)), bytes_(std::exchange(other.bytes_, 0)),
+      reserved_(std::exchange(other.reserved_, 0)), host_(std::exchange(other.host_, vmm::HostNumaAllocation{})),
+      handle_(std::exchange(other.handle_, CUmemGenericAllocationHandle{})), created_(std::exchange(other.created_, false)),
+      mapped_(std::exchange(other.mapped_, false)) {}
+
+HostNumaRegion& HostNumaRegion::operator=(HostNumaRegion&& other) noexcept {
+    if (this != &other) {
+        reset();
+        base_     = std::exchange(other.base_, 0);
+        bytes_    = std::exchange(other.bytes_, 0);
+        reserved_ = std::exchange(other.reserved_, 0);
+        host_     = std::exchange(other.host_, vmm::HostNumaAllocation{});
+        handle_   = std::exchange(other.handle_, CUmemGenericAllocationHandle{});
+        created_  = std::exchange(other.created_, false);
+        mapped_   = std::exchange(other.mapped_, false);
+    }
+    return *this;
+}
+
+void HostNumaRegion::reset() noexcept {
+    if (mapped_) { (void)vmm::unmap(base_, reserved_); }
+    if (created_) { (void)cuMemRelease(handle_); }
+    if (base_ != 0) { (void)cuMemAddressFree(base_, reserved_); }
+    base_     = 0;
+    bytes_    = 0;
+    reserved_ = 0;
+    host_     = {};
+    handle_   = {};
+    created_  = false;
+    mapped_   = false;
+}
 
 VmmRegion::VmmRegion(std::size_t bytes, Options options) : options_(std::move(options)) {
     if (bytes == 0) { throw std::invalid_argument("a suspendable region must not be empty"); }

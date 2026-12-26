@@ -3,6 +3,7 @@
 // Device helpers the Mistral 5 kernels share.
 
 #include "models/mistral5/activation.h"
+#include "models/mistral5/host_kv_layout.h"
 #include "models/mistral5/kernels.h"
 #include "ops/common/pre_sm80.cuh"
 
@@ -72,6 +73,31 @@ __device__ __forceinline__ float cached(const void* cache, int p, int d) {
     } else {
         return __bfloat162float(static_cast<const B*>(cache)[std::int64_t(p) * cache_width + d]);
     }
+}
+
+// The indexer has its own compact device row in host-NUMA mode. These helpers keep every index
+// scoring path on that row without changing the combined-row layout used by ordinary caches.
+__device__ __forceinline__ int index_row_bytes(const Attention& a) {
+    return a.host_cache ? split_kv_row_layout(a.form).index.bytes : row_layout(a.form).bytes;
+}
+__device__ __forceinline__ int index_code_offset(const Attention& a) {
+    return a.host_cache ? 0 : row_layout(a.form).index;
+}
+__device__ __forceinline__ int index_scale_offset(const Attention& a) {
+    return a.host_cache ? split_kv_row_layout(a.form).index.scale : row_layout(a.form).index_scale;
+}
+__device__ __forceinline__ const unsigned char* index_row(const Attention& a, const void* cache,
+                                                          int position) {
+    return static_cast<const unsigned char*>(cache) + std::int64_t(position) * index_row_bytes(a);
+}
+__device__ __forceinline__ float cached_index(const Attention& a, const void* cache, int position,
+                                              int dimension) {
+    const auto* base = index_row(a, cache, position) + index_code_offset(a);
+    if (a.form == KvForm::Bf16) {
+        return __bfloat162float(*reinterpret_cast<const B*>(base + 2 * dimension));
+    }
+    return fp8_times(base[dimension],
+                     fp8_scale(base[index_scale_offset(a) - index_code_offset(a)]));
 }
 
 struct Widened {

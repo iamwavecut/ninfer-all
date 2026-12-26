@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <limits>
+#include <stdexcept>
 
 namespace {
 
@@ -38,6 +40,17 @@ int main() {
     const HostNumaAllocation unknown_granularity{0, 0};
     expect(!unknown_granularity.valid(), "an unknown granularity is invalid");
     expect(!unknown_granularity.accepts(granule), "an unknown granularity cannot accept bytes");
+
+    bool zero_rejected = false;
+    try {
+        ninfer::HostNumaRegion region(0, 0, host);
+    } catch (const std::invalid_argument&) { zero_rejected = true; }
+    expect(zero_rejected, "a zero-sized host region is rejected before driver initialization");
+    bool overflow_rejected = false;
+    try {
+        ninfer::HostNumaRegion region(std::numeric_limits<std::size_t>::max(), 0, host);
+    } catch (const ninfer::HostNumaAllocationFailed&) { overflow_rejected = true; }
+    expect(overflow_rejected, "host region alignment overflow is rejected before driver initialization");
 
     if (failures == 0) { std::printf("OK vmm host NUMA validation: all checks passed\n"); }
     return failures == 0 ? 0 : 1;

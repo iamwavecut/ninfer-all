@@ -78,6 +78,12 @@ Device memory in MiB that `--kv-capacity auto` leaves free after sizing the KV p
 
 Qwen3.5 family on one device under Linux: continue the KV pool into N MiB of pinned host memory that the GPU reads in place, exact but slower for the part of a context there ([KV host tier](https://iamwavecut.github.io/ninfer-all/docs/memory.html#kv-host-tier)); `auto` sizes it for `--max-context`.
 
+#### `--mistral5-host-numa-kv`
+
+`--mistral5-host-numa-kv` · **Default** off; `--no-mistral5-host-numa-kv` turns it off
+
+Mistral 5 PP2 only: reserve each rank's K/V rows in pinned memory on the NUMA node nearest that rank's GPU and keep indexer rows on the GPU. Sealed, paged, non-PP2, or unavailable host-NUMA configurations use the ordinary combined device rows. Context images retain their canonical combined-row format. Direct host reads still cross PCIe; no latency or full-parity claim is made ([Mistral 5 execution](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)).
+
 ### Prompt and output limits
 
 #### `--prefill-chunk`

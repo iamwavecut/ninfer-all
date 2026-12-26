@@ -745,6 +745,10 @@ struct EngineOptions {
     // idle sequences give theirs back, their prefix to the context store first. Zero keeps each
     // sequence's own caches. Qwen3.5-family models size their paged KV with kv_capacity.
     std::uint32_t kv_page_budget_mib = 0;
+    // Mistral 5 PP2 only: request K/V rows in pinned host memory on each rank's nearest NUMA node,
+    // with indexer rows on the GPU. If the mode or either rank is unavailable, the engine falls
+    // back to the ordinary combined device rows. This is independent of the KV numerical format.
+    bool mistral5_host_numa_kv = false;
     // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory,
     // INT8 and E4M3 take about a quarter (704 MiB at 524,288 positions for A3B become 352, 182 or
     // 176 MiB); the block selection follows the stored keys.
