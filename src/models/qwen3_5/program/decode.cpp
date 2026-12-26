@@ -636,7 +636,25 @@ bool ProgramImpl::kv_tiers_may_exchange() {
 }
 
 void ProgramImpl::raise_read_pages(const SequenceState& sequence, std::uint32_t tokens) {
-    if (!kv_tiers_may_exchange()) { return; }
+    if (kv_host_pages == 0) { return; }
+    if (!kv_tiers_may_exchange()) {
+        // A short prompt reads its host pages in place once for every few of its tokens: over
+        // 40,000 cached tokens on an RTX 5070, 150 tokens read them 28 times in 1.4 s. The copies
+        // of the prefix cache cross the same bus once, so the step waits for them unless they are
+        // far larger than what it would read.
+        constexpr std::uint32_t kAwaitedPages = 64;
+        constexpr std::uint64_t kReads        = 16;
+        if (!hybrid_ || hybrid_->restore_open()) { return; }
+        const std::uint32_t pages = text_kv_addresses->host_pages(sequence.kv->text, tokens);
+        if (pages < kAwaitedPages) { return; }
+        const DeviceKVPagePool& pool = decoder->text_kv.page_pool();
+        std::uint64_t page_bytes     = 0;
+        for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
+            page_bytes += static_cast<std::uint64_t>(pool.plane(plane).nb[3]);
+        }
+        if (hybrid_->transfer_bytes() > kReads * pages * page_bytes) { return; }
+        hybrid_->drain();
+    }
     constexpr auto page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
     const std::uint32_t end  = (tokens + page_size - 1U) / page_size;
     text_kv_addresses->raise_pages(sequence.kv->text, 0, end, device.stream);
@@ -645,25 +663,76 @@ void ProgramImpl::raise_read_pages(const SequenceState& sequence, std::uint32_t 
     }
 }
 
+void ProgramImpl::begin_prefill(RequestControl& request) noexcept {
+    request.lifecycle = Lifecycle::Prefilling;
+    request.kv_raised = false;
+    kv_tier_rounds    = 0;
+}
+
+void ProgramImpl::raise_reply_pages(std::span<const std::uint32_t> lanes) {
+    // A prompt reads its cache once for every band of its tokens, a reply once for every token.
+    std::vector<KVAddressSpaceHandle> text;
+    std::vector<KVAddressSpaceHandle> backend;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (requests[lane].lifecycle != Lifecycle::Prefilling) { continue; }
+        const SequenceState& sequence = active_sequence(lane);
+        text.push_back(sequence.kv->text);
+        if (sequence.kv->backend) { backend.push_back(*sequence.kv->backend); }
+    }
+    constexpr auto all_pages = std::numeric_limits<std::uint32_t>::max();
+    for (const std::uint32_t lane : lanes) {
+        const SequenceState& sequence = active_sequence(lane);
+        text_kv_addresses->raise_pages(sequence.kv->text, 0, all_pages, device.stream, text);
+        if (sequence.kv->backend) {
+            backend_kv_addresses->raise_pages(*sequence.kv->backend, 0, all_pages, device.stream,
+                                              backend);
+        }
+        requests[lane].kv_raised = true;
+    }
+}
+
+const KvPromptPages* ProgramImpl::prompt_pages(std::span<const KvPromptWindow::Part> parts) {
+    if (!kv_prompt_window) { return nullptr; }
+    const bool may_move = kv_tiers_may_exchange();
+    if (may_move && hybrid_) {
+        // Cached blocks fill the pool of a server that has run for a while: those with a copy in
+        // the host cache give the window its room.
+        const std::uint32_t missing = kv_prompt_window->missing_pages(*text_kv_addresses, parts);
+        if (missing != 0 && hybrid_->index().device_backed_evictable_blocks() >= missing) {
+            (void)hybrid_->index().evict_backed_device_blocks(missing);
+        }
+    }
+    return kv_prompt_window->pass(*text_kv_addresses, parts, may_move, device.stream);
+}
+
 void ProgramImpl::prepare_kv_reads(std::span<const std::uint32_t> lanes) {
     constexpr auto page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
     constexpr auto all_pages = std::numeric_limits<std::uint32_t>::max();
-    // Once no prompt runs, the pages that carried its host pages serve the replies.
-    if (kv_prompt_window && kv_prompt_window->is_open() &&
-        std::ranges::none_of(requests, [](const RequestControl& request) {
-            return request.lifecycle == Lifecycle::Prefilling;
-        })) {
-        kv_prompt_window->close();
-        kv_tier_rounds = 0;
-    }
-    // A conversation that ended since the last look leaves its device pages to those that run. A
-    // look that falls while no page may move waits for the next round.
-    const bool exchange = kv_tiers_may_exchange();
-    if (exchange && kv_tier_rounds++ % page_size == 0) {
-        for (const std::uint32_t lane : lanes) {
-            const SequenceState& sequence = active_sequence(lane);
-            raise_read_pages(sequence, sequence.execution_frontier);
+    // Once no prompt that needs them runs, the pages that carried its host pages serve the replies.
+    if (kv_prompt_window && kv_prompt_window->is_open()) {
+        bool needed = false;
+        for (std::uint32_t lane = 0; lane < max_concurrency && !needed; ++lane) {
+            needed = requests[lane].lifecycle == Lifecycle::Prefilling &&
+                     kv_prompt_window->serves(*text_kv_addresses, active_sequence(lane).kv->text);
         }
+        if (!needed) {
+            kv_prompt_window->close();
+            kv_tier_rounds = 0;
+        }
+    }
+    // A reply takes device pages as it begins and once a request has left its own (one that comes
+    // in its place starts the count of rounds again, begin_prefill). A look that falls while no
+    // page may move waits for the next round.
+    const bool exchange = kv_tiers_may_exchange();
+    if (exchange) {
+        const auto running = static_cast<std::uint32_t>(
+            std::ranges::count_if(requests, [](const RequestControl& request) {
+                return request.lifecycle != Lifecycle::Empty;
+            }));
+        const bool left    = running < std::exchange(kv_tier_requests, running);
+        const bool arrived = std::ranges::any_of(
+            lanes, [&](std::uint32_t lane) { return !requests[lane].kv_raised; });
+        if (kv_tier_rounds++ % page_size == 0 || left || arrived) { raise_reply_pages(lanes); }
     }
     // A windowed MTP draft reads page 0 and the newest keys: over a host tier those keep the
     // device.

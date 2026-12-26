@@ -19,9 +19,10 @@ struct Granules {
     [[nodiscard]] std::size_t count() const noexcept { return end > begin ? end - begin : 0; }
 };
 
-// Sorted pages as runs of neighbours.
+// Pages as runs of neighbours, each page once.
 void coalesce(std::vector<std::int32_t>& pages, std::vector<KVPageRun>& runs) {
     std::ranges::sort(pages);
+    pages.erase(std::ranges::unique(pages).begin(), pages.end());
     runs.clear();
     for (const std::int32_t page : pages) {
         if (!runs.empty() &&
@@ -134,9 +135,8 @@ KvPromptWindowPlan plan_kv_prompt_window(const PagedKVCacheLayout& text_kv,
     return out;
 }
 
-KvPromptWindow::KvPromptWindow(PagedKVCache& cache, KVAddressSpaceStore& addresses,
-                               KvPromptWindowPlan plan, std::ptrdiff_t shadow)
-    : cache_(cache), addresses_(addresses), plan_(std::move(plan)) {
+KvPromptWindow::KvPromptWindow(PagedKVCache& cache, KvPromptWindowPlan plan, std::ptrdiff_t shadow)
+    : cache_(cache), plan_(std::move(plan)) {
     DeviceKVPagePool& pool = cache_.page_pool();
     if (plan_.pages == 0 || shadow == 0 || plan_.held.size() != pool.plane_count()) {
         throw std::invalid_argument("KV prompt window has no pages or no shadow");
@@ -158,36 +158,66 @@ KvPromptWindow::~KvPromptWindow() {
     cache_.page_pool().set_recall({});
 }
 
-const KvPromptPages* KvPromptWindow::chunk(KVAddressSpaceHandle address, std::uint32_t begin,
-                                           std::uint32_t end, bool may_move, cudaStream_t stream) {
+void KvPromptWindow::host_pages(const KVAddressSpaceStore& addresses, KVAddressSpaceHandle address,
+                                std::uint32_t first, std::uint32_t last,
+                                std::vector<std::int32_t>& out) const {
     const DeviceKVPagePool& pool = cache_.page_pool();
     const auto tier              = static_cast<std::int32_t>(pool.device_page_limit());
-    // The host pages of tokens [first, last).
-    const auto host_pages = [&](std::uint32_t first, std::uint32_t last) {
-        scratch_.clear();
-        for (std::uint32_t page = first / kPageTokens; page * kPageTokens < last; ++page) {
-            const std::int32_t physical =
-                pool.physical_index(addresses_.physical_page(address, page));
-            if (physical >= tier) { scratch_.push_back(physical); }
-        }
-    };
-    if (!open_) {
-        // Emptying the window and filling it again copies about two layers' host pages; a chunk
-        // that reads a quarter of its size in every layer across the bus costs more than that.
-        host_pages(0, end);
-        if (scratch_.size() * 4U < plan_.pages || !may_move || !open(stream)) { return nullptr; }
+    for (std::uint32_t page = first / kPageTokens; page * kPageTokens < last; ++page) {
+        const std::int32_t physical = pool.physical_index(addresses.physical_page(address, page));
+        if (physical >= tier) { out.push_back(physical); }
     }
-    host_pages(0, begin);
-    coalesce(scratch_, pages_.read);
-    host_pages(begin, end);
-    coalesce(scratch_, pages_.written);
+}
+
+bool KvPromptWindow::wants(const KVAddressSpaceStore& addresses, std::span<const Part> parts) {
+    // Emptying the window and filling it again copies about two layers' host pages; a pass that
+    // reads a quarter of its size in every layer across the bus costs more than that. One that adds
+    // a few tokens reads each page once wherever it lies.
+    scratch_.clear();
+    for (const Part& part : parts) {
+        if (part.end - part.begin > 2U * kPageTokens) {
+            host_pages(addresses, part.address, 0, part.end, scratch_);
+        }
+    }
+    return scratch_.size() * 4U >= plan_.pages;
+}
+
+bool KvPromptWindow::serves(const KVAddressSpaceStore& addresses,
+                            KVAddressSpaceHandle prompt) const {
+    constexpr auto all_tokens = std::numeric_limits<std::uint32_t>::max();
+    return addresses.host_pages(prompt, all_tokens) * std::uint64_t{4} >= plan_.pages;
+}
+
+std::uint32_t KvPromptWindow::missing_pages(const KVAddressSpaceStore& addresses,
+                                            std::span<const Part> parts) {
+    const std::uint32_t free = cache_.page_pool().unpromised_free_pages();
+    return open_ || free >= plan_.pages || !wants(addresses, parts) ? 0U : plan_.pages - free;
+}
+
+const KvPromptPages* KvPromptWindow::pass(KVAddressSpaceStore& addresses,
+                                          std::span<const Part> parts, bool may_move,
+                                          cudaStream_t stream) {
+    if (!open_ && (!may_move || !wants(addresses, parts) || !open(addresses, stream))) {
+        return nullptr;
+    }
+    // Two parts may share their first pages, and two blocks of one read the pages they write.
+    const auto gather = [&](bool written, std::vector<KVPageRun>& runs) {
+        scratch_.clear();
+        for (const Part& part : parts) {
+            host_pages(addresses, part.address, written ? part.begin : 0U,
+                       written ? part.end : part.begin, scratch_);
+        }
+        coalesce(scratch_, runs);
+    };
+    gather(false, pages_.read);
+    gather(true, pages_.written);
     return pages_.read.empty() && pages_.written.empty() ? nullptr : &pages_;
 }
 
-bool KvPromptWindow::open(cudaStream_t stream) {
+bool KvPromptWindow::open(KVAddressSpaceStore& addresses, cudaStream_t stream) {
     DeviceKVPagePool& pool = cache_.page_pool();
     if (pool.unpromised_free_pages() < plan_.pages ||
-        !addresses_.lower_pages(plan_.first_page, plan_.first_page + plan_.pages, stream)) {
+        !addresses.lower_pages(plan_.first_page, plan_.first_page + plan_.pages, stream)) {
         return false;
     }
     pool.loan_pages(static_cast<std::int32_t>(plan_.first_page), plan_.pages);

@@ -789,7 +789,7 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         }
 
         staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
-        request.lifecycle = Lifecycle::Prefilling;
+        begin_prefill(request);
     } catch (...) {
         try {
             device.synchronize();
@@ -1648,12 +1648,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // A branched read never samples its prompt: its branches run in shared passes.
                 const bool final_candidate = staged.cursor + remaining == staged.prompt_tokens &&
                                              request.branches == nullptr;
+                const KvPromptWindow::Part added{
+                    .address = sequence.kv->text,
+                    .begin   = staged.cursor,
+                    .end     = staged.cursor + remaining,
+                };
                 schedule_state.prompt_pages =
-                    kv_prompt_window && !overlapped
-                        ? kv_prompt_window->chunk(sequence.kv->text, staged.cursor,
-                                                  staged.cursor + remaining,
-                                                  kv_tiers_may_exchange(), device.stream)
-                        : nullptr;
+                    overlapped ? nullptr : prompt_pages(std::span(&added, 1));
                 execution::PrefillChunkResult result;
                 timing.pause();
                 try {
@@ -2063,6 +2064,8 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         std::array<LanePass, kMaximumConcurrency> passes{};
         std::vector<execution::PrefillSegment> pass_segments;
         pass_segments.reserve(segments);
+        std::vector<KvPromptWindow::Part> added; // by lane
+        added.reserve(lanes.size());
         std::int32_t column = 0;
         std::size_t outputs = 0;
         bool logprobs       = false;
@@ -2077,6 +2080,9 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
             pass.selectors = state_selectors(sequence);
             pass.prompt    = staged.prompt_tokens - staged.cursor;
             pass.first_row = outputs;
+            added.push_back({.address = sequence.kv->text,
+                             .begin   = staged.cursor,
+                             .end     = staged.prompt_tokens});
             const auto kv_row =
                 static_cast<std::int32_t>(text_kv_addresses->bound_row(sequence.kv->text));
             const auto* sampling = static_cast<const ops::SamplingConfig*>(
@@ -2133,6 +2139,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                 }
                 // The blocks' K/V rows past the frontier are scratch within the lane's lease.
                 ensure_sequence_kv_mapped(sequence, staged.prompt_tokens + widest, 0);
+                added.back().end = staged.prompt_tokens + widest;
             }
             logprobs = logprobs || request.logprobs;
             // A Host restore still landing: the shared pass waits for all of its layers.
@@ -2167,6 +2174,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         card.set_rope_yarn(rope_yarn);
         card.set_fast_prefill_kernel(fast_prefill_kernel);
         card.set_gdn_state_action(execution::GdnStateAction::UpdateInPlace, nullptr);
+        card.set_prompt_pages(prompt_pages(added));
         timing.pause();
         const execution::PrefillChunkResult result =
             card.prefill_final_batch(std::span<const execution::PrefillSegment>(pass_segments),

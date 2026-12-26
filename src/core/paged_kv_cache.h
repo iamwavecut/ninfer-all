@@ -318,18 +318,41 @@ public:
     void zero_pages(std::span<const DeviceKVPageHandle> pages, RankStreams streams = {}) const;
     void copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                    RankStreams streams = {}) const;
-    // Moves `raised`, a page of the host tier, into a free device page. The lease follows its
-    // content; the caller republishes the tables that map it. False, and nothing moves, while none
-    // is free.
-    [[nodiscard]] bool raise_page(DeviceKVPageLease& raised, RankStreams streams = {});
-    // Moves `lowered`, a device page, into the lowest free page of the host tier. False, and
-    // nothing moves, while the tier has none.
-    [[nodiscard]] bool lower_page(DeviceKVPageLease& lowered, RankStreams streams = {});
-    // Moves `raised`, a page of the host tier, into the device page of `lowered`, whose content
-    // goes to a free page (of the tier where it has one). Both leases follow their content; the
-    // caller republishes the tables that map them. False, and nothing moves, while no page is free.
+
+    // Page moves between the device's part of the pool and its host tier whose copies are issued
+    // together (copy_moves): first those of pages that leave their places, then those of the pages
+    // that take them. The places left empty stay allocated until then.
+    class TierMoves {
+    public:
+        [[nodiscard]] bool empty() const noexcept { return left_.empty(); }
+
+    private:
+        friend class DeviceKVPagePool;
+
+        struct Copy {
+            std::int32_t source      = 0;
+            std::int32_t destination = 0;
+        };
+
+        std::vector<Copy> lowered_;
+        std::vector<Copy> raised_;
+        std::vector<DeviceKVPageLease> left_;
+    };
+
+    // Each lease follows its page's content; the caller copies the moves and republishes the tables
+    // that map the pages. A page moves once in a batch.
+    //
+    // `raised`, a page of the host tier, takes a free device page. False, and nothing moves, while
+    // none is free.
+    [[nodiscard]] bool raise_page(DeviceKVPageLease& raised, TierMoves& moves);
+    // `lowered`, a device page, takes the lowest free page of the host tier. False, and nothing
+    // moves, while the tier has none.
+    [[nodiscard]] bool lower_page(DeviceKVPageLease& lowered, TierMoves& moves);
+    // `raised`, a page of the host tier, takes the device page of `lowered`, whose content goes to
+    // the lowest free page of the tier. False, and nothing moves, while the tier has none.
     [[nodiscard]] bool exchange_tiers(DeviceKVPageLease& raised, DeviceKVPageLease& lowered,
-                                      RankStreams streams = {});
+                                      TierMoves& moves);
+    void copy_moves(TierMoves& moves, RankStreams streams = {});
 
     void copy_to_host(std::span<const DeviceKVPageHandle> source, HostKVAllocationView destination,
                       RankStreams streams = {}) const;
@@ -387,6 +410,10 @@ private:
     void validate_distinct_pages(std::span<const DeviceKVPageHandle> pages,
                                  const char* duplicate_message) const;
     [[nodiscard]] DeviceKVPageLease take_free_page(std::size_t run_index, std::int32_t page);
+    // The lowest free page of the host tier.
+    [[nodiscard]] std::optional<DeviceKVPageLease> take_tier_page();
+    void copy_page_run(std::int32_t source, std::int32_t destination, std::uint32_t count,
+                       RankStreams streams) const;
     void consume_free_run(std::size_t run_index, std::int32_t begin, std::uint32_t count) noexcept;
     void release_free_page(std::int32_t index) noexcept;
     void release_page(std::int32_t index, std::uint32_t generation) noexcept;

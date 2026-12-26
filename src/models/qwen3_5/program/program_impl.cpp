@@ -521,7 +521,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (kv_arena && kv_arena->shadow_offset() != 0) {
         const std::size_t granularity = kv_arena->granularity();
         kv_prompt_window              = std::make_unique<KvPromptWindow>(
-            decoder->text_kv, *text_kv_addresses,
+            decoder->text_kv,
             plan_kv_prompt_window(plan.persistent.decoder.text_kv, plan.kv_host_pages,
                                   kv_host_granules(plan, granularity), granularity),
             kv_arena->shadow_offset());

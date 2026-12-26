@@ -1875,6 +1875,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             Tensor partial = positions ? partial_of(segment.column, segment.columns) : Tensor{};
             PagedKVBatchLayerView view = cache_view(nullptr, segment.state_edge_slot);
             view.edges.transient       = segment.state_destination_slot < 0;
+            if (prompt_pages_ != nullptr) { prompt_pages_->redirect(view); }
             ops::causal_softmax_attention(
                 qn.slice(2, segment.column, segment.columns),
                 kn.slice(2, segment.column, segment.columns),

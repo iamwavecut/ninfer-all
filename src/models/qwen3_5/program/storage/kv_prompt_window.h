@@ -44,18 +44,34 @@ struct KvPromptWindowPlan {
  */
 class KvPromptWindow {
 public:
-    KvPromptWindow(PagedKVCache& cache, KVAddressSpaceStore& addresses, KvPromptWindowPlan plan,
-                   std::ptrdiff_t shadow);
+    // Tokens [begin, end) that a pass appends to an address space mapped to `end`.
+    struct Part {
+        KVAddressSpaceHandle address;
+        std::uint32_t begin = 0;
+        std::uint32_t end   = 0;
+    };
+
+    KvPromptWindow(PagedKVCache& cache, KvPromptWindowPlan plan, std::ptrdiff_t shadow);
     ~KvPromptWindow();
 
     KvPromptWindow(const KvPromptWindow&)            = delete;
     KvPromptWindow& operator=(const KvPromptWindow&) = delete;
 
-    // What tokens [begin, end) of an address space, mapped to `end`, read and write through the
-    // window; null where they lie on the device or the window cannot be had now. Pages change
-    // places only where `may_move`. Valid until the next call.
-    [[nodiscard]] const KvPromptPages* chunk(KVAddressSpaceHandle address, std::uint32_t begin,
-                                             std::uint32_t end, bool may_move, cudaStream_t stream);
+    // The free pages that a pass over `parts` lacks to open the window; zero where it is open or
+    // the pass would not open it.
+    [[nodiscard]] std::uint32_t missing_pages(const KVAddressSpaceStore& addresses,
+                                              std::span<const Part> parts);
+
+    // Whether the passes of `prompt` have use for the window: enough of its pages lie on the host.
+    [[nodiscard]] bool serves(const KVAddressSpaceStore& addresses,
+                              KVAddressSpaceHandle prompt) const;
+
+    // What a pass over `parts` reads and writes through the window; null where its pages lie on
+    // the device or the window cannot be had now. Pages change places only where `may_move`.
+    // Valid until the next call.
+    [[nodiscard]] const KvPromptPages* pass(KVAddressSpaceStore& addresses,
+                                            std::span<const Part> parts, bool may_move,
+                                            cudaStream_t stream);
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
@@ -64,10 +80,13 @@ public:
     void close();
 
 private:
-    [[nodiscard]] bool open(cudaStream_t stream);
+    // Appends the host pages of a part's tokens [first, last) to `out`.
+    void host_pages(const KVAddressSpaceStore& addresses, KVAddressSpaceHandle address,
+                    std::uint32_t first, std::uint32_t last, std::vector<std::int32_t>& out) const;
+    [[nodiscard]] bool wants(const KVAddressSpaceStore& addresses, std::span<const Part> parts);
+    [[nodiscard]] bool open(KVAddressSpaceStore& addresses, cudaStream_t stream);
 
     PagedKVCache& cache_;
-    KVAddressSpaceStore& addresses_;
     KvPromptWindowPlan plan_;
     KvPromptPages pages_;
     std::vector<std::int32_t> scratch_;

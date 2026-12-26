@@ -121,19 +121,25 @@ The virtual address, block table, graph and stored bits stay the same. Kernels a
 Keep boundary granules on the GPU. Reserve up to two granules per plane for alignment.
 Allocate device groups first. Lend only device-backed granules to vision or expert caches.
 
-`raise_pages` moves a sequence's newest pages back to the device, each in exchange for its oldest device
-page past page 0 or for a page that no running sequence maps. The displaced page goes to a free page
-first, so the exchange needs one. Both leases follow their content, and every bound row is published
-again. MTP's windowed cache uses it, and the text cache under `--kv-recall`.
+`raise_pages` moves host pages of a sequence back to the device: into a free device page, else in
+exchange for a page that no running sequence maps, else for one that only a sequence whose prompt still
+runs maps, else for the sequence's own oldest device page past page 0 and before the range. The moves of
+a call are one batch (`TierMoves`), or several where the tier has fewer free pages than the batch: the
+displaced pages are copied to free host pages, then the raised ones take their places, neighbours in one
+copy a plane. The places left stay allocated until the copies are issued. Each lease follows its content,
+and every bound row that maps a moved page is published again. A prompt step raises what it reads, a
+reply all of its pages when it begins, when another request ends or starts and every 64 rounds, MTP's
+windowed cache and `--kv-recall` the newest pages before a round.
 
-A prompt chunk reads each host page about once for every band of its queries, so it brings them to the
+A prompt pass reads each host page about once for every band of its queries, so it brings them to the
 device once a layer instead (`KvPromptWindow`). The window is the end of the pool's device part. While
-a chunk needs it, the contents of its pages move to the tier (`lower_pages`) and the pool lends the
+a pass needs it, the contents of its pages move to the tier (`lower_pages`) and the pool lends the
 pages out, still counted as available: a reservation that needs them closes the window. The arena maps
 a second address range over itself, where the host granules of every attention layer share the window's
-device granules. Before a full-attention layer the chunk's host pages are copied there, the layer's
-views name the second range, and the pages with new rows are copied back after it. Once no prompt
-runs, the pages return to the pool and take the host pages of the sequences that decode.
+device granules. Before a full-attention layer the pass's host pages are copied there, the layer's
+views name the second range, and the pages with new rows are copied back after it. The first decode
+round without a running prompt that has such pages returns the window to the pool, and the host pages of
+the sequences that decode take it. A pool full of cached blocks gives the window those that the host cache also holds.
 
 This tier requires one GPU, device experts, native Linux and no full-attention DFlash pool.
 Windows and WSL2 use WDDM accounting. Longer host-backed prefixes increase traffic on every decode.

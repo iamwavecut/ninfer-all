@@ -765,6 +765,94 @@ void test_tier_exchange(ninfer::DeviceContext& device) {
     expect(physical_pages.allocated_pages() == 6, "a raised page kept its place in the tier");
 }
 
+// A reply over a host tier takes the device pages of a prompt that still runs, newest first, but
+// neither its first page nor one that the reply maps itself; every page's content follows it, also
+// where the tier has room for one page at a time.
+void test_yielding_prompt(ninfer::DeviceContext& device) {
+    constexpr std::uint32_t kPages = 9;
+    ninfer::LayoutBuilder builder;
+    const q36::DecoderStateLayout layout =
+        q36::plan_decoder_state(builder, {.full_attention_layers     = 1,
+                                          .capacity                  = 6 * 64,
+                                          .kv_heads                  = 2,
+                                          .attention_head_dim        = 256,
+                                          .kv_table_rows             = 2,
+                                          .text_physical_page_groups = kPages});
+    ninfer::DeviceArena arena(builder.finish(256));
+    q36::PagedKVCache cache(ninfer::DeviceSpan{arena.base(), arena.capacity()}, layout.text_kv);
+    ninfer::DeviceKVPagePool& pool = cache.page_pool();
+    pool.set_host_tier(5);
+    store::LogicalKVPageStore pages(pool, pool.capacity_pages());
+    store::KVAddressSpaceStore addresses(pages, cache.execution_tables(), 4, 6);
+
+    const auto prefix = addresses.create_active(1, 0, {});
+    addresses.ensure_mapped_to_tokens(*prefix, 64, device.stream);
+    addresses.commit_frontier(*prefix, 64);
+    addresses.set_checkpoint_requirement(*prefix, 64);
+    addresses.deactivate(*prefix);
+    std::array<store::KVAddressSpaceHandle, 2> running{};
+    constexpr std::array<std::uint32_t, 2> kMapped{5, 4};
+    for (std::size_t at = 0; at < running.size(); ++at) {
+        running[at] = *addresses.create_inactive();
+        addresses.commit_prefix_fork(addresses.prepare_prefix_fork(*prefix, running[at], 64,
+                                                                   kMapped[at],
+                                                                   static_cast<std::int32_t>(at)),
+                                     device.stream);
+        addresses.ensure_mapped_to_tokens(running[at], kMapped[at] * 64, device.stream);
+    }
+    using Table      = std::vector<std::int32_t>;
+    const auto table = [&](std::size_t at) {
+        device.synchronize();
+        return read_block_table(cache.execution_tables(), addresses.bound_row(running[at]),
+                                kMapped[at]);
+    };
+    expect(table(0) == Table({0, 1, 2, 3, 4}) && table(1) == Table({0, 5, 6, 7}),
+           "the prompt's pages do not come before the reply's");
+    const auto page_at = [&](std::size_t plane, std::int32_t physical) {
+        const ninfer::Tensor& storage = pool.plane(plane);
+        return static_cast<std::byte*>(storage.data) + storage.nb[3] * physical;
+    };
+    for (std::int32_t physical = 0; physical < 8; ++physical) {
+        for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
+            CUDA_CHECK(cudaMemsetAsync(page_at(plane, physical), 1 + physical,
+                                       static_cast<std::size_t>(pool.plane(plane).nb[3]),
+                                       device.stream));
+        }
+    }
+    const std::array yielding{running[0]};
+    addresses.raise_pages(running[1], 0, 6, device.stream, yielding);
+    const Table prompt = table(0), reply = table(1);
+    expect(prompt == Table({0, 1, 8, 5, 6}) && reply == Table({0, 2, 3, 4}),
+           "a reply did not take the running prompt's newest device pages");
+    expect(pool.allocated_pages() == 8, "a tier exchange changed the number of allocated pages");
+    const auto holds = [&](std::int32_t physical, std::int32_t before) {
+        for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
+            std::vector<unsigned char> bytes(static_cast<std::size_t>(pool.plane(plane).nb[3]));
+            CUDA_CHECK(cudaMemcpyAsync(bytes.data(), page_at(plane, physical), bytes.size(),
+                                       cudaMemcpyDeviceToHost, device.stream));
+            device.synchronize();
+            if (!std::ranges::all_of(bytes,
+                                     [&](unsigned char byte) { return byte == 1 + before; })) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (std::int32_t index = 0; index < 5; ++index) {
+        expect(holds(prompt[index], index), "a yielding page's content did not follow it");
+    }
+    for (std::int32_t index = 1; index < 4; ++index) {
+        expect(holds(reply[index], 4 + index), "a raised page's content did not follow it");
+    }
+    expect(addresses.host_pages(running[0], 5 * 64) == 3 &&
+               addresses.host_pages(running[0], 2 * 64) == 0 &&
+               addresses.host_pages(running[1], 4 * 64) == 0,
+           "the count of host pages is wrong");
+    // Without a prompt that yields, a reply leaves the other sequence's pages alone.
+    addresses.raise_pages(running[0], 0, 6, device.stream);
+    expect(table(0) == prompt && table(1) == reply, "a page took the place of a running reply's");
+}
+
 // Two running conversations share a prefix; the page index of --kv-recall follows every page. Each
 // record must equal one built afresh from what the page holds.
 void test_shared_exchange_and_recall_index(ninfer::DeviceContext& device) {
@@ -898,13 +986,14 @@ void test_shared_exchange_and_recall_index(ninfer::DeviceContext& device) {
     current("a record outlived a reset");
 }
 
-// A prompt over a pool with a host tier: a chunk's views show the prompt's pages at their shadow
-// addresses with the contents they hold at home, what the chunk writes there reaches them, and the
-// window's pages serve as KV pages before and after.
+// A prompt over a pool with a host tier: a pass's views show the prompt's pages at their shadow
+// addresses with the contents they hold at home, what the pass writes there reaches them after the
+// layer, and the window's pages serve as KV pages before and after.
 void test_prompt_window(ninfer::DeviceContext& device) {
     const std::size_t granule = ninfer::EvictableKVPool::device_granularity(device);
     if (granule == 0) { return; }
-    constexpr std::uint32_t kPages = 1280, kHost = 640, kLayers = 4, kPrompt = 1000;
+    constexpr std::uint32_t kPages = 1280, kHost = 640, kLayers = 4, kPrefix = 8, kPrompt = 1000;
+    constexpr auto kDevice = static_cast<std::int32_t>(kPages - kHost);
     ninfer::LayoutBuilder builder;
     const q36::DecoderStateLayout layout =
         q36::plan_decoder_state(builder, {.full_attention_layers = kLayers,
@@ -916,11 +1005,11 @@ void test_prompt_window(ninfer::DeviceContext& device) {
                                           .text_physical_page_groups = kPages});
     const std::size_t bytes = builder.finish(256);
     std::vector<std::size_t> host_granules;
-    std::size_t prefix = 0;
+    std::size_t prefix_bytes = 0;
     for (const ninfer::DeviceKVPlaneLayout& plane : layout.text_kv.pages.planes) {
         const std::size_t page = plane.storage.region.bytes / kPages;
         const std::size_t end  = plane.storage.region.offset + kPages * page;
-        prefix                 = std::max(prefix, end);
+        prefix_bytes           = std::max(prefix_bytes, end);
         for (std::size_t at = (end - kHost * page + granule - 1) / granule; at < end / granule;
              ++at) {
             host_granules.push_back(at);
@@ -928,34 +1017,51 @@ void test_prompt_window(ninfer::DeviceContext& device) {
     }
     const store::KvPromptWindowPlan plan =
         store::plan_kv_prompt_window(layout.text_kv, kHost, host_granules, granule);
+    const auto window_begin = static_cast<std::int32_t>(plan.first_page);
     expect(plan.pages != 0 && plan.pages <= (kPages - kHost) / 2 &&
                plan.first_page + plan.pages == kPages - kHost,
            "the prompt window is not the end of the device's pages");
+    expect(
+        std::ranges::any_of(plan.shadow_granules,
+                            [](std::size_t at) { return at != ninfer::EvictableKVPool::kInPlace; }),
+        "the prompt window holds no host page");
     expect(store::plan_kv_prompt_window(layout.text_kv, 0, {}, granule).pages == 0,
            "a pool without a tier has a prompt window");
     ninfer::EvictableKVPool arena(device, {.arena_bytes           = bytes,
-                                           .lendable_prefix_bytes = prefix,
+                                           .lendable_prefix_bytes = prefix_bytes,
                                            .host_granules         = host_granules,
                                            .shadow_granules       = plan.shadow_granules});
     q36::PagedKVCache cache(arena.arena(), layout.text_kv);
     ninfer::DeviceKVPagePool& pool = cache.page_pool();
-    pool.set_host_tier(kPages - kHost);
+    pool.set_host_tier(static_cast<std::uint32_t>(kDevice));
     store::LogicalKVPageStore pages(pool, pool.capacity_pages());
     store::KVAddressSpaceStore addresses(pages, cache.execution_tables(), 4, kPages);
-    store::KvPromptWindow window(cache, addresses, plan, arena.shadow_offset());
+    store::KvPromptWindow window(cache, plan, arena.shadow_offset());
 
-    // An idle conversation holds the first pages, the prompt the rest of the device's and some of
-    // the tier's.
-    const auto idle = addresses.create_active(8, 0, {});
-    addresses.ensure_mapped_to_tokens(*idle, 8 * 64, device.stream);
-    addresses.commit_frontier(*idle, 8 * 64);
-    addresses.deactivate(*idle);
-    const auto prompt = addresses.create_active(kPrompt, 1, {});
-    addresses.ensure_mapped_to_tokens(*prompt, kPrompt * 64, device.stream);
-    const auto table = [&] {
-        device.synchronize();
-        return read_block_table(cache.execution_tables(), addresses.bound_row(*prompt), kPrompt);
+    // Two conversations over one prefix: a long prompt that outgrows the device and a short one.
+    const auto prefix = addresses.create_active(kPrefix, 0, {});
+    addresses.ensure_mapped_to_tokens(*prefix, kPrefix * 64, device.stream);
+    addresses.commit_frontier(*prefix, kPrefix * 64);
+    addresses.set_checkpoint_requirement(*prefix, kPrefix * 64);
+    addresses.deactivate(*prefix);
+    const auto fork = [&](std::uint32_t capacity, std::int32_t row) {
+        const store::KVAddressSpaceHandle address = *addresses.create_inactive();
+        addresses.commit_prefix_fork(
+            addresses.prepare_prefix_fork(*prefix, address, kPrefix * 64, capacity, row),
+            device.stream);
+        return address;
     };
+    const store::KVAddressSpaceHandle prompt = fork(kPrompt, 0);
+    const store::KVAddressSpaceHandle other  = fork(kPrefix + 4, 1);
+    constexpr std::uint32_t kBegin = 900 * 64 + 17, kEnd = 940 * 64, kFirst = kBegin / 64;
+    addresses.ensure_mapped_to_tokens(prompt, kEnd, device.stream);
+    addresses.ensure_mapped_to_tokens(other, (kPrefix + 4) * 64, device.stream);
+    addresses.ensure_mapped_to_tokens(prompt, kPrompt * 64, device.stream);
+    const auto table = [&](store::KVAddressSpaceHandle address, std::size_t count) {
+        device.synchronize();
+        return read_block_table(cache.execution_tables(), addresses.bound_row(address), count);
+    };
+
     // Every page of every plane carries a byte of its own.
     const auto value = [](std::size_t plane, std::uint32_t logical) {
         return static_cast<int>((logical * 7 + plane * 31 + 1) % 251);
@@ -964,103 +1070,151 @@ void test_prompt_window(ninfer::DeviceContext& device) {
         const ninfer::Tensor& storage = pool.plane(plane);
         return static_cast<std::byte*>(storage.data) + storage.nb[3] * physical;
     };
-    const auto holds = [&](const std::byte* page, std::size_t plane, int byte) {
-        std::vector<unsigned char> got(static_cast<std::size_t>(pool.plane(plane).nb[3]));
-        CUDA_CHECK(
-            cudaMemcpyAsync(got.data(), page, got.size(), cudaMemcpyDeviceToHost, device.stream));
+    const auto page_bytes = [&](std::size_t plane) {
+        return static_cast<std::size_t>(pool.plane(plane).nb[3]);
+    };
+    // Bytes [first, last) of a page hold one value.
+    const auto holds = [&](const std::byte* page, std::size_t first, std::size_t last, int byte) {
+        std::vector<unsigned char> got(last - first);
+        CUDA_CHECK(cudaMemcpyAsync(got.data(), page + first, got.size(), cudaMemcpyDeviceToHost,
+                                   device.stream));
         device.synchronize();
         return std::ranges::all_of(got, [&](unsigned char at) { return at == byte; });
     };
-    const auto fill = [&](std::byte* page, std::size_t plane, int byte) {
-        CUDA_CHECK(cudaMemsetAsync(page, byte, static_cast<std::size_t>(pool.plane(plane).nb[3]),
-                                   device.stream));
+    const auto fill = [&](std::byte* page, std::size_t first, std::size_t last, int byte) {
+        CUDA_CHECK(cudaMemsetAsync(page + first, byte, last - first, device.stream));
     };
-    std::vector<std::int32_t> mapped = table();
-    expect(mapped.front() == 8 && mapped.back() == 8 + static_cast<std::int32_t>(kPrompt) - 1,
+    std::vector<std::int32_t> mapped = table(prompt, kPrompt);
+    expect(mapped.front() == 0 && mapped.back() >= kDevice,
            "the prompt takes the device's pages before the tier's");
     for (std::uint32_t logical = 0; logical < kPrompt; ++logical) {
         for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
-            fill(page_at(plane, mapped[logical]), plane, value(plane, logical));
+            fill(page_at(plane, mapped[logical]), 0, page_bytes(plane), value(plane, logical));
         }
     }
 
-    // A chunk whose pages the device holds needs no window; one that reads the tier opens it, but
-    // not while pages must keep their places.
-    expect(window.chunk(*prompt, 0, 2048, true, device.stream) == nullptr && !window.is_open(),
-           "a chunk on the device opened the prompt window");
-    constexpr std::uint32_t kBegin = 900 * 64 + 17, kEnd = 940 * 64;
-    expect(window.chunk(*prompt, kBegin, kEnd, false, device.stream) == nullptr &&
-               !window.is_open(),
+    // A pass whose pages the device holds needs no window; one that reads the tier opens it, but
+    // not while pages must keep their places, and not while a page of the window may not move.
+    using Part = store::KvPromptWindow::Part;
+    const std::array on_device{Part{.address = prompt, .begin = 0, .end = 2048}};
+    const std::array over_tier{
+        Part{.address = prompt, .begin = kBegin, .end = kEnd},
+        Part{.address = other, .begin = kPrefix * 64, .end = (kPrefix + 4) * 64}};
+    const auto pass = [&](std::span<const Part> parts, bool may_move) {
+        return window.pass(addresses, parts, may_move, device.stream);
+    };
+    expect(pass(on_device, true) == nullptr && !window.is_open(),
+           "a pass on the device opened the prompt window");
+    expect(pass(over_tier, false) == nullptr && !window.is_open(),
            "the prompt window moved pages that must keep their places");
+    const auto in_window = std::ranges::find(mapped, window_begin) - mapped.begin();
+    const auto pinned    = addresses.logical_page(prompt, static_cast<std::uint32_t>(in_window));
+    pages.pin_source(pinned);
+    expect(pass(over_tier, true) == nullptr && !window.is_open() &&
+               table(prompt, kPrompt) == mapped,
+           "the prompt window moved a page under a copy");
+    pages.unpin_source(pinned);
+    expect(window.missing_pages(addresses, over_tier) == 0, "the prompt window lacks free pages");
     const std::uint32_t allocated = pool.allocated_pages();
-    const q36::KvPromptPages* const chunk =
-        window.chunk(*prompt, kBegin, kEnd, true, device.stream);
-    expect(chunk != nullptr && window.is_open(), "a chunk over the tier has no prompt window");
+    const q36::KvPromptPages* const chunk = pass(over_tier, true);
+    expect(chunk != nullptr && window.is_open(), "a pass over the tier has no prompt window");
     if (chunk == nullptr) { return; }
-    mapped = table();
-    expect(std::ranges::none_of(mapped,
-                                [&](std::int32_t page) {
-                                    return page >= static_cast<std::int32_t>(plan.first_page) &&
-                                           page < static_cast<std::int32_t>(kPages - kHost);
-                                }) &&
-               pool.allocated_pages() == allocated,
-           "the prompt window's pages still hold the prompt");
-    bool moved = true, shown = true, stored = true, kept = true;
+    mapped                                 = table(prompt, kPrompt);
+    const std::vector<std::int32_t> beside = table(other, kPrefix + 4);
+    expect(
+        std::ranges::none_of(
+            mapped, [&](std::int32_t page) { return page >= window_begin && page < kDevice; }) &&
+            pool.allocated_pages() == allocated &&
+            std::ranges::equal(std::span(mapped).first(kPrefix), std::span(beside).first(kPrefix)),
+        "the prompt window's pages still hold a conversation");
+    bool moved = true, shown = true, partial = true, apart = true, stored = true, kept = true;
     for (std::uint32_t logical = 0; logical < kPrompt; logical += 9) {
         for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
-            moved = moved && holds(page_at(plane, mapped[logical]), plane, value(plane, logical));
+            moved = moved && holds(page_at(plane, mapped[logical]), 0, page_bytes(plane),
+                                   value(plane, logical));
         }
     }
     expect(moved, "a page's content did not leave the prompt window with it");
     const std::size_t kinds = pool.plane_count() / kLayers;
+    std::size_t held_planes = 0;
     for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
         ninfer::PagedKVBatchLayerView view = cache.batch_layer_view(layer);
         const auto* const home             = static_cast<const std::byte*>(view.v_pages.data);
         chunk->redirect(view);
         expect(static_cast<const std::byte*>(view.v_pages.data) == home + arena.shadow_offset() &&
                    view.k_pages.data != nullptr && view.k_scale_pages.data != nullptr,
-               "a chunk's view does not name the shadow");
+               "a pass's view does not name the shadow");
         chunk->load(layer, device.stream);
         for (std::size_t plane = layer * kinds; plane < (layer + 1) * kinds; ++plane) {
-            for (std::uint32_t logical = 0; logical <= kBegin / 64; logical += 7) {
-                shown = shown && holds(page_at(plane, mapped[logical]) + chunk->shadow, plane,
-                                       value(plane, logical));
+            const auto at = [&](std::uint32_t logical) {
+                return page_at(plane, mapped[logical]) + chunk->shadow;
+            };
+            for (std::uint32_t logical = 0; logical < kFirst; logical += 7) {
+                shown = shown && holds(at(logical), 0, page_bytes(plane), value(plane, logical));
             }
-            for (std::uint32_t logical = kBegin / 64; logical < kEnd / 64; ++logical) {
-                fill(page_at(plane, mapped[logical]) + chunk->shadow, plane,
+            // The page the pass continues keeps its first rows.
+            const std::size_t old = page_bytes(plane) / 4;
+            partial = partial && holds(at(kFirst), 0, page_bytes(plane), value(plane, kFirst));
+            for (std::uint32_t logical = kFirst; logical < kEnd / 64; ++logical) {
+                fill(at(logical), logical == kFirst ? old : 0, page_bytes(plane),
                      value(plane, logical) ^ 0xff);
+            }
+            // A page the window holds changes at home only when the layer's rows go back; the
+            // scales are too small for a granule of their own and stay on the device.
+            constexpr std::uint32_t kInside = 920;
+            const std::size_t first = static_cast<std::size_t>(mapped[kInside]) * page_bytes(plane);
+            if (plan.held[plane].begin <= first &&
+                plan.held[plane].end >= first + page_bytes(plane)) {
+                ++held_planes;
+                apart = apart && holds(page_at(plane, mapped[kInside]), 0, page_bytes(plane),
+                                       value(plane, kInside));
             }
         }
         chunk->store(layer, device.stream);
+        for (std::size_t plane = layer * kinds; plane < (layer + 1) * kinds; ++plane) {
+            const std::size_t old = page_bytes(plane) / 4;
+            partial = partial &&
+                      holds(page_at(plane, mapped[kFirst]), 0, old, value(plane, kFirst)) &&
+                      holds(page_at(plane, mapped[kFirst]), old, page_bytes(plane),
+                            value(plane, kFirst) ^ 0xff);
+        }
     }
-    expect(shown, "a chunk does not see its pages in the prompt window");
+    expect(shown, "a pass does not see its pages in the prompt window");
+    expect(partial, "a pass lost rows of the page it continues");
+    expect(apart && held_planes >= std::size_t{2} * kLayers, "a pass wrote host pages in place");
     for (std::uint32_t logical = 0; logical < kPrompt; logical += 3) {
-        const bool written = logical >= kBegin / 64 && logical < kEnd / 64;
+        if (logical == kFirst) { continue; }
+        const bool written = logical > kFirst && logical < kEnd / 64;
         for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
             const int byte = value(plane, logical) ^ (written ? 0xff : 0);
             (written ? stored : kept) =
-                (written ? stored : kept) && holds(page_at(plane, mapped[logical]), plane, byte);
+                (written ? stored : kept) &&
+                holds(page_at(plane, mapped[logical]), 0, page_bytes(plane), byte);
         }
     }
-    expect(stored, "a page the chunk wrote did not reach its place");
-    expect(kept, "a chunk changed a page it only read");
+    expect(stored, "a page the pass wrote did not reach its place");
+    expect(kept, "a pass changed a page it only read");
 
     // Closed, the pages are free again and the prompt's oldest host pages take them; a reservation
     // that needs them closes the window by itself.
     window.close();
-    addresses.raise_pages(*prompt, 0, kPages, device.stream);
-    const std::vector<std::int32_t> raised = table();
+    addresses.raise_pages(prompt, 0, kPages, device.stream);
+    std::vector<std::int32_t> held = table(prompt, kPrompt);
+    for (const std::int32_t page : table(other, kPrefix + 4)) { held.push_back(page); }
+    std::ranges::sort(held);
+    held.erase(std::ranges::unique(held).begin(), held.end());
     expect(!window.is_open() &&
-               std::ranges::count_if(raised,
-                                     [](std::int32_t page) {
-                                         return page < static_cast<std::int32_t>(kPages - kHost);
-                                     }) == kPages - kHost,
+               std::ranges::count_if(held, [](std::int32_t page) { return page < kDevice; }) ==
+                   kDevice,
            "the prompt window's pages did not return to the pool");
-    expect(window.chunk(*prompt, kBegin, kEnd, true, device.stream) != nullptr && window.is_open(),
+    expect(pass(over_tier, true) != nullptr && window.is_open(),
            "the prompt window did not open again");
-    std::optional<ninfer::DeviceKVPageReservation> rest = pool.reserve(kPages - 8 - kPrompt);
+    std::optional<ninfer::DeviceKVPageReservation> rest = pool.reserve(pool.available_pages());
     expect(rest.has_value() && !window.is_open(),
            "a reservation did not get the prompt window's pages");
+    expect(window.missing_pages(addresses, over_tier) == plan.pages &&
+               pass(over_tier, true) == nullptr,
+           "the prompt window took pages promised to a reservation");
 }
 
 void test_abandoned_stores_return_resources(ninfer::DeviceContext& device) {
@@ -1174,6 +1328,7 @@ int main() {
         test_kv_store(device);
         test_abandoned_stores_return_resources(device);
         test_tier_exchange(device);
+        test_yielding_prompt(device);
         test_shared_exchange_and_recall_index(device);
         test_prompt_window(device);
         device.synchronize();

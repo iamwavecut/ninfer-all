@@ -218,8 +218,8 @@ public:
     // The part of the cache a sequence batch's text attention reads; null reads it whole.
     void set_kv_recall(const KvRecallView* recall) noexcept { recall_ = recall; }
 
-    // The host pages of a one-sequence prompt chunk that its full-attention layers read through
-    // device memory; null reads every page where it lies.
+    // The host pages of a prompt pass that its full-attention layers read through device memory;
+    // null reads every page where it lies.
     void set_prompt_pages(const KvPromptPages* pages) noexcept { prompt_pages_ = pages; }
 
     // Present when the model is split over several devices; see StageRuntime.
