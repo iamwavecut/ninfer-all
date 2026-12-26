@@ -633,9 +633,11 @@ int main() {
         failures += swiglu_case("gate_up 27648x3072 5 bits", rng, make_basis(rng, 3072, 1024, 1, 0),
                                 13824, 80, 4e-3, 0.08);
         // The widths that run in the kernels of the experts. The BF16 row between two rounds may be
-        // rounded to the other side of a tie, and then an activation code differs by one.
+        // rounded to the other side of a tie, and then an activation code differs by one. The fewer
+        // the inputs, the more one code moves: 1 / 127 of a peak of 4 deviations times a weight of
+        // 3 is 2.4e-3 of a sum over 1,536.
         failures += linear_case("output 3088x1536 1.5 bits", rng, make_basis(rng, 1536, 512, 1, 0),
-                                3088, 24, 2e-3, 0.05);
+                                3088, 24, 4e-3, 0.05);
         failures += linear_case("output 1024x3072 1.75 bits", rng,
                                 make_basis(rng, 3072, 1024, 2, 0), 1024, 28, 2e-2, 0.05);
         failures += swiglu_case("gate_up 4096x2560 2.5 bits", rng, make_basis(rng, 2560, 512, 1, 0),
