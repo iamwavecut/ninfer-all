@@ -100,8 +100,9 @@ measurements below are Hy4-Flash's.
 
 The routed experts can come from an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration
 of the checkpoint in place of the GGUF's: rows of
-[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 2, 3 or 4 bits, whose
-inputs are rotated (RPBH) and quantized to INT8. All other matrices stay the GGUF's. The 20,992
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 1.5, 1.75, 2, 2.5, 3 or
+4 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may have different
+widths. All other matrices stay the GGUF's. The 20,992
 experts take 37.3 GB at 2 bits, 55.9 GB at 3 and 74.5 GB at 4; `IQ2_S` gate and up rows with `IQ3_S`
 down rows take 53.0 GB.
 
@@ -117,8 +118,11 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
   --components text,engram --device cpu --out models/hy4.1-flash-stq2.ninfer
 ```
 
-The files must hold every expert layer in one bit width per matrix, with INT8 activations of one scale
-a row (`absmax_int8`). The artifact runs with every placement below: experts on the GPU, in host
+The files must hold every expert layer, with INT8 activations of one scale a row (`absmax_int8`). A
+layer of one width has the tensors `gate_up_codes` and `down_codes`. A layer of several has
+`experts_nR`, the numbers of its experts of `R` bits per 16 weights (24, 28, 32, 40, 48 or 64), with
+their tiles in that order in `gate_up_codes_nR` and `down_codes_nR`. The artifact stores each width of a
+layer as an object of its own, and an expert keeps its number. The norms are every expert's, in order. The artifact runs with every placement below: experts on the GPU, in host
 memory or in the artifact's files, a CPU share of the decode misses, and `--tensor-parallel`. On
 random three-layer models at 2, 3 and 4 bits all of them returned the same logits bit for bit.
 `src/ops/moe_experts/stq_expert_cpu.h` computes the products of `stq_rows.h`; a change to either keeps
