@@ -281,9 +281,10 @@ struct Core {
     std::uint32_t span_tokens                  = 0;
     // Beside an elastic expert cache the workspace and residual rows of kept_tokens stay reserved,
     // enough for decoding and verification; a prompt call of more tokens borrows its residual rows
-    // and, past kept_tokens, the workspace of its chunk from the cache (borrow(), give_back()), so
-    // that the cache keeps that memory while the sequences decode. A fixed cache leaves all of them
-    // in the workspace. `span_rows` and `prompt_scratch`: the borrowed memory of the call that runs.
+    // and, past kept_tokens, the workspace of its chunk from the cache (borrow_span(),
+    // give_back()), so that the cache keeps that memory while the sequences decode. A fixed cache
+    // leaves all of them in the workspace. `span_rows` and `prompt_scratch`: the borrowed memory of
+    // the call that runs.
     static constexpr std::uint32_t kKeptTokens = 2048;
     std::uint32_t kept_tokens                  = 0;
     bool borrows                               = false;
@@ -724,27 +725,26 @@ struct Core {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
-            // The widest prompt call borrows its memory from a cache that can give back every slot
-            // but the delivery's two transfer banks.
+            // A chunk wider than kept_tokens borrows its memory from a cache that can give back
+            // every slot but the delivery's two transfer banks. A span that finds less runs as its
+            // halves (step()).
             const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-            const auto borrowing     = [&]() -> std::uint64_t {
-                return borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
+            const auto borrowing     = [&](std::uint32_t tokens) -> std::uint64_t {
+                return borrowed_bytes(tokens) + 2 * transfer_slot() * held;
             };
-            // plan_span() weighs a span against the expert cache, which has the caches' memory
-            // until they grow. One that would not fit beside them grown gives way to half of it,
-            // down to a chunk.
-            while (growing && span_tokens > n && growable() + keep + borrowing() > free) {
-                span_tokens = std::max(std::uint32_t(n), span_tokens / 2);
-                borrows     = span_tokens > n || kept_tokens < n;
-            }
-            const std::uint64_t lent = borrowing();
+            const std::uint64_t lent = growing && kept_tokens < n ? borrowing(std::uint32_t(n)) : 0;
+            // Contexts that share their room leave that of a two-chunk span where one fits whole.
+            const std::uint64_t context = context_bytes(options.max_context);
+            const std::uint64_t pair =
+                borrows ? borrowing(std::min(span_tokens, 2 * std::uint32_t(n))) : 0;
+            const std::uint64_t left = context + keep + pair <= free ? std::max(pair, lent) : lent;
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
             if (growing && options.share_context && options.sequences > 1 &&
-                unbacked() + keep + lent > free && free > keep + lent &&
-                context_bytes(options.max_context) <= free - keep - lent) {
-                shared          = free - keep - lent;
+                unbacked() + keep + left > free && free > keep + left &&
+                context <= free - keep - left) {
+                shared          = free - keep - left;
                 memory.kv_bytes = kv_fixed + shared;
             } else if (unbacked() + keep > free) {
                 throw DeviceMemoryExhausted(
@@ -755,8 +755,7 @@ struct Core {
                     " MiB free beside the workspace; lower --max-concurrency or --max-context");
             }
             if (!shared && unbacked() + keep + lent > free) {
-                throw DeviceMemoryExhausted("Mistral 5: a prompt span of " +
-                                            std::to_string(span_tokens) +
+                throw DeviceMemoryExhausted("Mistral 5: a prompt chunk of " + std::to_string(n) +
                                             " tokens needs more memory than the device keeps "
                                             "beside the workspace; lower --prefill-chunk");
             }
@@ -1159,29 +1158,6 @@ struct Core {
         return std::size_t(n) * span_row + (chunk > kept_tokens ? scratch_bytes(chunk) : 0);
     }
 
-    // Before a prompt call of `n` tokens, beside an elastic expert cache: its borrowed_bytes(), the
-    // cache giving memory back when the device keeps less than them and launch_reserve(), as Gemma
-    // 4's and DeepSeek-V4.1's spans borrow their rows. Empty, the cache whole again, when the cache
-    // has no more to give. Outside capture.
-    DeviceBuffer borrow(std::uint32_t n) {
-        const std::size_t bytes = borrowed_bytes(n), need = bytes + launch_reserve();
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        while (free < need &&
-               delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) != 0) {
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        }
-        if (free >= need) {
-            try {
-                return DeviceBuffer(bytes);
-            } catch (const DeviceMemoryExhausted&) {
-                (void)cudaGetLastError(); // the failed allocation's error
-            }
-        }
-        delivery->grow_cache();
-        return {};
-    }
-
     // A prompt call's borrowed memory, the first device's and every other device's, given back
     // when the call ends, also by an error: the next call finds every expert cache whole and no
     // pointer into memory given back. The call gives it back itself when it completes, so that
@@ -1223,9 +1199,9 @@ struct Core {
 
     // Under expert parallelism beside an elastic expert cache, before a prompt call of `n` tokens
     // whose chunk is wider than kept_tokens: every other device's pair buffers for the chunk, its
-    // own cache giving memory back as borrow() does on the first device, so that those caches keep
-    // the memory while the sequences decode. False, every cache whole again, when one has no more
-    // to give. Outside capture.
+    // own cache giving memory back as borrow_span() does on the first device, so that those caches
+    // keep the memory while the sequences decode. False, every cache whole again, when one has no
+    // more to give. Outside capture.
     bool lend_peers(std::uint32_t n) {
         const int chunk = int(std::min(n, options.prefill_chunk));
         if (!growing || chunk <= int(kept_tokens)) { return true; }
@@ -2466,7 +2442,8 @@ struct Core {
         DeviceBuffer borrowed;
         Loan loan{*this, borrowed};
         if (borrows && input.size() > kept_tokens) {
-            borrowed = borrow(std::uint32_t(input.size()));
+            borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
+                                   launch_reserve());
             if (borrowed.p && !lend_peers(std::uint32_t(input.size()))) {
                 give_back(borrowed);
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left on another device "
@@ -2476,8 +2453,7 @@ struct Core {
             if (!borrowed.p && input.size() > options.prefill_chunk) {
                 // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
                 // rows it may lend, down to chunk by chunk, which compute the same bits.
-                const std::size_t chunk = options.prefill_chunk;
-                const std::size_t half  = (input.size() / 2 + chunk - 1) / chunk * chunk;
+                const std::size_t half = half_span(input.size(), options.prefill_chunk);
                 step(slot, input.first(half), 0);
                 step(slot, input.subspan(half), rows, first, verifies);
                 return;

@@ -9,8 +9,8 @@
 // every index of a job exactly once, run after run, rethrow a job's failure, run a side once on the
 // calling thread, finish every job before a failing side's error and stamp its last job's end
 // before it returns; row tasks must cover a phase's rows once in about three tasks per thread. A
-// prompt span must take what an elastic cache can lend while it saves more copies than it costs, and
-// a bounded share of the memory beside a cache that lends nothing.
+// prompt span must take what an elastic cache can lend while it saves more copies than it costs,
+// and a bounded share of the memory beside a cache that lends nothing.
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
 #include "core/expert_tier.h"
@@ -745,6 +745,11 @@ void prompt_spans() {
     const auto automatic = span_memory(false, std::nullopt, 8 * GiB, 14 * GiB);
     require(span_pays(automatic, GiB, 1) && !span_pays(automatic, GiB + 1, 1),
             "an eighth of an automatic cache that lends nothing");
+    // Halves of a span the cache cannot lend to end at whole chunks, down to one chunk or less.
+    require(half_span(16384, 2048) == 8192 && half_span(6000, 2048) == 4096 &&
+                half_span(2049, 2048) == 2048,
+            "a span's first half is whole chunks and leaves a rest");
+    require(half_span(2048, 2048) == 0 && half_span(1, 256) == 0, "a chunk has no halves");
 }
 
 } // namespace

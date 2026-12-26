@@ -1918,14 +1918,15 @@ struct Executor::Impl {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             // Where the sequences' compressed caches cannot all reach max_context, they share the
-            // room there is beside the headroom and a span's borrowed rows, when it holds one
+            // room there is beside the headroom and a two-chunk span's rows, when it holds one
             // sequence's whole context: the Engine core admits a request when the rows of its
             // prompt and output fit beside the running requests' (runtime/engine/shared_context.h).
             if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
-                const std::uint64_t kept = bank + metadata + cache + launch_reserve() +
-                                           kKvHeadroom + span_borrow_bytes;
-                if (sharing() && free > kept &&
-                    context_bytes(options.max_context) <= free - kept) {
+                std::uint64_t kept = bank + metadata + cache + launch_reserve() + kKvHeadroom;
+                const std::uint64_t context = context_bytes(options.max_context);
+                const std::uint64_t pair = span_borrow_bytes != 0 ? span_buffers(least_span()) : 0;
+                if (kept + context + pair <= free) { kept += pair; }
+                if (sharing() && free > kept && context <= free - kept) {
                     shared   = free - kept;
                     kv_bytes = kv_fixed + shared;
                 } else {
@@ -2395,6 +2396,11 @@ struct Executor::Impl {
         return std::max<std::size_t>(std::max(options.prefill_chunk, span_tokens), options.sequences);
     }
 
+    // The shortest span: two chunks. Contexts that share their room leave it that much.
+    [[nodiscard]] std::uint32_t least_span() const {
+        return std::min(span_tokens, 2 * options.prefill_chunk);
+    }
+
     // The tokens of a prompt span (0: spans off): with host or disk experts, the most chunks
     // (kSpanChunks, 4 or 2, within max_context) whose span buffers (in rank 0's workspace, or
     // borrowed from its elastic cache for each span) and staging fit the device beside two
@@ -2407,8 +2413,9 @@ struct Executor::Impl {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t fixed =
-            chunk + launch_reserve() + growable() + (growing ? kKvHeadroom : 0) + 2 * bank +
-            (empty_root ? 0 : delivery_metadata() + options.expert_cache_bytes.value_or(0));
+            chunk + launch_reserve() + (growing ? kKvHeadroom : 0) + 2 * bank +
+            (empty_root ? growable()
+                        : delivery_metadata() + options.expert_cache_bytes.value_or(0));
         if (free <= fixed) { return 0; }
         const std::uint64_t room = free - fixed;
         const PromptSpanMemory memory =
@@ -2422,7 +2429,7 @@ struct Executor::Impl {
             const std::uint64_t extra =
                 plan_workspace(tokens) - chunk + std::uint64_t(tokens - options.prefill_chunk) * row;
             // A first device without experts has no cache to weigh the span against.
-            if (empty_root ? extra <= room
+            if (empty_root ? 8 * extra <= room
                            : span_pays(memory, extra, (tokens - 1) / options.prefill_chunk)) {
                 return tokens;
             }
@@ -2684,33 +2691,6 @@ struct Executor::Impl {
             }
         }
         count_backed();
-    }
-
-    // Beside an elastic expert cache, before a span of `n` tokens: its span_buffers, the cache
-    // giving memory back when the device keeps less than them and launch_reserve(). Empty
-    // when the cache has no more to give. Outside capture.
-    DeviceBuffer borrow_span(std::uint32_t n) {
-        const std::size_t bytes = span_buffers(n), need = bytes + launch_reserve();
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        while (free < need) {
-            if (delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) == 0) { return {}; }
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        }
-        try {
-            return DeviceBuffer(bytes);
-        } catch (const std::runtime_error&) {
-            (void)cudaGetLastError(); // the failed allocation's error
-            return {};
-        }
-    }
-
-    // After the span: its buffers back to the expert cache, once the span's work is done.
-    void give_back(DeviceBuffer& borrowed) {
-        if (!borrowed.p) { return; }
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        borrowed = DeviceBuffer();
-        delivery->grow_cache();
     }
 
     void release(std::uint32_t sequence) {
@@ -4808,7 +4788,9 @@ struct Executor::Impl {
         ~Loans() {
             try {
                 impl.give_back_peers();
-                if (borrowed != nullptr) { impl.give_back(*borrowed); }
+                if (borrowed != nullptr && borrowed->p) {
+                    return_span(*impl.delivery, *borrowed, impl.stream);
+                }
             } catch (...) {} // a failed wait, under the error that ends the call
         }
     };
@@ -4942,13 +4924,13 @@ struct Executor::Impl {
         DeviceBuffer borrowed;
         Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
-            borrowed = borrow_span(std::uint32_t(n));
+            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
             if (!borrowed.p) {
                 // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
                 // whose buffers it may lend, down to chunk by chunk.
-                const int half = (n / 2 + c - 1) / c * c;
+                const int half = int(half_span(std::size_t(n), std::size_t(c)));
                 if (score.take != nullptr) {
-                    if (half >= n) {
+                    if (half == 0) {
                         score_chunks(sequence, tokens, score);
                         return;
                     }
@@ -4969,7 +4951,7 @@ struct Executor::Impl {
             }
         }
         if (!lend_peers(std::min(n, int(options.prefill_chunk)))) {
-            give_back(borrowed);
+            if (borrowed.p) { return_span(*delivery, borrowed, stream); }
             throw InsufficientMemory("DeepSeek-V4.1: no device memory left on another device for "
                                      "the experts' workspace of a prompt span; lower "
                                      "--prefill-chunk");
@@ -5101,7 +5083,7 @@ struct Executor::Impl {
             score.hand(std::size_t(row), row_logits(std::size_t(t)));
         }
         give_back_peers();
-        give_back(borrowed);
+        if (borrowed.p) { return_span(*delivery, borrowed, stream); }
         decoder_ran(sequence, first + std::uint32_t(n), decoder_row, n);
         positions[sequence] = first + std::uint32_t(n);
     }
