@@ -17,6 +17,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace ninfer::ops {
@@ -65,6 +66,19 @@ struct Call {
 constexpr int kPairs = 4;
 using Partial        = int[kWarps][kPairs][kTile];
 
+// How few_pairs decodes a tile. OrbitQuant's WarpWindow adds the halves of the hashes on tensor
+// cores, its LaneWindow lets every lane decode on its own. From sm_80 on the lanes are the faster
+// ones except at 4 bits: an RTX 4090 takes 6 to 14 % less time at 4 to 64 tokens (2 % at 2 bits).
+// Turing is faster with its tensor cores; older cards have none and decode by lane either way.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+template <int kBits>
+using FewPairsWindow = orbit::cuda::WarpWindow<kBits>;
+#else
+template <int kBits>
+using FewPairsWindow = std::conditional_t<kBits == 4, orbit::cuda::WarpWindow<kBits>,
+                                          orbit::cuda::LaneWindow<kBits>>;
+#endif
+
 template <int kBits>
 __device__ __forceinline__ void few_pairs(const Call& c, int e, Partial& partial) {
     constexpr int kWords = orbit::format(kBits).tile_words(), kIndex = width_index(kBits);
@@ -75,7 +89,7 @@ __device__ __forceinline__ void few_pairs(const Call& c, int e, Partial& partial
     const auto* tiles =
         static_cast<const std::uint32_t*>(c.tiles[e]) + std::int64_t(band) * columns * kWords;
     const auto* norms = static_cast<const __nv_bfloat16*>(c.norms[e]) + band * kTile;
-    const orbit::cuda::WarpWindow<kBits> window(lane); // the lanes of a warp decode one tile
+    const FewPairsWindow<kBits> window(lane); // the lanes of a warp decode one tile
     const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
     for (int g = begin; g < end; g += kPairs) {
         const int n = min(kPairs, end - g);
