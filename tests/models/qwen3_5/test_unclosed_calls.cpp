@@ -421,17 +421,24 @@ void test_string_ends(const Family& family) {
     }
 }
 
-// A forced call at the output limit lacks no more than its closing tag.
+// A forced call that lacks its closing tag runs when the model ended its message there. At the
+// output limit another argument may be missing, unless the next call has begun.
 void test_forced_calls() {
     const auto read = family_reader<fi::Hy4ToolCallDecoder>("edit");
     const std::string key(fi::kHy4KeyClose), value(fi::kHy4ValueOpen), end(fi::kHy4ValueClose),
         next(fi::kHy4KeyOpen);
     const std::string path  = "path" + key + value + "a.py" + end;
     const std::string edits = "edits" + key + value + kEdits;
-    expect(read({path + next + edits + end}, false).calls.size() == 1,
+    const auto edit_alone   = [](const Result& result) {
+        return result.calls.size() == 1 && result.calls[0].name == "edit" &&
+               Json::parse(result.calls[0].arguments_json) == edit("a.py").at(1);
+    };
+    expect(edit_alone(read({path + next + edits + end}, true)),
            "Hy4: a forced call without its closing tag");
+    expect(read({path + next + edits + end}, false).calls.empty(),
+           "Hy4: a forced call cut behind an argument");
     expect(read({edits}, false).calls.empty(), "Hy4: a forced call whose value is open");
-    expect(read({path + next + edits + std::string(fi::kHy4CallOpen) + "pi"}, false).calls.empty(),
+    expect(edit_alone(read({path + next + edits + std::string(fi::kHy4CallOpen) + "pi"}, false)),
            "Hy4: a forced call before half a name");
 }
 
