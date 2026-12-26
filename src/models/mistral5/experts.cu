@@ -6,12 +6,15 @@
 // zero, take the block's scale in FP32 and join the row's FP32 sum in column order: a sum depends
 // only on its row and its pair, not on the pairs around it.
 #include "models/mistral5/device_math.cuh"
+#include "models/mistral5/activation.h"
 
 #include "core/device_launch.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/stq/stq_linear.h"
 
 #include <cuda_fp16.h>
 
@@ -1125,6 +1128,68 @@ __global__ void __launch_bounds__(128)
 
 std::size_t round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
+// A bounded number of pairs per STQ launch. Larger calls reuse the same workspace and stream;
+// this keeps the transform and partial planes independent of prompt length.
+constexpr int kStqChunk = 64;
+
+__global__ void stq_activate_kernel(B* x, const int* ids, int values, int width) {
+    const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= values) { return; }
+    const int pair = i / width;
+    if (ids != nullptr && ids[pair] < 0) { return; }
+    B* row = x + std::int64_t(pair) * width;
+    row[i % width] = __float2bfloat16_rn(expert_relu2(__bfloat162float(row[i % width])));
+}
+
+ops::stq::Product stq_product(const StqMatrix& matrix, const void* const* table, int count,
+                              int alias, const int* ids, int items, const B* x, B* out) {
+    ops::stq::Product q;
+    q.m.k = matrix.k, q.m.n = matrix.n;
+    q.m.codebook = ops::stq::Codebook::Pair1W16N32;
+    q.m.pair1_rate = matrix.rate;
+    if (table != nullptr) {
+        q.m.trellis_table = table + (alias + 0) * count;
+        q.m.suh_table     = table + (alias + 1) * count;
+        q.m.svh_table     = table + (alias + 2) * count;
+    } else {
+        q.m.trellis = static_cast<const std::uint16_t*>(matrix.trellis);
+        q.m.suh     = static_cast<const __half*>(matrix.suh);
+        q.m.svh     = static_cast<const __half*>(matrix.svh);
+        q.m.trellis_stride = matrix.trellis_stride;
+        q.m.suh_stride = matrix.suh_stride, q.m.svh_stride = matrix.svh_stride;
+    }
+    q.ids = ids, q.items = items, q.rows = 1;
+    q.x = x, q.x_item_stride = matrix.k, q.x_row_stride = matrix.k, q.x_divisor = 1;
+    q.out_bf16 = out, q.out_item_stride = matrix.n, q.out_row_stride = matrix.n;
+    return q;
+}
+
+template <class G>
+void stq_experts(const Layer& l, const void* const* table, int count, const int* ids,
+                 const B* input, B* intermediate, B* products, void* workspace, int n,
+                 int routes, cudaStream_t stream) {
+    const int pairs = n * routes;
+    const int sms   = ops::detail::current_device_multiprocessors(80);
+    for (int first = 0; first < pairs; first += kStqChunk) {
+        const int items   = std::min(kStqChunk, pairs - first);
+        const int* chunk_ids = ids != nullptr ? ids + first : nullptr;
+        auto up = stq_product(l.stq_w1, table, count, 0, chunk_ids, items,
+                              input + std::int64_t(first) * G::latent,
+                              intermediate + std::int64_t(first) * G::width);
+        up.id_base = first;
+        ops::stq::product(up, workspace, sms, stream);
+        const int values = items * G::width;
+        stq_activate_kernel<<<(values + 255) / 256, 256, 0, stream>>>(
+            intermediate + std::int64_t(first) * G::width, chunk_ids, values, G::width);
+        CUDA_CHECK(cudaGetLastError());
+        auto down = stq_product(l.stq_w2, table, count, 3, chunk_ids, items,
+                                intermediate + std::int64_t(first) * G::width,
+                                products + std::int64_t(first) * G::latent);
+        down.id_base = first;
+        ops::stq::product(down, workspace, sms, stream);
+    }
+}
+
 // Volta's part of the workspace after the routing: an FP16 plane of the pairs' inputs, then their
 // FP32 products; the down product's plane takes the up products' place.
 template <class G>
@@ -1229,8 +1294,13 @@ void map_ids(int* ids, const int* map, int count, cudaStream_t stream) {
 
 template <class G>
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, int routes,
-                    cudaStream_t stream) {
+                    const B* input, B* intermediate, B* products, void* workspace, int n,
+                    int routes, cudaStream_t stream) {
+    if (l.stq) {
+        stq_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n, routes,
+                       stream);
+        return;
+    }
     constexpr int latent = G::latent, width = G::width;
     narrow_kernel<latent, width, true><<<dim3(width / 32, n * routes), 128, 0, stream>>>(
         l.w1, table, count, ids, input, intermediate, routes);
@@ -1274,9 +1344,27 @@ std::size_t expert_workspace_bytes(int n, int routes) {
 }
 
 template <class G>
+std::size_t stq_workspace_bytes(int n, int routes) {
+    const int items = std::max(1, std::min(kStqChunk, n * routes));
+    const int sms   = ops::detail::current_device_multiprocessors(80);
+    ops::stq::Product up, down;
+    up.m.k = G::latent, up.m.n = G::width;
+    down.m.k = G::width, down.m.n = G::latent;
+    up.items = down.items = items;
+    up.rows = down.rows = 1;
+    up.m.codebook = down.m.codebook = ops::stq::Codebook::Pair1W16N32;
+    return std::max(ops::stq::workspace_bytes(up, sms), ops::stq::workspace_bytes(down, sms));
+}
+
+template <class G>
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream, bool fast) {
+    if (l.stq) {
+        stq_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n, routes,
+                       stream);
+        return;
+    }
     constexpr int latent = G::latent, width = G::width;
     const int pairs = n * routes;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
@@ -1374,8 +1462,9 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                                cudaStream_t);                                                     \
     template void gather_rows<G>(const B*, B*, const int*, int, int, int, int, cudaStream_t);     \
     template void narrow_experts<G>(const Layer&, const void* const*, int, const int*, const B*,  \
-                                    B*, B*, int, int, cudaStream_t);                              \
+                                    B*, B*, void*, int, int, cudaStream_t);                       \
     template std::size_t expert_workspace_bytes<G>(int, int);                                     \
+    template std::size_t stq_workspace_bytes<G>(int, int);                                        \
     template void grouped_experts<G>(const Layer&, const void* const*, int, const int*,           \
                                      const B*, B*, B*, void*, int, int, cudaStream_t, bool);
 NINFER_MISTRAL5_EXPERTS(Nano)

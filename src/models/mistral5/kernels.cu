@@ -988,7 +988,8 @@ void expert_products(const Layer& l, const void* const* table, int count, const 
         grouped_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n,
                            routes, stream, fast);
     } else {
-        narrow_experts<G>(l, table, count, ids, input, intermediate, products, n, routes, stream);
+        narrow_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n, routes,
+                          stream);
     }
 }
 

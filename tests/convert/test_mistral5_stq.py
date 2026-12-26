@@ -238,6 +238,10 @@ def test_stq_pack_checks_and_dense_codec_refusal():
         require_dense_compatible(config)
     config["expert_quant"]["window"] = "16"
     assert stq_pack(config)
+    config["expert_quant"]["tile_order"] = "pack"
+    assert stq_pack(config)
+    config["expert_quant"]["tile_order"] = "pair_major"
+    assert stq_pack(config)
     config["expert_quant"]["window"] = 18
     with pytest.raises(ValueError, match="W16"):
         stq_pack(config)

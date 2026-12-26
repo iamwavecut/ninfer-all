@@ -24,6 +24,8 @@ bool is_mistral5(const artifact::Reader& reader) {
 
 namespace {
 
+using StqBankReferences = std::array<artifact::ParameterReference, 6>;
+
 // Whether a layer's stored experts have w2 in column tiles, which only w2 and only the kernels of
 // one geometry read.
 template <class G>
@@ -89,6 +91,12 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     auto& out         = *model;
     out.flash         = std::is_same_v<G, Flash>;
     out.placement     = placement;
+    out.stq           = c.contains("stq");
+    if (out.stq && (!c.at("stq").is_object() ||
+                    c.at("stq").value("experts", "") != "pair1_w16" ||
+                    c.at("stq").value("tile_order", "") != "pack")) {
+        throw artifact::ArtifactError("Expected Mistral 5 PAIR1 STQ experts in pack tile order");
+    }
     const std::size_t stored_layers =
         std::size_t(count) - std::size_t(std::count(pattern, pattern + count, 'E'));
     if (pipeline_ranks > 1 && (pipeline_ranks != device.size() || !expert_split.empty())) {
@@ -164,6 +172,72 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         if (where == artifact::Residency::Pinned) { pinned.emplace_back(data, object); }
         return ref;
     };
+    // A direct STQ plane is bound without taking a pinned pointer: host and disk layers are
+    // delivered per expert below, and a file fallback must not require a pinned parent.
+    auto bind_stq_plane = [&](Weight& slot, const std::string& name, artifact::Shape shape,
+                              QType type, artifact::Residency where) {
+        auto ref = binder.parameter(component + name, shape, where, type);
+        if (ref.binding.parts.size() != 1) {
+            throw artifact::ArtifactError(name + ": STQ plane must be one contiguous object");
+        }
+        const auto& part     = ref.binding.parts.front();
+        const auto& geometry = reader.geometry(part.object);
+        if (part.begin != 0 || part.end != geometry.elements ||
+            geometry.layout != QuantLayout::Contiguous || geometry.format != type ||
+            geometry.shape != shape) {
+            throw artifact::ArtifactError(name + ": unexpected STQ plane geometry");
+        }
+        if (where == artifact::Residency::Device) {
+            if (bind_rank != 0) { binder.device_rank(part.object, bind_rank); }
+            pending.emplace_back(&slot, part.object);
+        }
+        return ref;
+    };
+    auto bind_stq_projection = [&](StqMatrix& matrix, const std::string& base, int k, int n,
+                                   artifact::Residency where) {
+        if (k <= 0 || n <= 0 || k % 128 || n % 128) {
+            throw artifact::ArtifactError(base + ": STQ needs whole 128-element transforms");
+        }
+        const auto found = reader.directory().bindings.find(component + base + "/trellis");
+        if (found == reader.directory().bindings.end() || found->second.parts.size() != 1) {
+            throw artifact::ArtifactError(base + ": missing STQ trellis bank");
+        }
+        const auto& geometry = reader.geometry(found->second.parts.front().object);
+        if (geometry.format != QType::UINT16 || geometry.layout != QuantLayout::Contiguous ||
+            geometry.shape.size() != 4 || geometry.shape[0] != experts ||
+            geometry.shape[1] != std::uint64_t(k / 16) || geometry.shape[2] != std::uint64_t(n / 16) ||
+            geometry.shape[3] < 24 || geometry.shape[3] > 64 || geometry.shape[3] % 2) {
+            throw artifact::ArtifactError(base + ": unexpected PAIR1 trellis geometry");
+        }
+        const int rate = int(geometry.shape[3]);
+        matrix.k = k, matrix.n = n, matrix.rate = rate;
+        matrix.trellis_stride = std::int64_t(k / 16) * (n / 16) * rate;
+        matrix.suh_stride = k, matrix.svh_stride = n;
+        auto trellis = bind_stq_plane(matrix.trellis, base + "/trellis",
+                                      {experts, std::uint64_t(k / 16), std::uint64_t(n / 16),
+                                       std::uint64_t(rate)},
+                                      QType::UINT16, where);
+        auto suh = bind_stq_plane(matrix.suh, base + "/suh", {experts, std::uint64_t(k)},
+                                  QType::FP16, where);
+        auto svh = bind_stq_plane(matrix.svh, base + "/svh", {experts, std::uint64_t(n)},
+                                  QType::FP16, where);
+        return std::array<artifact::ParameterReference, 3>{std::move(trellis), std::move(suh),
+                                                           std::move(svh)};
+    };
+    auto bind_stq_layer = [&](Layer& layer, const std::string& p, artifact::Residency where) {
+        layer.stq = true;
+        auto w1 = bind_stq_projection(layer.stq_w1, p + "experts/w1", latent, width, where);
+        auto w2 = bind_stq_projection(layer.stq_w2, p + "experts/w2", width, latent, where);
+        auto meta = binder.parameter(component + p + "experts/pair1_meta", {1, 4},
+                                     artifact::Residency::Values, QType::INT32);
+        const auto values = binder.values(meta.binding, QType::INT32).integers();
+        if (values.size() != 4 || values[0] != experts || values[1] != width ||
+            values[2] != layer.stq_w1.rate || values[3] != layer.stq_w2.rate) {
+            throw artifact::ArtifactError(p + "experts/pair1_meta: STQ geometry or rate mismatch");
+        }
+        return StqBankReferences{std::move(w1[0]), std::move(w1[1]), std::move(w1[2]),
+                                 std::move(w2[0]), std::move(w2[1]), std::move(w2[2])};
+    };
     const auto table =
         bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
              host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
@@ -171,6 +245,8 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
+    std::vector<StqBankReferences> stq_banks;
+    std::vector<std::vector<ExpertPieces>> stq_pinning;
     out.layers.reserve(count + 1);
     // Expert parallelism over the devices' own experts: each rank's experts of each MoE layer, the
     // MTP layer's in plain ranges (no profile counts its routes).
@@ -281,54 +357,81 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
                            : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
                                                                 : artifact::Residency::Values;
-        std::array<artifact::ObjectHandle, 2> stored_as;
-        if constexpr (G::down_tiles) { binder.read_column_tiles(component + p + "experts/w2"); }
-        if (!out.owners.empty()) {
-            // Each rank's rows of the two banks, expert after expert, on its own device.
-            for (const auto& [name, rows, columns, second] :
-                 {std::tuple{p + "experts/w1", std::uint64_t(width), std::uint64_t(latent), false},
-                  std::tuple{p + "experts/w2", std::uint64_t(latent), std::uint64_t(width), true}}) {
-                const auto& bindings = reader.directory().bindings;
-                const auto found     = bindings.find(component + name);
-                if (found == bindings.end() || found->second.parts.size() != 1 ||
-                    found->second.parts[0].begin != 0 ||
-                    found->second.elements != std::uint64_t(experts) * rows * columns ||
-                    reader.geometry(found->second.parts[0].object).format != QType::GGUF_MXFP4) {
-                    throw artifact::ArtifactError(name + " needs one MXFP4 object of every expert");
-                }
-                stored_as[second] = found->second.parts[0].object;
-                for (std::size_t r = 0; r < expert_ranks; ++r) {
-                    artifact::ObjectSelection selection;
-                    for (const std::uint32_t e : out.owners[std::size_t(l.bank)][r]) {
-                        const std::uint64_t begin = std::uint64_t(e) * rows;
-                        if (!selection.rows.empty() && selection.rows.back().second == begin) {
-                            selection.rows.back().second += rows;
-                        } else {
-                            selection.rows.emplace_back(begin, begin + rows);
-                        }
+        if (out.stq) {
+            if (!out.owners.empty()) {
+                throw std::invalid_argument("Mistral 5 STQ experts do not support expert parallelism");
+            }
+            auto refs = bind_stq_layer(l, p, where);
+            if (l.bank > 0 && out.tiled) {
+                throw artifact::ArtifactError("Mistral 5 cannot mix MXFP4 and STQ expert banks");
+            }
+            l.tiled = false;
+            out.tiled = false;
+            if (where != artifact::Residency::Device) {
+                auto& pinning_layer = stq_pinning.emplace_back();
+                for (int e = 0; e < experts; ++e) {
+                    ExpertPieces expert;
+                    for (const auto& ref : refs) {
+                        const auto& part = ref.binding.parts.front();
+                        const auto elements = weight_element_count(
+                            std::span<const std::uint64_t>(ref.shape).subspan(1));
+                        const std::uint64_t bytes = elements * 2; // UINT16 and FP16 planes
+                        expert.push_back({part.object, std::uint64_t(e) * bytes, bytes});
                     }
-                    if (selection.rows.empty()) { continue; }
-                    selection.columns = {{0, columns}};
-                    pieces.emplace_back(r, l.bank, second,
-                                        binder.select_device(found->second.parts[0].object,
-                                                             std::move(selection), r));
+                    pinning_layer.push_back(std::move(expert));
                 }
+                stq_banks.push_back(std::move(refs));
             }
         } else {
-            auto w1 = bind(l.w1, p + "experts/w1", {experts * width, latent}, QType::GGUF_MXFP4,
-                           where);
-            auto w2 = bind(l.w2, p + "experts/w2", {experts * latent, width}, QType::GGUF_MXFP4,
-                           where);
-            stored_as = {w1.binding.parts[0].object, w2.binding.parts[0].object};
-            if (where != artifact::Residency::Device) {
-                banks.push_back({std::move(w1), std::move(w2)});
+            std::array<artifact::ObjectHandle, 2> stored_as;
+            if constexpr (G::down_tiles) { binder.read_column_tiles(component + p + "experts/w2"); }
+            if (!out.owners.empty()) {
+                // Each rank's rows of the two banks, expert after expert, on its own device.
+                for (const auto& [name, rows, columns, second] :
+                     {std::tuple{p + "experts/w1", std::uint64_t(width), std::uint64_t(latent), false},
+                      std::tuple{p + "experts/w2", std::uint64_t(latent), std::uint64_t(width), true}}) {
+                    const auto& bindings = reader.directory().bindings;
+                    const auto found     = bindings.find(component + name);
+                    if (found == bindings.end() || found->second.parts.size() != 1 ||
+                        found->second.parts[0].begin != 0 ||
+                        found->second.elements != std::uint64_t(experts) * rows * columns ||
+                        reader.geometry(found->second.parts[0].object).format != QType::GGUF_MXFP4) {
+                        throw artifact::ArtifactError(name + " needs one MXFP4 object of every expert");
+                    }
+                    stored_as[second] = found->second.parts[0].object;
+                    for (std::size_t r = 0; r < expert_ranks; ++r) {
+                        artifact::ObjectSelection selection;
+                        for (const std::uint32_t e : out.owners[std::size_t(l.bank)][r]) {
+                            const std::uint64_t begin = std::uint64_t(e) * rows;
+                            if (!selection.rows.empty() && selection.rows.back().second == begin) {
+                                selection.rows.back().second += rows;
+                            } else {
+                                selection.rows.emplace_back(begin, begin + rows);
+                            }
+                        }
+                        if (selection.rows.empty()) { continue; }
+                        selection.columns = {{0, columns}};
+                        pieces.emplace_back(r, l.bank, second,
+                                            binder.select_device(found->second.parts[0].object,
+                                                                 std::move(selection), r));
+                    }
+                }
+            } else {
+                auto w1 = bind(l.w1, p + "experts/w1", {experts * width, latent}, QType::GGUF_MXFP4,
+                               where);
+                auto w2 = bind(l.w2, p + "experts/w2", {experts * latent, width}, QType::GGUF_MXFP4,
+                               where);
+                stored_as = {w1.binding.parts[0].object, w2.binding.parts[0].object};
+                if (where != artifact::Residency::Device) {
+                    banks.push_back({std::move(w1), std::move(w2)});
+                }
             }
+            l.tiled = stored_tiles<G>(reader, p, stored_as[0], stored_as[1]);
+            if (l.bank > 0 && l.tiled != out.tiled) {
+                throw artifact::ArtifactError(p + "experts/w2 needs the layout of the other layers'");
+            }
+            out.tiled = l.tiled;
         }
-        l.tiled = stored_tiles<G>(reader, p, stored_as[0], stored_as[1]);
-        if (l.bank > 0 && l.tiled != out.tiled) {
-            throw artifact::ArtifactError(p + "experts/w2 needs the layout of the other layers'");
-        }
-        out.tiled = l.tiled;
     }
     bind_rank = 0;
     if (vision) {
@@ -379,7 +482,11 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                               .down_tiles = G::down_tiles});
     auto plan = std::move(binder).finish();
     if (placement == ExpertResidency::Host) {
-        order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(), pinning);
+        if (out.stq) {
+            order_pinned_experts(plan, device, reader, "mistral5", stq_pinning, pinning);
+        } else {
+            order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(), pinning);
+        }
     }
     out.backing =
         artifact::materialize(reader, std::move(plan), device, observer, nullptr, materialize);
@@ -410,8 +517,25 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
     if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
-    out.banks = std::move(stored).resolve(reader, out.backing);
-    if (!banks.empty()) {
+    if (out.stq) {
+        std::vector<ExpertBanks> resolved;
+        resolved.reserve(stq_banks.size());
+        for (std::size_t layer = 0; layer < stq_banks.size(); ++layer) {
+            ExpertBanks bank;
+            bank.delivery.aliases = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}};
+            for (const auto& expert : stq_pinning.at(layer)) {
+                auto& blobs = bank.delivery.experts.emplace_back();
+                for (const auto& piece : expert) {
+                    blobs.push_back(stored_expert_blob(reader, out.backing, piece));
+                }
+            }
+            resolved.push_back(std::move(bank));
+        }
+        out.banks = std::move(resolved);
+    } else {
+        out.banks = std::move(stored).resolve(reader, out.backing);
+    }
+    if (!banks.empty() || !stq_banks.empty()) {
         for (const auto& file : reader.directory().files) {
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
@@ -451,6 +575,7 @@ Model Model::stage_view(std::size_t rank) const {
     out.identity  = identity;
     out.placement = placement;
     out.flash     = flash;
+    out.stq       = stq;
     out.stages    = stages;
     out.files     = files;
     out.tiled     = tiled;

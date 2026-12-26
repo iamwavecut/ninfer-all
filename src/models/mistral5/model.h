@@ -31,6 +31,7 @@ struct Model {
     // Flash's geometry (weights.h), Nano's otherwise.
     bool flash = false;
     bool coded = false; // some matrix is encoded (Matrix::encoded)
+    bool stq   = false; // routed experts are direct PAIR1 STQ banks
     // Values of the largest encoded matrix but the head, which a wide call decodes whole.
     std::int64_t coded_values = 0;
 

@@ -927,10 +927,11 @@ file supplies all components.
 
 A `mistral5_stq_v1` pack can also be read when its dense tensors are BF16 and each expert layer has
 one uniform PAIR1 W16 group. The converter checks `pair1_meta`, normalizes pair-major tiles to pack
-order, and stores the trellis, `suh`, `svh` and metadata as direct tensors. This is a conversion
-increment only: the engine does not yet execute these Mistral expert banks. FAST dense codecs and
-multi-group or ragged banks are refused during conversion. PP2 STQ execution and residency are not
-implemented yet, so converted artifacts need further runtime work before inference.
+order, and stores the trellis, `suh`, `svh` and metadata as direct tensors. The Mistral runtime binds
+those planes for device experts and for host/disk delivery, including PP2 layer stages; every even
+PAIR1 rate from 24 through 64 is validated. FAST dense codecs and multi-group or ragged banks are
+refused during conversion. STQ expert parallelism and the MXFP4 CPU expert share are not implemented,
+and the STQ path does not claim MXFP4 numerical or feature parity.
 
 An artifact from before the column layout takes it without the release's files, in a second copy
 that differs only in the order of `w2`'s bytes. The tool reads the source and publishes the output

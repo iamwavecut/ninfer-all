@@ -74,6 +74,14 @@ struct Connection {
     Weight read{}, write{}, retention{}, norm{};
 };
 
+// One PAIR1 routed projection. The three pointers are the direct artifact planes; strides are in
+// elements. Off-device delivery uses the same geometry with ExpertDelivery's pointer table instead.
+struct StqMatrix {
+    Weight trellis{}, suh{}, svh{};
+    std::int64_t trellis_stride = 0, suh_stride = 0, svh_stride = 0;
+    int k = 0, n = 0, rate = 0;
+};
+
 struct Layer {
     char kind{};
     int state = -1, bank = -1;
@@ -87,6 +95,8 @@ struct Layer {
     Matrix router{}, compress{}, expand{};
     Weight shortcut{}, pre_norm{}, bias{}, latent_norm{};
     Weight w1{}, w2{};
+    bool stq = false;
+    StqMatrix stq_w1{}, stq_w2{};
     bool tiled = false; // w2 in column tiles
 };
 

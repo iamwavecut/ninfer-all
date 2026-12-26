@@ -140,6 +140,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     inspect.complete();
+    const bool stq = reader.directory().component("text").config.contains("stq");
+    if (stq && options.tensor_parallel) {
+        throw std::invalid_argument("Mistral 5 STQ experts do not support tensor parallelism");
+    }
+    if (stq && ((hybrid.dma_share && *hybrid.dma_share < 1.0F) || hybrid.cpu_threads != 0)) {
+        throw std::invalid_argument("Mistral 5 STQ experts use GPU copies, not the MXFP4 CPU share");
+    }
     const auto& proposal = reader.directory().component("text").proposal;
     const bool draft_head =
         proposal && !proposal->indexed && spec.proposal_head != ProposalHead::Full;

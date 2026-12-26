@@ -6,9 +6,9 @@ this module validates that contract and presents both as one canonical
 ``[expert][input tile][output tile][rate]`` source.  The sign vectors and
 the rate metadata stay in their stored representation.
 
-This is a conversion increment, not an STQ execution engine.  In particular,
-FAST dense codecs, ragged/multi-group banks, and the Mistral CUDA expert
-kernels are separate work.
+The converted direct tensors are consumed by the Mistral STQ CUDA path. FAST
+dense codecs, ragged/multi-group banks, expert parallelism, and the MXFP4 CPU
+share remain separate limitations.
 """
 
 from __future__ import annotations
@@ -336,7 +336,7 @@ def stq_pack(config: dict) -> bool:
         raise ValueError("Mistral 5 STQ requires an expert_quant object")
     if (quant.get("format"), quant.get("codebook")) != ("stq", "pair1"):
         raise ValueError("Mistral 5 STQ requires expert_quant format=stq, codebook=pair1")
-    if quant.get("tile_order") not in (None, "pair_major"):
+    if quant.get("tile_order") not in (None, "pack", "pair_major"):
         raise ValueError(f"Unsupported Mistral 5 STQ tile order {quant.get('tile_order')!r}")
     if quant.get("window", 16) not in (16, "16"):
         raise ValueError("Mistral 5 STQ conversion currently requires PAIR1 W16")

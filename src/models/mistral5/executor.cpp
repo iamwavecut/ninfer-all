@@ -795,7 +795,9 @@ struct Core {
                           ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
                           : std::uint32_t(n);
         reserve(scratch, scratch_bytes(kept_tokens));
-        reserve(routing, kernels::expert_workspace_bytes<G>(int(n), routes));
+        reserve(routing, std::max(kernels::expert_workspace_bytes<G>(int(n), routes),
+                                  model.stq ? kernels::stq_workspace_bytes<G>(int(n), routes)
+                                            : std::size_t{0}));
         if (model.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
@@ -991,7 +993,7 @@ struct Core {
                 pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
             const bool has_cpu_pool = pools == 1 || threads[rank] != 0;
-            if (dma_share < 1 && has_cpu_pool) {
+            if (!model.stq && dma_share < 1 && has_cpu_pool) {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
                 cpu_experts = std::make_unique<CpuExperts>(latent, width, routes, model.tiled);
                 transport.cpu.products      = cpu_experts.get();
@@ -1009,7 +1011,7 @@ struct Core {
                 RankBinding bind(device, r);
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
-                if (dma_share < 1 && threads[r] != 0) {
+                if (!model.stq && dma_share < 1 && threads[r] != 0) {
                     const int most       = (kernels::grouped_pairs - 1) / routes;
                     peers[r].cpu = std::make_unique<CpuExperts>(latent, width, routes, model.tiled);
                     peer.cpu.products      = peers[r].cpu.get();
@@ -2077,11 +2079,11 @@ struct Core {
                               void* workspace, int n, cudaStream_t on) {
         const auto table = from.tables(l.bank);
         if (narrow(n)) {
-            kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products, n,
-                                       routes, on);
+            kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products,
+                                       workspace, n, routes, on);
             from.await(on);
-            kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                       routes, on);
+            kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products,
+                                       workspace, n, routes, on);
         } else {
             from.await(on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
