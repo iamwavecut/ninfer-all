@@ -226,8 +226,8 @@ limit. Causal scoring accepts text.
 Without `--spec`, up to eight slots (`--max-concurrency`) with the experts on the GPU, up to two
 with them in RAM on Volta and newer cards, and one with them on disk on those with at least 30 GiB
 of memory draft two tokens a round with the MTP block. With RAM or disk experts a round ends at the
-first draft at or below 0.5 (`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it
-off. Beside the drafts a round verifies a context lookup of 8 tokens (`--lookup-ngram 8`), which
+first draft at or below 0.5 (`--draft-min-p 0.5`), on Turing at or below 0.8, and the block computes
+no draft after it; `--spec none` turns drafting off. Beside the drafts a round verifies a context lookup of 8 tokens (`--lookup-ngram 8`), which
 proposes where the reply repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens
 of code, prose, arithmetic and a file edit, three runs each, decoded 234.1, 234.8, 277.0 and 251.0
 tok/s with it and 234.4, 222.1, 271.6 and 253.3 without it with device experts, and 206.5, 209.1,
