@@ -576,7 +576,9 @@ struct Core {
     BoundedWaitControl pipeline_wait_control() const {
         BoundedWaitControl control;
         control.timeout = std::chrono::milliseconds(options.pipeline_wait_timeout_ms);
-        if (cancellation) { control.cancelled = *cancellation; }
+        // A client cancellation is handled at the next step boundary: an already issued PP2 call
+        // must drain on both ranks before its state can be reused. Only the hard watchdog timeout
+        // (and Engine stop/failure handling) may abort the wait.
         return control;
     }
 
