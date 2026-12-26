@@ -67,6 +67,21 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
     return fill_shares(speed, expert_capacities(free_bytes, first, divided, reserve));
 }
 
+std::vector<int> relieve_first_rank(std::span<const std::uint64_t> bytes, std::uint64_t need,
+                                    std::span<const std::uint64_t> free_bytes,
+                                    std::uint64_t peer_room) {
+    std::vector<int> ranks(bytes.size(), 0);
+    std::vector<std::uint64_t> room(free_bytes.begin(), free_bytes.end());
+    for (std::size_t i = 0; i < bytes.size() && room.size() > 1 && need > free_bytes[0]; ++i) {
+        const auto most = std::max_element(room.begin() + 1, room.end());
+        if (*most < peer_room || *most - peer_room < bytes[i]) { continue; }
+        *most -= bytes[i];
+        need -= bytes[i];
+        ranks[i] = int(most - room.begin());
+    }
+    return ranks;
+}
+
 std::vector<std::uint64_t> expert_bytes(const artifact::Reader& reader,
                                         std::span<const std::string> names, std::uint32_t experts) {
     std::vector<std::uint64_t> out(experts, 0);

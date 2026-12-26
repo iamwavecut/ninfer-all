@@ -167,10 +167,29 @@ void capacity_cases() {
     check(full[0] > 0.0 && near(full[0], 0.0) && near(full[1], 0.25), "no room on the first rank");
 }
 
+// The weights that leave a first rank which lacks room, in their order.
+void relief_cases() {
+    using Bytes = std::vector<std::uint64_t>;
+    using Ranks = std::vector<int>;
+    const Bytes pieces{2, 3, 3, 4};
+    check(relieve_first_rank(pieces, 24, Bytes{24, 24}, 4) == Ranks{0, 0, 0, 0},
+          "a first rank with room keeps every weight");
+    check(relieve_first_rank(pieces, 28, Bytes{24, 24}, 4) == Ranks{1, 1, 0, 0},
+          "no more weights leave than must");
+    check(relieve_first_rank(pieces, 40, Bytes{24, 12, 10}, 4) == Ranks{1, 1, 2, 0},
+          "each to the peer with the most room, none without it");
+    check(relieve_first_rank(pieces, 40, Bytes{24, 8}, 5) == Ranks{1, 0, 0, 0},
+          "a peer keeps its own room");
+    check(relieve_first_rank(pieces, 40, Bytes{24, 3}, 4) == Ranks{0, 0, 0, 0},
+          "a peer with less than its own room");
+    check(relieve_first_rank(pieces, 40, Bytes{24}, 4) == Ranks{0, 0, 0, 0}, "one rank");
+}
+
 } // namespace
 
 int main() {
     capacity_cases();
+    relief_cases();
     try {
         contiguous_cases();
         hot_cases();

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -137,24 +138,82 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // each layer's experts by their routes.
     std::vector<double> split;
     models::ExpertRouteCounts counts;
+    const auto loaded = [&](std::string_view name) {
+        if (name.starts_with("vision/")) { return options.enable_vision && !stream_vision; }
+        if (name.starts_with("mtp/")) { return mtp; }
+        return name.starts_with("text/") &&
+               !(host_embedding && name == "text/tok_embeddings/weight");
+    };
+    const auto routed = [](std::string_view name) {
+        return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
+    };
+    const auto cells =
+        options.enable_vision
+            ? std::min(
+                  {3025U, options.max_context,
+                   options.vision_max_merged_tokens ? options.vision_max_merged_tokens : 3025U})
+            : 0U;
+    MatrixRanks ranks;
+    if (options.tensor_parallel && options.expert_residency != ExpertResidency::Device) {
+        const std::string layout =
+            reader.directory().component("text").config.at("hybrid_layer_pattern");
+        const auto attention = std::uint64_t(std::ranges::count(layout, '*'));
+        // A sealed cache takes less than the exact rows.
+        const int row = row_layout(form == KvForm::Index ? KvForm::Exact : form).bytes;
+        // Beside an automatic expert cache the attention caches grow with their sequences, which
+        // may share the room of one (Options::share_context).
+        const std::uint64_t context =
+            (attention * row + (mtp ? row_layout(KvForm::Bf16).bytes : 0)) * options.max_context;
+        const std::uint64_t caches =
+            (options.kv_page_budget_mib   ? std::uint64_t(options.kv_page_budget_mib) << 20
+             : options.expert_cache_bytes ? options.max_concurrency * context
+                                          : context) +
+            options.expert_cache_bytes.value_or(0);
+        // Every sequence's recurrent state, its checkpoint and the one a banned word returns to,
+        // the branches' and a verification's.
+        const std::uint64_t states = options.max_concurrency * (options.structured_output ? 3 : 2) +
+                                     1 + (mtp || spec.lookup_ngram ? 8 : 0);
+        // Images: the tower's activations and, streamed, two blocks' matrices at a time.
+        const std::string tower = "vision/vision_encoder/transformer/layers/";
+        std::uint64_t vision    = 0;
+        if (options.enable_vision) {
+            vision = vision_activation_bytes(cells);
+            if (stream_vision) {
+                vision += 2 * models::stored_bytes(reader, [&](std::string_view name) {
+                              return name.starts_with(tower + "0/");
+                          });
+            }
+        }
+        const auto held = [&](std::string_view name) {
+            if (name == "proposal/head") { return mtp && draft_head; }
+            if (name.starts_with("vision/")) {
+                return options.enable_vision && !(stream_vision && name.starts_with(tower));
+            }
+            return loaded(name) && !routed(name);
+        };
+        const std::vector<double>& shares = options.tensor_split;
+        const double share = shares.empty() ? 1.0 / double(device.size())
+                                            : shares[0] / std::accumulate(shares.begin(),
+                                                                          shares.end(), 0.0);
+        const std::uint64_t recurrent = states * recurrent_state_bytes(reader, mtp);
+        ranks = place_matrices(reader, held, rank_free_bytes(device), caches + recurrent + vision,
+                               share);
+        // Flash's drafts do not pay where its first device is this short of memory: over two RTX
+        // 4090, experts in host memory, without drafts and with two, prompts of 57,000 tokens took
+        // 44.6 and 76.5 s (the MTP block takes the room of their spans), those of 3,700 6.5 and
+        // 6.8 s, and replies ran at 12.0 to 12.7 and 11.5 to 13.3 tok/s. The Engine starts again
+        // without the drafts it chose.
+        if (mtp && options.speculative.automatic && ranks.moved() &&
+            reader.directory().component("text").config.at("dim") == Flash::hidden) {
+            throw DeviceMemoryExhausted("the first device lacks the memory for Flash's matrices");
+        }
+    }
     if (options.tensor_parallel && options.expert_residency == ExpertResidency::Device) {
         split = options.tensor_split;
         if (split.empty()) {
-            split = models::default_expert_split(
-                reader,
-                [&](std::string_view name) {
-                    if (name.starts_with("vision/")) {
-                        return options.enable_vision && !stream_vision;
-                    }
-                    if (name.starts_with("mtp/")) { return mtp; }
-                    return name.starts_with("text/") &&
-                           !(host_embedding && name == "text/tok_embeddings/weight");
-                },
-                [](std::string_view name) {
-                    return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
-                },
-                rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes);
+            split = models::default_expert_split(reader, loaded, routed, rank_free_bytes(device),
+                                                 rank_copy_bandwidth(device),
+                                                 options.first_device_reserve_bytes);
         }
         if (hot) {
             const std::string layout =
@@ -172,7 +231,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                        .later_pins_bytes   = pinning.later_pins_bytes,
                        .locked_after_bytes = hybrid.locked_bytes},
                       pinning, mtp, draft_head, options.enable_vision, stream_vision,
-                      host_embedding, device, &options.startup_observer, split, counts);
+                      host_embedding, device, &options.startup_observer, split, counts, ranks);
     device.synchronize();
     materialize.complete();
     // --lora: the adapters' directions for the executor, and what the frontend resolves a
@@ -188,12 +247,6 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         return free;
     };
-    const auto cells =
-        options.enable_vision
-            ? std::min(
-                  {3025U, options.max_context,
-                   options.vision_max_merged_tokens ? options.vision_max_merged_tokens : 3025U})
-            : 0U;
     StartupPhaseScope front(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Mistral5Instance>(Mistral5Instance{
         .model    = nullptr,
@@ -387,6 +440,15 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            : hot                 ? " a layer, the most routed first, each device's "
                                                    "on that device"
                                                  : ", each device's on that device");
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            const auto mlps = std::ranges::count(ranks.mlp, int(r));
+            if (!mlps && ranks.head != int(r)) { continue; }
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "Mistral 5: device %zu holds the MLP matrices of %zu blocks%s, for "
+                               "which the first device lacks the memory",
+                               r, std::size_t(mlps),
+                               ranks.head == int(r) ? " and the output matrix" : "");
+        }
     }
     if (!model->banks.empty()) {
         const auto cpu = instance->executor->expert_cpu_description();

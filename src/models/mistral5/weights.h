@@ -67,6 +67,7 @@ struct Matrix {
     Weight scales{};         // MXFP8 only
     const ninfer::Weight* blocks = nullptr; // the model's, with its format
     std::int64_t row_bytes       = 0;       // of a row of blocks
+    int rank = 0; // the device that holds it and multiplies with it (MatrixRanks)
 
     explicit operator bool() const { return data; }
 

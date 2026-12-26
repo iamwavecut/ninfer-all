@@ -36,6 +36,15 @@ namespace ninfer::models {
     const std::function<bool(std::string_view)>& expert, std::span<const std::uint64_t> free_bytes,
     std::span<const double> speed, std::optional<std::uint64_t> reserve = {});
 
+// Host or disk experts: the ranks of weights of `bytes` that need not lie on rank 0. While rank 0
+// needs more than its free memory (`need`, these weights among it), the next of them moves to the
+// peer with the most free memory, the lower rank first, where that leaves `peer_room`; a weight
+// that no peer has room for stays.
+[[nodiscard]] std::vector<int> relieve_first_rank(std::span<const std::uint64_t> bytes,
+                                                  std::uint64_t need,
+                                                  std::span<const std::uint64_t> free_bytes,
+                                                  std::uint64_t peer_room);
+
 // The routed experts each rank holds in each MoE layer: owners[layer][rank], ascending expert ids.
 using ExpertOwners = std::vector<std::vector<std::vector<std::uint32_t>>>;
 

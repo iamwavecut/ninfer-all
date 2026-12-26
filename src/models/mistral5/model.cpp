@@ -2,6 +2,7 @@
 #include "artifact/views.h"
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
+#include "models/expert_parallel.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
@@ -50,7 +51,8 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         ExpertResidency placement, const artifact::MaterializeOptions& materialize,
         const ExpertPinning& pinning, bool mtp, bool draft_head, bool vision, bool stream_vision,
         bool host_embedding, DeviceContext& device, const StartupObserver* observer,
-        std::span<const double> expert_split, const ExpertRouteCounts& expert_counts) {
+        std::span<const double> expert_split, const ExpertRouteCounts& expert_counts,
+        const MatrixRanks& ranks_of) {
     constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     constexpr const char* pattern = G::pattern;
     constexpr int count = int(sizeof(G::pattern)) - 1;
@@ -116,7 +118,8 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     std::vector<std::pair<Matrix*, artifact::ParameterReference>> blocks;
     std::string component = "text/";
     // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, or ggml blocks on the
-    // device, a Weight the one format `type`.
+    // device, a Weight the one format `type`. `on`: the device rank that holds the next matrices.
+    int on    = 0;
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
                     QType type                = QType::BF16,
                     artifact::Residency where = artifact::Residency::Device) {
@@ -153,9 +156,13 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                     name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows, or ggml "
                            "blocks");
             }
+            if (on != 0) {
+                binder.device_rank(object, std::size_t(on));
+                slot.rank = on;
+            }
             const bool encoded = slot.coded || geometry.format == QType::MXFP8;
             out.coded |= encoded;
-            if (encoded && name != "output/weight") {
+            if (encoded && on == 0 && name != "output/weight") {
                 out.coded_values = std::max(out.coded_values, slot.values);
             }
             data = &slot.data;
@@ -182,7 +189,9 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     const auto table        = bind(
         out.embedding, "tok_embeddings/weight", {vocab, hidden}, table_format.value_or(QType::BF16),
         host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+    on = ranks_of.head;
     bind(out.head, "output/weight", {vocab, hidden});
+    on = 0;
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
@@ -241,8 +250,10 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         };
         if (l.kind == '-') {
             connection(l.ffn, "ffn");
+            on = ranks_of.mlp_rank(std::size_t(i));
             bind(l.up, p + "ffn/ffn/w1/weight", {G::mlp, hidden});
             bind(l.down, p + "ffn/ffn/w2/weight", {hidden, G::mlp});
+            on = 0;
             continue;
         }
         connection(l.mixer, "attention");
@@ -289,8 +300,10 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         bind(l.compress, p + "routed_expert_down_proj/weight", {latent, hidden});
         bind(l.latent_norm, p + "routed_expert_norm/weight", {latent});
         bind(l.expand, p + "routed_expert_up_proj/weight", {hidden, latent});
+        on = ranks_of.mlp_rank(std::size_t(i));
         bind(l.up, p + "shared_experts/w1/weight", {width, hidden});
         bind(l.down, p + "shared_experts/w2/weight", {hidden, width});
+        on               = 0;
         const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
                            : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
                                                                 : artifact::Residency::Values;
@@ -440,7 +453,71 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     return model;
 }
 
+// What the first device needs beside its weights and attention caches for prompt calls of 2048
+// tokens: their workspace (Core::scratch_bytes()), and a GiB for the logits, the decoded words of a
+// matrix and the CUDA graphs.
+template <class G>
+constexpr std::uint64_t kLeastWorkspace =
+    (std::uint64_t(1) << 30) +
+    2048 * (3 * std::uint64_t(G::hidden) + G::latent + selected * (G::width + G::latent)) * 2;
+
+// What a prompt's span of eight such calls borrows from the expert cache (Core::plan_span()): its
+// residual rows, and a GiB so that the cache can lend them. Flash over two RTX 4090, experts in
+// host memory, a prompt of 57,000 tokens: with 1.7 GiB of cache on the first device 44.5 s, with
+// 0.6 GiB 62.8 s, with room for spans of four calls 106 s. Replies ran at 11.0 to 12.7 tok/s.
+template <class G>
+constexpr std::uint64_t kSpanRoom =
+    (std::uint64_t(1) << 30) + 8 * 2048 * 3 * std::uint64_t(G::hidden) * sizeof(float);
+
 } // namespace
+
+MatrixRanks place_matrices(const artifact::Reader& reader,
+                           const std::function<bool(std::string_view)>& loaded,
+                           std::span<const std::uint64_t> free_bytes, std::uint64_t state_bytes,
+                           double share) {
+    // Another device's own part: the exchange, its transfer banks and a cache worth the name.
+    constexpr std::uint64_t kPeerRoom = std::uint64_t(4) << 30;
+    // What the count may lack of what the executor asks for.
+    constexpr std::uint64_t kSpare = std::uint64_t(256) << 20;
+    const bool flash = reader.directory().component("text").config.at("dim") == Flash::hidden;
+    const std::string_view pattern = flash ? Flash::pattern : Nano::pattern;
+    MatrixRanks out;
+    out.mlp.assign(pattern.size() + 1, 0);
+    const auto with = [&](const std::string& prefix) {
+        return stored_bytes(reader,
+                            [&](std::string_view name) { return name.starts_with(prefix); });
+    };
+    const auto block = [](std::size_t layer) {
+        return "text/layers/" + std::to_string(layer) + "/";
+    };
+    const std::uint64_t workspace = flash ? kLeastWorkspace<Flash> : kLeastWorkspace<Nano>;
+    // The first device's part of a bank that a block's experts come through.
+    const auto bank =
+        std::uint64_t(double(with(block(pattern.find('E') - 1) + "experts/")) * share);
+    // One bank and no span are enough to start.
+    const std::uint64_t least = stored_bytes(reader, loaded) + state_bytes + workspace + bank;
+    if (least + kSpare <= free_bytes[0]) { return out; }
+    // Where matrices must go anyway, prompts get their second bank and whole spans.
+    const std::uint64_t need = least + bank + (flash ? kSpanRoom<Flash> : kSpanRoom<Nano>);
+    std::vector<int*> ranks{&out.head};
+    std::vector<std::uint64_t> bytes{with("text/output/weight")};
+    const auto may_move = [&](int& rank, const std::string& prefix) {
+        ranks.push_back(&rank);
+        bytes.push_back(with(prefix));
+    };
+    for (std::size_t i = pattern.size(); i-- > 0;) {
+        if (pattern[i] == '-') { may_move(out.mlp[i], block(i) + "ffn/ffn/"); }
+    }
+    if (loaded("mtp/layers/0/shared_experts/w1/weight")) {
+        may_move(out.mlp.back(), "mtp/layers/0/shared_experts/");
+    }
+    for (std::size_t i = pattern.size() - 1; i-- > 0;) {
+        if (pattern[i + 1] == 'E') { may_move(out.mlp[i], block(i) + "shared_experts/"); }
+    }
+    const auto placed = relieve_first_rank(bytes, need, free_bytes, kPeerRoom);
+    for (std::size_t i = 0; i < placed.size(); ++i) { *ranks[i] = placed[i]; }
+    return out;
+}
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement,
@@ -448,11 +525,11 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             const ExpertPinning& pinning, bool mtp, bool draft_head, bool vision,
                             bool stream_vision, bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
-                            const ExpertRouteCounts& expert_counts) {
+                            const ExpertRouteCounts& expert_counts, const MatrixRanks& ranks) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
     return as(reader, path, placement, materialize, pinning, mtp, draft_head, vision, stream_vision,
-              host_embedding, device, observer, expert_split, expert_counts);
+              host_embedding, device, observer, expert_split, expert_counts, ranks);
 }
 
 } // namespace ninfer::models::mistral5

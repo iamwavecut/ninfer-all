@@ -5,8 +5,10 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/stage_link.h"
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
+#include "core/mapped_host_copy.h"
 #include "core/sealed_kv.h"
 #include "core/pinned_memory.h"
 #include "core/tensor_parallel.h"
@@ -60,10 +62,42 @@ struct Blas {
 
     Blas() { check_blas(cublasCreate(&handle)); }
 
-    ~Blas() { cublasDestroy(handle); }
+    Blas(Blas&& other) noexcept : handle(std::exchange(other.handle, nullptr)) {}
 
-    Blas(const Blas&)            = delete;
-    Blas& operator=(const Blas&) = delete;
+    Blas& operator=(Blas&& other) noexcept {
+        std::swap(handle, other.handle);
+        return *this;
+    }
+
+    ~Blas() {
+        if (handle) { cublasDestroy(handle); }
+    }
+};
+
+// What a device multiplies the model's matrices with. Core's are the first device's; another's take
+// their place while it multiplies the matrices it holds (Core::on_holder).
+struct Products {
+    // The device that is current.
+    Products(cudaStream_t on, const RankContext& rank)
+        : stream(on), tensor_cores(rank.compute_capability() >= 80),
+          fp16(!tensor_cores && kernels::fp16_products()) {}
+
+    cudaStream_t stream;
+    bool tensor_cores;
+    bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
+    Blas blas;
+    DeviceBuffer handle_workspace;
+    DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
+    // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
+    // the head's rows; FP16 ones on a card whose wide calls take linear_fp16() (`fp16`).
+    DeviceBuffer words;
+    std::unique_ptr<WorkspaceArena> block_space; // gguf_project's, for matrices in ggml blocks
+
+    void use_stream(cudaStream_t on) {
+        stream = on;
+        check_blas(cublasSetStream(blas.handle, stream));
+        check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
+    }
 };
 
 // A sequence's attention caches, each layer's rows for every position of the context: owned whole,
@@ -111,7 +145,7 @@ constexpr std::size_t stride_of =
 
 // One geometry's executor (weights.h): Nano's or Flash's widths, fixed at compile time.
 template <class G>
-struct Core {
+struct Core : Products {
     static constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     // A GDP layer's projections, an attention layer's query and output width, its indexer's
     // query rows.
@@ -124,11 +158,7 @@ struct Core {
     Options options;
     // Routed experts a token: the trained ten, or --experts-per-token's.
     const int routes = options.experts_per_token ? int(options.experts_per_token) : selected;
-    cudaStream_t stream;
-    bool tensor_cores;
-    bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
-    Blas blas;
     // Beside an automatic cache of host or disk experts the attention caches grow with their
     // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
     // back when a sequence needs more rows and takes it again when one is reset.
@@ -152,12 +182,8 @@ struct Core {
     std::unique_ptr<KvPagePool> pages;
     std::vector<Sequence> sequences;
     ImageFloors image_floors;
-    DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
-    // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
-    // the head's rows; FP16 ones on a card whose wide calls take linear_fp16() (`fp16`). In a span
-    // of several chunks the coded matrices of the layer that runs stay there after its first chunk
-    // (`decoded`, their offsets), so each is decoded and converted once a span.
-    DeviceBuffer words;
+    // In a span of several chunks the coded matrices of the layer that runs stay in `words` after
+    // its first chunk (`decoded`, their offsets), so each is decoded and converted once a span.
     std::vector<std::pair<Weight, std::int64_t>> decoded;
     std::int64_t decoded_end = 0;
     bool keeps_decoded       = false;
@@ -180,7 +206,7 @@ struct Core {
     // A wide call multiplies the head a band of rows at a time, either form, so that a 12-bit head
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
-    DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
+    DeviceBuffer scratch, logits, tokens, position, streams, indices, scores, top;
     DeviceBuffer router, weights, branch, routing;
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
@@ -217,6 +243,17 @@ struct Core {
     std::vector<Peer> peers; // by rank; rank 0's is unused
     std::unique_ptr<ExpertParallelExchange> exchange;
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
+
+    // The matrices that another device holds (Matrix::rank): a call's input goes there, the product
+    // comes back, and the device computes it on the stream of its experts (on_holder()).
+    struct Holder {
+        std::optional<Products> products;
+        std::unique_ptr<StageLink> down, up;
+        DeviceBuffer rows, middle; // the input, and an MLP's inner rows or the head's logits
+        std::size_t slot = 0;
+    };
+
+    std::vector<Holder> holders; // by rank, empty where the first device holds every matrix
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
     // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
@@ -304,7 +341,6 @@ struct Core {
     DeviceBuffer page_table, masks, counts, list_positions, key_window, value_window;
     DeviceBuffer branch_edges; // a sequence's edge store before its branches
     std::unique_ptr<WorkspaceArena> sealed_space;
-    std::unique_ptr<WorkspaceArena> block_space; // gguf_project's, for matrices in ggml blocks
     // By device rank: the addresses of the experts the devices keep whole, as ExpertDelivery's
     // tables list a bank's (resident()).
     std::vector<DeviceBuffer> resident_tables;
@@ -443,11 +479,10 @@ struct Core {
     }
 
     Core(const Model& m, DeviceContext& context, Options opt)
-        : model(m), device(context), options(std::move(opt)), stream(context.entry().stream),
-          tensor_cores(device.entry().compute_capability() >= 80),
-          fp16(!tensor_cores && kernels::fp16_products()),
-          growing(!m.banks.empty() && !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
-                  vmm::granularity(context.rank(0).device) != 0),
+        : Products(context.entry().stream, context.entry()), model(m), device(context),
+          options(std::move(opt)),
+          growing(!m.banks.empty() && !options.expert_cache_bytes &&
+                  !options.kv_page_budget_bytes && vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
         sealed_kv    = options.kv_form == KvForm::Index;
         context_rows = options.max_context;
@@ -537,8 +572,7 @@ struct Core {
             memory.workspace_bytes += bytes;
         };
         reserve(handle_workspace, 8U << 20);
-        check_blas(cublasSetStream(blas.handle, stream));
-        check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
+        use_stream(stream);
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
         if (options.fast_prefill && integer_dense()) {
             std::int64_t most = 0;
@@ -547,7 +581,7 @@ struct Core {
                 for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate,
                                         &l.idx_q, &l.idx_k, &l.idx_w, &l.up, &l.down, &l.compress,
                                         &l.expand}) {
-                    sum += *w && !w->blocks ? rounded_bytes(w->values) : 0;
+                    sum += *w && !w->blocks && !w->rank ? rounded_bytes(w->values) : 0;
                 }
                 most = std::max(most, sum);
             }
@@ -600,7 +634,7 @@ struct Core {
         if (m.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
-            reserve(pixels, 4 * cells * 8 * 2048 * sizeof(B));
+            reserve(pixels, vision_activation_bytes(cells));
             if (m.mtp) { reserve(image_input, n * hidden * sizeof(B)); }
             memory.vision_encode_bytes = pixels.bytes;
             for (auto& seq : sequences) {
@@ -689,11 +723,15 @@ struct Core {
             std::iota(numbers.begin(), numbers.end(), 0);
             lora_sequences.copy_from_host(numbers.data(), numbers.size() * sizeof(std::int32_t));
         }
-        if (options.expert_parallel) { plan_ranges(); }
+        if (options.expert_parallel) {
+            make_holders();
+            plan_ranges();
+        }
         span_tokens = plan_span();
         borrows     = growing && (span_tokens > n || kept_tokens < n);
         if (m.coded) {
-            const std::int64_t band = m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
+            const std::int64_t band =
+                m.head.coded && !m.head.rank ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
         }
@@ -709,6 +747,9 @@ struct Core {
                 RankBinding bind(device, r);
                 Peer& peer = peers[r];
                 CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+                if (!holders.empty() && holders[r].products) {
+                    holders[r].products->use_stream(peer.stream);
+                }
                 // Beside an elastic cache, kept_tokens' pairs; a wider chunk borrows its own.
                 peer.elastic           = peer_elastic(r);
                 const std::size_t kept = peer.elastic ? std::size_t(kept_tokens) : n;
@@ -784,6 +825,12 @@ struct Core {
             transport.elastic = growing;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
+            // A graph that also takes rows to the matrices another device holds must not wait for
+            // copies of the copy engine: over two RTX 4090 a decode round of Nano's after a prompt
+            // of 57,000 tokens once waited for them forever. The kernel copies as fast there
+            // (57,000 tokens in 6.42 against 6.36 s, replies at 123.9 to 127.5 tok/s and 123.9 to
+            // 126.6).
+            transport.copy_kernel = copy_kernel_default(options.cuda_graphs, !holders.empty());
             const float dma_share   = options.expert_dma_share.value_or(0.F);
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
                 throw std::invalid_argument(
@@ -853,6 +900,7 @@ struct Core {
             peer.local        = {};
             peer.intermediate = {};
             peer.workspace    = {};
+            if (!holders.empty()) { holders[r] = {}; }
             (void)cudaStreamDestroy(peer.stream);
         }
         exchange.reset();
@@ -1112,6 +1160,7 @@ struct Core {
         if (!reads_ahead) { return; }
         models::WeightSpans spans;
         for (const Rows& m : matrices) {
+            if (m.weights.rank) { continue; }
             spans.add(m.weights.data, kernels::matrix_bytes(m.weights, m.rows, m.cols));
             if (m.weights.scales) { spans.add(m.weights.scales, std::int64_t(m.rows) * m.cols / 32); }
         }
@@ -1266,7 +1315,7 @@ struct Core {
             for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
                                     &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
                                     &l.expand}) {
-                sum += w->encoded() ? w->values : 0;
+                sum += w->encoded() && !w->rank ? w->values : 0;
             }
             most = std::max(most, sum);
         }
@@ -1375,15 +1424,16 @@ struct Core {
 
     // The largest workspace of block_products() of up to `tokens` tokens over any of `matrices`
     // with one input: for each of them as the widest of a call, which sets the tokens of a pass,
-    // all that may join it.
-    static std::size_t block_bytes(std::span<const Matrix* const> matrices, int tokens) {
+    // all that may join it. Of those that device `rank` holds.
+    static std::size_t block_bytes(std::span<const Matrix* const> matrices, int tokens,
+                                   int rank = 0) {
         std::size_t most = 0;
         for (const Matrix* w : matrices) {
-            if (!w->blocks) { continue; }
+            if (!w->blocks || w->rank != rank) { continue; }
             std::vector<ops::detail::GgufShape> shapes;
             for (const Matrix* other : matrices) {
                 const ninfer::Weight* o = other->blocks;
-                if (o && o->k == w->blocks->k && o->n <= w->blocks->n) {
+                if (o && other->rank == rank && o->k == w->blocks->k && o->n <= w->blocks->n) {
                     shapes.push_back({o->qtype, o->n, o->k});
                 }
             }
@@ -1394,19 +1444,19 @@ struct Core {
         return most;
     }
 
-    std::size_t block_workspace(int tokens) const {
-        std::size_t most = block_bytes(std::array{&model.head}, tokens);
+    std::size_t block_workspace(int tokens, int rank = 0) const {
+        std::size_t most = block_bytes(std::array{&model.head}, tokens, rank);
         const auto layer = [&](const Layer& l) {
             most =
                 std::max(most, block_bytes(std::array{&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta,
                                                       &l.gate, &l.idx_q, &l.idx_k, &l.idx_w, &l.up,
                                                       &l.down, &l.router, &l.compress, &l.expand},
-                                           tokens));
+                                           tokens, rank));
         };
         for (const Layer& l : model.layers) { layer(l); }
         if (model.mtp) {
             layer(model.mtp->layer);
-            most = std::max(most, block_bytes(std::array{&model.mtp->linear}, tokens));
+            most = std::max(most, block_bytes(std::array{&model.mtp->linear}, tokens, rank));
         }
         return most;
     }
@@ -1975,10 +2025,128 @@ struct Core {
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
-        int dim = l.kind == '-' ? G::mlp : width;
-        linear(l.up, x, tmp, dim, hidden, n);
-        kernels::activate(tmp, n * dim, stream);
-        linear(l.down, tmp, y, hidden, dim, n);
+        const int dim       = l.kind == '-' ? G::mlp : width;
+        const auto multiply = [&](const B* in, B* middle, B* out) {
+            linear(l.up, in, middle, dim, hidden, n);
+            kernels::activate(middle, n * dim, stream);
+            linear(l.down, middle, out, hidden, dim, n);
+            return out;
+        };
+        if (l.up.rank) {
+            on_holder(l.up.rank, x, y, n, hidden,
+                      [&](B* rows, B* middle) { return multiply(rows, middle, rows); });
+        } else {
+            multiply(x, tmp, y);
+        }
+    }
+
+    // The logits of n normed rows.
+    void project_head(const B* x, B* out, int n) {
+        if (model.head.rank) {
+            on_holder(model.head.rank, x, out, n, vocab, [&](B* rows, B* middle) {
+                linear(model.head, rows, middle, vocab, hidden, n);
+                return middle;
+            });
+        } else {
+            linear(model.head, x, out, vocab, hidden, n);
+        }
+    }
+
+    // A product of n rows by matrices that device `rank` holds: the rows of `x` go there,
+    // `multiply` runs with that device current and its Products in place of the first device's,
+    // from the rows and a buffer to where it returns, and the result's rows of `values` come to
+    // `out`. The words that the first device keeps for a span, and --fast-prefill's integer
+    // products, stay out of it.
+    template <class Multiply>
+    void on_holder(int rank, const B* x, B* out, int n, int values, Multiply&& multiply) {
+        Holder& holder         = holders.at(std::size_t(rank));
+        const std::size_t slot = std::exchange(holder.slot, 1 - holder.slot);
+        const std::size_t in   = std::size_t(n) * hidden * sizeof(B),
+                          back = std::size_t(n) * values * sizeof(B);
+        holder.down->send(x, in, slot, stream);
+        {
+            RankBinding bind(device, std::size_t(rank));
+
+            struct Turn {
+                Core& core;
+                Holder& holder;
+                const bool keeps, integers;
+
+                Turn(Core& c, Holder& h)
+                    : core(c), holder(h), keeps(std::exchange(c.keeps_decoded, false)),
+                      integers(std::exchange(c.integer_layers, false)) {
+                    std::swap(static_cast<Products&>(core), *holder.products);
+                }
+
+                ~Turn() {
+                    std::swap(static_cast<Products&>(core), *holder.products);
+                    core.keeps_decoded  = keeps;
+                    core.integer_layers = integers;
+                }
+            } turn(*this, holder);
+
+            auto* rows = static_cast<B*>(holder.rows.p);
+            holder.down->recv(rows, in, slot, stream);
+            const B* result = multiply(rows, static_cast<B*>(holder.middle.p));
+            holder.up->send(result, back, slot, stream);
+        }
+        holder.up->recv(out, back, slot, stream);
+    }
+
+    // What each device needs for the matrices it holds, before the experts' caches take the rest.
+    // Its products join the stream of its experts once that exists.
+    void make_holders() {
+        const std::size_t n = options.prefill_chunk;
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            std::int64_t coded = 0;
+            std::size_t middle = 0, back = 0;
+            const auto count = [&](const Matrix& w, std::int64_t words) {
+                if (w.encoded()) { coded = std::max(coded, words); }
+            };
+            const auto layer = [&](const Layer& l) {
+                if (!l.up || l.up.rank != int(r)) { return; }
+                count(l.up, l.up.values);
+                count(l.down, l.down.values);
+                middle = std::max(middle, n * std::size_t(l.kind == '-' ? G::mlp : width));
+                back   = std::max(back, n * hidden);
+            };
+            for (const Layer& l : model.layers) { layer(l); }
+            if (model.mtp) { layer(model.mtp->layer); }
+            if (model.head.rank == int(r)) {
+                count(model.head, std::int64_t(kHeadRows) * hidden);
+                middle = std::max(middle, std::size_t(Executor::kMaxLogitRows) * vocab);
+                back   = std::max(back, std::size_t(Executor::kMaxLogitRows) * vocab);
+            }
+            if (!middle) { continue; }
+            holders.resize(device.size());
+            Holder& holder       = holders[r];
+            const std::size_t in = std::max<std::size_t>(n, Executor::kMaxLogitRows) * hidden;
+            holder.down          = std::make_unique<StageLink>(
+                device, 0, r, StageLinkOptions{.slot_bytes = in * sizeof(B)});
+            holder.up = std::make_unique<StageLink>(
+                device, r, 0, StageLinkOptions{.slot_bytes = back * sizeof(B)});
+            RankBinding bind(device, r);
+            Products& p        = holder.products.emplace(device.rank(r).stream, device.rank(r));
+            p.handle_workspace = DeviceBuffer(8U << 20);
+            if (!p.tensor_cores) {
+                p.products32 = DeviceBuffer(kernels::product_space * sizeof(float));
+            }
+            if (coded) { p.words = DeviceBuffer(std::size_t(coded) * sizeof(B)); }
+            if (const auto space = block_workspace(std::numeric_limits<int>::max(), int(r))) {
+                p.block_space = std::make_unique<WorkspaceArena>(space);
+            }
+            holder.rows   = DeviceBuffer(in * sizeof(B));
+            holder.middle = DeviceBuffer(middle * sizeof(B));
+        }
+    }
+
+    // Device bytes of make_holders() on `rank`.
+    std::size_t holder_bytes(std::size_t rank) const {
+        if (rank >= holders.size() || !holders[rank].products) { return 0; }
+        const Holder& h   = holders[rank];
+        const Products& p = *h.products;
+        return h.rows.bytes + h.middle.bytes + p.handle_workspace.bytes + p.products32.bytes +
+               p.words.bytes + (p.block_space ? p.block_space->capacity() : 0);
     }
 
     // The routed experts after route(): `sum` takes their latent sum.
@@ -2158,7 +2326,7 @@ struct Core {
             ops::linear(Tensor(state, DType::BF16, {hidden, n}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
         } else {
-            linear(model.head, state, logits.p, vocab, hidden, n);
+            project_head(state, static_cast<B*>(logits.p), n);
         }
         Tensor token(ids + n, DType::I32, {n}),
             logprob(static_cast<float*>(draft_probs.p) + j * n, DType::FP32, {n});
@@ -2387,8 +2555,8 @@ struct Core {
                 advance_draft(parts, ids + row, at + row / chunk, x, tmp, m, image);
             }
             if (kept) {
-                linear(model.head, x + (outputs - kept) * hidden,
-                       static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                project_head(x + (outputs - kept) * hidden,
+                             static_cast<B*>(logits.p) + first * vocab, kept);
             }
         }
         if (pending.connection) { connect(residual, {}, n); }
@@ -2413,14 +2581,22 @@ struct Core {
             CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
             auto* x = static_cast<B*>(scratch.p);
             // The first rows of a dense matrix. One in ggml blocks runs whole, so there it is a
-            // matrix of that many rows.
+            // matrix of that many rows, as where another device holds the first one.
             const Matrix* one = model.layers.front().up ? &model.layers.front().up : &model.head;
-            if (one->blocks) {
+            if (one->blocks || one->rank) {
                 one = &std::ranges::find_if(model.layers, [](const Layer& l) {
                            return bool(l.compress);
                        })->compress;
             }
             linear(*one, x, x + n * hidden, latent, hidden, n);
+            // And on the devices that multiply for this one (on_holder()).
+            for (std::size_t r = 1; r < holders.size(); ++r) {
+                const auto held = std::ranges::find_if(
+                    model.layers, [&](const Layer& l) { return l.up.rank == int(r); });
+                if (held != model.layers.end()) {
+                    feed_forward(*held, x, x + n * hidden, nullptr, n);
+                }
+            }
         }
     }
 
@@ -2636,6 +2812,16 @@ struct Core {
 
 } // namespace
 
+std::uint64_t recurrent_state_bytes(const artifact::Reader& reader, bool mtp) {
+    const auto& config       = reader.directory().component("text").config;
+    const std::string layout = config.at("hybrid_layer_pattern");
+    const auto bytes         = [&]<class G>(const G&) {
+        return std::uint64_t(std::ranges::count(layout, 'M')) * stride_of<G> +
+               (mtp ? G::hidden * sizeof(B) : 0);
+    };
+    return config.at("dim") == Flash::hidden ? bytes(Flash{}) : bytes(Nano{});
+}
+
 // The executor of the artifact's geometry.
 struct Executor::Impl {
     std::variant<std::unique_ptr<Core<Nano>>, std::unique_ptr<Core<Flash>>> core;
@@ -2695,7 +2881,8 @@ Memory Executor::rank_memory(std::size_t rank) const {
             if (p.delivery) { out.experts = p.delivery->memory(); }
         } else {
             const auto& peer = p.peers.at(rank);
-            out.workspace_bytes = peer.local.bytes + peer.intermediate.bytes + peer.workspace.bytes;
+            out.workspace_bytes = peer.local.bytes + peer.intermediate.bytes +
+                                  peer.workspace.bytes + p.holder_bytes(rank);
             if (peer.delivery) { out.experts = peer.delivery->memory(); }
         }
         if (p.exchange) { out.workspace_bytes += p.exchange->device_bytes(rank); }

@@ -599,7 +599,16 @@ the first GPU, ranked by the `--expert-profile` counts or the artifact's embedde
 GPU holds the other weights, the context and the head. It routes each call and sends the tokens'
 768-wide latent rows with their routes to the other GPUs, which return a BF16 product row for each
 of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
-are those of one GPU, bit for bit. The start log names each GPU's experts. `--tensor-split` sets
+are those of one GPU, bit for bit. The start log names each GPU's experts.
+
+With host or disk experts the other GPUs also take weights that the first one has no room for: the
+output matrix, then the dense MLPs, then the shared experts, as many as it must give away. A call's
+rows go to the GPU that holds the matrices and its products come back. On GPUs of one model the
+answers stay the same; another architecture may round their last bits differently. With
+`--fast-prefill` these matrices keep their exact products. Flash needs this on two 24 GB cards
+([Flash 422B-A24B](#flash-422b-a24b)). The start log names what each GPU holds.
+
+`--tensor-split` sets
 the shares. The [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
 uses cache room and the measured bandwidth of the copies the split needs. The first GPU must
 hold at least one expert. Each GPU's delivery also leaves a share of a decode or verification
@@ -907,8 +916,29 @@ holds an expert profile recorded with it: 128 requests eight at a time and 32 wi
 over the 36 MoE layers and the MTP block. With the profile the capital question found 75.6% of its
 experts in the cache, 36% without it. The question answers "Paris", and a request for a Fibonacci
 function gives correct code without drafts and with two MTP drafts (88.5% and 90.2% of the drafts
-accepted). The card ran at 400 W instead of its 600 W default, so these runs give no speed. Disk
-experts, images, expert parallelism and long contexts are not yet tested with Flash. The
+accepted). The card ran at 400 W instead of its 600 W default, so these runs give no speed.
+
+Two 24 GB cards run it with the experts in RAM (about 230 GiB of it):
+
+```bash
+ninfer-serve "$model" --devices 0,1 --tensor-parallel --expert-residency host \
+  --max-concurrency 1 --max-context 72000
+```
+
+The first card holds 14.3 GiB of weights. The second one takes 8.2 GiB: the output matrix and the
+dense MLPs and shared experts of 40 blocks ([Expert parallelism](#expert-parallelism)). The server
+starts without drafts there, because they leave less room for prompts. Two RTX 4090 (24 GB, 450 W,
+PCIe 4.0 x16) beside an EPYC 7502, greedy, 128 new tokens, one run each, 2026-12-26:
+
+| Prompt tokens | First token | Decode |
+|---:|---:|---:|
+| 3,680 | 6.54 s | 12.7 tok/s |
+| 56,925 | 44.52 s | 12.0 tok/s |
+
+The start took 1 min 56 s.
+
+With `--vision` the same two cards described a picture correctly, and the long prompt took 53.5 s,
+because the image encoder takes room from the prompt. Disk experts are not yet tested with Flash. The
 [Convert](#convert) command converts Flash's release folder the same way.
 
 ## Convert
