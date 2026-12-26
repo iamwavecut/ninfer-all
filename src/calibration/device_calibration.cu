@@ -877,7 +877,9 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                            const CalibrationOptions& options, bool pre_hopper) {
     using ops::gguf::GgmlType;
     for (const auto& format : {std::pair{QType::GGUF_Q4_0, std::string("q4_0")},
+                               std::pair{QType::GGUF_Q4_1, std::string("q4_1")},
                                std::pair{QType::GGUF_Q5_0, std::string("q5_0")},
+                               std::pair{QType::GGUF_Q5_1, std::string("q5_1")},
                                std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
                                std::pair{QType::GGUF_Q5_K, std::string("q5_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")},
@@ -886,12 +888,15 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
         if (!key.starts_with(options.only)) { continue; }
         const bool ptq = format.first == QType::GGUF_PTQ1_0;
         const bool q5  = format.first == QType::GGUF_Q5_K;
-        const bool w1  = format.first == QType::GGUF_Q4_0 || format.first == QType::GGUF_Q5_0;
+        const bool w1  = format.first == QType::GGUF_Q4_0 || format.first == QType::GGUF_Q4_1 ||
+                         format.first == QType::GGUF_Q5_0 || format.first == QType::GGUF_Q5_1;
         if (w1 && !pre_hopper) { continue; }
         if (ptq && (ops::current_device_pre_turing() || ops::turing_shapes_here())) { continue; }
         const auto type = ptq                                ? GgmlType::PTQ1_0
                           : format.first == QType::GGUF_Q4_0 ? GgmlType::Q4_0
+                          : format.first == QType::GGUF_Q4_1 ? GgmlType::Q4_1
                           : format.first == QType::GGUF_Q5_0 ? GgmlType::Q5_0
+                          : format.first == QType::GGUF_Q5_1 ? GgmlType::Q5_1
                           : format.first == QType::GGUF_Q4_K ? GgmlType::Q4_K
                           : q5                               ? GgmlType::Q5_K
                                                              : GgmlType::Q6_K;

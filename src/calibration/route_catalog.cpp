@@ -56,7 +56,9 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     }
     if (tier != ops::DeviceTier::Blackwell) {
         add("gguf_vector/q4_0", {"w1"});
+        add("gguf_vector/q4_1", {"w1"});
         add("gguf_vector/q5_0", {"w1"});
+        add("gguf_vector/q5_1", {"w1"});
         add("gguf_vector/q8_0", {"w1", "aligned_w1"});
         add("gguf_vector_fused/q8_0", {"w1", "aligned_w1"});
     }
@@ -304,7 +306,8 @@ std::string catalog_digest(ops::DeviceTier tier, int cc = 0) {
         hash *= 0x100000001b3ULL;
     };
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
-        if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q5_0" ||
+        if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q4_1" ||
+                         entry.key == "gguf_vector/q5_0" || entry.key == "gguf_vector/q5_1" ||
                          entry.key == "gguf_vector/q8_0" ||
                          entry.key == "gguf_vector_fused/q8_0" ||
                          entry.key.starts_with("nvfp4_cublas_int8/"))) {
