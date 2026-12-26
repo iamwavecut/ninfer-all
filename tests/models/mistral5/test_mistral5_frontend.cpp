@@ -1178,6 +1178,29 @@ void test_least_image_tokens() {
 
 } // namespace
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = mistral_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : joined({{kThinkOpen},
+                                               bytes("Plan"),
+                                               {kThinkClose},
+                                               bytes("Sure."),
+                                               {kCallOpen},
+                                               bytes("f"),
+                                               {kArgs},
+                                               bytes("[]")})) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == "PlanSure.f[]", "plain text: [" + text + "]");
+}
+
 int main() {
     try {
         test_prompt();
@@ -1185,6 +1208,7 @@ int main() {
         test_least_image_tokens();
         test_decoder();
         test_output_session();
+        test_plain_text();
         test_thinking_control();
         test_call_grammars();
     } catch (const std::exception& error) {

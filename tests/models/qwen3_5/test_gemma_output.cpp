@@ -715,9 +715,27 @@ void test_shown_channel_markers() {
 
 } // namespace
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = gemma_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : {ninfer::TokenId(kChannelOpenId), ninfer::TokenId('t'),
+                                        ninfer::TokenId(kChannelCloseId), ninfer::TokenId('O')}) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == "tO", "plain text: [" + text + "]");
+}
+
 int main() {
     const std::string q = "<|\"|>";
     test_shown_channel_markers();
+    test_plain_text();
     {
         ninfer::GeneratedToolCall call;
         expect(parse_gemma_call("call:get_weather{city:" + q + "Paris" + q + ",days:3}", call),
