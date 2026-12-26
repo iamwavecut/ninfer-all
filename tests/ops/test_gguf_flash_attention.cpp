@@ -331,6 +331,12 @@ int main(int argc, char** argv) {
             // A full tile of query rows past 4,096 slots: each of its columns has a query.
             failures += run(512, 2, 13, 16371, rng, 16384, true);
             failures += run(256, 8, 3, 8187, rng, 8192, true, true);
+            // Tiles enough that a block runs whole ones, and that a block ends one tile and starts
+            // the next (stream-k, up to 80 blocks).
+            for (const bool whole : {true, false}) {
+                failures += run(512, 2, whole ? 240 : 128, 6000, rng, 8192, true);
+                failures += run(256, 8, whole ? 225 : 128, 6000, rng, 8192, true);
+            }
             failures += repeated(128, 2, 131072, 511);
             failures += repeated(256, 8, 8192, 53);
             failures += repeated(512, 2, 16384, 37);
