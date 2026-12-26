@@ -28,7 +28,7 @@ namespace {
 using namespace ninfer::models::qwen3_5::frontend;
 using namespace ninfer::models::hy4_flash;
 
-void require(bool cond, const char* msg) {
+void require(bool cond, const std::string& msg) {
     if (!cond) { throw std::runtime_error(msg); }
 }
 
