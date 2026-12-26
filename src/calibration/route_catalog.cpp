@@ -43,7 +43,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     add("moe_route/bf16/2560", {"two_columns"});
     // Routed experts over STQ rows (ops/moe_experts/stq_rows.h) per call width in pairs: the
     // kernel of a few pairs against the one that decodes the rows once for 64.
-    if (pre_turing || turing_shapes) {
+    if (pre_turing) {
         add("moe_stq_rows", {"simt", "wide"});
     } else {
         add("moe_stq_rows", {"simt", "mma"});

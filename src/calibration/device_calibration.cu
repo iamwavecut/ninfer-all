@@ -1394,12 +1394,13 @@ void calibrate_dense_rows(ops::DeviceRouteProfile& profile, Timer& timer,
 }
 
 // The routed-expert products over STQ rows of 2 bits (ops/moe_experts/stq_rows.h) of a Hy4-Flash
-// layer: 128 experts, each token routing sixteen, the [gate; up] product (3072 rows over 1536
+// layer: 512 experts, each token routing sixteen, the [gate; up] product (3072 rows over 1536
 // columns, a token's input) and the down product (1536 rows over 1536, a pair's own), per call width
-// in pairs. Token t routes experts 17 j + 5 t (mod 128), j < 16.
+// in pairs. Token t routes experts 17 j + 5 t (mod 512), j < 16. The bank stores 128 experts, more
+// than any card's L2 holds, and every fourth one shares its tiles.
 void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
                         const CalibrationOptions& options) {
-    constexpr int experts = 128, per_token = 16, width = 1536;
+    constexpr int experts = 512, stored = 128, per_token = 16, width = 1536;
     constexpr QType format = QType::STQ2_ROW_BF16;
     const std::vector<std::int32_t> widths = {16, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 32768};
     const ops::StqExpertWidths formats(std::vector<QType>(experts, format));
@@ -1408,14 +1409,15 @@ void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
     // An expert: the tiles of its [gate; up] and down rows. All rows share norms of one.
     const std::size_t row_bytes    = std::size_t(stq_row_bytes(format, width));
     const std::size_t expert_bytes = 3 * std::size_t(width) * row_bytes;
-    DeviceBuffer bank(experts * expert_bytes);
+    DeviceBuffer bank(stored * expert_bytes);
     fill_random(bank.p, bank.bytes, 0x1f83d9abU);
     const std::vector<std::uint16_t> ones(2 * width, 0x3F80);
     DeviceBuffer norms(ones.size() * 2);
     norms.copy_from_host(ones.data(), norms.bytes);
     std::vector<const void*> pointers(3 * static_cast<std::size_t>(experts), norms.p);
     for (int expert = 0; expert < experts; ++expert) {
-        const auto* tiles = static_cast<const std::uint8_t*>(bank.p) + expert * expert_bytes;
+        const auto* tiles =
+            static_cast<const std::uint8_t*>(bank.p) + expert % stored * expert_bytes;
         pointers[expert]           = tiles;
         pointers[experts + expert] = tiles + 2 * width * row_bytes;
     }

@@ -18,7 +18,7 @@
 // Three routes, whose kernels decode the weights as they multiply:
 //  - simt (every card): a block a (16 rows, expert), four pairs at a time, each decoding the rows.
 //  - wide (every card): a block a (32 rows, 64 pairs of an expert), decoding the rows once.
-//  - mma (sm_80 and newer): a block a (128 rows, 64 pairs of an expert) on tensor cores.
+//  - mma (sm_75 and newer): a block a (128 rows, 64 pairs of an expert) on tensor cores.
 // The device profile's key "moe_stq_rows" names the route of a call of `pairs` pairs. Without an
 // answer, calls of kStqRowsMmaPairs pairs or more take mma where the card has tensor cores, and
 // calls of kStqRowsWidePairs or more wide elsewhere.
