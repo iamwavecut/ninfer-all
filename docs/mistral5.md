@@ -395,6 +395,30 @@ projection and pair was 3.8 × 10⁻⁷. Against BF16, the down outputs
 differed by 0.066–0.144% in relative L2. The engine retains BF16.
 These operation times exclude routing, transfers and the rest of the model.
 
+### CPU VNNI is not a drop-in replacement
+
+The CPU and GPU narrow expert kernels have a bit-for-bit contract. For each 32-value MXFP4 block
+they decode the E2M1 code and E8M0 scale to FP32, round the scaled weight, and perform one fused
+FP32 multiply-add into that column's accumulator in block order. They then reduce the 32 lanes in
+the GPU's fixed tree, apply the up projection's activation, and round to BF16. AVX/AVX512 VNNI's
+`vpdpbusd` instead accumulates integer products; a direct substitution cannot reproduce those FP32
+FMA rounding points, per-block scales, or reduction association. Mistral's `Avx512Vnni` dispatch
+name therefore selects the AVX-512F FP32 implementation in `cpu_rows_avx512.cpp`, not an integer
+VNNI kernel. The work-plan cache changes scheduling and reuse only, not this arithmetic.
+
+The INT8 activation experiment above is a different numerical profile: it quantizes BF16 inputs and
+the middle, and its measured down outputs have nonzero error against BF16. It is not evidence for a
+bit-exact CPU VNNI route and is not enabled by the engine.
+
+A future VNNI implementation must first choose and document its numerical contract. A bit-exact
+route would need an integer algorithm that exactly emulates every FP32 FMA and semantic rounding
+boundary, with independent oracle proof and adversarial tests; VNNI alone is not sufficient. A
+lossy route would instead need an explicit opt-in contract for activation quantization, scale and
+accumulator widths, overflow, reduction order and output rounding, maintainer agreement, quality
+(perplexity or task) measurements, and comparable performance evidence. Until then, changing the
+CPU share to VNNI would violate the lossless expert-placement rule; the AVX2/AVX-512F paths remain
+the supported implementation.
+
 ### CPU work distribution for one token
 
 With 12 or 16 CPU threads and a single token, the CPU normally divides the
