@@ -23,11 +23,11 @@ In a [Windows package](https://iamwavecut.github.io/ninfer-all/docs/release-arch
 
 Each name links to its Hugging Face card. `hf download REPO FILE.ninfer --local-dir models` fetches a file, and the
 programs also take the repository itself in place of a path ([artifacts from the Hub](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#artifacts-from-the-hugging-face-hub)).
-The Bonsai, GSQ-RCO, looped, Flash-Next, Edge0, Qwen4-35B-A3B, Gemma 4, Flint, Mistral 5, DeepSeek-V4.1-Flash, Inkling 2 and Muse Glimmer artifacts use formats that only this engine reads.
+The Bonsai, GSQ-RCO, looped, Flash-Next, Edge0, Qwen4-35B-A3B, Gemma 4, Flint, Mistral 5, DeepSeek-V4.1-Flash, Hy4.1-flash, Inkling 2 and Muse Glimmer artifacts use formats that only this engine reads.
 Rows go from the fewest bits per weight to the most.
 ✓ means the artifact carries the component, — that it does not.
 Drafting lists the drafters the artifact carries; a linked one is an artifact of its own.
-Flash-Next, Edge0, Qwen4-35B-A3B and DeepSeek-V4.1-Flash models also need an n-gram table, an artifact of its own:
+Flash-Next, Edge0, Qwen4-35B-A3B, DeepSeek-V4.1-Flash and Hy4.1-flash models also need an n-gram table, an artifact of its own:
 their Notes link it, and [N-gram tables](#n-gram-tables) lists them all. Take the recommended table;
 the smaller ones are for machines short of disk space.
 
@@ -192,6 +192,12 @@ runs three passes with its
 The base artifact keeps its drafter and vision tower, and without `--loop-adapter` it runs as before
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
 
+## Hy4.1-flash
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [OrbitQuant STQ, 2 bits](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) | 42.24 | STQ experts of 1.5 to 3 bits with INT8 inputs, 2 on average; GGUF blocks elsewhere | — | — | An OrbitQuant [calibration of the experts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts); the other matrices are those of Xylolabs' IQ2_M GGUF byte for byte. One 24 GB card with the experts in host memory or on disk, or two that divide them; drafts by context lookup; requires the Engram table of the same repository and release `2026-12-26.7` or newer |
+
 ## Inkling 2 Mini
 
 Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) with an unedited Inkling 2 Mini base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
@@ -272,6 +278,13 @@ choose.
 |---|---:|---|:-:|---|
 | [Engram](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all) | 103.32 | IQ4_NL blocks: the release's rows | ✓ | GSQ-RCO IQ1_M, Coder IQ2_XXS |
 | [1214 Engram](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) | 103.32 | IQ4_NL blocks: the 1214 release's rows | ✓ | 1214 GSQ-RCO IQ1_M, 1214 GSQ-RCO IQ2_XXS, 1214 Uncensored GSQ-RCO IQ2_XXS |
+
+Hy4.1-flash has an Engram table of its own, which belongs to its weights. A model takes only the table it
+names.
+
+| Table | Size, GiB | Rows | Hot-row profile | Named by |
+|---|---:|---|:-:|---|
+| [Hy4.1-flash Engram](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) | 33.19 | IQ4_NL blocks: the table of Xylolabs' IQ2_M GGUF byte for byte | — | OrbitQuant STQ, 2 bits |
 
 See [Bonsai conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#ternary-bonsai-2-and-25-27b) and
 [GSQ-RCO conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf) to build your own artifacts.

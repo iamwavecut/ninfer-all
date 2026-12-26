@@ -674,6 +674,27 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-host.ini
 ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-disk.ini
 ```
 
+## Hy4.1-flash
+
+The [OrbitQuant STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact holds
+the text model with its routed experts at 2 bits on average (34.8 GiB of them). Its repository also has
+the Engram table, which stays on disk ([Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html)):
+
+```bash
+hf download WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all --include '*.ninfer' --local-dir models
+
+# One 24 GB GPU and room to pin 34.8 GiB of host memory: the experts in RAM, the most used cached on the
+# GPU, 65,536 tokens.
+ninfer-serve --config configs/hy4.1-flash-host.ini
+
+# Two 24 GB GPUs that divide every expert.
+ninfer-serve --config configs/hy4.1-flash-two-gpus.ini
+```
+
+On RTX 4090 cards one GPU decoded 35.9 tok/s after 4,089 tokens and two 53.3
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts)). With less RAM add
+`--expert-residency disk` to the first command.
+
 ## Inkling 2 Mini
 
 Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) with an unedited Inkling 2 Mini base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
