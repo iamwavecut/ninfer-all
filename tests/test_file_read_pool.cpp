@@ -1,8 +1,9 @@
 #include "core/file_read_pool.h"
 
 #include <algorithm>
-#include <chrono>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -47,6 +48,30 @@ struct Fixture {
         }
     }
 };
+
+// Extra threads take reads while the pool is wide, and only then: `threads` reads that wait for one
+// another end only if that many threads run them.
+void widening() {
+    ninfer::ReadPool pool(2, "widening", 1, 3);
+    const auto together = [&](std::size_t threads) {
+        std::atomic<std::size_t> running{0};
+        std::atomic<bool> met{false};
+        pool.start(threads, [&](std::size_t) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+            if (++running == threads) { met = true; }
+            while (!met && std::chrono::steady_clock::now() < end) { std::this_thread::yield(); }
+            --running;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(400)); // finish() reads along
+        pool.finish();
+        return met.load();
+    };
+    require(together(2) && !together(3), "a narrow pool's threads are not two");
+    pool.widen(true);
+    require(together(5), "the extra threads of a wide pool take no reads");
+    pool.widen(false);
+    require(together(2) && !together(3), "the extra threads stayed");
+}
 
 void run() {
     Fixture fixture;
@@ -202,6 +227,7 @@ void run() {
 
 int main() {
     try {
+        widening();
         run();
         return 0;
     } catch (const std::exception& error) {
