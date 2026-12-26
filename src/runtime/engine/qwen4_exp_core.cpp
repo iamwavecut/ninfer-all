@@ -602,6 +602,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
              .media_live_bytes         = options.media_live_bytes,
              .media_preprocess_threads = options.media_preprocess_threads,
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .vision_min_merged_tokens = options.vision_min_merged_tokens,
              .vision_adaptive_video    = options.vision_adaptive_video,
              .thinking_budget_message  = options.thinking_budget_message,
              .steering                 = directions ? steering : nullptr,

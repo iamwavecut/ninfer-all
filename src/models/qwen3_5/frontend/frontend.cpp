@@ -1299,10 +1299,21 @@ public:
         } else if (gemma_media) {
             fi::GemmaMediaOptions& g = processor.gemma.emplace(gemma_media_options(resources));
             g.max_tokens   = fi::gemma_budget_at_most(options.vision_max_merged_tokens);
+            // At auto detail an image fills its budget: --vision-min-merged takes the next one up.
+            for (const std::uint32_t budget : fi::kGemmaSoftTokenBudgets) {
+                if (g.image_tokens >= options.vision_min_merged_tokens) { break; }
+                g.image_tokens = std::max(g.image_tokens, budget);
+            }
             g.image_tokens = std::min(g.image_tokens, g.max_tokens);
             g.video_tokens = std::min(g.video_tokens, g.max_tokens);
         } else {
             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
+        }
+        if (!gemma_media) {
+            processor.image_least_tokens =
+                options.vision_max_merged_tokens == 0
+                    ? options.vision_min_merged_tokens
+                    : std::min(options.vision_min_merged_tokens, options.vision_max_merged_tokens);
         }
         if (options.vision_adaptive_video && vision_enabled &&
             (options.architecture == Architecture::Qwen4Exp ||

@@ -208,6 +208,10 @@ struct ProcessorOptions {
     std::optional<DeepSeekMediaOptions> deepseek;
     // The image grid for Inkling 2 or Mistral 5.
     std::optional<ImageGridOptions> image_grid;
+    // Nonzero: an image of fewer merged tokens is enlarged, aspect kept, to about this many within
+    // its bounds (--vision-min-merged). Low-detail images and videos keep the release's size, and
+    // Gemma 4 has its budgets instead (GemmaMediaOptions::image_tokens).
+    std::uint32_t image_least_tokens = 0;
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
     std::uint64_t image_max_pixels = 1024ULL * 1024ULL;
     std::uint64_t video_min_pixels = 128ULL * 32ULL * 32ULL;

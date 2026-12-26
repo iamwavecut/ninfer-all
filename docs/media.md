@@ -94,6 +94,25 @@ tower has run, so together they take at most `--media-live-mib` (2 GiB holds abo
 Qwen tokens). There is no fixed image/video item-count limit: item count is admitted through
 aggregate source-byte, decoded-pixel, context and live-memory budgets.
 
+### Small images
+
+An image reaches the Vision tower at its own size unless the model's processor enlarges it, so a
+small screenshot takes few merged tokens and its small text and buttons are hard to read.
+`--vision-min-merged N` enlarges an image of fewer than `N` merged tokens to about `N`, aspect kept,
+within `--vision-max-merged` and the model's own bound. The default 0 keeps the model's size. Images
+at `detail: low` and videos keep their sizes; Gemma 4 takes the next of its budgets 70, 140, 280,
+560, 1120. The added tokens are prompt tokens: they take context and prompt time.
+
+Qwen3.6-35B-A3B on an RTX 5070 with its experts in RAM, pictures of 448 x 320 pixels: 24 with seven
+random codes each in letters of 7 to 9 pixels, 24 with a letter of 10 pixels to point at, no
+thinking, 2026-12-26:
+
+| `--vision-min-merged` | Prompt tokens | First token (median) | Codes read | Letters within 8 pixels | Median error |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 170 | 0.41 s | 49.4% | 4 of 24 | 13.8 px |
+| 512 | 570 | 0.60 s | 81.0% | 19 of 24 | 4.8 px |
+| 1024 | 1,094 | 0.76 s | 85.1% | 23 of 24 | 2.0 px |
+
 ### Adaptive video geometry
 
 `--vision-adaptive-video` (off by default) enables resource-bounded native video geometry on

@@ -664,10 +664,9 @@ const std::string kProcessorConfig =
     R"("max_image_tokens":1024,"max_wh_ratio":null,"resample":3,"pad_color":[127,127,127],)"
     R"("image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"image_token":"<｜deepseek_image｜>"}})";
 
-ninfer::models::qwen3_5::Frontend
-deepseek_frontend(bool vision = false, const std::string& stored = chat_template(),
-                  const std::string& given                      = {},
-                  const ninfer::DiagnosticObserver* diagnostics = nullptr) {
+ninfer::models::qwen3_5::Frontend deepseek_frontend(
+    bool vision = false, const std::string& stored = chat_template(), const std::string& given = {},
+    const ninfer::DiagnosticObserver* diagnostics = nullptr, std::uint32_t min_merged = 0) {
     // The resources are views the Frontend may keep.
     static const TokenizerFiles files = byte_tokenizer_files(true);
     static std::set<std::string> texts;
@@ -687,6 +686,7 @@ deepseek_frontend(bool vision = false, const std::string& stored = chat_template
     options.max_context        = std::numeric_limits<std::uint32_t>::max();
     options.chat_template_path = given;
     options.diagnostics        = diagnostics;
+    options.vision_min_merged_tokens = min_merged;
     return ninfer::models::qwen3_5::make_frontend(resources, options);
 }
 
@@ -1234,6 +1234,34 @@ void test_image_prompt() {
            "a boundary after the last part, a picture, follows its image tokens");
 }
 
+// --vision-min-merged enlarges a small picture; at low detail it keeps the release's size.
+void test_least_image_tokens() {
+    const auto frontend = deepseek_frontend(true, chat_template(), {}, nullptr, 500);
+    for (const auto& [detail, side] :
+         {std::pair{ninfer::ImageDetail::Auto, 68}, std::pair{ninfer::ImageDetail::Low, 39}}) {
+        const std::string header = "P6\n64 64\n255\n";
+        std::vector<std::uint8_t> ppm(header.begin(), header.end());
+        ppm.resize(header.size() + 64 * 64 * 3, 128);
+        ninfer::MessagePart picture;
+        picture.kind               = ninfer::MessagePartKind::Media;
+        picture.media.kind         = ninfer::MediaKind::Image;
+        picture.media.bytes        = std::move(ppm);
+        picture.media.media_type   = "image/x-portable-pixmap";
+        picture.media.source_name  = "small.ppm";
+        picture.media.image_detail = detail;
+        ninfer::PromptInput input;
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {std::move(picture)}});
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        const auto counted         = frontend.count_tokens(input);
+        const auto prompt          = frontend.prepare(std::move(input));
+        const auto& data           = ninfer::models::qwen3_5::FrontendTestAccess::inspect(prompt);
+        const auto& grid           = data.vision_items.at(0).grid;
+        expect(grid.width == side && grid.height == side && counted == data.token_ids.size(),
+               "a small picture's grid is " + std::to_string(grid.width) + " x " +
+                   std::to_string(grid.height));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1248,6 +1276,7 @@ int main() {
         test_text_parts();
         test_image_processing();
         test_image_prompt();
+        test_least_image_tokens();
         test_efforts_and_forced_call();
         test_tool_calls();
         test_prompt_and_output();

@@ -1075,6 +1075,12 @@ Enable media input and load Vision GPU allocations.
 
 Merged-token budget of one media item, `[64, 16384]`; larger images and video frame pairs are downscaled at preprocessing instead of being rejected, and the overlay window is sized for it. Gemma 4 (at least 70): the most soft tokens an image or video frame takes, rounded down to its budgets 70, 140, 280, 560, 1120; an image takes 280 (70 at `detail: low`, this bound at `detail: high`), a video frame 70. Mistral 5 Nano: the most cells an image takes, at most 3025 and the context.
 
+#### `--vision-min-merged`
+
+`--vision-min-merged N` · **Default** 0 (the model's own size)
+
+Enlarge an image that takes fewer merged tokens to about `N`, aspect kept, before the Vision tower reads it ([small images](https://iamwavecut.github.io/ninfer-all/docs/media.html#small-images)). At most `--vision-max-merged`. Images at `detail: low` and videos keep their sizes. Gemma 4 takes the next of its budgets 70, 140, 280, 560, 1120.
+
 #### `--vision-embedding-cache`
 
 **Default** on with `--vision`

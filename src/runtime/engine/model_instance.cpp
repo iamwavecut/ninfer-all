@@ -81,6 +81,12 @@ void validate_options(const EngineOptions& options) {
     default:
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
     }
+    if (options.vision_max_merged_tokens != 0 &&
+        options.vision_min_merged_tokens > options.vision_max_merged_tokens) {
+        throw std::invalid_argument(
+            "--vision-min-merged " + std::to_string(options.vision_min_merged_tokens) +
+            " exceeds --vision-max-merged " + std::to_string(options.vision_max_merged_tokens));
+    }
     if (options.suspend.enabled) {
         if (options.wddm_evictable_budget) {
             throw std::invalid_argument(
@@ -627,6 +633,7 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .media_live_bytes         = options.media_live_bytes,
            .media_preprocess_threads = options.media_preprocess_threads,
            .vision_max_merged_tokens = options.vision_max_merged_tokens,
+           .vision_min_merged_tokens = options.vision_min_merged_tokens,
            .thinking_budget_message  = options.thinking_budget_message,
            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,

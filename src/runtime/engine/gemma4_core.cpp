@@ -261,6 +261,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
                                  .vision_max_merged_tokens = options.vision_max_merged_tokens,
+                                 .vision_min_merged_tokens = options.vision_min_merged_tokens,
                                  .thinking_budget_message  = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});

@@ -4904,7 +4904,7 @@ GemmaFixture gemma_fixture() {
     return out;
 }
 
-Frontend make_gemma_frontend(const GemmaFixture& fixture) {
+Frontend make_gemma_frontend(const GemmaFixture& fixture, std::uint32_t min_merged = 0) {
     ninfer::models::qwen3_5::FrontendResources parsed;
     parsed.tokenizer_json         = fixture.tokenizer_json;
     parsed.tokenizer_config_json  = fixture.tokenizer_config_json;
@@ -4919,7 +4919,67 @@ Frontend make_gemma_frontend(const GemmaFixture& fixture) {
     options.vision_enabled           = true;
     options.max_context              = 1U << 20;
     options.vision_max_merged_tokens = 600;
+    options.vision_min_merged_tokens = min_merged;
     return ninfer::models::qwen3_5::make_frontend(parsed, options);
+}
+
+// --vision-min-merged: a picture of fewer merged tokens is enlarged to them, aspect kept; a wider
+// one and a low-detail one keep their sizes. Gemma 4 takes its next budget.
+int test_image_least_merged_tokens() {
+    auto owned                      = resources();
+    auto config                     = nlohmann::json::parse(owned.preprocessor_config_json);
+    config["size"]["shortest_edge"] = 32 * 32;
+    owned.preprocessor_config_json  = config.dump();
+    const auto released             = make_frontend(owned, FrontendOptions{});
+    const auto enlarging = make_frontend(owned, FrontendOptions{.vision_min_merged_tokens = 64});
+
+    struct Case {
+        int width, height;
+        ninfer::ImageDetail detail;
+        int merged_columns, merged_rows;
+    };
+
+    int failures = 0;
+    for (const Case c : {Case{64, 64, ninfer::ImageDetail::Auto, 8, 8},
+                         Case{100, 50, ninfer::ImageDetail::High, 12, 6},
+                         Case{512, 256, ninfer::ImageDetail::Auto, 16, 8},
+                         Case{64, 64, ninfer::ImageDetail::Low, 2, 2}}) {
+        auto input = image_text_input(block_ppm(c.width, c.height, 127), {}, "small.ppm");
+        input.messages[0].parts[0].media.image_detail = c.detail;
+        const auto count                              = enlarging.count_tokens(input);
+        const auto plain                              = released.prepare(input);
+        const auto prepared                           = enlarging.prepare(std::move(input));
+        const auto& data                              = FrontendFactory::inspect(prepared);
+        const auto& item                              = data.vision_items.at(0);
+        const auto& own         = FrontendFactory::inspect(plain).vision_items.at(0);
+        const std::string label = std::to_string(c.width) + "x" + std::to_string(c.height);
+        failures +=
+            check(item.grid.width == 2 * c.merged_columns &&
+                      item.grid.height == 2 * c.merged_rows && count == data.token_ids.size(),
+                  ("incorrect enlarged Vision grid for " + label).c_str());
+        failures += check((item.content_digest == own.content_digest) ==
+                              (c.detail == ninfer::ImageDetail::Low),
+                          ("an enlarged picture shares its identity for " + label).c_str());
+    }
+    const auto bounded = make_frontend(
+        owned, FrontendOptions{.vision_max_merged_tokens = 64, .vision_min_merged_tokens = 128});
+    const auto prepared =
+        bounded.prepare(image_text_input(block_ppm(64, 64, 127), {}, "small.ppm"));
+    failures += check(FrontendFactory::inspect(prepared).vision_items.at(0).grid.width == 16,
+                      "a least token count above the most does not enlarge to the most");
+
+    const GemmaFixture fixture = gemma_fixture();
+    const Frontend gemma       = make_gemma_frontend(fixture, 300);
+    for (const Case c : {Case{768, 512, ninfer::ImageDetail::Auto, 28, 19},
+                         Case{768, 512, ninfer::ImageDetail::Low, 10, 6}}) {
+        auto input = image_text_input(block_ppm(c.width, c.height, 91), {}, "gemma.ppm");
+        input.messages[0].parts[0].media.image_detail = c.detail;
+        const auto prepared                           = gemma.prepare(std::move(input));
+        const auto& grid = FrontendFactory::inspect(prepared).vision_items.at(0).grid;
+        failures += check(grid.width == 3 * c.merged_columns && grid.height == 3 * c.merged_rows,
+                          "a Gemma picture does not take the next budget");
+    }
+    return failures;
 }
 
 int test_gemma_media_layout() {
@@ -6581,6 +6641,7 @@ int main() {
     failures += test_invalid_media_classification();
     failures += test_disabled_vision();
     failures += test_gemma_media_layout();
+    failures += test_image_least_merged_tokens();
     failures += test_gemma_forced_tool_call();
     failures += test_gemma_reasoning_loop_guard();
     // Stop-string guard inside open tool calls, in_tool_call() state tracking, and special
