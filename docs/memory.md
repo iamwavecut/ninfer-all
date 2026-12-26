@@ -60,7 +60,10 @@ A device that stops finishing work raises no CUDA error, so the CLI, the HTTP se
 end the process instead: when a wait of any thread for the device, or a probe the process submits
 every 5 s to each device in use, lasts 120 s while no host service answers the device ([Stop the
 server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server) shows the messages). `NINFER_DEVICE_STALL_SECONDS` sets that
-limit in whole seconds, and `0` turns the waits' watch and the probes off. Below its first line the
+limit in whole seconds, and `0` turns the waits' watch and the probes off. On Windows and under WSL2
+a kernel that waits for the host's answer (host and disk experts) also stops after one and a half
+times the limit, 180 s by default, so a process killed inside such a wait gives the card and its
+memory back; a native Linux driver does that itself. Below its first line the
 message lists every wait in progress (the thread, its seconds, the device and the kind of wait),
 each host service of host or disk experts (the sequences its device requested, it prepared and
 completed, the device retired and it released, and what it has done for how many seconds: the step
