@@ -3,9 +3,10 @@
 // The vector rows of the GGUF CPU experts (gguf_expert_cpu.h) for each x86 translation unit that
 // builds them: gguf_expert_cpu_avx2.cpp with AVX2's vpmaddubsw + vpmaddwd integer dots,
 // gguf_expert_cpu_avx_vnni.cpp with AVX-VNNI's vpdpbusd and gguf_expert_cpu_avx512_vnni.cpp with
-// AVX512-VNNI's on 256-bit vectors (NINFER_GGUF_CPU_AVX_VNNI, NINFER_GGUF_CPU_AVX512_VNNI). Their
-// dots are the same integers, so every unit gives the same bits. Everything here has internal
-// linkage: each unit keeps its own code for its own instruction set.
+// AVX512-VNNI's (NINFER_GGUF_CPU_AVX_VNNI, NINFER_GGUF_CPU_AVX512_VNNI), on 256-bit vectors here;
+// that last unit adds 512-bit rows for most formats. The dots are the same integers, so every unit
+// gives the same bits. Everything here has internal linkage: each unit keeps its own code for its
+// own instruction set.
 //
 // The scalar products' arithmetic (gguf_expert_cpu.cpp) eight slices at a time. Group g holds
 // slices 8 g .. 8 g + 7, which are GPU lanes 8 (g mod 4) .. 8 (g mod 4) + 7: one vector of each
@@ -899,6 +900,14 @@ void ternary_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_be
     rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
 
+// A slice's two factors from its signed byte pair, d times each, for eight slices.
+inline void pair_factors(__m256 d, __m128i pairs, __m256* factor) {
+    factor[0] = _mm256_mul_ps(
+        d, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_srai_epi16(_mm_slli_epi16(pairs, 8), 8))));
+    factor[1] =
+        _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_srai_epi16(pairs, 8))));
+}
+
 // Q4_K, Q5_K and Q6_K: a group is one 256-value block, decoded as decode_slice does. The K-quants
 // with a minimum store unsigned codes (no signs); Q6_K's are signed, with a factor per half.
 template <QType F>
@@ -912,10 +921,7 @@ void k_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, i
             // Slice s's two signed scales are bytes 2 s and 2 s + 1 of the 16 at 192.
             const __m256 d       = _mm256_set1_ps(half_at(block + 208));
             const __m128i scales = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 192));
-            group.factor[0]      = _mm256_mul_ps(
-                d, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_srai_epi16(_mm_slli_epi16(scales, 8), 8))));
-            group.factor[1] =
-                _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_srai_epi16(scales, 8))));
+            pair_factors(d, scales, group.factor);
             for (int sub = 0; sub < 8; ++sub) {
                 const int h = sub / 4, q = sub % 4;
                 const __m256i low   = bits_of(block + 64 * h + 32 * (q & 1), 4 * (q >> 1), 15);
@@ -1017,6 +1023,20 @@ void q2k_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin,
     rows_in_lane_order<Form::Minimums>(w, x, row_begin, row_end, y, y_stride, decode, dot, single);
 }
 
+// Q3_K's sixteen scales, two a slice: scale k is nibble k / 8 of byte 96 + k mod 8 and, above it,
+// bits 2 (k / 4) of byte 104 + k mod 4, less 32.
+inline __m128i q3k_scales(const std::uint8_t* block) {
+    const __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(block + 96));
+    const __m128i nib   = _mm_set1_epi8(15);
+    const __m128i low =
+        _mm_unpacklo_epi64(_mm_and_si128(bytes, nib), _mm_and_si128(_mm_srli_epi16(bytes, 4), nib));
+    const __m128i top =
+        _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(static_cast<int>(load32(block + 104))),
+                                     _mm_setr_epi32(0, 2, 4, 6)),
+                      _mm_set1_epi8(3));
+    return _mm_sub_epi8(_mm_or_si128(low, _mm_slli_epi16(top, 4)), _mm_set1_epi8(32));
+}
+
 // Q3_K: a group is one 256-value block, decoded as decode_slice does. Slice u = 4 h + j takes
 // bits 2 j of the 32 bytes at 32 + 32 h and bit 4 h + j of the 32 bytes at 0, value
 // low + 4 high - 4, and its two halves' 6-bit scales less 32 times d.
@@ -1024,16 +1044,9 @@ void q3k_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin,
               float* y, std::size_t y_stride) {
     const auto decode = [](const std::uint8_t* row, int g, int, Group& group) {
         const std::uint8_t* block = row + std::size_t(g) * 110;
-        const float d             = half_at(block + 108);
-        const auto scale          = [block](int k) {
-            return int(((block[96 + k % 8] >> (4 * (k / 8))) & 15U) |
-                       (((block[104 + k % 4] >> (2 * (k / 4))) & 3U) << 4)) - 32;
-        };
-        alignas(32) float f0[8], f1[8];
+        pair_factors(_mm256_set1_ps(half_at(block + 108)), q3k_scales(block), group.factor);
         for (int sub = 0; sub < 8; ++sub) {
             const int h = sub / 4, j = sub % 4;
-            f0[sub]             = d * float(scale(8 * h + 2 * j));
-            f1[sub]             = d * float(scale(8 * h + 2 * j + 1));
             const __m256i low   = bits_of(block + 32 + 32 * h, 2 * j, 3);
             const __m256i high  = bits_of(block, 4 * h + j, 1);
             const __m256i codes = _mm256_sub_epi8(_mm256_or_si256(low, _mm256_slli_epi16(high, 2)),
@@ -1041,8 +1054,6 @@ void q3k_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin,
             group.magnitude[sub] = _mm256_sign_epi8(codes, codes);
             group.sign[sub]      = codes;
         }
-        group.factor[0] = _mm256_load_ps(f0);
-        group.factor[1] = _mm256_load_ps(f1);
     };
     const auto dot = [&x](int t, int g, int, const Group& group) {
         const std::int8_t* a = x.codes(t) + g * 256;

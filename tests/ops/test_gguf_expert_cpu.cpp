@@ -1120,6 +1120,15 @@ int main() {
             const Matrix m = make(QType::GGUF_Q2_K, rows, k, rng);
             for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) { check(m, tokens, rng); }
         }
+        // The 512-bit rows take 512 values at a time: a last piece of more than half of them, and
+        // IQ4_XS's odd number of blocks.
+        for (const int tokens : {1, 3, 8, 9}) {
+            for (const QType format :
+                 {QType::GGUF_Q4_0, QType::GGUF_Q4_1, QType::GGUF_IQ4_NL, QType::GGUF_Q5_0}) {
+                check(make(format, 96, 960, rng), tokens, rng);
+            }
+            check(make(QType::GGUF_IQ4_XS, 256, 2304, rng), tokens, rng);
+        }
         require(!gguf_cpu_supported(QType::GGUF_MXFP4), "an unimplemented format is supported");
         bool refused = false;
         try {
