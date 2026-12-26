@@ -211,25 +211,14 @@ Hy4Markers Hy4Markers::from(const Tokenizer& tokenizer) {
 CallBlockState parse_hy4_calls(std::string_view region, std::string_view forced,
                                const ToolCallOutputContract& contract, CallReading reading,
                                std::vector<GeneratedToolCall>& out,
-                               ToolCallParseDiagnostics& diagnostics) {
-    std::vector<GeneratedToolCall> parsed;
-    ToolCallParseDiagnostics counted = diagnostics;
-    std::size_t at                   = 0;
-    for (;;) {
-        skip_space(region, at);
-        if (at == region.size()) { break; }
-        GeneratedToolCall call;
-        const CallBlockState state =
-            parse_one_call(region, at, parsed.empty() ? forced : std::string_view{}, contract,
-                           reading, call, counted);
-        if (state != CallBlockState::Read) { return state; }
-        parsed.push_back(std::move(call));
-    }
-    if (parsed.empty()) { return CallBlockState::Malformed; }
-    diagnostics = counted;
-    diagnostics.structured_call_count += static_cast<std::uint32_t>(parsed.size());
-    for (auto& call : parsed) { out.push_back(std::move(call)); }
-    return CallBlockState::Read;
+                               ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from) {
+    return read_call_block(region, out, diagnostics, cut_from,
+                           [&](std::size_t& at, bool first, GeneratedToolCall& call,
+                               ToolCallParseDiagnostics& counted) {
+                               return parse_one_call(region, at,
+                                                     first ? forced : std::string_view{}, contract,
+                                                     reading, call, counted);
+                           });
 }
 
 Hy4ToolCallDecoder::Hy4ToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract)
@@ -246,8 +235,10 @@ std::string_view Hy4ToolCallDecoder::forced_name() const noexcept {
     return seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name) : std::string_view{};
 }
 
-CallBlockState Hy4ToolCallDecoder::read_region(std::string_view region, CallReading reading) {
-    return parse_hy4_calls(region, forced_name(), *contract_, reading, calls_, diagnostics_);
+CallBlockState Hy4ToolCallDecoder::read_region(std::string_view region, CallReading reading,
+                                               std::size_t* cut_from) {
+    return parse_hy4_calls(region, forced_name(), *contract_, reading, calls_, diagnostics_,
+                           cut_from);
 }
 
 bool Hy4ToolCallDecoder::forced_call_lacks_close() const noexcept {
@@ -310,14 +301,17 @@ std::string Hy4ToolCallDecoder::feed(std::string_view text) {
 Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_block_) {
-        const auto read_unclosed = [&](ValueReading values) {
+        const auto read_unclosed = [&](ValueReading values, std::size_t* cut_from = nullptr) {
+            if (!ended_by_model) {
+                return read_region(region_, {values, CallTextEnd::Cut}, cut_from) ==
+                       CallBlockState::Read;
+            }
             std::string closed = region_;
             if (forced_call_lacks_close()) { closed.append(kHy4CallClose); }
-            return read_region(closed, {values, ended_by_model ? CallTextEnd::Message
-                                                               : CallTextEnd::Cut}) ==
-                   CallBlockState::Read;
+            return read_region(closed, {values, CallTextEnd::Message}) == CallBlockState::Read;
         };
-        region_.append(std::exchange(pending_, {}));
+        // After a cut, `pending_` begins the block's closing tag and is no text of its calls.
+        if (ended_by_model) { region_.append(std::exchange(pending_, {})); }
         // No quote after all: the text is read again from the block that a closing marker left
         // open.
         const auto read_again = [&](ValueReading values) {
@@ -326,7 +320,7 @@ Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish(bool ended_by_model) {
             holds_close_ = false;
             values_      = values;
             out.content.append(feed(text));
-            if (in_block_) { region_.append(std::exchange(pending_, {})); }
+            if (in_block_ && ended_by_model) { region_.append(std::exchange(pending_, {})); }
         };
         bool read = read_unclosed(ValueReading::Json);
         if (!read) {
@@ -337,9 +331,19 @@ Hy4ToolCallDecoder::Terminal Hy4ToolCallDecoder::finish(bool ended_by_model) {
         read =
             read || !in_block_ ||
             (ended_by_model && !text_.holds_opener(region_) && read_unclosed(ValueReading::First));
+        // Of a turn cut in a later call, the calls that closed before it are whole.
+        std::size_t cut_from = std::string::npos;
+        if (!read && !ended_by_model) {
+            read = read_unclosed(ValueReading::Json, &cut_from) ||
+                   read_unclosed(ValueReading::Arguments, &cut_from);
+        }
+        const bool cut_call = cut_from < region_.size();
+        if (in_block_) { region_.append(std::exchange(pending_, {})); }
+        const std::string_view region = region_;
         if (in_block_ &&
-            text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
-                              {out.content, calls_, diagnostics_}) &&
+            text_.finish_call(read, region.substr(seeded_bytes_), ended_by_model,
+                              {out.content, calls_, diagnostics_},
+                              cut_call ? region.substr(cut_from) : std::string_view{}) &&
             seeded_bytes_ != 0) {
             diagnostics_.forced_call_closed = true;
         }

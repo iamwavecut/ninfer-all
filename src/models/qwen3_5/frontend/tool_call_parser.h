@@ -3,8 +3,10 @@
 #include "ninfer/request.h"
 
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -171,9 +173,10 @@ public:
     // back to `pending`.
     void quote_opener(std::string_view body, std::string& pending, Output out);
     // The turn ended inside that call. Returns whether it is one of the turn's calls; its text
-    // joins the content otherwise.
+    // joins the content otherwise. `unread`: the end of `body` that a cut left behind the calls
+    // read from it, which is text.
     [[nodiscard]] bool finish_call(bool read, std::string_view body, bool ended_by_model,
-                                   Output out);
+                                   Output out, std::string_view unread = {});
     // The turn ended outside a call.
     void finish_text(std::string_view pending, bool ended_by_model, Output out);
     // A message ended or another began: Markdown code ends with its message.
@@ -334,6 +337,43 @@ struct CallReading {
     ValueReading values = ValueReading::Json;
     CallTextEnd end     = CallTextEnd::Block;
 };
+
+// The calls of a block's text, appended to `out`. `read_one(at, first, call, diagnostics)` reads
+// the one at `at`, moves `at` past it and returns its state. `out` stays as it was when a call is
+// unreadable, unless `cut_from` is given: then the calls before it are read, and `*cut_from` is
+// where the text of the one that a cut fell into begins, or the end of the text.
+template <typename ReadOne>
+[[nodiscard]] CallBlockState
+read_call_block(std::string_view region, std::vector<GeneratedToolCall>& out,
+                ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from, ReadOne&& read_one) {
+    std::vector<GeneratedToolCall> calls;
+    ToolCallParseDiagnostics counted = diagnostics;
+    std::size_t at                   = 0;
+    for (;;) {
+        while (at < region.size() && std::isspace(static_cast<unsigned char>(region[at])) != 0) {
+            ++at;
+        }
+        if (at == region.size()) { break; }
+        const std::size_t begin               = at;
+        const ToolCallParseDiagnostics before = counted;
+        GeneratedToolCall call;
+        if (const CallBlockState state = read_one(at, calls.empty(), call, counted);
+            state != CallBlockState::Read) {
+            if (cut_from == nullptr || calls.empty()) { return state; }
+            at      = begin;
+            counted = before;
+            break;
+        }
+        calls.push_back(std::move(call));
+    }
+    if (calls.empty()) { return CallBlockState::Malformed; }
+    if (cut_from != nullptr) { *cut_from = at; }
+    diagnostics = counted;
+    diagnostics.structured_call_count += static_cast<std::uint32_t>(calls.size());
+    out.insert(out.end(), std::make_move_iterator(calls.begin()),
+               std::make_move_iterator(calls.end()));
+    return CallBlockState::Read;
+}
 
 struct ArgumentValueEnd {
     std::size_t at     = 0;

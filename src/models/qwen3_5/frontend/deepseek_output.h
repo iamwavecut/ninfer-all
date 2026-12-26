@@ -88,13 +88,13 @@ private:
 };
 
 // The invokes of a calls block (the text between its markers) as structured calls, appended to
-// `out`; `out` stays as it was when any of them is unreadable. An invoke that has every parameter
-// that its function requires may lack its closing tag (ends_without_tag).
-[[nodiscard]] CallBlockState parse_deepseek_calls(std::string_view region,
-                                                  const ToolCallOutputContract& contract,
-                                                  CallReading reading,
-                                                  std::vector<GeneratedToolCall>& out,
-                                                  ToolCallParseDiagnostics& diagnostics);
+// `out`; `out` stays as it was when any of them is unreadable, unless `cut_from` is given
+// (read_call_block). An invoke that has every parameter that its function requires may lack its
+// closing tag (ends_without_tag).
+[[nodiscard]] CallBlockState
+parse_deepseek_calls(std::string_view region, const ToolCallOutputContract& contract,
+                     CallReading reading, std::vector<GeneratedToolCall>& out,
+                     ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from = nullptr);
 
 // The DSML forms of tool_call_text_format and structured_tool_call_format (tool_call_parser.h),
 // XGrammar structural tags. The first is free text whose calls blocks follow the markup above,

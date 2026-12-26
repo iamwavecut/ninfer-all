@@ -2393,6 +2393,49 @@ int check_quoted_values(const TaggedSyntax& syntax) {
     return failures;
 }
 
+// A turn of two calls, cut at every byte: a call runs once its closing tag stands, and the text of
+// the one that the cut fell into joins the content.
+template <typename Decoder>
+int check_cut_turns(const TaggedSyntax& syntax) {
+    const auto contract = output_contract_for(
+        "write", Json{{"path", {{"type", "string"}}}, {"text", {{"type", "string"}}}});
+    const bool blocks       = !syntax.block_open.empty();
+    const std::string whole = syntax.call({{"path", "p"}, {"text", "t"}});
+    const std::string call =
+        blocks ? whole.substr(syntax.block_open.size(),
+                              whole.size() - syntax.block_open.size() - syntax.block_close.size())
+               : whole;
+    const std::string turn = syntax.block_open + call + call + (blocks ? syntax.block_close : "");
+    // Where the closing tags of the two calls end; white space behind one is no part of it.
+    const std::size_t tail  = call.size() - 1 - call.find_last_not_of('\n');
+    const std::size_t first = syntax.block_open.size() + call.size() - tail;
+    int failures            = 0;
+    for (std::size_t size = 0; size <= turn.size(); ++size) {
+        const std::size_t calls = size < first ? 0 : size < first + call.size() ? 1 : 2;
+        const std::string text  = turn.substr(0, size);
+        Decoder decoder(contract);
+        std::string content = decoder.feed(text);
+        const auto terminal = decoder.finish(false);
+        content += terminal.content;
+        const std::size_t begin = syntax.block_open.size() + calls * call.size();
+        std::string left        = size > begin ? text.substr(begin) : "";
+        if (blocks && (calls == 2 || syntax.block_close.starts_with(left))) { left.clear(); }
+        const std::string expected = calls == 0     ? text
+                                     : left.empty() ? ""
+                                                    : syntax.block_open + left;
+        // The opener of a block takes the white space behind it along.
+        const auto bare = [](std::string value) {
+            std::erase(value, '\n');
+            return value;
+        };
+        failures += check(terminal.tool_calls.size() == calls && bare(content) == bare(expected),
+                          syntax.name + ", a turn cut to \"" + text +
+                              "\": " + std::to_string(terminal.tool_calls.size()) +
+                              " calls and \"" + content + "\"");
+    }
+    return failures;
+}
+
 // A number that a 64-bit integer or a double cannot hold keeps its digits in every family's calls.
 template <class Decoder>
 int check_wide_numbers(const char* name, const std::string& call, const std::string& arguments) {
@@ -2548,8 +2591,13 @@ int test_foreign_calls() {
     return failures;
 }
 
-int test_quoted_values_of_tagged_syntaxes() {
-    return check_quoted_values<fi::FlintToolCallDecoder>(
+template <typename Decoder>
+int check_tagged_syntax(const TaggedSyntax& syntax) {
+    return check_quoted_values<Decoder>(syntax) + check_cut_turns<Decoder>(syntax);
+}
+
+int test_tagged_syntaxes() {
+    return check_tagged_syntax<fi::FlintToolCallDecoder>(
                {.name        = "Flint",
                 .call_open   = std::string(fi::kFlintCallOpen),
                 .key_open    = std::string(fi::kFlintKeyOpen),
@@ -2557,7 +2605,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .value_open  = std::string(fi::kFlintValueOpen),
                 .value_close = std::string(fi::kFlintValueClose),
                 .block_close = std::string(fi::kFlintCallClose)}) +
-           check_quoted_values<fi::Hy4ToolCallDecoder>(
+           check_tagged_syntax<fi::Hy4ToolCallDecoder>(
                {.name        = "Hy4",
                 .block_open  = std::string(fi::kHy4CallsOpen),
                 .call_open   = std::string(fi::kHy4CallOpen),
@@ -2567,7 +2615,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .value_close = std::string(fi::kHy4ValueClose),
                 .call_close  = std::string(fi::kHy4CallClose),
                 .block_close = std::string(fi::kHy4CallsClose)}) +
-           check_quoted_values<fi::DeepSeekToolCallDecoder>(
+           check_tagged_syntax<fi::DeepSeekToolCallDecoder>(
                {.name        = "DeepSeek",
                 .block_open  = std::string(fi::kDeepSeekCallsOpen) + "\n",
                 .call_open   = std::string(fi::kDeepSeekInvokeOpen),
@@ -2578,7 +2626,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .value_close = std::string(fi::kDeepSeekParameterClose),
                 .call_close  = "\n" + std::string(fi::kDeepSeekInvokeClose) + "\n",
                 .block_close = std::string(fi::kDeepSeekCallsClose)}) +
-           check_quoted_values<fi::MuseToolCallDecoder>(
+           check_tagged_syntax<fi::MuseToolCallDecoder>(
                {.name        = "Muse",
                 .block_open  = std::string(fi::kMuseCallsOpen) + "\n",
                 .call_open   = std::string(fi::kMuseInvokeOpen),
@@ -2812,7 +2860,7 @@ int main() {
     int failures = 0;
     failures += test_code_quotes_of_every_dialect();
     failures += test_open_example_before_a_call();
-    failures += test_quoted_values_of_tagged_syntaxes();
+    failures += test_tagged_syntaxes();
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_constrained_tool_envelope();
     failures += test_strict_tool_arguments();

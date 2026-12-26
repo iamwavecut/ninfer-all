@@ -131,8 +131,6 @@ CallBlockState parse_flint_calls(std::string_view region, std::string_view force
             parse_one_call(region, at, calls.empty() ? forced : std::string_view{}, !calls.empty(),
                            contract, reading, call, counted);
         if (state != CallBlockState::Read) { return state; }
-        // The next call's name or arguments may be cut.
-        if (reading.end == CallTextEnd::Cut && !calls.empty()) { return CallBlockState::Malformed; }
         calls.push_back(std::move(call));
         if (at == region.size()) { break; }
         at += kFlintCallOpen.size();
@@ -208,12 +206,11 @@ FlintToolCallDecoder::Terminal FlintToolCallDecoder::finish(bool ended_by_model)
     Terminal out;
     if (in_call_) {
         region_.append(std::exchange(pending_, {}));
-        // A turn cut inside a call's name leaves the beginning of another name.
+        // A turn cut inside a call leaves the beginning of its name or a part of its arguments,
+        // also where the last of them has its closing tag.
         const auto read_unclosed = [&](ValueReading values) {
-            return (seeded_bytes_ != 0 || ended_by_model ||
-                    region_.find(kFlintKeyOpen) != std::string::npos) &&
-                   read_region({values, ended_by_model ? CallTextEnd::Message
-                                                       : CallTextEnd::Cut}) == CallBlockState::Read;
+            return ended_by_model &&
+                   read_region({values, CallTextEnd::Message}) == CallBlockState::Read;
         };
         // No quote after all: the text is read again from the call that a closing marker left open.
         const auto read_again = [&](ValueReading values) {

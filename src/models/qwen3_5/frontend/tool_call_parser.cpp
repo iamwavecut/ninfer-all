@@ -1615,7 +1615,8 @@ void CallText::quote_opener(std::string_view body, std::string& pending, Output 
     pending.insert(0, body);
 }
 
-bool CallText::finish_call(bool read, std::string_view body, bool ended_by_model, Output out) {
+bool CallText::finish_call(bool read, std::string_view body, bool ended_by_model, Output out,
+                           std::string_view unread) {
     if (read && ended_by_model && (!in_code_ || names_functions(out))) {
         settle();
         return true;
@@ -1626,10 +1627,10 @@ bool CallText::finish_call(bool read, std::string_view body, bool ended_by_model
         publish(body, out);
         return false;
     }
-    if (read) { return true; }
+    if (read && unread.empty()) { return true; }
     out.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-    out.content.append(opener_).append(body);
-    return false;
+    out.content.append(opener_).append(read ? unread : body);
+    return read;
 }
 
 void CallText::finish_text(std::string_view pending, bool ended_by_model, Output out) {
@@ -1939,7 +1940,11 @@ std::optional<ArgumentValueEnd> find_argument_value_end(std::string_view text, s
         if (call_close.empty()) { return false; }
         pos += call_close.size();
         skip_format_whitespace(text, pos);
-        return pos == text.size() || !tag_at(pos, tags.call_open).empty();
+        return pos == text.size() || !tag_at(pos, tags.call_open).empty() ||
+               (reading.end == CallTextEnd::Cut &&
+                std::any_of(
+                    tags.call_open.begin(), tags.call_open.end(),
+                    [&](std::string_view tag) { return tag.starts_with(text.substr(pos)); }));
     };
     std::size_t depth = 1;
     std::size_t open  = quotes ? next_open(at) : std::string_view::npos;
