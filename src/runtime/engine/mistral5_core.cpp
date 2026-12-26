@@ -172,7 +172,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         // Every sequence's recurrent state, its checkpoint and the one a banned word returns to,
         // the branches' and a verification's.
         const std::uint64_t states = options.max_concurrency * (options.structured_output ? 3 : 2) +
-                                     1 + (mtp || spec.lookup_ngram ? 8 : 0);
+                                     1 + (mtp || spec.lookup_ngram ? 15 : 0);
         // Images: the tower's activations and, streamed, two blocks' matrices at a time.
         const std::string tower = "vision/vision_encoder/transformer/layers/";
         std::uint64_t vision    = 0;
@@ -276,7 +276,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
-    run.lookup_tokens = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+    run.lookup_tokens = lookup_widths(spec, 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                       "Mistral 5")
                             .rows;
     // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
