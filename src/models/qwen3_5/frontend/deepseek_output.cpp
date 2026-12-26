@@ -184,24 +184,12 @@ DeepSeekMarkers DeepSeekMarkers::from(const Tokenizer& tokenizer) {
 
 CallBlockState parse_deepseek_calls(std::string_view region, const ToolCallOutputContract& contract,
                                     CallReading reading, std::vector<GeneratedToolCall>& out,
-                                    ToolCallParseDiagnostics& diagnostics) {
-    std::vector<GeneratedToolCall> calls;
-    ToolCallParseDiagnostics counted = diagnostics;
-    std::size_t at                   = 0;
-    for (;;) {
-        skip_space(region, at);
-        if (at == region.size()) { break; }
-        GeneratedToolCall call;
-        const CallBlockState state = parse_invoke(region, at, contract, reading, call, counted);
-        if (state != CallBlockState::Read) { return state; }
-        calls.push_back(std::move(call));
-    }
-    if (calls.empty()) { return CallBlockState::Malformed; }
-    diagnostics = counted;
-    diagnostics.structured_call_count += static_cast<std::uint32_t>(calls.size());
-    out.insert(out.end(), std::make_move_iterator(calls.begin()),
-               std::make_move_iterator(calls.end()));
-    return CallBlockState::Read;
+                                    ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from) {
+    return read_call_block(
+        region, out, diagnostics, cut_from,
+        [&](std::size_t& at, bool, GeneratedToolCall& call, ToolCallParseDiagnostics& counted) {
+            return parse_invoke(region, at, contract, reading, call, counted);
+        });
 }
 
 DeepSeekToolCallDecoder::DeepSeekToolCallDecoder(
@@ -264,13 +252,14 @@ std::string DeepSeekToolCallDecoder::feed(std::string_view text) {
 DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
     if (in_block_) {
-        const auto read_region = [&](ValueReading values) {
+        const auto read_region = [&](ValueReading values, std::size_t* cut_from = nullptr) {
             return parse_deepseek_calls(
                        region_, *contract_,
                        {values, ended_by_model ? CallTextEnd::Message : CallTextEnd::Cut}, calls_,
-                       diagnostics_) == CallBlockState::Read;
+                       diagnostics_, cut_from) == CallBlockState::Read;
         };
-        region_.append(std::exchange(pending_, {}));
+        // After a cut, `pending_` begins the block's closing tag and is no text of its calls.
+        if (ended_by_model) { region_.append(std::exchange(pending_, {})); }
         // No quote after all: the text is read again from the block that a closing marker left
         // open.
         const auto read_again = [&](ValueReading values) {
@@ -279,7 +268,7 @@ DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish(bool ended_by_
             holds_close_ = false;
             values_      = values;
             out.content.append(feed(text));
-            if (in_block_) { region_.append(std::exchange(pending_, {})); }
+            if (in_block_ && ended_by_model) { region_.append(std::exchange(pending_, {})); }
         };
         bool read = read_region(ValueReading::Json);
         if (!read) {
@@ -289,12 +278,22 @@ DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish(bool ended_by_
         if (!read && holds_close_ && ended_by_model) { read_again(ValueReading::First); }
         read = read || !in_block_ ||
                (ended_by_model && !text_.holds_opener(region_) && read_region(ValueReading::First));
+        // Of a turn cut in a later call, the calls that closed before it are whole.
+        std::size_t cut_from = std::string::npos;
+        if (!read && !ended_by_model) {
+            read = read_region(ValueReading::Json, &cut_from) ||
+                   read_region(ValueReading::Arguments, &cut_from);
+        }
+        const bool cut_call = cut_from < region_.size();
+        if (in_block_) { region_.append(std::exchange(pending_, {})); }
+        const std::string_view region = region_;
         // A turn that ends after its last invoke is a complete block missing only its closing
-        // marker. Supplying that marker invents no argument byte; anything less complete does
+        // marker. Supplying that marker invents no argument byte; a less complete invoke does
         // not parse and stays text.
         if (in_block_ &&
-            text_.finish_call(read, std::string_view(region_).substr(seeded_bytes_), ended_by_model,
-                              {out.content, calls_, diagnostics_}) &&
+            text_.finish_call(read, region.substr(seeded_bytes_), ended_by_model,
+                              {out.content, calls_, diagnostics_},
+                              cut_call ? region.substr(cut_from) : std::string_view{}) &&
             seeded_bytes_ != 0) {
             diagnostics_.forced_call_closed = true;
         }

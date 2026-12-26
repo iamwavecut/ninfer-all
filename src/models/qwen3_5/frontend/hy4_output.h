@@ -44,12 +44,13 @@ struct Hy4Markers {
 // Parse one or more `<tool_call:opensource>...</tool_call:opensource>` inside a calls block;
 // malformed when unreadable, or when `forced` (empty for none) is not the first call's function.
 // A call that has every argument that its function requires may lack its closing tag
-// (ends_without_tag).
+// (ends_without_tag). `cut_from`: read_call_block.
 [[nodiscard]] CallBlockState parse_hy4_calls(std::string_view region, std::string_view forced,
                                              const ToolCallOutputContract& contract,
                                              CallReading reading,
                                              std::vector<GeneratedToolCall>& out,
-                                             ToolCallParseDiagnostics& diagnostics);
+                                             ToolCallParseDiagnostics& diagnostics,
+                                             std::size_t* cut_from = nullptr);
 
 // The calls block a structured final response may give instead (an XGrammar structural tag), or the
 // rest of the block a forced call opened, from its name or its first argument's key on. Each
@@ -79,7 +80,8 @@ private:
     // The function of the block's first call when the prompt opened it, else empty.
     [[nodiscard]] std::string_view forced_name() const noexcept;
     // Reads `region` as a block's calls into calls_.
-    [[nodiscard]] CallBlockState read_region(std::string_view region, CallReading reading);
+    [[nodiscard]] CallBlockState read_region(std::string_view region, CallReading reading,
+                                             std::size_t* cut_from = nullptr);
     // Whether the turn ended inside a forced call that lacks no more than its closing tag.
     [[nodiscard]] bool forced_call_lacks_close() const noexcept;
 

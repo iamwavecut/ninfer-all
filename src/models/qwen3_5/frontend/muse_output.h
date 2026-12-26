@@ -95,11 +95,13 @@ enum class MuseBlock : std::uint8_t { None, Header, Reasoning, Content, Call };
 // is anything else; `forced` names the function the prompt opened, which the first invoke has to
 // name. An invoke that has every parameter that its function requires may lack its closing tag
 // (ends_without_tag), and a tag the colon of its name (`</atemparameter>`), slips of the model.
+// `cut_from`: read_call_block.
 [[nodiscard]] CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
                                               const ToolCallOutputContract& contract,
                                               CallReading reading,
                                               std::vector<GeneratedToolCall>& out,
-                                              ToolCallParseDiagnostics& diagnostics);
+                                              ToolCallParseDiagnostics& diagnostics,
+                                              std::size_t* cut_from = nullptr);
 
 // Grammars of Muse Glimmer's calls, XGrammar structural-tag formats over the turn's text, its
 // message markers included. Every `<atem:function_calls>` block that opens a message holds invokes
@@ -151,7 +153,8 @@ public:
 
 private:
     // Reads `body` as a block's calls into calls_.
-    [[nodiscard]] CallBlockState read_block(std::string_view body, CallReading reading);
+    [[nodiscard]] CallBlockState read_block(std::string_view body, CallReading reading,
+                                            std::size_t* cut_from = nullptr);
     // The turn or the message ended inside a call: reads it, or adds its text to `content`.
     void end_call(bool ended_by_model, std::string& content);
 
