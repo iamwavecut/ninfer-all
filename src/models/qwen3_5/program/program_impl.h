@@ -12,6 +12,7 @@
 #include "core/gdn_replay_records.h"
 #include "core/host_kv_arena.h"
 #include "core/kv_expert_loan.h"
+#include "core/workspace_expert_loan.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
@@ -814,6 +815,11 @@ public:
     void release_device_state_backing();
     // Loans the free KV pages no reservation needs to the elastic expert cache (KvExpertLoan).
     void lend_kv_to_experts();
+    // The workspace of prompt steps wider than one piece, which the elastic expert cache holds
+    // while no request has such a step left (WorkspaceExpertLoan). take_wide_workspace is false
+    // when it cannot come back: the step then takes one piece.
+    void lend_wide_workspace();
+    [[nodiscard]] bool take_wide_workspace();
     void restore_device_state_backing();
     [[nodiscard]] bool has_context_transaction() const noexcept;
     // True while this sequence waits for a media item submitted to a concurrent overlay window:
@@ -1031,6 +1037,9 @@ public:
         bool enabled = false;
     };
     SuspendableStorage suspendable;
+    // Behind workspace_storage where wide prompt steps share their part of it with the expert
+    // cache.
+    std::optional<GrowableRegion> workspace_region;
     DeviceArena persistent;
     // Pipeline stages only: the persistent state of each further device -- its layers' KV planes,
     // block-table copy and recurrent state -- allocated in that device's own memory.
@@ -1117,6 +1126,7 @@ public:
     // One device with host or disk experts: free KV pages fund the elastic expert cache. Declared
     // after the arena, the decoder's pools and the experts, whose recall hooks it clears first.
     std::unique_ptr<KvExpertLoan> kv_expert_loan;
+    std::unique_ptr<WorkspaceExpertLoan> wide_workspace;
     DecodeGraphFamily ordinary_graphs;
     DecodeGraphFamily mtp_graphs;
     DecodeGraphFamily dflash_graphs;

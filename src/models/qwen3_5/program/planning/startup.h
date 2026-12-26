@@ -75,7 +75,8 @@ struct PersistentLayout {
     std::vector<GdnReplayRecordLayout> extra_replay_records;
     std::optional<DFlashPersistentLayout> dflash;
     qwen3_5::RoundStateLayout round;
-    TensorLayout prefill_hidden;
+    // Empty with prompt chunks of several pieces (WorkspacePlan::hidden_offset).
+    std::optional<TensorLayout> prefill_hidden;
     std::optional<TensorLayout> score_hidden;
     std::optional<TensorLayout> token_counts;
     std::optional<TensorLayout> sampling_config;
@@ -121,6 +122,13 @@ struct WorkspacePlan {
     // EngineOptions::prompt_logprobs: one tile of logits and the head's scratch.
     std::size_t prompt_score     = 0;
     std::size_t general_capacity = 0;
+    // With prompt chunks of several pieces: what every pass but a wider step than one piece needs
+    // of the general region, and the final hidden states of a chunk, past everything else (in the
+    // persistent plan without such chunks). 0 without them.
+    std::size_t piece_capacity  = 0;
+    std::size_t hidden_offset   = 0;
+    std::size_t hidden_bytes    = 0;
+    std::int32_t hidden_columns = 0;
     // Resident: folded into capacity after the general region. Overlay: the per-window encode
     // plan, borrowed per item, and nothing but the MTP bridge column lives in this workspace.
     std::optional<VisionWorkspacePlan> vision;

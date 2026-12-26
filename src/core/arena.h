@@ -55,6 +55,9 @@ public:
     Tensor alloc(DType dtype, std::initializer_list<std::int32_t> shape, std::size_t align = 256);
     [[nodiscard]] Scope scope() noexcept;
     void reset() noexcept;
+    // An arena of one device over the first `bytes` of its storage from here on: the rest is
+    // someone else's for now. Outside every scope.
+    void set_capacity(std::size_t bytes);
 
     void* base() const noexcept;
     std::size_t used() const noexcept;

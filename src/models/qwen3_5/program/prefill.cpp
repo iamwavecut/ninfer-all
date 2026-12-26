@@ -1492,6 +1492,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 (!staged.vision || (pieces && max_tokens % shared_pass_columns == 0))) {
                 nominal = std::min(nominal, max_tokens);
             }
+            if (pieces && nominal > shared_pass_columns && !take_wide_workspace()) {
+                nominal = shared_pass_columns;
+            }
             if (pieces) {
                 schedule_state.piece_origin = staged.cursor;
                 hybrid_settle_taps(sequence, staged.cursor, nominal,

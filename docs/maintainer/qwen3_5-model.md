@@ -361,8 +361,12 @@ text nor what a later turn resumes from depends on the width of the steps. Where
 step outnumber the device's slots, the step ends with an earlier piece and goes on from there once
 they are in host memory. The last layer appends only its K/V rows in every piece whose final hidden
 states nothing reads. One request on one device
-takes chunks of 16384 where the context asked for and the banks of whole layers still fit. Its steps
-hold the pieces that run in about six seconds, or, where the experts' copies or reads alone take
+takes chunks of 16384 where the context asked for and the banks of whole layers still fit. What only
+such steps use, the residual and final hidden states behind the first 4096 rows, lies at the end of
+the workspace region: while no step of several pieces is left, the expert cache holds its granules
+(`core/workspace_expert_loan`), and the next such step takes them back or, where another process took
+the memory, runs one piece. Its steps
+hold the pieces that the steps before predict to run in six seconds, or, where the experts' copies or reads alone take
 most of that, as many as at most double their time (`PromptStepPacing`): a cancellation waits for one
 step, and a tail shorter than the experts a layer has for each one a token takes (32 for 8 of 256)
 runs in a step of its own, since a narrow call has few expert misses to share with the piece before

@@ -426,9 +426,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .loop_columns = (parameters.text.loop && parameters.text.loop->contrasts())
                                          ? static_cast<std::uint32_t>(stage_boundary_columns(plan))
                                          : 0U});
-    out.prefill_hidden =
-        add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
-                   "step prefill hidden");
+    if (plan.prompt_piece == 0) {
+        out.prefill_hidden = add_tensor(builder, DType::BF16,
+                                        {dimension(config.hidden_size), effective_prefill_chunk},
+                                        "step prefill hidden");
+    }
     if (plan.causal_scoring) {
         const auto tile = static_cast<std::int32_t>(
             causal_score_tile(execution::target_logits_dtype(parameters.text.output_head)));
@@ -522,12 +524,12 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     return out;
 }
 
-WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
+WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t prefill_chunk) {
     const auto& parameters   = *plan.parameters;
     const auto& config       = parameters.model.config().text;
     const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
 
-    const std::uint32_t chunk_u32 = std::min(plan.prefill_chunk, plan.capacity);
+    const std::uint32_t chunk_u32 = std::min(prefill_chunk, plan.capacity);
     if (chunk_u32 == 0 ||
         chunk_u32 > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         widest_verify_window(plan) >=
@@ -1873,7 +1875,25 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                   impl->persistent.state_images.host.image_bytes,
                                   impl->persistent.host_kv_text_page_stride);
     }
-    impl->workspace           = build_workspace_plan(*impl);
+    impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk);
+    if (impl->prompt_piece != 0) {
+        const WorkspacePlan narrow     = build_workspace_plan(*impl, impl->prompt_piece);
+        impl->workspace.piece_capacity = std::max(
+            narrow.general_capacity, impl->workspace.vision && impl->workspace.vision_resident
+                                         ? impl->workspace.vision->encode_peak_bytes
+                                         : 0U);
+        WorkspacePlan& workspace = impl->workspace;
+        workspace.hidden_columns =
+            static_cast<std::int32_t>(std::min(impl->prefill_chunk, impl->capacity));
+        workspace.hidden_bytes = checked_mul(
+            checked_mul(static_cast<std::size_t>(impl->parameters->model.config().text.hidden_size),
+                        2, "prefill hidden column"),
+            static_cast<std::size_t>(workspace.hidden_columns), "prefill hidden");
+        workspace.hidden_offset =
+            checked_add(workspace.capacity, 255, "prefill hidden offset") & ~std::size_t{255};
+        workspace.capacity =
+            checked_add(workspace.hidden_offset, workspace.hidden_bytes, "prefill hidden extent");
+    }
     if (impl->use_cuda_graph) {
         // Definitions remain per execution profile, but only one executable is instantiated for
         // each reachable node-topology class. These bounds cover the largest profile installed in

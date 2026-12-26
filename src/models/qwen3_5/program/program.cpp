@@ -488,6 +488,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence,
     if (impl_->experts) { impl_->experts->check(); }
     auto result = impl_->advance_prefill(sequence, failed_timing, max_tokens, proceed);
     if (impl_->experts) { impl_->experts->check(); }
+    impl_->lend_wide_workspace();
     return result;
 }
 
@@ -612,6 +613,8 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences,
                              std::span<const runtime::RoundBudget> budgets,
                              runtime::ExecutionTiming* failed_timing) {
     if (impl_->experts) { impl_->experts->check(); }
+    // Behind an aborted prompt; a finished one has done it.
+    impl_->lend_wide_workspace();
     auto result = impl_->decode(sequences, budgets, failed_timing);
     if (impl_->experts) { impl_->experts->check(); }
     return result;

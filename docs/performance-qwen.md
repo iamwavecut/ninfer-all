@@ -691,34 +691,48 @@ With experts in host memory or files a prompt step brings every expert that its 
 the GPU once, so the same transfer serves more tokens in a wider step. One request on one GPU takes
 steps of up to 16,384 tokens, which each layer runs in pieces of 4,096 (`--prefill-chunk`, [how it
 works](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#routed-expert-residency)).
-Qwen3.6-35B-A3B, the official `groupwise-int` artifact, `ninfer-serve --max-concurrency 1
---max-context 70000`, the default MTP drafts, greedy answers of 128 tokens after prompts of 4,519 and
-69,931 tokens, December 26, 2026; `--prefill-chunk 4096` → the default, first token in seconds and
-decode in tok/s after each prompt:
+Qwen3.6-35B-A3B, `ninfer-serve --max-concurrency 1 --max-context 70000`, the default MTP drafts,
+greedy answers of 128 tokens after prompts of 4,519 and 69,931 tokens, December 26, 2026; the engine
+before with its steps of 4,096 → the default, first token in seconds and decode in tok/s after each
+prompt:
 
-| GPU, experts, expert cache | First token, 4,519 | First token, 69,931 | Decode, 4,519 | Decode, 69,931 |
+| GPU, artifact, experts, expert cache | First token, 4,519 | First token, 69,931 | Decode, 4,519 | Decode, 69,931 |
 |---|---:|---:|---:|---:|
-| RTX 3070 8 GB, PCIe 3.0, host, automatic | 2.88 → 1.94 s | 40.51 → 26.24 s | 53.5 → 55.4 | 39.0 → 37.1 |
-| RTX 3070 8 GB, PCIe 3.0, disk, automatic | 2.84 → 1.96 s | 39.72 → 25.88 s | 28.5 → 26.5 | 19.9 → 19.5 |
-| RTX 3060 12 GB, host, automatic | 1.67 → 1.53 s | 40.42 → 40.27 s | 103.4 → 101.9 | 79.3 → 81.6 |
-| RTX 3060 12 GB, disk, automatic | 2.12 → 1.73 s | 41.41 → 41.27 s | 45.1 → 44.0 | 28.9 → 27.4 |
-| RTX 5080 16 GB, host, automatic | 0.39 → 0.33 s | 8.74 → 8.68 s | 329.5 → 335.1 | 232.9 → 240.4 |
-| RTX 5080 16 GB, host, 3 GiB | 0.53 → 0.35 s | 9.43 → 8.69 s | 194.0 → 195.3 | 147.5 → 152.2 |
-| RTX 5080 16 GB, disk, 3 GiB | 0.85 → 0.51 s | 11.86 → 9.02 s | 88.9 → 98.3 | 72.5 → 75.2 |
+| RTX 3060 12 GB, `groupwise-int`, host, automatic (2) | 1.68 → 1.55 s | 40.48 → 40.39 s | 102.2 → 101.3 | 81.2 → 81.5 |
+| RTX 3060 12 GB, `groupwise-int`, disk, automatic | 2.10 → 1.70 s | 40.89 → 41.01 s | 46.9 → 46.9 | 31.1 → 30.1 |
+| RTX 5080 16 GB, `groupwise-int`, host, automatic (2) | 0.39 → 0.34 s | 8.79 → 8.71 s | 336.8 → 333.1 | 239.7 → 238.1 |
+| RTX 5080 16 GB, `groupwise-int`, host, 3 GiB (2) | 0.53 → 0.35 s | 9.46 → 8.68 s | 194.8 → 190.9 | 145.2 → 164.7 |
+| RTX 5080 16 GB, `groupwise-int`, disk, 3 GiB (2) | 0.85 → 0.52 s | 11.89 → 8.91 s | 94.7 → 95.1 | 71.6 → 85.5 |
+| RTX 5080 16 GB, NVFP4, host, automatic (2) | 0.34 → 0.26 s | 7.90 → 7.37 s | 293.6 → 295.5 | 209.2 → 212.2 |
+| RTX 5080 16 GB, NVFP4, host, 3 GiB (2) | 0.53 → 0.33 s | 9.04 → 7.33 s | 147.2 → 149.1 | 111.5 → 136.1 |
+| RTX 5080 16 GB, NVFP4, disk, 3 GiB (2) | 0.85 → 0.53 s | 11.82 → 7.66 s | 81.6 → 82.9 | 57.3 → 72.3 |
 
-Every answer has the same token ids with both steps; without drafts, so do the log probabilities of
-prompts of 9,000 to 40,000 tokens. The gain is that of the transfer: it is largest where the expert
-cache is small, the bus is slow or the experts come from a drive, and small where the GPU's own
-arithmetic takes most of the step (the RTX 3060) or most experts are on the card already. Of the
-decode speeds, one run each, the median moves by 1%, and the experts of a drive on the two smaller
-cards lose 2 to 4% over the three prompts of a run: the step's longer rows take 96 MiB that the
-expert cache holds with steps of 4,096.
+Rows marked (2) are the mean of two runs, the others one run. Without drafts and with the automatic
+cache, two runs each: 0.36 → 0.32 s and 8.24 → 8.18 s on the RTX 5080, 1.60 → 1.49 s and
+38.00 → 37.90 s on the RTX 3060, decode within 1%. An RTX 3070 with 8 GB, limited to 210 of its 220 W
+and therefore not in the table, two runs each: 1.88 → 1.49 s and 35.11 → 29.04 s with host experts,
+3.29 → 2.34 s and 50.26 → 36.28 s with a drive's, decode 0 to 1% slower. Every answer has the same
+token ids with both steps; so do, on the RTX 5080, the log probabilities of prompts of 9,000 to 40,000
+tokens, of a chat's second turn and of prompts with three images.
+
+The gain is that of the transfer: it is largest where the expert cache is small, the bus is slow or
+the experts come from a drive, and small where the GPU's own arithmetic takes most of the step (the
+RTX 3060) or most experts are on the card already. The longer rows of a wide step take 96 MiB; between
+prompts the automatic expert cache holds them, and decode with it stays within 1.5%. With 3 GiB of
+cache the 128 tokens after a prompt of 4,501 came at 178.2 tok/s against 184.9 (`groupwise-int`, host),
+27 ms more after a first token that came 180 ms earlier.
+
+An explicit cache size kept less than it said during long prompts: the memory that free KV pages had
+lent came back out of the expert cache, although it lay free. The cache now stays whole, which is the
+decode gain after 69,931 tokens in the rows with 3 GiB: with steps of 4,096 it alone gives 167.8 and
+135.7 tok/s with host experts.
 
 A prompt that ends fewer than 32 tokens behind a whole piece reads them in a step of its own, as
 before. An edited turn resumes from the same snapshots of the history. Where the longer rows would
 cost the expert cache a bank of a whole layer, or push the context asked for off the card, the engine
-keeps 4,096. It holds a step to about six seconds, so a cancelled request waits for the end of one
-step.
+keeps 4,096. A cancelled request waits for the end of a step. The engine aims at six seconds a step
+from the times of the steps before; on the RTX 3060, whose steps grow slower along a prompt, the
+longest of the 69,931 tokens took 9.9 s; its steps of 4,096 take 2.2 s on average.
 
 ### Up to 64 requests with host experts
 

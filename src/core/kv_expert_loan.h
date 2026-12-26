@@ -20,7 +20,8 @@ namespace ninfer {
 class KvExpertLoan {
 public:
     // The elastic expert cache: grow takes free device memory and returns the bytes it took;
-    // shrink gives back at least `bytes` and returns the bytes it freed.
+    // shrink frees what `bytes` need beyond the free device memory (an explicit cache size or one
+    // that holds every expert leaves lent memory free) and returns the bytes it freed.
     struct Cache {
         std::function<std::uint64_t()> grow;
         std::function<std::uint64_t(std::uint64_t bytes)> shrink;

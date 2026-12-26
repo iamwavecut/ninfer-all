@@ -167,9 +167,10 @@ std::uint64_t NativeExpertRuntime::grow_cache() {
     if (!elastic_ || !ranks_.front()) { throw std::logic_error("native expert cache is not elastic"); }
     return ranks_.front()->grow_cache();
 }
-std::uint64_t NativeExpertRuntime::shrink_cache(std::uint64_t bytes) {
+
+std::uint64_t NativeExpertRuntime::give_way(std::uint64_t bytes) {
     if (!elastic_ || !ranks_.front()) { throw std::logic_error("native expert cache is not elastic"); }
-    return ranks_.front()->shrink_cache(bytes);
+    return ranks_.front()->give_way(bytes);
 }
 void NativeExpertRuntime::set_keep_free_bytes(std::uint64_t bytes) {
     for (const auto& rank : ranks_) { if (rank) { rank->set_keep_free_bytes(bytes); } }

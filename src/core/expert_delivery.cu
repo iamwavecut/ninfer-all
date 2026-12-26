@@ -2954,6 +2954,16 @@ std::uint64_t ExpertDelivery::shrink_cache(std::uint64_t bytes) {
     return p.shrink(bytes);
 }
 
+std::uint64_t ExpertDelivery::give_way(std::uint64_t bytes) {
+    std::uint64_t room = 0;
+    {
+        DeviceBinding bind(impl_->rank.device);
+        std::lock_guard lock(impl_->mutex);
+        room = impl_->device_room().available(impl_->options.keep_free_bytes);
+    }
+    return room < bytes ? shrink_cache(bytes - room) : 0;
+}
+
 std::uint64_t ExpertDelivery::make_room(std::uint64_t bytes) {
     auto& p = *impl_;
     if (!p.options.elastic) { throw std::logic_error("expert delivery: the cache is not elastic"); }

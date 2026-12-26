@@ -64,12 +64,14 @@ public:
     void release_device_backing();
     void restore_device_backing();
     [[nodiscard]] std::uint64_t device_backing_bytes() const noexcept;
+
     // One device with virtual memory management: the cache grows into free device memory beyond
     // the bytes set_keep_free_bytes keeps and gives memory back (ExpertDelivery::grow_cache,
-    // shrink_cache), so free KV pages can fund it (core/kv_expert_loan.h).
+    // give_way), so memory that is idle for a while can fund it (core/kv_expert_loan.h,
+    // core/workspace_expert_loan.h).
     [[nodiscard]] bool elastic() const noexcept { return elastic_; }
     std::uint64_t grow_cache();
-    std::uint64_t shrink_cache(std::uint64_t bytes);
+    std::uint64_t give_way(std::uint64_t bytes);
     void set_keep_free_bytes(std::uint64_t bytes);
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else empty.
     [[nodiscard]] std::string cpu_description() const;
