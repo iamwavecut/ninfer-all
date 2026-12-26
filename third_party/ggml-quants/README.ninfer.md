@@ -51,7 +51,10 @@ The combine-loop barrier in `fattn-mma-f16.cuh` includes the exact condition fro
 For a span of more than 4,096 live key slots, NInfer uses a second instantiation of the
 tensor-core kernel. Each tile still computes its probability and value product in half precision.
 Across key tiles, the running numerator and its softmax rescaling use FP32. Similar keys can
-otherwise saturate the half sum or make it infinite before the final division. Before the
+otherwise saturate the half sum or make it infinite before the final division. At head width 512
+with 64 query columns a tile (Ampere and later), each warp of this kernel takes 8 columns instead of
+16. The FP32 sums then take 128 registers of a thread instead of 256. With 16 columns the compiler
+kept them in memory, and the kernel took 4.5 times as long on an RTX 3060. Before the
 half-precision exchange between warps, each partial sum with mass greater than one divides
 both numerator and denominator by that mass and adds its logarithm to the local maximum.
 This preserves the relative weight of the partial result in both the warp and stream-k reductions.
