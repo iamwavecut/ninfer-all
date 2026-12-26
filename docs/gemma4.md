@@ -818,8 +818,10 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   its warmest experts, moved by device copies into the slots that stay, and the others leave. A
   reset sequence's rows go back to the device, and the cache takes what is free beyond 256 MiB of
   headroom for the next positions. Startup still checks that every sequence's whole context fits
-  beside the layer banks, so a context never runs out of memory: the cache can shrink to no slots.
-  An explicit `--expert-cache-mib` and device experts keep the whole KV allocated.
+  beside one layer bank, so a context never runs out of memory: where the slots hold less than the
+  next positions need, the second bank goes, and what it frees beyond them stays in slots. Prompt
+  chunks share the bank that stays until enough memory is free again for the cache to take the
+  second one back. An explicit `--expert-cache-mib` and device experts keep the whole KV allocated.
 
 On an RTX 4090 (450 W, PCIe 4.0 x16, CUDA 12.8) with the QAT artifact, host experts, four sequences
 of 131,072 positions and three drafts a round, 2026-10-20: commit `5ed86dff9`, which reserves every

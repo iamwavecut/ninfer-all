@@ -56,23 +56,25 @@ the executor can replay either slot order. Each request keeps its own rollback s
 Other batch shapes and batches with active LoRA scales use individual kernel launches.
 Limiting capture to the first two slots bounds startup memory as concurrency grows.
 
-The device also keeps 320 MiB free for the CUDA graphs that the run captures
-(256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
-families with an executor of their own do, and with growing rows another 256 MiB for their next
-pages; a start that cannot keep it reports the memory it lacks. The cache starts with the experts that a recorded
-[routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes; Nano's halves every expert's count each
-four decode passes. `--expert-dma-share auto` (the default) splits them by measured
-CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
-`--expert-route-bias B` (lossy, one GPU) adds `B` to the sigmoid score of each expert the GPU holds
-when a decode or verification call picks a layer's ten experts
-([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)). Pipeline
-stages are unavailable for this model.
-A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
-before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
-their own while the previous layer's chunks compute. After decode borrows the two layer
-banks for cache slots, a call that routes all 512 experts without CPU operands can reclaim
-both banks. It does this when a previous pass identified the next layer, so its transfer can
-start during the first layer.
+The device also keeps 320 MiB free for the CUDA graphs that the run captures (256 MiB with
+`--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other families with an
+executor of their own do, and with growing rows another 256 MiB for their next pages; a start that
+cannot keep it, one block's experts and every whole context reports the memory it lacks. A context
+that needs more than the cache holds takes the second block's transfer bank, until enough memory is
+free again. The cache starts with the experts that a recorded [routing
+profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then
+follows the request's own routes; Nano's halves every expert's count each four decode passes.
+`--expert-dma-share auto` (the default) splits them by measured CPU and bus speeds, `1` copies every
+miss, and `--expert-cpu-threads N` sets the threads. `--expert-route-bias B` (lossy, one GPU) adds
+`B` to the sigmoid score of each expert the GPU holds when a decode or verification call picks a
+layer's ten experts ([route
+bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
+Pipeline stages are unavailable for this model. A long prompt then runs layer by layer. Up to 65,536
+tokens pass one layer in chunks of 8192 before the next, so each layer's 1.6 GiB of experts cross
+the bus once per span, on a copy stream of their own while the previous layer's chunks compute.
+After decode borrows the two layer banks for cache slots, a call that routes all 512 experts without
+CPU operands can reclaim both banks. It does this when a previous pass identified the next layer, so
+its transfer can start during the first layer.
 
 A transfer test on a 350 W RTX 3090 (PCIe 4 ×16, Linux, CUDA 13.4) used four synthetic
 layers with Nano's two 1,671,168-byte arrays per expert. Each layer routed all 512 experts

@@ -394,6 +394,9 @@ struct ExpertDelivery::Impl {
     std::vector<Storage> banks;
     std::vector<Bank> bank_state;
     int last_bank = 0;
+    std::uint32_t bank_count = 0; // the banks the start took (drop_bank gives the second back)
+    std::uint64_t beside_banks = 0; // the most slot memory the cache had beside all of them
+    std::uint64_t bank_refused = 0; // the free and slot memory when the device last refused one
     // Lent banks (ExpertDeliveryOptions::lend_banks): their slots, the slots one bank holds (0:
     // banks are never lent), which banks are lent, the device copy of their address ranges the
     // split reads and its pinned source, the narrow passes since the last wide call, and the
@@ -706,7 +709,7 @@ struct ExpertDelivery::Impl {
         };
         // Banks before the cache: every miss lands in one. A second bank is dropped before the
         // last one, and an explicit cache keeps its size by dropping the second bank first.
-        std::uint32_t bank_count = options.banks;
+        bank_count                   = options.banks;
         std::uint64_t explicit_cache = 0;
         if (options.cache_bytes) {
             const auto counts =
@@ -795,7 +798,8 @@ struct ExpertDelivery::Impl {
                         "expert delivery: the device cannot back the cache");
                 }
             }
-            cache.bytes = cache_bytes;
+            cache.bytes  = cache_bytes;
+            beside_banks = cache.growable.mapped_bytes();
         }
         if (cache_bytes) {
             if (!options.elastic) { cache = Storage(cache_bytes, rank.device, options.suspendable); }
@@ -1285,6 +1289,14 @@ struct ExpertDelivery::Impl {
         point_lent(li, e, l);
         ++delta.lent_admissions;
         tier->admitted(layers[li].pool[std::size_t(e)], 1);
+    }
+
+    void upload_ranges() {
+        if (ranges_dirty) {
+            transfer(copies, lent_ranges.p, host_ranges->data(), host_ranges->size(),
+                     cudaMemcpyHostToDevice);
+            ranges_dirty = false;
+        }
     }
 
     // One copy per changed table, from a pinned copy no earlier upload still reads.
@@ -2108,11 +2120,7 @@ struct ExpertDelivery::Impl {
         }
         step("serving, copies by kernel: uploading the call's tables",
              "serving, copies by the copy engine: uploading the call's tables");
-        if (ranges_dirty) {
-            transfer(copies, lent_ranges.p, host_ranges->data(), host_ranges->size(),
-                     cudaMemcpyHostToDevice);
-            ranges_dirty = false;
-        }
+        upload_ranges();
         upload_tables();
         step("serving, copies by kernel: launching the call's copy kernel",
              "serving, copies by the copy engine: launching the call's copies");
@@ -2437,14 +2445,100 @@ struct ExpertDelivery::Impl {
         return before - cache.growable.mapped_bytes();
     }
 
-    // An elastic cache, quiesced and locked: empty slots in the free device memory beyond
-    // keep_free_bytes, up to every expert (or an explicit cache size), as much of it as the device
-    // supplies, to the pools that hold the smallest shares of their experts (fill_pools).
+    // An elastic cache, quiesced: gives the second bank back. The experts it held are misses again,
+    // and later wide calls share the bank that stays.
+    std::uint64_t drop_bank() {
+        if (banks.size() < 2) { return 0; }
+        ExpertDeliveryStats delta;
+        ahead.bank = -1;
+        if (bank_lent[1]) { reclaim_bank(1, delta); }
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            for (std::size_t e = 0; e < layers[li].bank_of.size(); ++e) {
+                if (layers[li].bank_of[e] == 1) { point_nowhere(li, std::int32_t(e)); }
+            }
+        }
+        upload_tables();
+        upload_ranges();
+        finish(copies);
+        const std::uint64_t bytes = banks.back().backing_bytes();
+        banks.pop_back();
+        bank_state.pop_back();
+        bank_lent.pop_back();
+        lent_slots.resize(per_bank);
+        last_bank = 0;
+        std::lock_guard lock(mutex);
+        counters         = counters + delta;
+        allocation.banks = 1;
+        allocation.bank_bytes -= bytes;
+        return bytes;
+    }
+
+    // Quiesced: at least `bytes` for memory that stays taken. Where the slots hold less, the second
+    // bank goes first, and what it frees beyond `bytes` keeps or becomes slots.
+    std::uint64_t make_room(std::uint64_t bytes) {
+        std::unique_lock lock(mutex);
+        std::uint64_t freed = cache.growable.mapped_bytes() < bytes ? 0 : shrink(bytes);
+        if (freed >= bytes) { return freed; }
+        lock.unlock(); // drop_bank locks what it counts
+        freed += drop_bank();
+        lock.lock();
+        if (freed < bytes) { freed += shrink(bytes - freed); }
+        return freed > bytes ? freed - grow_slots(freed - bytes) : freed;
+    }
+
+    // Quiesced and locked: takes the bank that drop_bank gave back, from the free device memory and
+    // from slots, once the slots then left are half of what they were beside both banks (or half a
+    // bank): fewer would shorten the prompt spans that borrow them, and the next growth would take
+    // the bank again. After a refused allocation it waits for more memory than there was then.
+    // Returns the device bytes it took.
+    std::uint64_t restore_bank() {
+        if (banks.size() == bank_count) { return 0; }
+        const std::uint64_t bank = banks.front().backing_bytes();
+        const std::uint64_t room = device_room().available(options.keep_free_bytes);
+        const std::uint64_t held = cache.growable.mapped_bytes();
+        std::uint64_t freed      = 0;
+        if (room + held <= bank_refused) { return 0; }
+        if (bank > room) {
+            if (room + held < bank + std::min(beside_banks, bank) / 2) { return 0; }
+            freed = shrink(bank - room);
+        }
+        try {
+            banks.emplace_back(bank_bytes, rank.device, options.suspendable);
+        } catch (const std::runtime_error&) {
+            (void)cudaGetLastError(); // the failed allocation's error
+            bank_refused = room + held;
+            return 0;
+        }
+        bank_refused = 0;
+        banks.back().fill();
+        bank_state.push_back({-1, std::vector<unsigned char>(max_experts, 0)});
+        bank_lent.push_back(0);
+        lent_slots.resize(std::size_t(per_bank) * banks.size());
+        for (auto& slot : lent_slots) { slot.written.resize(slot_offset.size(), 0); }
+        const std::uint64_t bytes = banks.back().backing_bytes();
+        allocation.banks          = std::uint32_t(banks.size());
+        allocation.bank_bytes += bytes;
+        return bytes - std::min(bytes, freed);
+    }
+
+    // An elastic cache, quiesced and locked: first the bank that drop_bank gave back, then empty
+    // slots in the free device memory beyond keep_free_bytes.
     std::uint64_t grow() {
+        const std::uint64_t bank  = restore_bank();
+        const std::uint64_t slots = grow_slots(device_room().available(options.keep_free_bytes));
+        if (banks.size() == bank_count) {
+            beside_banks = std::max(beside_banks, cache.growable.mapped_bytes());
+        }
+        return bank + slots;
+    }
+
+    // Quiesced and locked: empty slots in `room` bytes, up to every expert (or an explicit cache
+    // size), as much of it as the device supplies, to the pools that hold the smallest shares of
+    // their experts (fill_pools).
+    std::uint64_t grow_slots(std::uint64_t room) {
         const std::uint64_t before = cache.growable.mapped_bytes();
         const std::uint64_t g      = cache.growable.granule();
-        const std::uint64_t room   = device_room().available(options.keep_free_bytes) / g * g;
-        std::uint64_t budget     = before + room;
+        std::uint64_t budget       = before + room / g * g;
         if (options.cache_bytes) { budget = std::min(budget, *options.cache_bytes); }
         std::vector<std::uint32_t> counts;
         for (const auto& pool : pools) { counts.push_back(pool.count); }
@@ -2816,6 +2910,15 @@ std::uint64_t ExpertDelivery::shrink_cache(std::uint64_t bytes) {
     DeviceBinding bind(p.rank.device);
     std::lock_guard lock(p.mutex);
     return p.shrink(bytes);
+}
+
+std::uint64_t ExpertDelivery::make_room(std::uint64_t bytes) {
+    auto& p = *impl_;
+    if (!p.options.elastic) { throw std::logic_error("expert delivery: the cache is not elastic"); }
+    if (p.released) { throw std::logic_error("expert delivery: device backing is released"); }
+    drain();
+    DeviceBinding bind(p.rank.device);
+    return p.make_room(bytes);
 }
 
 std::uint64_t ExpertDelivery::grow_cache() {

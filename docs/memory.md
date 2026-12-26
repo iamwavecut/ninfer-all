@@ -177,15 +177,16 @@ The single-request CLI normally leaves the option omitted so it follows
 
 With host or disk experts, the sequences of Mistral 5 Nano, Flint, Gemma 4, DeepSeek-V4.1 and
 Inkling 2 map their attention caches only as far as each position reaches, beside an expert cache
-that gives experts back to make room and takes the room back when a sequence ends. Where the caches
-of all sequences cannot reach `--max-context` even with the narrowest prompt chunk, but one whole
-context fits, the sequences share the room there is. A warning names the positions they share. A
-request holds the rows of its prompt, output limit and drafts while it runs and waits in the queue
-while they do not fit; idle sequences give theirs back, least recently used first and the request's
-own sequence last, after the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html)
-takes their state. No running request is stopped for another. Drafts chosen without `--spec` that
-do not fit give way first. `--expert-cache-mib N` reserves every sequence's whole context instead,
-and `--kv-page-budget N` uses the pool below.
+that gives experts back to make room and, once they hold less than a growth needs, its second layer
+bank. It takes both back when enough memory is free again. Where the caches of all sequences cannot
+reach `--max-context` even with the narrowest prompt chunk, but one whole context fits, the
+sequences share the room there is. A warning names the positions they share. A request holds the
+rows of its prompt, output limit and drafts while it runs and waits in the queue while they do not
+fit; idle sequences give theirs back, least recently used first and the request's own sequence last,
+after the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) takes
+their state. No running request is stopped for another. Drafts chosen without `--spec` that do not
+fit give way first. `--expert-cache-mib N` reserves every sequence's whole context instead, and
+`--kv-page-budget N` uses the pool below.
 
 Sequences with host experts on an RTX 4090 that did not start before:
 
