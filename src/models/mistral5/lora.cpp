@@ -177,4 +177,54 @@ LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model&
     return out;
 }
 
+Lora pipeline_view(const Lora& edits, const Model& model, std::size_t rank) {
+    if (rank >= model.stages.stages()) {
+        throw std::out_of_range("Mistral 5 LoRA stage rank out of range");
+    }
+    if (model.stages.layer_count() != model.layers.size() ||
+        edits.sites.size() != model.layers.size()) {
+        throw std::invalid_argument("Mistral 5: LoRA adapters of another model");
+    }
+    const int hidden = model.hidden();
+    if (hidden <= 0 || edits.directions.size() % std::size_t(hidden) != 0 ||
+        edits.directions.size() != edits.factors.size() * std::size_t(hidden) ||
+        edits.owners.size() != edits.factors.size()) {
+        throw std::invalid_argument("Mistral 5: LoRA adapters of another model");
+    }
+
+    Lora out;
+    out.adapters = edits.adapters;
+    out.sites.assign(model.stages.stage_layers(rank), {});
+    const std::uint32_t first_layer = model.stages.stage_begin(rank);
+    const std::uint32_t last_layer  = model.stages.stage_end(rank);
+    for (std::uint32_t layer = first_layer; layer < last_layer; ++layer) {
+        auto& local = out.sites[layer - first_layer];
+        for (std::size_t write = 0; write < 2; ++write) {
+            const LoraSite& source = edits.sites[layer][write];
+            const std::size_t first = source.first, count = source.count;
+            const bool outside = first > edits.factors.size() ||
+                                 count > edits.factors.size() - first ||
+                                 first > edits.owners.size() ||
+                                 count > edits.owners.size() - first ||
+                                 first > edits.directions.size() / std::size_t(hidden) ||
+                                 count > edits.directions.size() / std::size_t(hidden) - first;
+            if (outside) {
+                throw std::invalid_argument("Mistral 5: LoRA site is outside its directions");
+            }
+            LoraSite& destination = local[write];
+            destination.first     = std::uint32_t(out.factors.size());
+            destination.count     = source.count;
+            destination.routed    = source.routed;
+            const auto direction_begin = edits.directions.begin() + first * std::size_t(hidden);
+            out.directions.insert(out.directions.end(), direction_begin,
+                                  direction_begin + count * std::size_t(hidden));
+            out.factors.insert(out.factors.end(), edits.factors.begin() + first,
+                               edits.factors.begin() + first + count);
+            out.owners.insert(out.owners.end(), edits.owners.begin() + first,
+                              edits.owners.begin() + first + count);
+        }
+    }
+    return out;
+}
+
 } // namespace ninfer::models::mistral5
