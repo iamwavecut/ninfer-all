@@ -234,7 +234,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   rounds take (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
-  ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). The target keeps a draft only while it equals the token
+  ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). With host or disk experts it starts without the
+  drafter where the cache beside it would hold [less than a tenth of the experts](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#drafts-with-a-small-expert-cache). The target keeps a draft only while it equals the token
   it draws itself, so the output is plain decoding's. Beside that drafter a context lookup proposes the next
   [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table), up to 7 tokens a round, and no copies. Context lookup (`--lookup-ngram`, up to
   `--lookup-draft-tokens` drafts, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained

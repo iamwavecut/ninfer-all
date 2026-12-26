@@ -1252,6 +1252,31 @@ public:
         }
     }
 
+    // A start whose chosen drafter leaves the expert cache too few of the experts.
+    struct DraftsOutgrowCache : DeviceMemoryExhausted {
+        using DeviceMemoryExhausted::DeviceMemoryExhausted;
+    };
+
+    // Before its core is built, refuses an instance with host or disk experts whose drafter the
+    // Engine chose where the cache beside it, sized by the Engine too, holds less than one in
+    // kAutomaticDraftCacheShare of the experts: without the drafter its memory holds more of them
+    // (docs/inkling-results.md#drafts-with-a-small-expert-cache). The banks lent to the cache
+    // between prompts are not counted.
+    void require_draft_cache(const ExpertDeliveryMemory& experts) const {
+        if (!options.speculative.automatic ||
+            options.speculative.backend == SpeculativeBackend::None ||
+            options.expert_residency == ExpertResidency::Device || options.expert_cache_bytes) {
+            return;
+        }
+        if (std::uint64_t{experts.cache_slots} * SpeculativeOptions::kAutomaticDraftCacheShare >=
+            experts.experts) {
+            return;
+        }
+        throw DraftsOutgrowCache("the expert cache beside the drafter holds " +
+                                 std::to_string(experts.cache_slots) + " of " +
+                                 std::to_string(experts.experts) + " experts");
+    }
+
     // What the first device needs beside its weights for whole prompt chunks: a start without
     // reading the weights (EngineOptions::memory_plan), with as few experts there as the other
     // devices' memory allows, and 1 GiB for the kernels' code and the buffers of a request. Empty
@@ -1317,6 +1342,7 @@ public:
     //   first: on an RTX 3090 the 27B GSQ-RCO IQ3_S keeps 124,928 tokens of BF16 KV beside
     //   DFlash2 (13.4 GiB of weights), 149,120 beside the block (11.6 GiB) and 178,368
     //   without drafts (10.9 GiB), so a 131,072-token window drafts with the block.
+    //   It also goes where the expert cache beside it holds too few experts (require_draft_cache).
     void construct(EngineOptions requested) {
         const SpeculativeOptions asked = requested.speculative;
         bool divides                   = divides_experts(options);
@@ -1389,7 +1415,16 @@ public:
                     replay();
                     throw;
                 }
-                if (tower && resident) {
+                if (const auto* small = dynamic_cast<const DraftsOutgrowCache*>(&error)) {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Info,
+                        "speculation: %s, too few for the drafts to pay; loading again without "
+                        "drafts (--spec keeps them)",
+                        small->what());
+                    requested.speculative           = asked;
+                    requested.speculative.automatic = false;
+                    requested.speculative.draft_min_p.reset();
+                } else if (tower && resident) {
                     runtime::publish_diagnostic(
                         options.diagnostic_observer, DiagnosticLevel::Warning,
                         "Vision: the tower does not fit the device beside the other weights, the "
@@ -1441,7 +1476,9 @@ public:
     void attempt_family() {
         try {
             construct_family();
-        } catch (const NarrowedChunk&) { throw; } catch (...) {
+        } catch (const NarrowedChunk&) { throw; } catch (const DraftsOutgrowCache&) {
+            throw;
+        } catch (...) {
             if (const std::string memory = video_memory_report(device); !memory.empty()) {
                 runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                             "WDDM memory when the start failed: %s",
@@ -1560,6 +1597,7 @@ public:
             require_own_core_concurrency(options, "Inkling 2", kMaximumConcurrency);
             auto constructed    = runtime::construct_inkling2(options, device);
             require_whole_chunks(*constructed.instance);
+            require_draft_cache(constructed.instance->executor->memory().experts);
             inkling             = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
