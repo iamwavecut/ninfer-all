@@ -77,18 +77,41 @@ TextConfig parse_text_config(const Json& value) {
         // without them (a layer slice of a model with PLE keeps its fields; checked below).
         artifact::require_members(
             value,
-            {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
-             "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "eos_token_id",
-             "layer_types", "num_attention_heads", "num_key_value_heads", "head_dim",
-             "rope_parameters", "indexer_n_heads", "indexer_head_dim", "indexer_compress_ratio",
-             "indexer_budget", "linear_num_key_heads", "linear_key_head_dim",
-             "linear_num_value_heads", "linear_value_head_dim", "linear_conv_kernel_dim",
-             "num_experts", "num_experts_per_tok", "moe_intermediate_size",
-             "shared_expert_intermediate_size", "hc_count", "hc_lowrank", "ple_layers"},
+            {"architectures",
+             "model_type",
+             "hidden_size",
+             "vocab_size",
+             "num_hidden_layers",
+             "max_position_embeddings",
+             "tie_word_embeddings",
+             "rms_norm_eps",
+             "eos_token_id",
+             "layer_types",
+             "num_attention_heads",
+             "num_key_value_heads",
+             "head_dim",
+             "rope_parameters",
+             "indexer_n_heads",
+             "indexer_head_dim",
+             "indexer_compress_ratio",
+             "indexer_budget",
+             "linear_num_key_heads",
+             "linear_key_head_dim",
+             "linear_num_value_heads",
+             "linear_value_head_dim",
+             "linear_conv_kernel_dim",
+             "num_experts",
+             "num_experts_per_tok",
+             "moe_intermediate_size",
+             "shared_expert_intermediate_size",
+             "hc_count",
+             "hc_lowrank",
+             "ple_layers"},
             {"ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram",
              "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "ngram_seed",
-             "latent_moe", "fp32_direct", "norm_unit_offset", "hc_prefill_inject",
-             "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales", "expert_rotation"},
+             "latent_moe", "fp32_direct", "norm_unit_offset", "hc_prefill_inject", "gdn_a_is_log",
+             "gdn_gate_silu", "expert_output_scales", "expert_rotation", "expert_rotation_block",
+             "shared_expert_rotation"},
             "Qwen4Exp text config");
     }
     TextConfig out;
@@ -109,6 +132,18 @@ TextConfig parse_text_config(const Json& value) {
     out.expert_rotation         = boolean("expert_rotation", false);
     if (out.expert_rotation && (out.expert_output_scales || value.contains("latent_moe"))) {
         throw ArtifactError("expert_rotation requires ordinary experts without multipliers");
+    }
+    if (value.contains("expert_rotation_block")) {
+        out.expert_rotation_block = integer(value, "expert_rotation_block");
+        if (out.expert_rotation_block != 128 && out.expert_rotation_block != 512) {
+            throw ArtifactError("expert_rotation_block must be 128 or 512");
+        }
+    }
+    out.shared_expert_rotation = boolean("shared_expert_rotation", false);
+    if (!out.expert_rotation &&
+        (out.shared_expert_rotation || value.contains("expert_rotation_block"))) {
+        throw ArtifactError("expert_rotation_block and shared_expert_rotation describe "
+                            "expert_rotation");
     }
     out.hidden_size             = integer(value, "hidden_size");
     out.vocab_size              = integer(value, "vocab_size");
@@ -175,6 +210,15 @@ TextConfig parse_text_config(const Json& value) {
         out.num_experts_per_tok             = integer(value, "num_experts_per_tok");
         out.moe_intermediate_size           = integer(value, "moe_intermediate_size");
         out.shared_expert_intermediate_size = integer(value, "shared_expert_intermediate_size");
+        if (out.expert_rotation && (out.hidden_size % out.expert_rotation_block != 0 ||
+                                    out.moe_intermediate_size % out.expert_rotation_block != 0)) {
+            throw ArtifactError(
+                "rotated experts read whole blocks of expert_rotation_block values");
+        }
+        if (out.shared_expert_rotation &&
+            out.shared_expert_intermediate_size != out.moe_intermediate_size) {
+            throw ArtifactError("a rotated shared expert is as wide as the routed experts");
+        }
     }
     out.hc_count   = integer(value, "hc_count");
     out.hc_lowrank = integer(value, "hc_lowrank");

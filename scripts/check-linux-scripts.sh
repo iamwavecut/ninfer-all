@@ -692,6 +692,8 @@ expect_eq 'setup for 24 GiB' "$(setup_calls --gpu-memory-gib 23.99 --yes)" \
   'download-model.sh qwen38-27b;chat.sh qwen38-27b;'
 expect_eq 'setup for 16 GiB' "$(setup_calls --gpu-memory-gib 15.9 --yes)" \
   'download-model.sh gemma4-26b-a4b;chat.sh gemma4-26b-a4b gemma4-26b-a4b-16gb;'
+expect_eq 'setup for 16 GiB with a decimal comma' "$(setup_calls --gpu-memory-gib 15,9 --yes)" \
+  'download-model.sh gemma4-26b-a4b;chat.sh gemma4-26b-a4b gemma4-26b-a4b-16gb;'
 expect_eq 'setup for 8 GiB' "$(setup_calls --gpu-memory-gib 7.99 --yes)" \
   'download-model.sh bonsai2-27b;chat.sh bonsai2-27b bonsai2-27b-8gb;'
 expect_eq 'setup with a model' "$(setup_calls inkling2-mini-ud-iq4_xs --gpu-memory-gib 8)" \

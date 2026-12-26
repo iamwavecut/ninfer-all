@@ -140,7 +140,8 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                 }
                 mxfp8.emplace_back(&slot, object);
             } else if (geometry.layout == QuantLayout::GgufBlocks &&
-                       where == artifact::Residency::Device && !is_gguf_trellis(geometry.format)) {
+                       where == artifact::Residency::Device &&
+                       !is_gguf_expert_only(geometry.format)) {
                 const auto shaped = gguf_block_shape(geometry.format);
                 if (shape[1] % std::uint64_t(shaped.elements)) {
                     throw artifact::ArtifactError(name + " needs rows of whole ggml blocks");
@@ -172,7 +173,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         const auto found     = bindings.find(component + name);
         if (found == bindings.end() || found->second.parts.size() != 1) { return std::nullopt; }
         const QType format = reader.geometry(found->second.parts[0].object).format;
-        if (!is_gguf(format) || is_gguf_trellis(format) || format == QType::GGUF_PTQ1_0) {
+        if (!is_gguf(format) || is_gguf_expert_only(format) || format == QType::GGUF_PTQ1_0) {
             return std::nullopt;
         }
         return format;

@@ -54,7 +54,8 @@ inline constexpr float kFileMissCost   = 4.0F;
 
 class ExpertTier {
 public:
-    enum class State : std::uint8_t { Out, Pending, Held };
+    // Fixed: held for good, neither a candidate nor a victim.
+    enum class State : std::uint8_t { Out, Pending, Held, Fixed };
 
     // experts[l]: layer l's routed experts; pools[l]: the slot pool layer l's experts live in.
     ExpertTier(std::vector<std::uint32_t> experts, std::vector<std::uint32_t> pools,

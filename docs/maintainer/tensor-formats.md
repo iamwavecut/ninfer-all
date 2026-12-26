@@ -104,11 +104,22 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 | `gguf_tqp5` | 147 | 128 | 42 | 2.625 |
 | `gguf_tqp6` | 148 | 128 | 50 | 3.125 |
 | `gguf_tqp7` | 149 | 128 | 58 | 3.625 |
+| `gguf_t3_2` | 67 (TernaryNet) | 512 | 108 | 1.6875 |
+| `gguf_p5_1` | 64 (TernaryNet) | 128 | 40 | 2.5 |
 
 `gguf_q1_0` values are the scale or its negative; `gguf_q4_1` and `gguf_q5_1` values are an unsigned
 code times the first binary16 word plus the second.
 
-The last six are the trellis blocks of [Agention's llama.cpp](https://gitlab.com/agentionai-group/llama.cpp),
+`gguf_t3_2` and `gguf_p5_1` are the routed-expert blocks of
+[TernaryNet's llama.cpp](https://github.com/TernaryNet/llama.cpp) (branch `qwen4`). A `gguf_t3_2` block
+holds 512 values of -1, 0 and 1 in four groups of 128: four bytes that pick each group's FP32 scale from a
+fixed grid of 256, 4 x 2 bytes of four base-3 digits and 4 x 24 bytes of five. A `gguf_p5_1` block holds
+128 values from -2 to 2 in 38 bytes, then their binary16 scale. Digit `t` of a byte `q` is
+`((q * 3^t mod 256) * 3) >> 8`; `lane_trits` and `dequantize_p5_1` (`tools/convert`) give the order of the
+digits. The engine marks a `gguf_p5_1` expert in bit 0 of its pointer (`kGgufP51Expert`), and the
+`gguf_t3_2` kernels compute both types.
+
+The six `gguf_tq*` types from 144 to 149 are the trellis blocks of [Agention's llama.cpp](https://gitlab.com/agentionai-group/llama.cpp),
 stored for routed experts only: a binary16 scale `d`, then a circular bit stream of 32 steps of four
 values (`tq2_t`, `tqk6`, `tqk7`) or 64 of two. A step's state is 15 bits of the stream, its own and
 those of the steps before it; the high bits of the state times `0x9e3779b1` pick one of 2,048 points,

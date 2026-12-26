@@ -46,6 +46,9 @@ struct ExpertStreamLayer {
     // Gate, up and down: every expert's location, and the device table the kernels read.
     std::array<std::span<const ExpertLocation>, 3> experts;
     std::array<void*, 3> tables{};
+    // The table entries of the experts that live in device memory for good (MoeWeights::fixed),
+    // null for the others; empty: the layer has none. The stream takes no slot for them.
+    std::array<std::vector<const void*>, 3> fixed;
     // The most experts one call routes to, 0 for every expert of the layer.
     std::size_t widest_call = 0;
     // The MTP block, whose experts may be stored wider than the text layers': with slots of their
@@ -141,9 +144,9 @@ public:
 
     [[nodiscard]] ExpertStreamStats stats() const noexcept;
     // The device memory of `layer`'s slots: its pool's own block, grow's or the whole elastic
-    // region, and the two lent ones (empty until then). A table entry inside them names a
-    // resident expert.
-    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 4>;
+    // region, and the two lent ones (empty until then); then the gate entries of its fixed
+    // experts. A gate entry inside them names a resident expert.
+    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 5>;
     [[nodiscard]] Ranges storage(std::size_t layer) const;
     // Once startup's allocations are done: more empty slots for the pool of each rank that the
     // budget sizes (not a layer's own slots, which hold its widest call), from `bytes_by_rank`,

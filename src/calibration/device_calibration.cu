@@ -546,19 +546,16 @@ std::vector<std::int32_t> decode_widths() {
 SyntheticWeight gguf_vector_weight(QType qtype, std::int32_t n, std::int32_t k,
                                    std::uint32_t seed = 0) {
     const GgufBlockShape block = gguf_block_shape(qtype);
-    const bool known = qtype == QType::GGUF_Q4_K || qtype == QType::GGUF_Q6_K ||
-                       qtype == QType::GGUF_Q5_K || qtype == QType::GGUF_Q4_0 ||
-                       qtype == QType::GGUF_Q5_0 || qtype == QType::GGUF_Q8_0 ||
-                       qtype == QType::GGUF_IQ4_NL || qtype == QType::GGUF_IQ4_XS ||
-                       qtype == QType::GGUF_Q2_0 || qtype == QType::GGUF_IQ1_M ||
-                       qtype == QType::GGUF_NVFP4 || qtype == QType::GGUF_Q2_K ||
-                       qtype == QType::GGUF_Q3_K || qtype == QType::GGUF_IQ2_XXS ||
-                       qtype == QType::GGUF_IQ2_XS || qtype == QType::GGUF_IQ2_S ||
-                       qtype == QType::GGUF_IQ3_XXS || qtype == QType::GGUF_IQ3_S ||
-                       qtype == QType::GGUF_IQ1_S || qtype == QType::GGUF_MXFP4 ||
-                       qtype == QType::GGUF_PTQ1_0 || qtype == QType::GGUF_Q1_0 ||
-                       qtype == QType::GGUF_Q4_1 || qtype == QType::GGUF_Q5_1 ||
-                       (qtype >= QType::GGUF_TQ2_T && qtype <= QType::GGUF_TQP7);
+    const bool known =
+        qtype == QType::GGUF_Q4_K || qtype == QType::GGUF_Q6_K || qtype == QType::GGUF_Q5_K ||
+        qtype == QType::GGUF_Q4_0 || qtype == QType::GGUF_Q5_0 || qtype == QType::GGUF_Q8_0 ||
+        qtype == QType::GGUF_IQ4_NL || qtype == QType::GGUF_IQ4_XS || qtype == QType::GGUF_Q2_0 ||
+        qtype == QType::GGUF_IQ1_M || qtype == QType::GGUF_NVFP4 || qtype == QType::GGUF_Q2_K ||
+        qtype == QType::GGUF_Q3_K || qtype == QType::GGUF_IQ2_XXS || qtype == QType::GGUF_IQ2_XS ||
+        qtype == QType::GGUF_IQ2_S || qtype == QType::GGUF_IQ3_XXS || qtype == QType::GGUF_IQ3_S ||
+        qtype == QType::GGUF_IQ1_S || qtype == QType::GGUF_MXFP4 || qtype == QType::GGUF_PTQ1_0 ||
+        qtype == QType::GGUF_Q1_0 || qtype == QType::GGUF_Q4_1 || qtype == QType::GGUF_Q5_1 ||
+        is_gguf_expert_only(qtype);
     if (!known || block.elements == 0 || k % block.elements != 0) {
         throw std::invalid_argument("calibration: unsupported GGUF vector weight format");
     }
@@ -1603,6 +1600,7 @@ constexpr MoeFormat kMoeFormats[] = {
     {QType::GGUF_TQP5, "tqp5", ops::gguf::GgmlType::TQP5},
     {QType::GGUF_TQP6, "tqp6", ops::gguf::GgmlType::TQP6},
     {QType::GGUF_TQP7, "tqp7", ops::gguf::GgmlType::TQP7},
+    {QType::GGUF_T3_2, "t3_2", ops::gguf::GgmlType::T3_2},
 };
 
 // An expert's matrices in a sweep of the MoE vector products: gate and up of `width` rows over
@@ -3078,10 +3076,14 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         }
         calibrate_gguf_moe_up(profile, timer, options);
         // Inkling 2's widths (2304 hidden; 1280 per expert, whole K-quant blocks) leave a remainder
-        // of 32-value slices past whole warps (`spread`), 2048 and 1024 do not (`whole`).
+        // of 32-value slices past whole warps (`spread`), 2048 and 1024 do not (`whole`). T3_2's
+        // blocks hold 512 values, so its rows with a remainder are those of 2560 and 512.
         for (const MoeFormat& format : kMoeFormats) {
             const std::string base = std::string("gguf_moe_columns/") + format.name;
-            if (format.qtype != QType::GGUF_Q2_K && format.qtype != QType::GGUF_IQ2_XS) {
+            if (format.qtype == QType::GGUF_T3_2) {
+                calibrate_gguf_moe_products(profile, timer, options, base + "/spread", format,
+                                            {2560, 512, 1024, 2048, 512}, {2, 4, 8});
+            } else if (format.qtype != QType::GGUF_Q2_K && format.qtype != QType::GGUF_IQ2_XS) {
                 calibrate_gguf_moe_products(profile, timer, options, base + "/spread", format,
                                             {2304, 1280, 2560, 2304, 1280}, {2, 4, 8});
             }

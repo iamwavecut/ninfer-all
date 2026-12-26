@@ -180,6 +180,12 @@ GGUF_TQK7 = GgufFormat("gguf_tqk7", 146, 128, 30)
 GGUF_TQP5 = GgufFormat("gguf_tqp5", 147, 128, 42)
 GGUF_TQP6 = GgufFormat("gguf_tqp6", 148, 128, 50)
 GGUF_TQP7 = GgufFormat("gguf_tqp7", 149, 128, 58)
+# TernaryNet's routed-expert types (its llama.cpp fork, branch qwen4). T3_2: 512 values {-1, 0, 1} in
+# four groups of 128, each times one entry of a fixed FP32 grid: four grid codes, 4 x 2 bytes of four
+# base-3 digits, 4 x 24 bytes of five. P5_1: 128 values {-2 .. 2} times one binary16 d: 38 code bytes,
+# then d. The experts of one bank mix the two; the engine tells them apart expert by expert.
+GGUF_T3_2 = GgufFormat("gguf_t3_2", 67, 512, 108)
+GGUF_P5_1 = GgufFormat("gguf_p5_1", 64, 128, 40)
 BF16_C12_G256 = CodedBf16Format("bf16_c12_g256", 256, 400)
 BF16_C12_G320 = CodedBf16Format("bf16_c12_g320", 320, 496)
 STQ2_ROW_BF16 = TrellisFormat("stq2_row_bf16", 2)
@@ -243,6 +249,8 @@ GGUF_FORMATS = MappingProxyType(
             GGUF_TQP5,
             GGUF_TQP6,
             GGUF_TQP7,
+            GGUF_T3_2,
+            GGUF_P5_1,
         )
     }
 )

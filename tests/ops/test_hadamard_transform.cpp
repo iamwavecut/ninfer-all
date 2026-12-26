@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -323,6 +324,74 @@ std::vector<std::uint16_t> device_words(const DeviceBuffer& buffer, std::size_t 
     return from_device<std::uint16_t>(buffer, count);
 }
 
+// The forward transform that also writes its q8 activation stores the words it stores without.
+// With `sparse` the input is a multiple of the signs: only the first value of each block of the
+// transform is not zero, so most 32-value groups of the activation have no scale.
+int run_transform_activation_case(std::int32_t width, std::int64_t columns, bool in_place,
+                                  std::uint32_t seed, int block = 1024, bool sparse = false) {
+    const std::size_t count = static_cast<std::size_t>(width) * static_cast<std::size_t>(columns);
+    const auto signs        = random_signs(width, seed + 1U);
+    std::vector<float> x(count);
+    fill_uniform(x, seed, -4.0F, 4.0F);
+    for (std::size_t i = 0; sparse && i < count; ++i) {
+        x[i] = 1.5F * signs[i % static_cast<std::size_t>(width)];
+    }
+    round_to_bf16(x);
+    DeviceBuffer device_x     = to_device_bf16(x);
+    DeviceBuffer device_signs = to_device_bf16(signs);
+    DeviceBuffer plain(count * 2);
+    const auto t = static_cast<std::int32_t>(columns);
+    const HadamardSigns ts{Tensor(device_signs.p, DType::BF16, {width}), block};
+    Tensor tx(device_x.p, DType::BF16, {width, t}), out(plain.p, DType::BF16, {width, t});
+    DeviceContext device;
+    cuda_synchronize();
+    ops::hadamard_transform(tx, ts, false, out, device.stream);
+    cuda_synchronize(device.stream);
+    const std::string label = "hadamard_transform K=" + std::to_string(width) +
+                              " T=" + std::to_string(columns) + block_label(block) +
+                              (in_place ? " in place" : "") + (sparse ? " sparse" : "");
+    return check_vector_input(
+        label, plain.p, width, columns,
+        [&](void* q8, bool transposed) {
+            if (!in_place) {
+                CUDA_CHECK(cudaMemsetAsync(plain.p, 0xff, count * 2, device.stream));
+                ops::hadamard_transform(tx, ts, false, out, device.stream, q8, transposed);
+                return;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(plain.p, device_x.p, count * 2, cudaMemcpyDeviceToDevice,
+                                       device.stream));
+            ops::hadamard_transform(out, ts, false, out, device.stream, q8, transposed);
+        },
+        device.stream);
+}
+
+// The inverse form writes no q8 activation, and only the fused route takes a column order.
+int run_refusals() {
+    DeviceBuffer x(2048 * 2), z(2048 * 2), out(2048 * 2), weight(128 * 2), signs(2048 * 2);
+    DeviceBuffer q8(ops::gguf::vector_activation_bytes(2048, 1)), order(2048 * 4);
+    const HadamardSigns rotation{Tensor(signs.p, DType::BF16, {2048}), 512};
+    Tensor tx(x.p, DType::BF16, {2048}), tout(out.p, DType::BF16, {2048});
+    DeviceContext device;
+    const auto refused = [](const char* label, const auto& call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) { return 0; }
+        std::cerr << "FAIL " << label << ": not refused\n";
+        return 1;
+    };
+    int failures = refused("an inverse transform with a q8 activation", [&] {
+        ops::hadamard_transform(tx, rotation, true, tout, device.stream, q8.p);
+    });
+    // 32 rows of 64 values: the fused route takes rows of 128.
+    Tensor rows(x.p, DType::BF16, {64, 32}), gate(z.p, DType::BF16, {64, 32}),
+        norm(weight.p, DType::BF16, {64});
+    failures += refused("a column order on the composed route", [&] {
+        ops::gated_rmsnorm_hadamard(rows, norm, gate, 1.0e-6F, rotation, tout, device.stream,
+                                    nullptr, false, static_cast<const std::int32_t*>(order.p));
+    });
+    return failures;
+}
+
 // rmsnorm_hadamard must equal rmsnorm followed by hadamard_transform word for word.
 int run_rmsnorm_hadamard_case(std::int32_t width, std::int64_t columns, bool unit_offset,
                               bool replay, std::uint32_t seed, int block = 1024) {
@@ -423,6 +492,37 @@ int run_gated_rmsnorm_hadamard_case(std::int32_t heads, std::int64_t columns, st
                                         transposed);
         },
         device.stream);
+    if (!ops::gated_rmsnorm_hadamard_fused(kD, heads, block)) { return failures; }
+    // A matrix that stores its input columns by heads in another order: the same as gathering the
+    // norm's output between the two ops.
+    std::vector<std::int32_t> order(static_cast<std::size_t>(width));
+    for (std::int32_t c = 0; c < width; ++c) {
+        const std::int32_t head = c / kD, half = heads / 2;
+        order[static_cast<std::size_t>(c)] = (head % half * 2 + head / half) * kD + c % kD;
+    }
+    DeviceBuffer device_order = to_device(order);
+    const auto normal         = device_words(normalized, count);
+    std::vector<std::uint16_t> moved(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t column = i / static_cast<std::size_t>(width);
+        moved[i] = normal[column * static_cast<std::size_t>(width) +
+                          static_cast<std::size_t>(order[i % static_cast<std::size_t>(width)])];
+    }
+    CUDA_CHECK(cudaMemcpy(normalized.p, moved.data(), count * 2, cudaMemcpyHostToDevice));
+    cuda_synchronize(); // a copy from pageable memory may return before it reaches the device
+    ops::hadamard_transform(tn_columns, ts, false, tc, device.stream);
+    const auto ordered = [&](void* q8, bool transposed) {
+        ops::gated_rmsnorm_hadamard(tx, tw, tz, 1.0e-6F, ts, tf, device.stream, q8, transposed,
+                                    static_cast<const std::int32_t*>(device_order.p));
+    };
+    fused.fill(0xff);
+    ordered(nullptr, false);
+    cuda_synchronize(device.stream);
+    failures += verify_exact((label + " of ordered heads matches the composition").c_str(),
+                             from_device<std::uint16_t>(fused.data(), count),
+                             device_words(composed, count));
+    failures += check_vector_input(label + " of ordered heads", fused.data(), width, columns,
+                                   ordered, device.stream);
     return failures;
 }
 
@@ -632,7 +732,15 @@ int main() {
     failures += run_rmsnorm_hadamard_case(6144, 3, true, false, seed++);
     for (const std::int64_t t : {1, 2, 5, 8, 16, 40}) {
         failures += run_gated_rmsnorm_hadamard_case(48, t, seed++);
+        failures += run_gated_rmsnorm_hadamard_case(32, t, seed++);
+        failures += run_transform_activation_case(2048, t, t == 1, seed++);
+        failures += run_transform_activation_case(2560, t, t != 1, seed++, 512);
+        failures += run_transform_activation_case(12288, t, t == 2, seed++, 4096);
     }
+    for (const int block : {512, 1024, 4096}) {
+        failures += run_transform_activation_case(4096, 3, false, seed++, block, true);
+    }
+    failures += run_refusals();
     failures += run_gated_rmsnorm_hadamard_case(8, 3, seed++);
     for (const std::int64_t t : {1, 4, 8, 9, 64}) {
         failures += run_sigmoid_mul_hadamard_case(6144, t, false, seed++);

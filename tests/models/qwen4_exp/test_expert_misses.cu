@@ -386,7 +386,9 @@ struct WideFixture {
     // Every expert of a plain call routes more pairs than the vector kernel takes: 16 tokens of
     // ten routes, 32 of eight.
     static inline int kTokens = 16;
-    static constexpr int kHot    = 6; // mixed: the experts every token routes
+    // T3_2 experts at Qwen4-35B-A3B's shapes, every other one's down in the longer P5_1 rows.
+    static inline bool kTernary = false;
+    static constexpr int kHot   = 6; // mixed: the experts every token routes
     [[nodiscard]] static std::int32_t route(bool mixed, int token, int slot) {
         if (!mixed) { return (token + slot) % kExperts; }
         return slot < kHot ? slot : kHot + (token * (kTop - kHot) + slot - kHot) % (kExperts - kHot);
@@ -403,11 +405,17 @@ struct WideFixture {
     std::unique_ptr<ExpertCache> cache;
     std::unique_ptr<ExpertMisses> misses;
     std::array<std::int64_t, 3> bytes{};
+    std::array<P51Experts, 3> p51;
+
+    [[nodiscard]] std::int64_t bytes_of(int e, int p) const {
+        return p51[std::size_t(p)].bytes_of(std::size_t(e), bytes[std::size_t(p)]);
+    }
 
     // Host experts: expert e's bytes start this far past a 16-byte boundary.
     [[nodiscard]] static std::size_t skew(int e) {
         constexpr std::array<std::size_t, 3> kSkews = {1, 4, 0};
-        return kSkews[std::size_t(e) % kSkews.size()];
+        const std::size_t at                        = kSkews[std::size_t(e) % kSkews.size()];
+        return kTernary ? at & ~std::size_t{3} : at; // entries with marks have even addresses
     }
 
     WideFixture(DeviceContext& device, double cpu_share, bool mixed, const DiskMode& disk,
@@ -419,12 +427,18 @@ struct WideFixture {
         const std::array<int, 3> rows = {kWidth, kWidth, kHidden}, ks = {kHidden, kHidden, kWidth};
         for (std::size_t p = 0; p < 3; ++p) {
             auto& projection        = layer.projections[p];
-            projection.format       = QType::GGUF_Q8_0;
-            projection.row_bytes    = std::int64_t(ks[p] / 32) * 34;
+            projection.format       = kTernary ? QType::GGUF_T3_2 : QType::GGUF_Q8_0;
+            projection.row_bytes =
+                kTernary ? std::int64_t(ks[p] / 512) * 108 : std::int64_t(ks[p] / 32) * 34;
             projection.rows         = rows[p];
             projection.k            = ks[p];
             projection.expert_bytes = projection.row_bytes * rows[p];
             bytes[p]                = projection.expert_bytes;
+        }
+        if (kTernary) {
+            p51[2].bytes = std::int64_t(kWidth / 128) * 40 * kHidden;
+            for (int e = 0; e < kExperts; ++e) { p51[2].mask.push_back(e % 2); }
+            layer.projections[2].p51 = p51[2];
         }
         if (disk.disk) {
             write_experts(layer, disk);
@@ -464,10 +478,10 @@ struct WideFixture {
 
     // Pinned memory with the bytes of expert e's projection p.
     const unsigned char* pinned_bytes(int e, int p) {
-        auto matrix = std::make_unique<PinnedHostBuffer>(std::size_t(bytes[std::size_t(p)]) + 16);
+        auto matrix = std::make_unique<PinnedHostBuffer>(std::size_t(bytes_of(e, p)) + 16);
         std::memset(matrix->data(), 0, matrix->size());
         auto* at = static_cast<unsigned char*>(matrix->data()) + skew(e);
-        std::memset(at, 1 + 3 * e + p, std::size_t(bytes[std::size_t(p)]));
+        std::memset(at, 1 + 3 * e + p, std::size_t(bytes_of(e, p)));
         matrices.push_back(std::move(matrix));
         return at;
     }
@@ -476,15 +490,20 @@ struct WideFixture {
         std::array<ExpertBank, 3> banks;
         std::uint64_t slot_bytes = 256; // zeros after a down
         for (std::size_t p = 0; p < 3; ++p) {
-            std::vector<const void*> entries;
-            for (const auto& location : locations[p]) { entries.push_back(location.pinned); }
+            std::vector<const void*> host, entries;
+            for (const auto& location : locations[p]) {
+                entries.push_back(p51[p].entry(location.pinned, host.size()));
+                host.push_back(location.pinned);
+            }
             tables[p] = DeviceBuffer(kExperts * sizeof(void*));
             tables[p].copy_from_host(entries.data(), entries.size() * sizeof(void*));
             banks[p] = {.expert_bytes = bytes[p],
-                        .host         = entries,
+                        .host         = host,
                         .table        = tables[p].p,
-                        .located      = locations[p]};
-            slot_bytes += (std::uint64_t(bytes[p]) + 255) / 256 * 256;
+                        .device       = entries,
+                        .located      = locations[p],
+                        .p51          = p51[p]};
+            slot_bytes += (std::uint64_t(banks[p].slot_bytes()) + 255) / 256 * 256;
         }
         files = std::make_unique<ExpertFiles>(device, paths, mirror);
         std::vector<ExpertCacheLayer> layers;
@@ -527,20 +546,22 @@ struct WideFixture {
             file.write(zeros.data(), std::streamsize(zeros.size()));
             for (int e = 0; e < kExperts; ++e) {
                 for (std::size_t p = 0; p < 3; ++p) {
-                    const std::vector<char> data(std::size_t(bytes[p]), char(1 + 3 * e + int(p)));
+                    const std::uint64_t size = std::uint64_t(bytes_of(e, int(p)));
+                    const std::vector<char> data(std::size_t(size), char(1 + 3 * e + int(p)));
                     file.write(data.data(), std::streamsize(data.size()));
                     ExpertLocation location;
-                    location.runs[0]   = {0, offset, std::uint64_t(bytes[p])};
-                    location.bytes     = std::uint64_t(bytes[p]);
-                    location.format    = layer.projections[p].format;
-                    location.row_bytes = layer.projections[p].row_bytes;
+                    location.runs[0] = {0, offset, size};
+                    location.bytes   = size;
+                    location.format =
+                        p51[p].has(std::size_t(e)) ? QType::GGUF_P5_1 : layer.projections[p].format;
                     location.rows      = layer.projections[p].rows;
+                    location.row_bytes = std::int64_t(size) / location.rows;
                     if (disk.held(e)) {
                         location.pinned =
                             reinterpret_cast<const std::byte*>(pinned_bytes(e, int(p)));
                     }
                     locations[p].push_back(location);
-                    offset += std::uint64_t(bytes[p]);
+                    offset += size;
                 }
             }
             if (!file) { throw std::runtime_error("cannot write the disk experts"); }
@@ -554,10 +575,15 @@ struct WideFixture {
     }
 };
 
-// Whether projection k of expert e at `at` holds the expert's bytes, every one of them, with zeros
-// after a down.
-bool holds_expert(const WideFixture& f, int e, int k, const void* at) {
-    const std::size_t size = std::size_t(f.bytes[std::size_t(k)]);
+// Whether projection k of expert e at the table entry `entry` holds the expert's bytes, every one
+// of them, with zeros after a down, and the entry carries a P5_1 matrix's mark.
+bool holds_expert(const WideFixture& f, int e, int k, const void* entry) {
+    const void* at = P51Experts::address(entry);
+    if ((at != entry && WideFixture::kTernary) != f.p51[std::size_t(k)].has(std::size_t(e))) {
+        return false;
+    }
+    if (!WideFixture::kTernary) { at = entry; }
+    const std::size_t size = std::size_t(f.bytes_of(e, k));
     std::vector<unsigned char> copy(size + (k == 2 ? 256 : 0));
     CUDA_CHECK(cudaMemcpy(copy.data(), at, copy.size(), cudaMemcpyDefault));
     const auto expected = static_cast<unsigned char>(1 + 3 * e + k);
@@ -619,13 +645,16 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
                     const auto* tables = k == 0   ? call.missing_banks.gate.experts
                                          : k == 1 ? call.missing_banks.up.experts
                                                   : call.missing_banks.down.experts;
-                    const void* at     = tables[e];
+                    expect(f.p51[std::size_t(k)].entry(P51Experts::address(tables[e]),
+                                                       std::size_t(e)) == tables[e],
+                           label + ": a P5_1 matrix's entry carries its mark");
+                    const void* at = P51Experts::address(tables[e]);
                     cudaPointerAttributes attributes{};
                     CUDA_CHECK(cudaPointerGetAttributes(&attributes, at));
                     expect(attributes.type == cudaMemoryTypeDevice,
                            label + ": a staged expert sits in device memory");
                     const auto expected = static_cast<unsigned char>(1 + 3 * e + k);
-                    const std::size_t size = std::size_t(f.bytes[std::size_t(k)]);
+                    const std::size_t size = std::size_t(f.bytes_of(e, k));
                     std::array<unsigned char, 2> ends{};
                     CUDA_CHECK(cudaMemcpy(&ends[0], at, 1, cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaMemcpy(&ends[1], static_cast<const unsigned char*>(at) + size - 1,
@@ -721,7 +750,7 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
                                           : narrow.missing_banks.down.experts;
             const void* at     = tables[e];
             cudaPointerAttributes attributes{};
-            CUDA_CHECK(cudaPointerGetAttributes(&attributes, at));
+            CUDA_CHECK(cudaPointerGetAttributes(&attributes, P51Experts::address(at)));
             if (attributes.type != cudaMemoryTypeDevice) { continue; }
             staged += k == 0;
             expect(holds_expert(f, e, k, at),
@@ -747,7 +776,8 @@ void cached_calls(DeviceContext& device, cudaStream_t stream, double cpu_share, 
             std::array<const void*, kExperts> table{};
             f.tables[std::size_t(k)].copy_to_host(table.data(), sizeof(table));
             for (int e = 0; e < kExperts; ++e) {
-                const void* home = f.locations[std::size_t(k)][std::size_t(e)].pinned;
+                const void* home = f.p51[std::size_t(k)].entry(
+                    f.locations[std::size_t(k)][std::size_t(e)].pinned, std::size_t(e));
                 const void* slot = f.cache->cached(0, k, e);
                 held[std::size_t(e)] = slot != nullptr;
                 expect(table[std::size_t(e)] == (slot != nullptr ? slot : home),
@@ -1215,6 +1245,22 @@ int run() {
     wide_call(device, stream, 0.0, true, "A3B, disk, wide with few-pair experts",
               DiskMode{true, false, false}, true);
     stream_calls(device, stream, "A3B, the disk stream", true);
+    // TernaryNet's banks: the down matrices of two formats and sizes.
+    WideFixture::kTernary = true;
+    for (const double share : {0.0, 0.5}) {
+        const std::string label = std::string("ternary, ") + (share > 0 ? "CPU share" : "GPU only");
+        for (const bool few : {false, true}) {
+            const std::string wide = few ? ", wide with few-pair experts" : ", wide";
+            wide_call(device, stream, share, few, label + wide, {}, true);
+            wide_call(device, stream, share, few, label + ", partly pinned" + wide,
+                      {.disk = true, .pinned = true}, true);
+        }
+        for (const std::uint64_t slots : {4, 12}) {
+            cached_calls(device, stream, share, slots,
+                         label + ", " + std::to_string(slots) + " slots", true);
+        }
+    }
+    WideFixture::kTernary = false;
     CUDA_CHECK(cudaStreamDestroy(stream));
     if (failures != 0) { return 1; }
     std::cout << "PASS qwen4_exp expert misses\n";

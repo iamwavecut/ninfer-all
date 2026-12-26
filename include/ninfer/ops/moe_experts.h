@@ -77,10 +77,14 @@ void moe_experts_bf16(const Tensor& m, const Tensor& ids, const Tensor& weights,
 inline constexpr std::int32_t kGgufMoeVectorPairs = 8;
 inline constexpr std::int32_t kGgufMoeSplitTokens = 64;
 
+// Set in the base pointer of an expert of a GGUF_T3_2 table whose blocks are GGUF_P5_1: the two
+// formats of one bank run in one product, each expert decoded as its own.
+inline constexpr std::uintptr_t kGgufP51Expert = 1;
+
 struct GgufExpertTable {
     QType format               = QType::GGUF_Q8_0;
     const void* const* experts = nullptr; // device array of expert base pointers
-    std::int64_t row_bytes     = 0;
+    std::int64_t row_bytes     = 0;     // (GGUF_T3_2: of a T3_2 expert; P5_1 rows are whole blocks)
     bool aligned16             = false; // every expert's base pointer is 16-byte aligned
     // NVFP4 experts' matrix products may take NVFP4 activations (gguf::moe_matrix_fp4): the
     // engine's permission, withdrawn by --nvfp4-w4a16 and --nvfp4-w4a8-int.
@@ -114,10 +118,13 @@ struct GgufMoeWeights {
     // Agention's trellis experts: device FP32 +-1 [hidden] and [width], both or neither. The routed
     // gate and up rows then multiply H(input_signs * m) and the down rows H(middle_signs * middle),
     // each rounded to BF16, where H is the normalized Walsh-Hadamard transform of each 128
-    // consecutive values (ops/moe_experts/expert_rotation.h); the shared expert reads m as it is. The
-    // independent oracle rotates in FP64. No expert_scales.
-    const float* input_signs  = nullptr;
-    const float* middle_signs = nullptr;
+    // consecutive values (ops/moe_experts/expert_rotation.h); the shared expert reads m as it is.
+    // The independent oracle rotates in FP64. No expert_scales. TernaryNet's experts: middle_signs
+    // alone, with blocks of 512. The caller has rotated m, which every expert reads as it is, and
+    // the shared expert's down rows read its rotated middle as the routed ones do.
+    const float* input_signs    = nullptr;
+    const float* middle_signs   = nullptr;
+    std::int32_t rotation_block = 128;
 };
 
 // `hidden` selects the geometry as GgufMoeWeights::hidden does, and `experts` is the most experts
@@ -158,8 +165,9 @@ struct GgufMoeStage {
 
 [[nodiscard]] GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace,
                                                   cudaStream_t stream, std::int32_t top = 0,
-                                                  const float* input_signs = nullptr,
-                                                  const Tensor* rotated = nullptr);
+                                                  const float* input_signs    = nullptr,
+                                                  const Tensor* rotated       = nullptr,
+                                                  std::int32_t rotation_block = 128);
 void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tensor& ids,
                           const Tensor& weights, const Tensor* shared,
                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
@@ -299,7 +307,8 @@ void moe_experts_gguf_wide(const Tensor& m, const Tensor& ids, const Tensor& wei
  * out = H(signs * x) of each 128 consecutive values of BF16 [k, columns], rounded to BF16: what a
  * routed expert of GgufMoeWeights::input_signs reads, for a caller that also computes experts itself.
  */
-void moe_experts_rotate(const Tensor& x, const float* signs, Tensor& out, cudaStream_t stream);
+void moe_experts_rotate(const Tensor& x, const float* signs, std::int32_t block, Tensor& out,
+                        cudaStream_t stream);
 void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weights,
                            const Tensor* shared, const GgufMoeWeights& banks,
                            std::int32_t expert_begin, std::int32_t expert_end,

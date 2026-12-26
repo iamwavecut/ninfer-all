@@ -90,10 +90,11 @@ public:
                                   artifact::Residency residency = artifact::Residency::Device);
 
     // Binds `piece` of a parameter as a device weight of its own on `rank`, named `name@rank`
-    // or `label`. The stored objects behind the parameter get no device demand from this.
+    // or `label`. Without a rank, place() names it later and the weight keeps the parameter's name.
+    // The stored objects behind the parameter get no device demand from this.
     [[nodiscard]] WeightId piece(const std::string& name, const artifact::Shape& shape,
                                  const std::vector<std::string>& inputs,
-                                 std::optional<QType> exact_format, std::size_t rank,
+                                 std::optional<QType> exact_format, std::optional<std::size_t> rank,
                                  const ParameterPiece& piece, const std::string& label = {});
 
     // A parameter that joint_piece binds on a rank.

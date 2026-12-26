@@ -190,7 +190,8 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
 
 WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
                          const std::vector<std::string>& inputs, std::optional<QType> exact_format,
-                         std::size_t rank, const ParameterPiece& piece, const std::string& label) {
+                         std::optional<std::size_t> rank, const ParameterPiece& piece,
+                         const std::string& label) {
     const auto found = binder.reader().directory().bindings.find(name);
     if (found == binder.reader().directory().bindings.end()) {
         throw artifact::ArtifactError("missing logical parameter " + name);
@@ -302,9 +303,10 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
         throw artifact::ArtifactError(name + ": a tensor-parallel piece leaves the parameter");
     }
     PendingWeight pending;
-    pending.reference = {label.empty() ? name + "@" + std::to_string(rank) : label,
-                         std::move(piece_shape),
-                         std::move(binding), artifact::Residency::Device};
+    pending.reference = {!label.empty() ? label
+                         : rank         ? name + "@" + std::to_string(*rank)
+                                        : name,
+                         std::move(piece_shape), std::move(binding), artifact::Residency::Device};
     add_uses(pending, name, inputs, piece.cut == ParameterPiece::Cut::Rows, false);
     for (WeightUse& use : pending.uses) {
         // A rotated input turns in blocks of columns: a row piece reads the whole input and a
@@ -326,14 +328,15 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
         }
         // A row piece reads the whole input and keeps the whole gather.
         if (gather && piece.cut == ParameterPiece::Cut::Columns) {
-            use.input_columns = gather_piece(*gather, stored_piece.ranges,
-                                             piece.ranges.front().first, rank, name + "@" + use.input);
+            use.input_columns =
+                gather_piece(*gather, stored_piece.ranges, piece.ranges.front().first,
+                             rank.value_or(0), name + "@" + use.input);
         }
     }
     for (const auto& part : pending.reference.binding.parts) {
         pending.source_objects.push_back(binder.object_id(part.object));
     }
-    pending.rank = rank;
+    pending.rank = rank.value_or(0);
     const WeightId id{weights.size()};
     weights.push_back(std::move(pending));
     return id;

@@ -5,7 +5,7 @@
 // consecutive values. A stage of the transform combines values that differ in one bit of the index,
 // and that bit must be in the registers: every kCellBits stages the cells move through shared
 // memory. Wide cells take fewer accesses. Narrow ones spread a row over more threads, which is
-// faster for a few short rows.
+// faster for short rows.
 #pragma once
 
 #include "orbitquant/stq_format.h"
@@ -17,15 +17,10 @@ inline constexpr int kRegisterStages = 14;  // of the largest Hadamard block
 
 ORBITQUANT_STQ_HD constexpr int cell_stages(int cell) { return cell / 2; }
 
-// The launch bounds of the kernels. A multiprocessor has 64 registers for each of 1024 threads. Of
-// blocks with up to 512 threads two have to fit, or three if the kernel does with the 40 registers
-// that this leaves. Turing (7.5) runs no more than 1024 threads at once.
-ORBITQUANT_STQ_HD constexpr int max_register_threads(int cell) { return cell == 4 ? 1024 : 512; }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-inline constexpr int kQuantizeBlocks = 2;
-#else
-inline constexpr int kQuantizeBlocks = 3;
-#endif
+// The most threads for a row that the launch bounds of every kernel allow.
+ORBITQUANT_STQ_HD constexpr int max_register_threads(int cell) {
+  return cell == 4 ? 1024 : cell == 2 ? 768 : 512;
+}
 
 // Threads for a row: whole warps, so that some values may lie past its end. They are zeros.
 ORBITQUANT_STQ_HD constexpr std::int64_t register_threads(std::int64_t dim, int cell) {

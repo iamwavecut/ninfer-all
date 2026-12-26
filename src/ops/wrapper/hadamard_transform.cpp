@@ -5,7 +5,6 @@
 
 #include "core/qtype.h"
 #include "ops/launcher/hadamard_transform.h"
-#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cmath>
 #include <cstdint>
@@ -53,15 +52,6 @@ void require_vector_input(const char* op, const void* vector_input) {
     }
 }
 
-// A composed route's q8 activation, from the out it stored.
-void quantize_out(const Tensor& out, std::int32_t width, void* vector_input, bool transposed,
-                  cudaStream_t stream) {
-    if (vector_input == nullptr) { return; }
-    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(out.data), width,
-                                     static_cast<int>(out.numel() / width), nullptr, vector_input,
-                                     stream, transposed);
-}
-
 } // namespace
 
 void silu_mul_hadamard(const Tensor& plane, const HadamardSigns& signs, Tensor& out,
@@ -103,7 +93,12 @@ void silu_mul_hadamard(const Tensor& plane, const HadamardSigns& signs, Tensor& 
 }
 
 void hadamard_transform(const Tensor& x, const HadamardSigns& signs, bool inverse, Tensor& out,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, void* vector_input, bool transposed) {
+    require_vector_input("hadamard_transform", vector_input);
+    if (inverse && vector_input != nullptr) {
+        throw std::invalid_argument(
+            "hadamard_transform: only the forward form writes a q8 activation");
+    }
     if (x.dtype != DType::BF16 || signs.dtype != DType::BF16 || out.dtype != DType::BF16) {
         throw std::invalid_argument("hadamard_transform: x/signs/out must be BF16");
     }
@@ -132,7 +127,7 @@ void hadamard_transform(const Tensor& x, const HadamardSigns& signs, bool invers
     if (!aligned16(x.data) || !aligned16(signs.data) || !aligned16(out.data)) {
         throw std::invalid_argument("hadamard_transform: x/signs/out must be 16-byte aligned");
     }
-    detail::hadamard_transform_launch(x, signs, inverse, out, stream);
+    detail::hadamard_transform_launch(x, signs, inverse, out, stream, vector_input, transposed);
 }
 
 namespace {
@@ -194,13 +189,18 @@ void rmsnorm_hadamard(const Tensor& x, const Tensor& weight, float eps, bool uni
     }
     rmsnorm(x, weight, eps, unit_offset, out, stream);
     Tensor rows = columns_view(out, width);
-    hadamard_transform(rows, signs, false, rows, stream);
-    quantize_out(out, width, vector_input, transposed, stream);
+    hadamard_transform(rows, signs, false, rows, stream, vector_input, transposed);
+}
+
+bool gated_rmsnorm_hadamard_fused(std::int32_t d, std::int32_t heads, std::int32_t block) {
+    return d == detail::kGatedRmsnormHadamardFusedHeadDim && heads > 0 &&
+           (block == 512 || block == 1024 || block == 4096) &&
+           heads % detail::gated_rmsnorm_hadamard_fused_rows(block) == 0;
 }
 
 void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
                             const HadamardSigns& signs, Tensor& out, cudaStream_t stream,
-                            void* vector_input, bool transposed) {
+                            void* vector_input, bool transposed, const std::int32_t* order) {
     const std::int32_t width = require_rotation("gated_rmsnorm_hadamard", signs, out);
     require_vector_input("gated_rmsnorm_hadamard", vector_input);
     const std::int32_t d     = x.ne[0];
@@ -209,13 +209,12 @@ void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor&
             "gated_rmsnorm_hadamard: the sign width must be a whole number of x rows");
     }
     const std::int32_t heads = width / d;
-    if (d == detail::kGatedRmsnormHadamardFusedHeadDim &&
-        heads % detail::gated_rmsnorm_hadamard_fused_rows(signs.block) == 0 &&
-        x.dtype == DType::BF16 && z.dtype == DType::BF16 && weight.dtype == DType::BF16 &&
-        x.is_contiguous() && z.is_contiguous() && weight.is_contiguous() &&
-        x.numel() == out.numel() && z.numel() == out.numel() && weight.numel() == d &&
-        x.data != nullptr && z.data != nullptr && weight.data != nullptr && aligned4(x.data) &&
-        aligned4(z.data) && aligned4(weight.data) && std::isfinite(eps) && eps > 0.0f) {
+    if (gated_rmsnorm_hadamard_fused(d, heads, signs.block) && x.dtype == DType::BF16 &&
+        z.dtype == DType::BF16 && weight.dtype == DType::BF16 && x.is_contiguous() &&
+        z.is_contiguous() && weight.is_contiguous() && x.numel() == out.numel() &&
+        z.numel() == out.numel() && weight.numel() == d && x.data != nullptr && z.data != nullptr &&
+        weight.data != nullptr && aligned4(x.data) && aligned4(z.data) && aligned4(weight.data) &&
+        std::isfinite(eps) && eps > 0.0f) {
         for (const Tensor* input : {&x, &z}) {
             const auto* in_begin  = static_cast<const std::uint8_t*>(input->data);
             const auto* out_begin = static_cast<const std::uint8_t*>(out.data);
@@ -224,14 +223,17 @@ void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor&
             }
         }
         detail::gated_rmsnorm_hadamard_d128_launch(x, weight, z, eps, signs, heads, out, stream,
-                                                   vector_input, transposed);
+                                                   vector_input, transposed, order);
         return;
+    }
+    if (order != nullptr) {
+        throw std::invalid_argument(
+            "gated_rmsnorm_hadamard: only the fused route takes a stored column order");
     }
     Tensor rows = out.view({x.ne[0], x.ne[1], x.ne[2], x.ne[3]});
     gated_rmsnorm(x, weight, z, GateActivation::Silu, eps, rows, stream);
     Tensor columns = columns_view(out, width);
-    hadamard_transform(columns, signs, false, columns, stream);
-    quantize_out(out, width, vector_input, transposed, stream);
+    hadamard_transform(columns, signs, false, columns, stream, vector_input, transposed);
 }
 
 void sigmoid_mul_hadamard(const Tensor& gate, const Tensor& x, const HadamardSigns& signs,

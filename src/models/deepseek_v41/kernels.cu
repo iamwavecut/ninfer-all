@@ -7,6 +7,7 @@
 #include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
+#include "ops/common/row_gemv.h"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
@@ -271,13 +272,13 @@ __device__ __forceinline__ float4 rope4(float4 v, int at, int dim, float positio
 
 constexpr int kGemvThreads = 256;
 constexpr int kGemvRows    = 8;
-constexpr int kGemvAhead   = 4; // float4 steps whose loads a thread issues before their products
+constexpr int kGemvAhead   = 4; // the steps ahead of the hyper-connection kernels
 
 // Block m: output row m of N tokens (at most kGemvRows), its k values split over the block. A
-// thread loads kGemvAhead steps of the row and the tokens before it multiplies them, in its own
-// order: with one step in flight a block read a hyper-connection row of 20,480 values at about
-// 8 GB/s, so the 24 rows of a mix took 10.4 us on an RTX 4090.
-template <int N>
+// thread loads Ahead steps of the row and the tokens before it multiplies them, in its own order
+// (ops/common/row_gemv.h). With one step in flight a block read a hyper-connection row of 20,480
+// values at about 8 GB/s, so the 24 rows of a mix took 10.4 us on an RTX 4090.
+template <int N, int Ahead>
 __global__ void gemv_kernel(const float* __restrict__ w, const float* __restrict__ x, int m, int k,
                             float* __restrict__ out) {
     __shared__ float part[kGemvThreads / 32][N];
@@ -288,10 +289,10 @@ __global__ void gemv_kernel(const float* __restrict__ w, const float* __restrict
         const int quads = k / 4;
         const auto* w4  = reinterpret_cast<const float4*>(wr);
         int i           = threadIdx.x;
-        for (; i + (kGemvAhead - 1) * kGemvThreads < quads; i += kGemvAhead * kGemvThreads) {
-            float4 wv[kGemvAhead], xv[kGemvAhead][N];
+        for (; i + (Ahead - 1) * kGemvThreads < quads; i += Ahead * kGemvThreads) {
+            float4 wv[Ahead], xv[Ahead][N];
 #pragma unroll
-            for (int a = 0; a < kGemvAhead; ++a) {
+            for (int a = 0; a < Ahead; ++a) {
                 wv[a] = w4[i + a * kGemvThreads];
 #pragma unroll
                 for (int t = 0; t < N; ++t) {
@@ -300,7 +301,7 @@ __global__ void gemv_kernel(const float* __restrict__ w, const float* __restrict
                 }
             }
 #pragma unroll
-            for (int a = 0; a < kGemvAhead; ++a) {
+            for (int a = 0; a < Ahead; ++a) {
 #pragma unroll
                 for (int t = 0; t < N; ++t) {
                     dot[t] += wv[a].x * xv[a][t].x + wv[a].y * xv[a][t].y + wv[a].z * xv[a][t].z +
@@ -428,7 +429,8 @@ __global__ void hc_split_kernel(HcSplitArgs a) {
 // Split-K GEMV for hyper-connection mixes [M][S*H] x [T][S*H] (T = N <= kGemvRows).
 // Grid: (M, splits), block: kGemvThreads (256). Block (0, sp) also accumulates sum(h^2) for its
 // split using the already-loaded `xv` registers so hc_split_reduce_kernel never re-reads `h`.
-template <int N>
+// Ahead: the steps a thread loads before it multiplies them (with_row_gemv_steps).
+template <int N, int Ahead>
 __global__ void __launch_bounds__(kGemvThreads)
     hc_mix_gemv_kernel(const float* __restrict__ w, const float* __restrict__ x, int m, int k,
                        int splits, float* __restrict__ partials, float* __restrict__ ss_partials) {
@@ -443,11 +445,11 @@ __global__ void __launch_bounds__(kGemvThreads)
     float dot[N]{};
     float ss[N]{};
     int i = q_lo + threadIdx.x;
-    for (; i + (kGemvAhead - 1) * kGemvThreads < q_hi; i += kGemvAhead * kGemvThreads) {
-        float4 wv[kGemvAhead];
-        float4 xv[kGemvAhead][N];
+    for (; i + (Ahead - 1) * kGemvThreads < q_hi; i += Ahead * kGemvThreads) {
+        float4 wv[Ahead];
+        float4 xv[Ahead][N];
 #pragma unroll
-        for (int a = 0; a < kGemvAhead; ++a) {
+        for (int a = 0; a < Ahead; ++a) {
             const int idx = i + a * kGemvThreads;
             wv[a]         = w4[idx];
 #pragma unroll
@@ -456,7 +458,7 @@ __global__ void __launch_bounds__(kGemvThreads)
             }
         }
 #pragma unroll
-        for (int a = 0; a < kGemvAhead; ++a) {
+        for (int a = 0; a < Ahead; ++a) {
 #pragma unroll
             for (int t = 0; t < N; ++t) {
                 dot[t] += wv[a].x * xv[a][t].x + wv[a].y * xv[a][t].y + wv[a].z * xv[a][t].z +
@@ -1891,7 +1893,11 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
     if (m <= 0 || n <= 0) { return; }
     if (n <= kGemvRows) {
         const auto gemv = [&](auto tokens) {
-            gemv_kernel<decltype(tokens)::value><<<m, kGemvThreads, 0, stream>>>(w, x, m, k, out);
+            constexpr int N = decltype(tokens)::value;
+            ops::detail::with_row_gemv_steps<N>(m, [&](auto steps) {
+                gemv_kernel<N, decltype(steps)::value>
+                    <<<m, kGemvThreads, 0, stream>>>(w, x, m, k, out);
+            });
         };
         switch (n) {
         case 1: gemv(std::integral_constant<int, 1>{}); break;
@@ -1950,8 +1956,11 @@ void hc_mix_split(const HcMixSplitArgs& args, cudaStream_t stream) {
         float* ss_partials = args.scratch + std::int64_t(splits) * args.tokens * m;
         const dim3 grid(m, splits);
         const auto launch = [&](auto tokens) {
-            hc_mix_gemv_kernel<decltype(tokens)::value><<<grid, kGemvThreads, 0, stream>>>(
-                args.fn, args.h, m, k, splits, partials, ss_partials);
+            constexpr int N = decltype(tokens)::value;
+            ops::detail::with_row_gemv_steps<N>(m * splits, [&](auto steps) {
+                hc_mix_gemv_kernel<N, decltype(steps)::value><<<grid, kGemvThreads, 0, stream>>>(
+                    args.fn, args.h, m, k, splits, partials, ss_partials);
+            });
         };
         switch (args.tokens) {
         case 1: launch(std::integral_constant<int, 1>{}); break;

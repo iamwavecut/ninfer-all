@@ -377,6 +377,34 @@ void gemm(int m, int n, int depth, std::mt19937& rng) {
                               std::to_string(n) + " rows: worst " + num(worst));
 }
 
+// The rows of a product of at most eight tokens have the same bits however many blocks run beside
+// theirs: more rows than multiprocessors load fewer steps ahead than a few rows do.
+void gemm_rows(int m, int n, int depth, int part, std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> w(std::size_t(m) * depth), x(std::size_t(n) * depth);
+    for (auto& v : w) { v = normal(rng); }
+    for (auto& v : x) { v = normal(rng); }
+    DeviceBuffer dw = upload(w), dx = upload(x), whole(std::size_t(n) * m * 4);
+    DeviceBuffer some(std::size_t(n) * part * 4);
+    k::gemm_f32(m, n, depth, as<float>(dw), as<float>(dx), as<float>(whole), nullptr);
+    sync("gemm_f32");
+    const auto want = download<float>(whole, std::size_t(n) * m);
+    int differ      = 0;
+    for (int r = 0; r + part <= m; r += part) {
+        k::gemm_f32(part, n, depth, as<float>(dw) + std::size_t(r) * depth, as<float>(dx),
+                    as<float>(some), nullptr);
+        sync("gemm_f32 of a few rows");
+        const auto got = download<float>(some, std::size_t(n) * part);
+        for (int t = 0; t < n; ++t) {
+            differ += std::memcmp(&got[std::size_t(t) * part], &want[std::size_t(t) * m + r],
+                                  std::size_t(part) * 4) != 0;
+        }
+    }
+    report(differ == 0, "gemm_f32 " + std::to_string(m) + "x" + std::to_string(depth) + ", " +
+                            std::to_string(n) + " rows against its output rows by " +
+                            std::to_string(part));
+}
+
 // Products [pairs][2 width] (each pair's gate row, then its up row) as split banks give them: every
 // pair's gate row, then every pair's up row.
 std::vector<float> split_rows(const std::vector<float>& x, int pairs, int width) {
@@ -2824,6 +2852,12 @@ int main() {
         gemm(512, 40, kHidden, rng);
         gemm(7, 5, 130, rng);
         {
+            std::mt19937 own(128); // beside the other inputs
+            for (const int rows : {128, 256}) {
+                for (int n = 1; n <= 8; ++n) { gemm_rows(rows, n, kHidden, 16, own); }
+            }
+        }
+        {
             std::mt19937 own(5200); // a tail past the loads ahead, beside the other inputs
             gemm(24, 2, 5200, own);
         }
@@ -2838,6 +2872,11 @@ int main() {
         hyper_connections(3, 20, rng);
         hyper_connections(1, 1, rng);
         hyper_connections(9, 3, rng);
+        {
+            std::mt19937 own(964); // 96 blocks of the projection, more than most cards have
+                                   // multiprocessors
+            hyper_connections(8, 20, own);
+        }
         rms_rows(1, rng);
         rms_rows(13, rng);
 

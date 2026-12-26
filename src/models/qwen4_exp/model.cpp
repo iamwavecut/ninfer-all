@@ -699,6 +699,26 @@ bool fp8_text_experts(const artifact::Reader& reader) {
            reader.geometry(gate->second.parts.front().object).format == QType::FP8_E4M3FN_ROW_BF16;
 }
 
+// Whether the matrix `name` ("text/layers/0/moe/experts/7/gate") is stored as `format`.
+bool stored_as(const artifact::Reader& reader, const std::string& name, QType format) {
+    const auto found = reader.directory().bindings.find(name);
+    return found != reader.directory().bindings.end() && !found->second.parts.empty() &&
+           reader.geometry(found->second.parts.front().object).format == format;
+}
+
+// Whether the block at `prefix` has routed experts in TernaryNet's formats.
+bool ternary_experts(const artifact::Reader& reader, const std::string& prefix) {
+    return stored_as(reader, prefix + "experts/0/gate", QType::GGUF_T3_2) ||
+           stored_as(reader, prefix + "experts/0/gate", QType::GGUF_P5_1);
+}
+
+[[noreturn]] void throw_undivided() {
+    throw std::invalid_argument(
+        "this artifact's matrices are ternary or stored in a rotated basis: it "
+        "runs on one device or in pipeline stages (--devices without "
+        "--tensor-parallel)");
+}
+
 MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
                     ExpertResidency residency, std::span<const double> split = {},
                     bool stream_fp8 = false) {
@@ -744,6 +764,20 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
     }
     for (std::uint32_t e = 0; e < c.num_experts && split.empty(); ++e) {
         const std::string x = m + "experts/" + std::to_string(e) + "/";
+        // Pieces of their own: the downs share an object with those of experts that move.
+        const bool fixed = residency != ExpertResidency::Device &&
+                           (stored_as(b.binder.reader(), x + "gate", QType::GGUF_P5_1) ||
+                            stored_as(b.binder.reader(), x + "up", QType::GGUF_P5_1));
+        if (fixed) {
+            const auto matrix = [&](const char* role, std::uint64_t rows, std::uint64_t columns,
+                                    const std::string& use) {
+                return b.piece(x + role, {rows, columns}, {use}, {}, {},
+                               {Piece::Cut::Rows, {{0, rows}}});
+            };
+            out.fixed.push_back({e, matrix("gate", w, k, expert_input),
+                                 matrix("up", w, k, expert_input),
+                                 matrix("down", k, w, x + "product")});
+        }
         if (residency == ExpertResidency::Disk) {
             const auto& reader = b.binder.reader();
             out.located_gate.push_back(locate(reader, x + "gate", w, k));
@@ -771,11 +805,19 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
             return artifact::Residency::Host;
 #endif
         };
-        out.gate.push_back(b.parameter(x + "gate", {w, k}, {expert_input}, {}, storage("gate")));
-        out.up.push_back(b.parameter(x + "up", {w, k}, {expert_input}, {}, storage("up")));
-        out.down.push_back(b.parameter(x + "down", {k, w}, {x + "product"}, {}, storage("down")));
+        if (fixed) {
+            out.gate.push_back(out.fixed.back().gate);
+            out.up.push_back(out.fixed.back().up);
+            out.down.push_back(out.fixed.back().down);
+        } else {
+            out.gate.push_back(
+                b.parameter(x + "gate", {w, k}, {expert_input}, {}, storage("gate")));
+            out.up.push_back(b.parameter(x + "up", {w, k}, {expert_input}, {}, storage("up")));
+            out.down.push_back(
+                b.parameter(x + "down", {k, w}, {x + "product"}, {}, storage("down")));
+        }
         // Host GGUF experts the pinned block may not hold are read where they lie in the files.
-        if (storage("gate") == artifact::Residency::PinnedOrFiles) {
+        if (fixed || storage("gate") == artifact::Residency::PinnedOrFiles) {
             const auto& reader = b.binder.reader();
             out.located_gate.push_back(locate(reader, x + "gate", w, k));
             out.located_up.push_back(locate(reader, x + "up", w, k));
@@ -801,6 +843,7 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
             downs.insert(downs.end(), out.up.begin(), out.up.end());
         }
     }
+    for (const auto& expert : out.fixed) { downs.push_back(expert.down); }
     for (const WeightId id : downs) {
         for (const auto& part : b.at(id).reference.binding.parts) {
             if (is_gguf(b.binder.geometry(part.object).format)) {
@@ -1081,6 +1124,7 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     experts.latent_moe.reset();
     experts.expert_output_scales = false;
     experts.expert_rotation      = false;
+    experts.shared_expert_rotation = false;
     // Keep the draft layer resident for streamed FP8 text experts. GGUF draft
     // experts beside GGUF text use their own pool, as before. Native draft experts
     // beside GGUF text (UD-Q8_K_XL) always stay on the device.
@@ -1180,6 +1224,9 @@ std::vector<WeightId> layer_weights(const LayerWeights& layer, bool with_experts
         out.insert(out.end(), m.up.begin(), m.up.end());
         out.insert(out.end(), m.down.begin(), m.down.end());
     }
+    for (const auto& expert : m.fixed) {
+        out.insert(out.end(), {expert.gate, expert.up, expert.down});
+    }
     if (layer.ple) {
         const PleWeights& p = *layer.ple;
         out.insert(out.end(),
@@ -1275,7 +1322,10 @@ std::uint64_t stored_bytes(const Bindings& b, std::span<const WeightId> ids,
     for (const WeightId id : ids) {
         for (const auto& part : b.at(id).reference.binding.parts) {
             if (seen.insert(part.object.index).second) {
-                bytes += artifact::object_bytes(b.binder.reader().directory().object(part.object));
+                bytes +=
+                    b.binder.selected(part.object)
+                        ? b.binder.geometry(part.object).bytes
+                        : artifact::object_bytes(b.binder.reader().directory().object(part.object));
             }
         }
     }
@@ -1461,11 +1511,15 @@ ops::WeightInput Model::input(WeightId id, std::string_view use_name) const {
     if (use == parameter.uses.end()) {
         throw std::invalid_argument(parameter.name + ": no use " + std::string(use_name));
     }
-    if (use->hadamard_signs) {
-        throw std::invalid_argument(parameter.name +
-                                    ": Hadamard-rotated matrices are not supported");
-    }
     ops::WeightInput result{parameter.view, use->policy, use->activation_input_divisor};
+    if (use->hadamard_signs) {
+        // The input the executor rotates (Projection::signs): a whole matrix's, since a rotated
+        // artifact has no tensor-parallel pieces.
+        const auto& signs = weight(*use->hadamard_signs).view;
+        result.basis =
+            HadamardSigns{replicas_.on_rank(bound_, *use->hadamard_signs, parameter.rank),
+                          static_cast<std::int32_t>(qwen3_5::hadamard_block(signs.shape))};
+    }
     if (use->input_columns) {
         result.input_columns = replicas_.on_rank(bound_, *use->input_columns, parameter.rank);
     }
@@ -1510,7 +1564,8 @@ std::array<ExpertLocation*, 3> expert_places(MoeWeights& moe, std::size_t expert
 
 // Where each block's host experts ([block][expert]) lie in their banks: per projection a row-scaled
 // FP8 expert's scales, then the codes, so an expert whose codes the pinned block holds has its
-// scales there too. A block without host experts has none.
+// scales there too. A block without host experts has none, nor has an expert that lives in device
+// memory (MoeWeights::fixed).
 std::vector<std::vector<ExpertPieces>>
 host_expert_pieces(const std::vector<MoeWeights*>& blocks, const artifact::Reader& reader,
                    const std::vector<qwen3_5::loading::PendingWeight>& pending) {
@@ -1520,6 +1575,10 @@ host_expert_pieces(const std::vector<MoeWeights*>& blocks, const artifact::Reade
         if (!host_experts(moe)) { continue; }
         out[block].resize(moe.gate.size());
         for (std::size_t expert = 0; expert < moe.gate.size(); ++expert) {
+            if (std::any_of(moe.fixed.begin(), moe.fixed.end(),
+                            [&](const auto& fixed) { return fixed.expert == expert; })) {
+                continue;
+            }
             const std::array ids{moe.gate[expert], moe.up[expert], moe.down[expert]};
             const auto places = expert_places(moe, expert);
             for (std::size_t k = 0; k < ids.size(); ++k) {
@@ -1559,6 +1618,7 @@ void settle_host_experts(const std::vector<MoeWeights*>& blocks,
     };
     for (std::size_t block = 0; block < blocks.size(); ++block) {
         for (std::size_t expert = 0; expert < pieces[block].size(); ++expert) {
+            if (pieces[block][expert].empty()) { continue; }
             auto piece = pieces[block][expert].begin();
             for (ExpertLocation* place : expert_places(*blocks[block], expert)) {
                 if (place->scale_bytes != 0) {
@@ -1630,6 +1690,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         if (!options.stage_layers.empty()) {
             throw std::invalid_argument("--tensor-parallel and --stage-layers exclude each other");
+        }
+        // Their middles and mixer inputs rotate in blocks that a device's share would cut, and the
+        // ranks' expert tables take one block type.
+        if (config.shared_expert_rotation || ternary_experts(reader, "text/layers/0/moe/")) {
+            throw_undivided();
         }
     }
     artifact::Binder binder(reader);
@@ -1916,6 +1981,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     for (const auto& record : reader.directory().files) {
         files.push_back(record.path ? options.artifact.parent_path() / *record.path
                                     : options.artifact);
+    }
+    if (!options.tensor_split.empty() &&
+        std::any_of(b.weights.begin(), b.weights.end(), [](const auto& weight) {
+            return std::any_of(weight.uses.begin(), weight.uses.end(),
+                               [](const auto& use) { return use.hadamard_signs.has_value(); });
+        })) {
+        throw_undivided();
     }
     // The FP8 A8 / NVFP4 A4 permissions a stored weight asked for, and what this load did with
     // them: one line per load so the serve log shows the activation policy that is live. An

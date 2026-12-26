@@ -1,5 +1,5 @@
 // ninfer::ops - hadamard_transform launcher: one warp per (column, 1024-block), four warps per CTA,
-// and for blocks of 512 and 4,096 one CTA per unit (HadamardUnit).
+// and for blocks of 512 and 4,096 or with a q8 activation one CTA per unit (HadamardUnit).
 #include "ops/launcher/hadamard_transform.h"
 
 #include "core/device_launch.h"
@@ -126,7 +126,8 @@ void rmsnorm_hadamard_5120_launch(const Tensor& x, const Tensor& weight, float e
 void gated_rmsnorm_hadamard_d128_launch(const Tensor& x, const Tensor& weight, const Tensor& z,
                                         float eps, const HadamardSigns& signs,
                                         std::int32_t heads_per_column, Tensor& out,
-                                        cudaStream_t stream, void* vector_input, bool transposed) {
+                                        cudaStream_t stream, void* vector_input, bool transposed,
+                                        const std::int32_t* columns) {
     const std::int64_t rows = x.numel() / kGatedRmsnormHadamardHeadDim;
     const std::int64_t ctas = rows / gated_rmsnorm_hadamard_fused_rows(signs.block);
     if (ctas > std::numeric_limits<unsigned>::max()) {
@@ -143,8 +144,8 @@ void gated_rmsnorm_hadamard_d128_launch(const Tensor& x, const Tensor& weight, c
                                 static_cast<const __nv_bfloat162*>(weight.data),
                                 static_cast<const __nv_bfloat162*>(z.data),
                                 static_cast<const __nv_bfloat16*>(signs.data),
-                                static_cast<__nv_bfloat16*>(out.data), heads_per_column, rows, eps,
-                                q8);
+                                static_cast<__nv_bfloat16*>(out.data), columns, heads_per_column,
+                                rows, eps, q8);
         };
         if (vector_input != nullptr) {
             run.template operator()<true>();
@@ -231,7 +232,8 @@ void embedding_rotated_ptq1_launch(const Tensor& ids, const Weight& table,
 }
 
 void hadamard_transform_launch(const Tensor& x, const HadamardSigns& signs, bool inverse,
-                               Tensor& out, cudaStream_t stream) {
+                               Tensor& out, cudaStream_t stream, void* vector_input,
+                               bool transposed) {
     const std::int32_t k                 = x.ne[0];
     const std::int32_t blocks_per_column = k / kHadamardTransformBlock;
     const std::int64_t columns           = x.numel() / k;
@@ -239,18 +241,21 @@ void hadamard_transform_launch(const Tensor& x, const HadamardSigns& signs, bool
     const auto* x_bf16                   = static_cast<const __nv_bfloat16*>(x.data);
     const auto* signs_bf16               = static_cast<const __nv_bfloat16*>(signs.data);
     auto* out_bf16                       = static_cast<__nv_bfloat16*>(out.data);
-    if (signs.block != kHadamardTransformBlock) {
+    if (signs.block != kHadamardTransformBlock || vector_input != nullptr) {
+        const auto q8 = gguf::make_q8_sink(vector_input, k, static_cast<int>(columns), transposed);
         with_block(signs, [&]<int Block>() {
             const std::int64_t units = unit_items<Block>(columns, k, "hadamard_transform");
-            const auto run           = [&]<bool SignsAfter>() {
-                hadamard_transform_unit_kernel<Block, SignsAfter>
+            const auto run           = [&]<bool SignsAfter, bool Quantize>() {
+                hadamard_transform_unit_kernel<Block, SignsAfter, Quantize>
                     <<<static_cast<unsigned>(units), kUnitThreads<Block>, 0, stream>>>(
-                        x_bf16, signs_bf16, out_bf16, units, k);
+                        x_bf16, signs_bf16, out_bf16, units, k, q8);
             };
             if (inverse) {
-                run.template operator()<true>();
+                run.template operator()<true, false>();
+            } else if (vector_input != nullptr) {
+                run.template operator()<false, true>();
             } else {
-                run.template operator()<false>();
+                run.template operator()<false, false>();
             }
         });
     } else if (inverse) {

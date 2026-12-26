@@ -17,6 +17,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "core/qtype.h"
 #include "ggml-common.h"
+#include "ops/ternary_blocks.h"
 
 #include <algorithm>
 #include <bit>
@@ -119,6 +120,8 @@ void scale_min_k4(int j, const std::uint8_t* q, int& d, int& m) {
 // MIT), with FP64 output, from the stored bytes (ggml-common.h's layouts): one block to its values,
 // and the K-quants' minimum per 32 values.
 void reference_plain_block(QType format, const std::uint8_t* x, double* y, double* minimum) {
+    if (format == QType::GGUF_T3_2) { return ninfer::test::t3_2_values(x, t3_2_grid, y); }
+    if (format == QType::GGUF_P5_1) { return ninfer::test::p5_1_values(x, y); }
     if (is_gguf_trellis(format)) {
         // The format's definition, a step at a time: the stream as bits, step t's 15 of them read
         // circularly (TQ2_T's bytes run forwards, the others' chunks backwards).
@@ -520,7 +523,7 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
     if (format == QType::GGUF_Q4_0 || format == QType::GGUF_Q5_0 || format == QType::GGUF_Q2_K ||
         format == QType::GGUF_Q3_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K ||
         format == QType::GGUF_Q6_K || format == QType::GGUF_Q1_0 || format == QType::GGUF_Q4_1 ||
-        format == QType::GGUF_Q5_1 || is_gguf_trellis(format)) {
+        format == QType::GGUF_Q5_1 || is_gguf_expert_only(format)) {
         // Random codes and scales; the block multipliers are set to sensible sizes.
         const auto [group, block] = gguf_block_shape(format);
         Matrix m{format, rows, k, std::int64_t(k / group) * block, {}, {}, {}};
@@ -535,11 +538,16 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
                 std::uint8_t* p = m.bytes.data() + std::size_t(r) * m.row_bytes + std::size_t(b) * block;
                 const auto d    = half_bits(scale(rng));
                 const std::uint16_t signed_d = (rng() % 4 == 0) ? std::uint16_t(d | 0x8000) : d;
-                const int d_at = format == QType::GGUF_Q6_K   ? 208
-                                 : format == QType::GGUF_Q3_K ? 108
-                                 : format == QType::GGUF_Q2_K ? 80
-                                                              : 0;
-                std::memcpy(p + d_at, &signed_d, 2);
+                const int d_at               = format == QType::GGUF_Q6_K   ? 208
+                                               : format == QType::GGUF_Q3_K ? 108
+                                               : format == QType::GGUF_Q2_K ? 80
+                                               : format == QType::GGUF_P5_1 ? 38
+                                                                            : 0;
+                if (format == QType::GGUF_T3_2) {
+                    ninfer::test::random_t3_2_scales(p, t3_2_grid, 0.002F, rng);
+                } else {
+                    std::memcpy(p + d_at, &signed_d, 2);
+                }
                 if (k_minimum(format) || format == QType::GGUF_Q2_K) {
                     const auto dmin = half_bits(scale(rng));
                     std::memcpy(p + d_at + 2, &dmin, 2);
@@ -776,7 +784,7 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
             const int c = tokens - 1 - t;
             for (int i = 0; i < m.k; ++i) {
                 planar[std::size_t(c) * m.k + i] =
-                    a.codes(t)[m.format == QType::GGUF_Q2_0 ? i / 64 * 64 + gguf_cpu_detail::q2_lane_position(i % 64) : i];
+                    a.codes(t)[gguf_cpu_detail::code_position(gguf_cpu_detail::code_order(m.format), i)];
             }
             for (int g = 0; g < groups; ++g) {
                 ds[(std::size_t(c) * groups + g) * 2]     = exact_half_bits(a.scales(t)[g]);
@@ -1041,6 +1049,20 @@ int main() {
                 for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) { check(m, tokens, rng); }
             }
             require(gguf_cpu_supported(format), "a trellis type is not supported");
+        }
+        // TernaryNet's two expert blocks at Qwen4-35B-A3B's and Flash-Next's gate widths and A3B's
+        // down width, P5_1 in odd numbers of blocks too.
+        for (const QType format : {QType::GGUF_T3_2, QType::GGUF_P5_1}) {
+            for (const auto& [rows, k] : {std::pair{512, 2048}, {640, 2560}, {2048, 512}}) {
+                const Matrix m = make(format, rows, k, rng);
+                for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) {
+                    check(m, tokens, rng);
+                }
+            }
+            require(gguf_cpu_supported(format), "a ternary expert type is not supported");
+        }
+        for (const int tokens : {1, 3, 8}) {
+            check(make(QType::GGUF_P5_1, 2560, 640, rng), tokens, rng);
         }
         for (const QType format : {QType::GGUF_Q4_1, QType::GGUF_Q5_1}) {
             check(make(format, 2816, 704, rng), 3, rng);
