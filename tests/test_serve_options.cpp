@@ -2019,6 +2019,7 @@ int main() {
                                         "--vision-cpu",
                                         "--vision-adaptive-video",
                                         "--vision-max-merged",
+                                        "--vision-min-merged",
                                         "--vision-offload",
                                         "--vision-residency",
                                         "--vram-headroom-mib",
@@ -2244,6 +2245,11 @@ int main() {
                           "adaptive video must be explicit opt-in");
         failures += check(overlay.vision_max_merged_tokens == 12288U,
                           "--vision-max-merged did not set the merged-token budget");
+        const ServeOptions enlarging =
+            parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-min-merged", "1024"});
+        failures += check(make_engine_options(enlarging).vision_min_merged_tokens == 1024U &&
+                              make_engine_options(overlay).vision_min_merged_tokens == 0U,
+                          "--vision-min-merged did not set the least merged tokens");
         const ServeOptions resident = parse({"ninfer-serve", "model.ninfer", "--vision"});
         failures += check(resident.vision_residency == ninfer::VisionResidency::Auto,
                           "vision residency does not default to auto");

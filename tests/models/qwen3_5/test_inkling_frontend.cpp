@@ -432,8 +432,9 @@ const std::string kProcessorConfig =
     R"("pad_value":-1.0,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],)"
     R"("image_token":"<|unused_200054|>","image_token_id":269}})";
 
-ninfer::models::qwen3_5::Frontend inkling_frontend(bool vision = false,
-                                                   std::uint32_t max_merged = 16384) {
+ninfer::models::qwen3_5::Frontend inkling_frontend(bool vision              = false,
+                                                   std::uint32_t max_merged = 16384,
+                                                   std::uint32_t min_merged = 0) {
     // The resources are views the Frontend may keep.
     static const TokenizerFiles files = byte_tokenizer_files(true);
     static const std::string chat     = read_fixture("chat_template.jinja");
@@ -450,6 +451,7 @@ ninfer::models::qwen3_5::Frontend inkling_frontend(bool vision = false,
     options.architecture             = ninfer::models::Architecture::Inkling2;
     options.vision_enabled           = vision;
     options.vision_max_merged_tokens = max_merged;
+    options.vision_min_merged_tokens = min_merged;
     options.max_context              = std::numeric_limits<std::uint32_t>::max();
     return ninfer::models::qwen3_5::make_frontend(resources, options);
 }
@@ -1182,6 +1184,34 @@ void test_image_prompt() {
     expect(refused, "a video is refused");
 }
 
+// --vision-min-merged enlarges a small picture; at low detail it keeps the release's size.
+void test_least_image_tokens() {
+    const auto frontend = inkling_frontend(true, 16384, 100);
+    for (const auto& [detail, side] :
+         {std::pair{ninfer::ImageDetail::Auto, 20}, std::pair{ninfer::ImageDetail::Low, 4}}) {
+        const std::string header = "P6\n64 64\n255\n";
+        std::vector<std::uint8_t> ppm(header.begin(), header.end());
+        ppm.resize(header.size() + 64 * 64 * 3, 128);
+        ninfer::MessagePart picture;
+        picture.kind               = ninfer::MessagePartKind::Media;
+        picture.media.kind         = ninfer::MediaKind::Image;
+        picture.media.bytes        = std::move(ppm);
+        picture.media.media_type   = "image/x-portable-pixmap";
+        picture.media.source_name  = "small.ppm";
+        picture.media.image_detail = detail;
+        ninfer::PromptInput input;
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {std::move(picture)}});
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        const auto counted         = frontend.count_tokens(input);
+        const auto prompt          = frontend.prepare(std::move(input));
+        const auto& data           = ninfer::models::qwen3_5::FrontendTestAccess::inspect(prompt);
+        const auto& grid           = data.vision_items.at(0).grid;
+        expect(grid.width == side && grid.height == side && counted == data.token_ids.size(),
+               "a small picture's grid is " + std::to_string(grid.width) + " x " +
+                   std::to_string(grid.height));
+    }
+}
+
 void test_thinking_control_and_loop() {
     const auto frontend = inkling_frontend();
     const auto prompt   = frontend.prepare(user_prompt("Hi"));
@@ -1325,6 +1355,7 @@ int main() {
         test_tool_calls();
         test_image_processing();
         test_image_prompt();
+        test_least_image_tokens();
         test_thinking_control_and_loop();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

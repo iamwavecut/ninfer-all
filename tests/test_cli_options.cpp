@@ -834,6 +834,7 @@ int run_tests() {
                                         "--top-p",
                                         "--vision",
                                         "--vision-max-merged",
+                                        "--vision-min-merged",
                                         "--vision-adaptive-video",
                                         "--vision-offload",
                                         "--vision-residency",

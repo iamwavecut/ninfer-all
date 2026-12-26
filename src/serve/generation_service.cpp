@@ -314,6 +314,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     options.prompt_routes.apply(engine_options);
     engine_options.vision_residency         = options.vision_residency;
     engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
+    engine_options.vision_min_merged_tokens = options.vision_min_merged_tokens;
     engine_options.vision_embedding_cache        = options.vision_embedding_cache;
     engine_options.vision_adaptive_video         = options.vision_adaptive_video;
     engine_options.cuda_graph_mode          = options.cuda_graph_mode;

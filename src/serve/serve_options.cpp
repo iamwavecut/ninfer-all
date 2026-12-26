@@ -731,6 +731,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
            "                                (default 16384); larger media is downscaled\n"
+           "  --vision-min-merged N         enlarge an image of fewer merged tokens to about\n"
+           "                                N, 0..16384 (default 0: its own size)\n"
            "  --media-cache-mib N           retained prepared media (default 1024; 0\n"
            "                                disables)\n"
            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
@@ -1824,6 +1826,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             options.vision_max_merged_tokens = static_cast<std::uint32_t>(merged);
             vision_max_merged_explicit       = true;
+            continue;
+        }
+        if (arg == "--vision-min-merged") {
+            const std::uint64_t merged =
+                parse_u64(require_value("--vision-min-merged"), "vision-min-merged");
+            if (merged > 16384) {
+                throw std::invalid_argument("--vision-min-merged must be in [0, 16384]");
+            }
+            options.vision_min_merged_tokens = static_cast<std::uint32_t>(merged);
             continue;
         }
         if (product::switch_option(arg, "cuda-graph", [&](bool on) {

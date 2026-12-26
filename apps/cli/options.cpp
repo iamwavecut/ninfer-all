@@ -518,6 +518,8 @@ std::string usage_text(const char* argv0) {
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
            "                                larger media is downscaled\n"
+           "  --vision-min-merged N         enlarge an image of fewer merged tokens to about\n"
+           "                                N, 0..16384 (default 0: its own size)\n"
            "\n"
            "LOGGING\n"
            "  --log-level L                 trace, debug, info (default), warning, error,\n"
@@ -845,6 +847,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             vision_max_merged_explicit       = true;
             if (options.vision_max_merged_tokens < 64 || options.vision_max_merged_tokens > 16384) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 16384]");
+            }
+        } else if (arg == "--vision-min-merged") {
+            options.vision_min_merged_tokens = parse_u32(value(arg), "vision-min-merged");
+            if (options.vision_min_merged_tokens > 16384) {
+                throw std::invalid_argument("--vision-min-merged must be in [0, 16384]");
             }
         } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {
                        options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;

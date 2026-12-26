@@ -995,6 +995,9 @@ struct EngineOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
+    // Nonzero: an image of fewer merged tokens is enlarged to about this many before the tower, so
+    // that small text and small marks span more of it. Zero keeps the release's own minimum.
+    std::uint32_t vision_min_merged_tokens = 0;
     bool vision_adaptive_video             = false;
     // The tower's rows of an image or a video unit stay in the prepared-media cache
     // (media_cache_bytes) for later requests, under any prompt.
