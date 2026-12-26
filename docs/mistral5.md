@@ -315,6 +315,8 @@ its default power limit.
 | | | 64,000 | 16.5 s | 3,880 | 79.1 | 95.4 |
 | | Disk | 4,096 | 2.3 s | 1,750 | 48.5 | — |
 | | | 64,000 | 17.0 s | 3,760 | 47.2 | — |
+| RTX 3060 12 GB, 170 W | RAM | 3,676 | 3.3 s | 1,130 | 36.5 | 43.0 |
+| | | 56,955 | 28.8 s | 1,980 | 35.3 | 40.6 |
 | Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.4 s | 1,690 | 64.8 | 78.7 |
 | | | 64,000 | 24.5 s | 2,610 | 63.7 | 80.4 |
 | | Disk | 4,096 | 2.4 s | 1,740 | 52.6 | — |
@@ -330,7 +332,8 @@ its default power limit.
 
 The RTX 5090, RTX 4090 and RTX 3090 rows are from release 2026-12-19.10, the RTX PRO 6000 and A100
 rows from release 2026-12-19.3, the V100 and Quadro RTX 6000 rows from release 2026-12-19.6 and the
-P40 rows from release 2026-12-18.8. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
+P40 rows from release 2026-12-18.8. The RTX 3060 rows are `ninfer-serve` requests of December 26, 2026
+with `--max-context 70000`, a PCIe 3.0 x16 bus and two Xeon E5-2673 v4. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
 FP16 tensor cores score E4M3 index keys and attend over E4M3 rows: with `--kv-dtype bf16` a
 64,000-token prompt reads at 1,920 tok/s on the V100 against 2,610 with E4M3, and at 1,630 tok/s on
 the Quadro RTX 6000 against 2,410; at 4,096 tokens and in decode the two formats differ by less than
@@ -348,6 +351,11 @@ their FP16 tensor cores with FP32 sums; the P40 multiplies them in FP32. The mil
 takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with `--kv-dtype bf16`). With 256
 new tokens after the 64,000-token prompt, the RTX 3090 with RAM experts decodes at 72.1 tok/s, and
 at 94.6 tok/s with two drafts.
+
+On the RTX 3060 with the default two drafts, the expert cache has 492 MiB beside the draft block and a
+70,000-token context. It lends a [prompt span](#model-execution) its memory: the first token of the
+two prompts comes after 3.5 and 31.8 s instead of the 5.7 and 75.8 s that single chunks of 2,048
+tokens took in release 2026-12-26.7. The answers and the decode rate stay the same.
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 
