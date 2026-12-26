@@ -67,8 +67,9 @@ CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the
 when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
 Pipeline stages use device, host or disk experts, with a separate expert delivery and cache on each
-rank; PP2 supports sealed KV and per-rank paged or growing KV, but still requires no lookup, LoRA,
-structured output or fast prefill.
+rank; PP2 supports sealed KV, per-rank paged or growing KV, structured output and per-request LoRA
+scales (with rank-local holds, directions and graph families), but still requires no lookup or fast
+prefill.
 A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. After decode borrows the two layer

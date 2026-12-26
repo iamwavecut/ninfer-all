@@ -200,6 +200,9 @@ struct Core {
     const Model& global_model;
     DeviceContext& device;
     Options options;
+    // PP2 compacts the global adapters to this rank's layers. The public Options keeps the global
+    // object for adapter diagnostics; execution always uses this rank-local view.
+    std::shared_ptr<const Lora> lora_edits;
     std::size_t rank = 0, stage_begin = 0, stage_end = 0;
     bool pipeline = false;
     // Pipeline ranks borrow a rank-local model view, so sequence and workspace allocations contain
@@ -562,7 +565,8 @@ struct Core {
          bool pipeline = false)
         : local_model(pipeline ? std::make_unique<Model>(m.stage_view(rank)) : nullptr),
           model(local_model ? *local_model : m), global_model(m), device(context),
-          options(std::move(opt)), rank(rank), stage_begin(0), stage_end(model.layers.size()),
+          options(std::move(opt)), lora_edits(options.lora), rank(rank), stage_begin(0),
+          stage_end(model.layers.size()),
           pipeline(pipeline), stream(context.rank(rank).stream),
           tensor_cores(context.rank(rank).compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()),
@@ -571,6 +575,10 @@ struct Core {
                   vmm::granularity(context.rank(rank).device) != 0),
           sequences(options.sequences) {
         RankBinding bind(context, rank);
+        if (pipeline && options.lora) {
+            lora_edits = std::make_shared<const Lora>(
+                pipeline_view(*options.lora, global_model, rank));
+        }
         blas = std::make_unique<Blas>();
         forked.create();
         joined.create();
@@ -765,7 +773,7 @@ struct Core {
         if (model.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
-        if (const auto& lora = options.lora) {
+        if (const auto& lora = lora_edits) {
             if (lora->sites.size() != model.layers.size() || lora->adapters == 0 ||
                 lora->adapters > kMaximumLoraAdapters ||
                 lora->directions.size() != lora->factors.size() * hidden ||
@@ -1177,6 +1185,32 @@ struct Core {
         sequence.hold_wanted.reset();
         CUDA_CHECK(cudaMemsetAsync(sequence.recurrence.p, 0, sequence.recurrence.bytes, stream));
         if (next) { next->reset_sequence(slot, keep_pages); }
+    }
+
+    // A request's scales belong to every rank's sequence and scale buffer. The graph families read
+    // those buffers at replay, so both ranks must change together before the next pipeline call.
+    void set_lora_scales(std::uint32_t slot, std::span<const float> scales,
+                         const std::array<std::uint64_t, 2>& key, bool steers) {
+        RankBinding bind(device, rank);
+        auto& sequence    = sequences.at(slot);
+        sequence.lora     = key;
+        sequence.steered  = steers && lora_edits != nullptr;
+        if (lora_edits) {
+            std::array<float, kMaximumLoraAdapters> row{};
+            std::copy_n(scales.begin(), std::min<std::size_t>(scales.size(), lora_edits->adapters),
+                        row.begin());
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(lora_scales.p) +
+                                           slot * lora_edits->adapters,
+                                       row.data(), lora_edits->adapters * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        if (next) { next->set_lora_scales(slot, scales, key, steers); }
+    }
+
+    // Graph warm-up chooses the plain or steered family without changing a request's scales.
+    void set_steered(std::uint32_t slot, bool steered) {
+        sequences.at(slot).steered = steered;
+        if (next) { next->set_steered(slot, steered); }
     }
 
     // The pages of sequence `slot` past `tokens` (never past its position) go back to the pool once
@@ -2202,7 +2236,7 @@ struct Core {
     // that the call is the one without --lora. A call of several sequences (together()) holds
     // projection_tokens rows at most.
     std::optional<kernels::Directions> directions(Parts parts, int chunk) {
-        if (!options.lora || std::none_of(parts.begin(), parts.end(), [](const Part& p) {
+        if (!lora_edits || std::none_of(parts.begin(), parts.end(), [](const Part& p) {
                 return p.sequence->steered;
             })) {
             return std::nullopt;
@@ -2212,7 +2246,7 @@ struct Core {
         d.factor   = static_cast<const float*>(lora_factors.p);
         d.owner    = static_cast<const std::int32_t*>(lora_owners.p);
         d.scales   = static_cast<const float*>(lora_scales.p);
-        d.adapters = int(options.lora->adapters);
+        d.adapters = int(lora_edits->adapters);
         if (parts.size() == 1) { // every row of a chunk is the sequence's
             d.rows = static_cast<const std::int32_t*>(lora_sequences.p) +
                      (parts.front().sequence - sequences.data());
@@ -2264,7 +2298,7 @@ struct Core {
         const auto edited = [&](const Layer& l, int write) -> const kernels::Directions* {
             if (!steering) { return nullptr; }
             const LoraSite& site =
-                options.lora->sites[std::size_t(&l - model.layers.data())][std::size_t(write)];
+                lora_edits->sites[std::size_t(&l - model.layers.data())][std::size_t(write)];
             if (site.count == 0) { return nullptr; }
             edit        = *steering;
             edit.unit   = steering->unit + std::size_t(site.first) * hidden;
@@ -3102,10 +3136,9 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
     const bool pipeline = m.stages.stages() > 1;
     if (pipeline &&
         (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
-         options.expert_parallel || options.holds || options.lookup_tokens || options.lora ||
-         options.fast_prefill)) {
+         options.expert_parallel || options.lookup_tokens || options.fast_prefill)) {
         throw std::invalid_argument(
-            "Mistral 5 PP2 does not support lookup, LoRA or fast prefill");
+            "Mistral 5 PP2 does not support lookup or fast prefill");
     }
     if (m.flash) {
         impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
@@ -3377,7 +3410,7 @@ void Executor::warm_up() {
                 // A steered graph reads the scales that set_lora() writes for this slot.
                 for (const bool steered : {false, true}) {
                     if (steered && !options().lora) { break; }
-                    seq.steered = steered;
+                    p.set_steered(i, steered);
                     for (std::uint32_t n = 1; n <= most; ++n) {
                         const typename Run::Part part{&seq, 0, int(n),
                                                       n == 1 ? kernels::Trail{} : p.trail_at(0)};
@@ -3392,7 +3425,7 @@ void Executor::warm_up() {
                         }
                     }
                 }
-                seq.steered = false;
+                p.set_steered(i, false);
                 for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
                     g.draft.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
                 }
@@ -3558,7 +3591,6 @@ std::uint32_t Executor::position(std::uint32_t slot) const {
 void Executor::set_lora(std::uint32_t slot, std::span<const float> scales,
                         const std::array<std::uint64_t, 2>& key) {
     (*impl_)([&](auto& p) {
-        auto& s                    = p.sequences.at(slot);
         const auto& lora           = p.options.lora;
         const std::size_t adapters = lora ? lora->adapters : 0;
         const auto nonzero         = [](float scale) { return scale != 0.f; };
@@ -3567,16 +3599,8 @@ void Executor::set_lora(std::uint32_t slot, std::span<const float> scales,
             std::any_of(scales.begin() + std::ptrdiff_t(adapters), scales.end(), nonzero)) {
             throw std::invalid_argument("Mistral 5 was started without these LoRA adapters");
         }
-        s.lora = key;
-        if (!lora) { return; }
-        std::array<float, kMaximumLoraAdapters> row{};
-        std::copy_n(scales.begin(), std::min<std::size_t>(scales.size(), lora->adapters),
-                    row.begin());
-        s.steered = steers;
-        // A copy from pageable memory is staged before the call returns.
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(p.lora_scales.p) + slot * lora->adapters,
-                                   row.data(), lora->adapters * sizeof(float),
-                                   cudaMemcpyHostToDevice, p.stream));
+        // The copy from pageable memory is staged on each rank's own stream before its next call.
+        p.set_lora_scales(slot, scales, key, steers);
     });
 }
 
