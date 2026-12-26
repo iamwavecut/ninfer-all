@@ -98,8 +98,8 @@ struct ExpertCpuOptions {
 struct ExpertDeliveryOptions {
     std::uint32_t pair_capacity = 0;
     // The experts a token routes through a layer: a decode pass's routes, the scale of a routing
-    // profile's and a prompt's counts in the tier (ExpertTier::steady). 0: a profile and a prompt
-    // place experts only into free slots and leave the counts to the decode.
+    // profile's counts in the tier (ExpertTier::steady). 0: a profile places experts only into free
+    // slots and leaves the counts to the decode.
     std::uint32_t top_k = 0;
     // Persistent cache only; the layer banks are separate. Both explicit and automatic cache keep
     // keep_free_bytes free after physical allocation rounding.
@@ -245,10 +245,9 @@ struct ExpertDeliveryMemory {
 // the other layer whose wide call followed its last wide call (narrow calls between prompts do not
 // change that order); one with them leaves the next layer's misses to the CPU and the bus by the
 // measured split instead of bringing in the whole layer. A wide call promotes its most routed
-// experts from the bank by device copies: into free cache slots up to the layer's share, then, with
-// top_k, into the slots of colder experts by the tier's scores, its routes joining the tier's
-// counts scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache
-// its reply starts with, and a long one never outweighs the reply's own routes. While only narrow
+// experts from the bank by device copies into free cache slots, up to the layer's share. It evicts
+// nothing and leaves the tier's counts alone: the experts that earlier replies routed serve the
+// next reply better than those of its prompt (docs/flash-experts.md). While only narrow
 // calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks): a narrow call's
 // miss that no free cache slot takes enters a free slot of a lent bank, else the slot of the
 // coldest expert of both that the call does not route, and stays there. A round candidate that a

@@ -785,9 +785,8 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   call does not route, by routes and age, and every four decode passes a round swaps in the warmest
   missing experts, copied behind the calls. A prompt chunk evicts nothing
   itself: it promotes its most routed experts from the bank into free slots by device copies, up to
-  each layer's share of its pool, and its routes join the tier's counts scaled down to the sum a
-  decode settles to, so the first decode call after it swaps in the experts the prompt calls for
-  and a long prompt does not flush decode's working set. A routing profile (`--expert-profile`,
+  each layer's share of its pool, and leaves the tier's counts to the decode, so a long prompt does
+  not flush decode's working set. A routing profile (`--expert-profile`,
   else the built-in one of the model family where the build has one) fills the slots at startup
   and seeds the counts. `0` keeps the banks only.
 - **CPU share.** Of a decode or verification call's misses that neither the cache nor the layer's
