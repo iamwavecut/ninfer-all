@@ -47,6 +47,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, refuse_rotated,
                           table_digest, table_source as gguf_table_source,
                           with_stored_experts)
+from .hy4_flash_dfly2 import add_dfly2, assign_dfly2, dfly2_config
 from .methods import cast_direct
 from .orbitquant import input_basis
 from .resources import _dump_json, _normalize_added_decoder, token_domain
@@ -399,16 +400,22 @@ def _engram_config(config: dict, constants: dict) -> dict:
 
 def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram"),
                 engram: GGUFFile | None = None, resource_overrides=None,
-                experts: ExpertPack | None = None, orbitquant=None):
-    """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`. `experts` replaces the
+                experts: ExpertPack | None = None, orbitquant=None, dfly2=None):
+    """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`, with `dfly2` beside
+    `text` its draft model from `dfly2` (hy4_flash_dfly2.DraftLayers). `experts` replaces the
     GGUF's routed experts with OrbitQuant's STQ rows of the same model's; `orbitquant` holds every
     tensor of the model in place of a GGUF (hy4_flash_orbitquant.OrbitQuantFolder)."""
 
     from .model import Model, Parameter
 
     selected = tuple(components)
-    if len(set(selected)) != len(selected) or set(selected) not in ({"text", "engram"}, {"text"}, {"engram"}):
-        raise ValueError("Hy4-Flash converts --components text,engram, text, or engram")
+    if len(set(selected)) != len(selected) or set(selected) not in (
+            {"text", "engram"}, {"text"}, {"engram"}, {"text", "dfly2", "engram"}, {"text", "dfly2"}):
+        raise ValueError("Hy4-Flash converts --components text,engram, text, or engram, and dfly2 "
+                         "beside text")
+    if ("dfly2" in selected) != (dfly2 is not None):
+        raise ValueError("Hy4-Flash's draft model needs --components with dfly2 and "
+                         "--source dfly2=DRAFT.safetensors")
     if "text" in selected and gguf is None and orbitquant is None:
         raise ValueError("--components with text requires --source gguf=SHARD1.gguf")
 
@@ -460,6 +467,8 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
             refs["engram_token_map"] = map_obj
             resources[map_obj] = np.ascontiguousarray(constants["token_map"], dtype="<i4").tobytes()
         comp_records["text"] = {"config": config, "resources": refs}
+    if dfly2 is not None:
+        comp_records["dfly2"] = {"config": dfly2_config(base.config, config), "target": "text"}
 
     model = Model(comp_records, resources=resources, token_count=token_count,
                   special_token_ids=special_ids)
@@ -599,13 +608,15 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
             matrix(m + "shared_up", g + "ffn_up_shexp.weight", (s, h), (m + "input",))
             matrix(m + "shared_down", g + "ffn_down_shexp.weight", (h, s), (m + "shared_product",))
 
+    if dfly2 is not None:
+        add_dfly2(model, dfly2, orbitquant)
     return model
 
 
 def hy4_flash_gguf(model, recipe, sources):
     """Every matrix keeps its GGUF blocks (or BF16 if stored unquantized); vectors are FP32. With the
     source `experts` the routed experts are OrbitQuant's STQ rows, as stored, and their Uses carry the
-    tables that take an input into the rows' basis."""
+    tables that take an input into the rows' basis. The draft model is stored as its source has it."""
 
     if "text" in model.components:
         if model.components["text"]["config"].get("architectures") != [CANONICAL_ARCHITECTURE]:
@@ -620,8 +631,12 @@ def hy4_flash_gguf(model, recipe, sources):
         experts.check_basis(rounds, block, permutation.data, signs.data)
         return tables
 
+    if "dfly2" in model.components:
+        assign_dfly2(model, recipe, sources["dfly2"], None)
     formats = {}
     for name, parameter in model.parameters.items():
+        if name.startswith("dfly2/"):
+            continue
         if parameter.direct_format == "fp32" and not parameter.projection:
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
             continue

@@ -60,6 +60,7 @@ from .hy4_flash import ARCHITECTURES as HY4_FLASH_ARCHITECTURES
 from .hy4_flash import RECIPES as HY4_FLASH_RECIPES
 from .hy4_flash import Hy4GGUFShards
 from .hy4_flash import build_model as build_hy4_flash
+from .hy4_flash_dfly2 import DraftLayers
 from .hy4_flash_orbitquant import RECIPES as HY4_FLASH_ORBITQUANT_RECIPES
 from .hy4_flash_orbitquant import OrbitQuantFolder
 from .dspine import RECIPES as DSPINE_RECIPES
@@ -248,7 +249,9 @@ def main(argv=None):
         "for Qwen3.8-Flash-Next pack=FOLDER, an Edge0 release folder, whose skeleton, n-gram table "
         "and MTP block are the defaults of gguf, ngram and mtp; for Hy4-Flash experts=FOLDER, the "
         "routed experts of an OrbitQuant calibration in place of the GGUF's, or orbitquant=FOLDER, "
-        "a calibration of the whole text model and its table without a GGUF",
+        "a calibration of the whole text model and its table without a GGUF, and with either "
+        "dfly2=PATH, the model's draft layers (a safetensors file, OrbitQuant's among them, or the "
+        "checkpoint's folder)",
     )
     parser.add_argument(
         "--components",
@@ -266,6 +269,8 @@ def main(argv=None):
         "with --source edit=EDIT.safetensors an edit of the release's FP8 attn.wo_b and "
         "ffn.shared_experts.w2 matrices in place of the GGUF's, or "
         "loop alone for a loop adapter overlay from --source loop=DIR (kforge's sushi export); "
+        "for Hy4-Flash text,engram (the default), text or engram, and dfly2 (its draft model, from "
+        "--source dfly2=PATH) beside text; "
         "for Inkling 2 vision, dspark and dflash2 (incoai's drafter, from --source dflash2=DIR) "
         "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
         "from --source dflash=DIR and --source dspark=DIR) beside text; for Muse Glimmer vision, "
@@ -549,8 +554,9 @@ def main(argv=None):
                                  "gguf=SHARD1.gguf and its Engram table from the last shard "
                                  "or --source engram=ENGRAM.gguf, or both from --source "
                                  "orbitquant=FOLDER")
-            if "orbitquant" in paths and len(paths) > 1:
-                raise ValueError("--source orbitquant=FOLDER holds all of Hy4-Flash's tensors")
+            if "orbitquant" in paths and paths.keys() - {"orbitquant", "dfly2"}:
+                raise ValueError("--source orbitquant=FOLDER holds all of Hy4-Flash's tensors but "
+                                 "its draft model's (--source dfly2=DRAFT.safetensors)")
             orbitquant = (stack.enter_context(OrbitQuantFolder(paths["orbitquant"]))
                           if "orbitquant" in paths else None)
             gguf = (stack.enter_context(Hy4GGUFShards(paths["gguf"]))
@@ -562,20 +568,22 @@ def main(argv=None):
                                  "text component")
             experts = (stack.enter_context(ExpertPack(paths["experts"]))
                        if "experts" in paths else None)
+            dfly2 = (stack.enter_context(DraftLayers(paths["dfly2"])) if "dfly2" in paths else None)
             model = build_hy4_flash(base, gguf, components=components, engram=engram,
                                     resource_overrides=overrides, experts=experts,
-                                    orbitquant=orbitquant)
+                                    orbitquant=orbitquant, dfly2=dfly2)
             recipe = Recipe(model)
             hy4_sources = ({"base": base}
                            | ({"orbitquant": orbitquant} if orbitquant is not None else {})
                            | ({"gguf": gguf} if gguf is not None else {})
                            | ({"engram": engram} if engram is not None else {})
-                           | ({"experts": experts} if experts is not None else {}))
+                           | ({"experts": experts} if experts is not None else {})
+                           | ({"dfly2": dfly2} if dfly2 is not None else {}))
             _function(args.recipe)(model, recipe, hy4_sources)
             if args.override:
                 _function(args.override)(model, recipe, hy4_sources)
             source_paths = {"base": {"path": str(args.model)}}
-            for name in ("gguf", "engram", "experts", "orbitquant"):
+            for name in ("gguf", "engram", "experts", "orbitquant", "dfly2"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
