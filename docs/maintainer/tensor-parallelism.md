@@ -748,7 +748,11 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   the block's work that reads only the block's input (Gemma 4's dense MLP, Flint's and DeepSeek's
   shared expert), adds the parts as integers and hands the sum to the block's combine: the
   exchange's round trip to the other ranks and their experts take place behind that work, the
-  replies' copies to rank 0 included, which run on a stream of the exchange's own. The
+  replies' copies to rank 0 included, which run on a stream of the exchange's own. Every stream of a
+  card shares a few work queues, and a decode graph that waits for host or disk experts needs one of
+  them for their copies. Nano's graphs, which also read weights ahead on two lanes, therefore keep few
+  branches open: rank 0's stream receives the replies at the end of the call, and each lane
+  (`WeightReadAhead`) rejoins it before its next launch instead of at the end of the pass. The
   exchange is a pair of StageLinks
   per peer (pinned host memory between cards, a copy inside the card between two ranks of one),
   legal eagerly and inside the decode graphs, whose capture the peers' streams join. Two or more

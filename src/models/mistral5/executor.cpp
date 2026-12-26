@@ -632,7 +632,10 @@ struct Core {
                 std::make_unique<PinnedHostBuffer>(options.mtp_tokens * rows * 2 * sizeof(float));
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
-        if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
+        // A decode graph that waits for the experts' delivery and exchanges experts with other
+        // devices keeps few branches open (core/expert_parallel.h).
+        const bool graph_waits = options.expert_parallel && !m.banks.empty() && options.cuda_graphs;
+        if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(graph_waits); }
         if (ahead && !ahead->active()) { ahead.reset(); }
         if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
@@ -697,8 +700,8 @@ struct Core {
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * routes * sizeof(int));
-            exchange = std::make_unique<ExpertParallelExchange>(device, input_bytes(int(n)),
-                                                                n * routes * latent * sizeof(B));
+            exchange = std::make_unique<ExpertParallelExchange>(
+                device, input_bytes(int(n)), n * routes * latent * sizeof(B), false, graph_waits);
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
@@ -723,8 +726,17 @@ struct Core {
             // The widest prompt call borrows its memory from a cache that can give back every slot
             // but the delivery's two transfer banks.
             const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-            const std::uint64_t lent =
-                borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
+            const auto borrowing     = [&]() -> std::uint64_t {
+                return borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
+            };
+            // plan_span() weighs a span against the expert cache, which has the caches' memory
+            // until they grow. One that would not fit beside them grown gives way to half of it,
+            // down to a chunk.
+            while (growing && span_tokens > n && growable() + keep + borrowing() > free) {
+                span_tokens = std::max(std::uint32_t(n), span_tokens / 2);
+                borrows     = span_tokens > n || kept_tokens < n;
+            }
+            const std::uint64_t lent = borrowing();
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
@@ -894,6 +906,13 @@ struct Core {
             });
         }
         return bytes;
+    }
+
+    // What the start leaves for the growing caches: all of them, or where the sequences may share
+    // the room (share_context), one sequence's whole context.
+    std::uint64_t growable() const {
+        if (!options.share_context || options.sequences < 2) { return unbacked(); }
+        return std::min<std::uint64_t>(unbacked(), context_bytes(options.max_context));
     }
 
     void count_backed() {

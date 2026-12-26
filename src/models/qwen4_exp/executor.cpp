@@ -1754,7 +1754,8 @@ struct Executor::Impl {
         // at a time; kPagedPlane: every sequence's, through the page table; kRecurrentPlane: every
         // sequence's recurrent states, `page_bytes` each, in every one of `layers` runs of them
         // `stride` apart from `first` on, backed while the sequence holds a position;
-        // kSpanPlane: a prompt span's tokens, `page_bytes` each, the first span_reach of them.
+        // kSpanPlane: a prompt span's tokens, `page_bytes` each, the first span_reach of them;
+        // kPoolPlane: buffer `first` of the rank's slot pool (back_pools).
         std::int32_t slot = 0;
         // A streamed layer's pool: the first blocks' slots, as many as the sequence's positions.
         bool pool           = false;
@@ -1763,7 +1764,7 @@ struct Executor::Impl {
     };
 
     static constexpr std::int32_t kStagePlane = -1, kPagedPlane = -2, kRecurrentPlane = -3,
-                                  kSpanPlane = -4;
+                                  kSpanPlane = -4, kPoolPlane = -5;
     std::vector<GrowingPlane> growing;
     std::vector<std::uint32_t> reached; // by sequence: the positions whose pages are backed
     // By sequence: the slots of its streamed layers' pools that are backed, which their resolves
@@ -1774,6 +1775,8 @@ struct Executor::Impl {
     // A reset sequence's pages may go back to the expert cache (settle_reach).
     bool reach_stale            = false;
     std::uint64_t growth_margin = 0; // what the expert cache leaves free on each device
+    // By rank: what return_pools freed since the cache last took memory (settle_reach).
+    std::vector<std::uint64_t> pool_spare;
     // The routing profile that filled the cache's slots; grow_expert_cache fills its new ones.
     std::optional<ExpertRouteCounts> cache_profile;
     std::unique_ptr<HybridExperts> hybrid;
@@ -1834,15 +1837,19 @@ struct Executor::Impl {
     // layer's matrix bytes, so experts adjacent on the host cross the bus in one copy.
     struct SlotPool {
         struct Buffer {
-            DeviceBuffer storage; // gate, up and down banks, zeroed when allocated
-            DeviceBuffer tables;  // gate, up and down tables of every expert
+            ElasticBuffer storage; // gate, up and down banks, zeroed when allocated
+            DeviceBuffer tables;   // gate, up and down tables of every expert
         };
 
         std::array<std::uint64_t, 3> offset{}; // of each bank in a buffer's storage
         std::uint32_t slots = 0;               // experts a buffer holds: all of a layer's, or none
+        std::uint32_t used  = 0;               // the buffers that hold them, from the first
         // One buffer, or two that consecutive layers alternate between, so that a wide call's
         // copies of the next layer run while this layer's experts do.
         std::vector<Buffer> buffers;
+        // No memory was left for the buffers beside every context's: wide passes back them with
+        // memory that no context has reached (back_pools), and slots is 0 otherwise.
+        bool borrowed = false;
     };
 
     std::vector<SlotPool> slot_pools; // by rank; empty unless the experts are host resident
@@ -1898,7 +1905,7 @@ struct Executor::Impl {
     // past kSpanChunks chunks. The further chunks' planes come out of the expert cache (for good,
     // or while a prompt runs when the cache takes the stack between prompts), so they may take at
     // most 1 / kLoneSpanShare of the memory the device has free when the executor starts
-    // (plan_span_chunks).
+    // (plan_span_chunks), or leave the slot pools as they were (extend_span).
     static constexpr std::uint32_t kLoneSpanChunks = 16;
     static constexpr std::uint64_t kLoneSpanShare  = 24;
     // With disk experts whose cache takes what the context lacks (context_grows), a lone
@@ -4494,6 +4501,15 @@ struct Executor::Impl {
             }
         }
         if (!growing.empty()) {
+            for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+                if (!slot_pools[r].borrowed) { continue; }
+                for (std::size_t b = 0; b < slot_pools[r].buffers.size(); ++b) {
+                    growing.push_back({.buffer = &slot_pools[r].buffers[b].storage,
+                                       .rank   = r,
+                                       .slot   = kPoolPlane,
+                                       .first  = b});
+                }
+            }
             reached.assign(sequences.size(), options.max_context);
             pool_limits.assign(sequences.size(), static_cast<std::int32_t>(stream_slots));
         }
@@ -4519,6 +4535,10 @@ struct Executor::Impl {
         }
         if (plane.slot == kSpanPlane) {
             mark(0, span_reach * plane.page_bytes);
+            return;
+        }
+        if (plane.slot == kPoolPlane) {
+            if (plane.first < slot_pools[plane.rank].used) { mark(0, plane.buffer->bytes); }
             return;
         }
         const auto count = std::min<std::uint64_t>(
@@ -4654,7 +4674,105 @@ struct Executor::Impl {
         CUDA_CHECK(ninfer::wait_for_device());
         const auto freed = cache ? cache->shrink(rank, lacking) : stream->shrink(rank, lacking);
         cache_released += freed;
-        return freed != 0;
+        // The contexts come before a pool that borrows their memory.
+        const bool returned = freed < lacking && return_pools();
+        return freed != 0 || returned;
+    }
+
+    // Whether a rank's slot pool borrows the memory of the positions no sequence has reached.
+    [[nodiscard]] bool borrows_pools() const noexcept {
+        return growth_started && std::any_of(slot_pools.begin(), slot_pools.end(),
+                                             [](const SlotPool& pool) { return pool.borrowed; });
+    }
+
+    // Whether borrows_pools() and the borrowed pools have no memory now.
+    [[nodiscard]] bool pools_away() const noexcept {
+        return growth_started &&
+               std::any_of(slot_pools.begin(), slot_pools.end(),
+                           [](const SlotPool& pool) { return pool.borrowed && pool.slots == 0; });
+    }
+
+    // The widest prompt chunk that the misses take beside slot pools.
+    [[nodiscard]] std::uint32_t pooled_miss_tokens() const noexcept {
+        return options.hybrid_experts.tail_skip_rank != 0 ? 0 : kMissTokens;
+    }
+
+    // Before a prompt pass that slot pools serve faster than the misses, once its positions are
+    // backed: the borrowed pools' buffers take memory from the expert cache, the second where the
+    // cache keeps as much as both. Where a rank has too little for one, the misses serve the pass.
+    // The pools go back with the pages of a reset sequence, at the next narrow pass (settle_reach),
+    // or once a context needs their memory (make_room).
+    void back_pools() {
+        if (!pools_away()) { return; }
+        std::vector<std::uint32_t> count(slot_pools.size(), 0);
+        for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+            const SlotPool& pool = slot_pools[r];
+            if (!pool.borrowed) { continue; }
+            RankBinding bind(device, r);
+            const std::uint64_t bytes = pool.buffers[0].storage.region().bytes();
+            const std::uint64_t slots = cache->elastic_bytes(r);
+            const auto room           = cache_room(r);
+            // On Windows the lack includes what the device holds past its budget.
+            if (room.deficit(bytes + growth_margin) > slots) { return; }
+            const std::uint64_t held = slots + room.available();
+            count[r] = pool.buffers.size() == 2 && 4 * bytes + growth_margin <= held ? 2 : 1;
+        }
+        settle_routes();
+        forget_prefetches();
+        reach_stale = true;
+        for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+            SlotPool& pool = slot_pools[r];
+            if (!pool.borrowed) { continue; }
+            RankBinding bind(device, r);
+            const std::uint64_t bytes = pool.buffers[0].storage.region().bytes();
+            (void)make_room(r, count[r] * bytes + growth_margin);
+            pool.used = 0;
+            while (pool.used < count[r] && pool.buffers[pool.used].storage.region().map(0, bytes)) {
+                ++pool.used;
+            }
+        }
+        // A rank has none, or make_room() took an earlier rank's back for a later one.
+        if (std::any_of(slot_pools.begin(), slot_pools.end(),
+                        [](const SlotPool& pool) { return pool.borrowed && pool.used == 0; })) {
+            return_pools();
+            return;
+        }
+        for (SlotPool& pool : slot_pools) {
+            if (pool.borrowed) { pool.slots = static_cast<std::uint32_t>(config.num_experts); }
+        }
+        prompt_miss_tokens = pooled_miss_tokens();
+    }
+
+    // Between passes: the borrowed pools give their memory back. Whether they had any.
+    bool return_pools() {
+        if (!borrows_pools()) { return false; }
+        forget_prefetches();
+        bool held = false;
+        pool_spare.resize(device.size(), 0);
+        for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+            if (!slot_pools[r].borrowed) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_device());
+            for (auto& buffer : slot_pools[r].buffers) {
+                const std::uint64_t bytes = buffer.storage.region().mapped_bytes();
+                held                      = held || bytes != 0;
+                pool_spare[r] += bytes;
+                buffer.storage.region().unmap(0, buffer.storage.region().bytes());
+            }
+        }
+        // What the contexts leave of it goes to the cache.
+        reach_stale = reach_stale || held;
+        drop_pools();
+        return held;
+    }
+
+    // The passes after this take the misses instead of borrowed pools.
+    void drop_pools() {
+        if (!borrows_pools()) { return; }
+        for (SlotPool& pool : slot_pools) {
+            if (pool.borrowed) { pool.slots = pool.used = 0; }
+        }
+        prompt_miss_tokens = options.prefill_chunk;
     }
 
     // Before a pass over the positions below `end` of sequence `s`, between passes.
@@ -4668,7 +4786,8 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < growing.size(); ++i) {
             marks[i].assign(
                 growing[i].buffer->region().bytes() / growing[i].buffer->region().granule(), 0);
-            mark_reach(growing[i], s, reach, marks[i]);
+            // back_marks may take a slot pool's memory for the positions.
+            if (growing[i].slot != kPoolPlane) { mark_reach(growing[i], s, reach, marks[i]); }
         }
         std::vector<std::pair<GrowingPlane*, std::uint64_t>> fresh;
         each_recurrent_range(s, [&](GrowingPlane& plane, std::uint64_t at) {
@@ -4721,16 +4840,18 @@ struct Executor::Impl {
     // Between passes, at the first narrow pass after a reset: the pages no sequence reaches leave
     // the device and the expert cache takes the memory, its new slots the most routed experts it
     // lacks (the profile's at startup), a disk stream's the experts later calls read.
-    void settle_reach(bool startup = false) {
+    void settle_reach(bool startup = false, bool refill = true) {
         if (growing.empty() || !growth_started || !reach_stale) { return; }
         reach_stale = false;
         span_reach  = span_kept;
+        drop_pools();
         std::vector<std::uint32_t> target(sequences.size(), 0);
         for (std::size_t s = 0; s < sequences.size(); ++s) {
             if (sequences[s].position != 0) { target[s] = reach_for(sequences[s].position); }
         }
         std::vector<std::vector<char>> keep(growing.size());
-        std::vector<std::uint64_t> spare(device.size(), 0);
+        pool_spare.resize(device.size(), 0);
+        std::vector<std::uint64_t> spare = pool_spare;
         for (std::size_t i = 0; i < growing.size(); ++i) {
             const GrowableRegion& region = growing[i].buffer->region();
             keep[i].assign(region.bytes() / region.granule(), 0);
@@ -4771,6 +4892,7 @@ struct Executor::Impl {
         constexpr std::uint64_t kLeast = 64ULL << 20;
         for (std::size_t r = 0; r < device.size(); ++r) {
             if (!startup && spare[r] < kLeast) { continue; }
+            pool_spare[r] = 0;
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_device());
             for (std::size_t i = 0; i < growing.size(); ++i) {
@@ -4790,7 +4912,7 @@ struct Executor::Impl {
             const auto bytes  = cache_budgets[r].growth(room, growth_margin, mapped);
             if (bytes != 0) {
                 if (cache) {
-                    cache_grown += cache->expand(r, bytes, !startup);
+                    cache_grown += cache->expand(r, bytes, refill && !startup);
                 } else {
                     cache_grown += stream->expand(r, bytes);
                 }
@@ -6067,48 +6189,77 @@ struct Executor::Impl {
         for (auto& rank : memory.ranks) { rank.workspace_bytes += staging_bytes(); }
     }
 
-    // One slot per expert on every rank, sized for its layers' widest banks, when half the
-    // free memory holds them, and a second such buffer when half holds both and two are wanted:
-    // --expert-prefill-buffers 2, or by default with the automatic expert cache, which holds both
-    // between prompts. The expert cache takes what is left.
-    void allocate_slot_pools() {
-        const std::size_t experts = config.num_experts;
+    // Where rank `r`'s slot pool keeps its gate, up and down banks, each as wide as the widest of
+    // the rank's layers, and the pool's bytes last; all 0 without experts there.
+    [[nodiscard]] std::array<std::uint64_t, 4> slot_pool_layout(std::size_t r) const {
+        std::array<std::uint64_t, 3> widest{};
+        for (const auto& plan : layers) {
+            if (plan.rank != r) { continue; }
+            const ExpertTable* tables[3] = {&plan.moe.gate, &plan.moe.up, &plan.moe.down};
+            for (int k = 0; k < 3; ++k) {
+                widest[k] = std::max(widest[k], tables[k]->bank_bytes());
+            }
+        }
+        if (widest[0] == 0) { return {}; }
+        const std::uint64_t up = round_up(widest[0]), down = up + round_up(widest[1]);
+        // Zeros follow the last down in its bank: the matrix kernel reads past a down.
+        return {0, up, down, down + round_up(widest[2] + kSlotTail)};
+    }
+
+    // The slot pools rank `r` takes with `free` bytes free: one when half of them holds it, two
+    // when half holds both and two are wanted: --expert-prefill-buffers 2, or by default with the
+    // automatic expert cache, which holds both between prompts.
+    [[nodiscard]] std::uint32_t slot_pool_count(std::size_t r, std::uint64_t free) const {
+        const std::uint64_t bytes = slot_pool_layout(r)[3];
+        if (bytes == 0 || bytes > free / 2) { return 0; }
         const std::uint32_t wanted =
             options.hybrid_experts.prefill_buffers != 0 ? options.hybrid_experts.prefill_buffers
             : options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache ? 2
                                                                                : 1;
+        return wanted == 2 && 2 * bytes <= free / 2 ? 2 : 1;
+    }
+
+    // One slot per expert on every rank, in slot_pool_count() buffers. The expert cache takes what
+    // is left. A rank without memory for one beside contexts that grow borrows it (back_pools).
+    void allocate_slot_pools() {
+        const std::size_t experts = config.num_experts;
         slot_pools.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
-            std::array<std::uint64_t, 3> widest{};
-            for (const auto& plan : layers) {
-                if (plan.rank != r) { continue; }
-                const ExpertTable* tables[3] = {&plan.moe.gate, &plan.moe.up, &plan.moe.down};
-                for (int k = 0; k < 3; ++k) {
-                    widest[k] = std::max(widest[k], tables[k]->bank_bytes());
-                }
-            }
-            if (widest[0] == 0) { continue; }
-            SlotPool& pool = slot_pools[r];
-            pool.offset    = {0, round_up(widest[0]), round_up(widest[0]) + round_up(widest[1])};
             RankBinding bind(device, r);
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-            // Zeros follow the last down in its bank: the matrix kernel reads past a down.
-            const std::uint64_t bytes = pool.offset[2] + round_up(widest[2] + kSlotTail);
-            if (bytes > free_bytes / 2) { continue; }
-            pool.slots = static_cast<std::uint32_t>(experts);
-            pool.buffers.resize(wanted == 2 && 2 * bytes <= free_bytes / 2 ? 2 : 1);
+            const std::uint32_t count = slot_pool_count(r, free_bytes);
+            const auto layout         = slot_pool_layout(r);
+            const std::uint64_t bytes = layout[3];
+            SlotPool& pool            = slot_pools[r];
+            pool.offset               = {layout[0], layout[1], layout[2]};
+            constexpr std::uint64_t kTables = 16ULL << 20; // more than a borrowed pool's
+            pool.borrowed = count == 0 && bytes != 0 && free_bytes >= kTables && context_grows();
+            if (count == 0 && !pool.borrowed) { continue; }
+            if (pool.borrowed) {
+                memory.borrowed_pool_bytes = std::max(memory.borrowed_pool_bytes, bytes);
+            } else {
+                pool.slots = static_cast<std::uint32_t>(experts);
+                pool.used  = count;
+            }
+            // As many as slot_pool_count() gives with memory to spare.
+            pool.buffers.resize(pool.borrowed ? slot_pool_count(r, ~std::uint64_t{0}) : count);
             for (auto& buffer : pool.buffers) {
-                buffer.storage = DeviceBuffer(bytes);
-                CUDA_CHECK(ninfer::fill_and_wait(buffer.storage.p, 0, buffer.storage.bytes));
+                if (pool.borrowed) {
+                    buffer.storage = ElasticBuffer::reserved(bytes, device.rank(r).device);
+                } else {
+                    buffer.storage = ElasticBuffer(bytes);
+                    CUDA_CHECK(ninfer::fill_and_wait(buffer.storage.p, 0, buffer.storage.bytes));
+                    memory.ranks[r].workspace_bytes += buffer.storage.bytes;
+                }
                 buffer.tables = DeviceBuffer(3 * experts * sizeof(void*));
-                memory.ranks[r].workspace_bytes += buffer.storage.bytes + buffer.tables.bytes;
+                memory.ranks[r].workspace_bytes += buffer.tables.bytes;
             }
         }
         slot_entries = std::make_unique<PinnedHostBuffer>(3 * experts * sizeof(void*));
         prefetches.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
-            if (slot_pools[r].slots == 0) { continue; }
+            if (slot_pools[r].buffers.empty()) { continue; }
             RankBinding bind(device, r);
             auto& prefetch = prefetches[r];
             for (std::size_t b = 0; b < slot_pools[r].buffers.size(); ++b) {
@@ -6247,7 +6398,7 @@ struct Executor::Impl {
     // The pool buffer that text call `index`'s wide calls read: with two, consecutive calls
     // alternate.
     [[nodiscard]] std::size_t pool_buffer(std::size_t index) const {
-        return slot_pools[layers[index].rank].buffers.size() == 2 ? index % 2 : 0;
+        return slot_pools[layers[index].rank].used == 2 ? index % 2 : 0;
     }
 
     // Whether text call `index` exists on `rank` and runs its wide calls through the pool.
@@ -8234,7 +8385,7 @@ struct Executor::Impl {
         if (pool.slots == 0) { return false; }
         const cudaStream_t s = rank.stream;
         const std::size_t b        = pool_buffer(index);
-        const bool double_buffered = pool.buffers.size() == 2;
+        const bool double_buffered = pool.used == 2;
         // A span's last chunk may be shorter than kPrefetchTokens, but the pool still holds the
         // layer's experts that its earlier chunks prefetched: it runs from the pool too, rather
         // than copying its routed experts over the pool again, and the next layer's copies start
@@ -9995,12 +10146,18 @@ struct Executor::Impl {
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
-        const bool wide = t > kVectorTokens && !served_by_misses(t);
-        if (!wide) { settle_reach(); }
+        // A prompt chunk that borrowed pools serve, if there is memory for them.
+        const bool pools = borrows_pools() && !verifying && t >= kPrefetchTokens;
+        if (pools ? pools_away() : t <= kVectorTokens || served_by_misses(t)) {
+            // The pools take most of what it frees: no copies into slots that go at once.
+            settle_reach(false, !pools);
+        }
         for (const Part& part : parts) {
             ensure_reach(part.sequence->slot,
                          part.sequence->position + part.offset + std::uint32_t(part.count));
         }
+        if (pools) { back_pools(); }
+        const bool wide = t > kVectorTokens && !served_by_misses(t);
         place_pools(wide);
         if (stream) {
             stream->give_back(0);
@@ -10322,13 +10479,11 @@ struct Executor::Impl {
         allocate_span_planes(tokens, span_group > 1 ? group_tokens(span_group) : 0);
     }
 
-    // Once the context's buffers are in: the lone disk-expert sequence's longer span (see
-    // kDiskSpanTokens), whose further planes follow the prompts (ensure_span, settle_reach). A
-    // drafter's ring takes the features of two windows of a span at most, as planned.
+    // Once the context's buffers are in: the lone sequence's longer span. A drafter's ring takes
+    // the features of two windows of a span at most, as planned.
     void extend_span() {
         const std::uint32_t kept = span_tokens;
-        if (kept == 0 || options.sequences != 1 || loops() || !context_grows() ||
-            model.options().experts != ExpertResidency::Disk ||
+        if (kept == 0 || options.sequences != 1 || loops() ||
             (drafter && 2 * std::uint64_t(drafter_window()) > kept)) {
             return;
         }
@@ -10336,6 +10491,35 @@ struct Executor::Impl {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t planes = memory.span_bytes;
+        if (model.options().experts == ExpertResidency::Host) {
+            // A card whose free memory is less than plan_span_chunks() asks for: kLoneSpanChunks
+            // where the slot pools stay as many beside the further planes. Without a pool each
+            // chunk brings its own experts, and prompts run three to five times slower.
+            const std::uint32_t tokens =
+                std::min(kLoneSpanChunks * options.prefill_chunk, options.max_context);
+            if (tokens <= kept || options.expert_cache_bytes == 0) { return; }
+            // What allocate_cache() takes before the pools: the calls' route records.
+            constexpr std::uint64_t kRecords = 16ULL << 20;
+            // And what startup takes after them: cuBLAS's handle, graphs, kernels.
+            constexpr std::uint64_t kLater = 384ULL << 20;
+            const std::uint64_t further    = planes / kept * (tokens - kept) + kRecords;
+            const std::uint32_t pools      = slot_pool_count(0, free);
+            const std::uint64_t taken = pools * slot_pool_layout(0)[3] + kStagingBytes + kLater;
+            if (pools == 0 || free < further + taken ||
+                slot_pool_count(0, free - further) != pools) {
+                return;
+            }
+            span_stack = ElasticBuffer();
+            span_mixed = ElasticBuffer();
+            span_rows  = ElasticBuffer();
+            memory.ranks[0].workspace_bytes -= planes;
+            span_chunks = kLoneSpanChunks;
+            allocate_span_planes(tokens, span_group_tokens);
+            return;
+        }
+        // Disk experts (see kDiskSpanTokens): the further planes follow the prompts (ensure_span,
+        // settle_reach).
+        if (!context_grows() || model.options().experts != ExpertResidency::Disk) { return; }
         for (const std::uint32_t most : {kDiskSpanTokens, kDiskSpanTokens / 2}) {
             const std::uint32_t tokens = std::min(most, options.max_context);
             if (tokens > kept && planes / kept * (tokens - kept) <= free / kDiskSpanShare) {
@@ -10819,6 +11003,18 @@ struct Executor::Impl {
                   const SequenceState* hinted, std::span<const std::int32_t> next,
                   SpanCut cut = {}, const ScoreRows& score = {}) {
         const std::size_t n = chunks.back().at + std::size_t(chunks.back().count);
+        // Packed prompts of a few tokens each run through the misses whatever the span's length.
+        const bool pools = n >= std::size_t(kPrefetchTokens) &&
+                           std::any_of(chunks.begin(), chunks.end(), [](const SpanChunk& chunk) {
+                               return chunk.count > kVectorTokens;
+                           });
+        if (pools && pools_away()) {
+            // Before the cut's snapshot and the span's planes are backed: it takes back what
+            // nothing holds yet.
+            settle_routes();
+            forget_prefetches();
+            settle_reach(false, false);
+        }
         if (cut.state != nullptr) {
             if (cut.chunk == 0 || cut.chunk >= chunks.size() ||
                 chunks[cut.chunk - 1].sequence != chunks[cut.chunk].sequence) {
@@ -10842,6 +11038,7 @@ struct Executor::Impl {
         for (const SpanChunk& chunk : chunks) {
             ensure_reach(chunk.sequence->slot, chunk.first + std::uint32_t(chunk.count));
         }
+        if (pools) { back_pools(); }
         place_pools(true);
         if (stream) {
             // reclaim() rewrites the tables, which the misses of a pass still queued patch.
@@ -11989,6 +12186,7 @@ struct Executor::Impl {
         std::vector<ExpertCache::Loan> loans;
         if (cache) {
             for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+                if (slot_pools[r].borrowed) { continue; }
                 for (const auto& buffer : slot_pools[r].buffers) {
                     loans.push_back(
                         {.rank = r, .base = buffer.storage.p, .bytes = buffer.storage.bytes});
@@ -12025,6 +12223,7 @@ struct Executor::Impl {
             reach_stale = true;
             settle_reach(true);
             for (const GrowingPlane& plane : growing) {
+                if (plane.slot == kPoolPlane) { continue; } // never counted
                 (plane.slot == kStagePlane || plane.slot == kSpanPlane ? stage
                                                                        : state)[plane.rank] +=
                     plane.buffer->bytes - plane.buffer->prefix_bytes();
@@ -14607,6 +14806,8 @@ bool Executor::reserve_context(std::uint32_t sequence, std::uint32_t tokens) {
 void Executor::release_context(std::uint32_t sequence) { impl_->release_context(sequence); }
 
 void Executor::expect_context(std::uint32_t sequence, std::uint32_t tokens) {
+    // A borrowed slot pool serves a prompt's first passes from the memory its last ones take.
+    if (impl_->borrows_pools()) { return; }
     impl_->ensure_reach(sequence, std::min(tokens, impl_->options.max_context));
 }
 
@@ -14657,9 +14858,10 @@ void Executor::set_span_progress(
     impl_->span_progress = std::move(progress);
 }
 std::uint32_t Executor::narrow_prompt_tokens() const noexcept {
-    return impl_->span_tokens == 0
-               ? 0
-               : std::max(std::uint32_t(kVectorTokens), impl_->prompt_miss_tokens);
+    return impl_->span_tokens == 0 ? 0
+                                   : std::max(std::uint32_t(kVectorTokens),
+                                              impl_->borrows_pools() ? impl_->pooled_miss_tokens()
+                                                                     : impl_->prompt_miss_tokens);
 }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces,

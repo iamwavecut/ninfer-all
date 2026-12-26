@@ -2,8 +2,8 @@
 
 // A device buffer whose backing may follow what its owner has reached: owned whole (DeviceBuffer),
 // or a growable region (core/growable_region.h) at one address for its lifetime, which startup
-// backs whole, so that everything sized beside it sees the memory it can take, and which its owner
-// later trims and extends.
+// backs whole, so that everything sized beside it sees the memory it can take (or, reserved(), not
+// at all), and which its owner later trims and extends.
 
 #include "core/device_buffer.h"
 #include "core/growable_region.h"
@@ -28,6 +28,15 @@ public:
                                         " MiB does not fit the device");
         }
         p = region_.data();
+    }
+
+    // A region on `device` with nothing backed yet.
+    [[nodiscard]] static ElasticBuffer reserved(std::size_t size, int device) {
+        ElasticBuffer out;
+        out.bytes   = size;
+        out.region_ = GrowableRegion(size, {.device = device});
+        out.p       = out.region_.data();
+        return out;
     }
 
     // Moved like the allocation it holds.
