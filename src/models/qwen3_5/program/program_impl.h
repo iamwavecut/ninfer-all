@@ -27,6 +27,7 @@
 #include "models/qwen3_5/program/storage/draft_context.h"
 #include "models/dspine/drafter.h"
 #include "models/qwen3_5/program/storage/host_kv_store.h"
+#include "models/qwen3_5/program/storage/kv_prompt_window.h"
 #include "models/qwen3_5/program/storage/kv_recall.h"
 #include "models/qwen3_5/program/storage/kv_store.h"
 #include "models/qwen3_5/program/storage/state_store.h"
@@ -650,6 +651,8 @@ struct RequestControl {
     // frontier its lease covers with its generation limit reason instead of failing a launch on
     // coverage.
     bool lease_settled = false;
+    // Its decode rounds have taken the device pages they could get over a pool with a host part.
+    bool kv_raised = false;
     // A settlement caused by pool space rather than the output ceiling, and the entitlement its
     // smallest growth step asked for: retained cache may give those pages back.
     bool lease_space_limited = false;
@@ -717,6 +720,7 @@ struct RequestControl {
         optional_resources   = {};
         publish_continuation = true;
         lease_settled        = false;
+        kv_raised            = false;
         lease_space_limited  = false;
         lease_minimum_target = {};
         lease_ceiling        = 0;
@@ -1018,7 +1022,8 @@ public:
     const bool gumbel_sampling;
     const std::size_t kv_payload_bytes;
     const std::uint32_t kv_host_pages;
-    std::uint32_t kv_tier_rounds = 0; // decode rounds over a pool with a host part
+    std::uint32_t kv_tier_rounds   = 0; // decode rounds over a pool with a host part
+    std::uint32_t kv_tier_requests = 0; // that ran in the last of them
     const std::size_t graph_allowance_bytes;
     // Free device memory CUDA Graph preparation consumed at startup (instantiate, upload and one
     // launch of every executable), for comparison with graph_allowance_bytes; empty when no free
@@ -1058,6 +1063,9 @@ public:
     std::unique_ptr<HostKVArena> host_kv_arena;
     std::unique_ptr<LogicalKVPageStore> text_kv_pages;
     std::unique_ptr<KVAddressSpaceStore> text_kv_addresses;
+    // With a KV host tier: device memory that prompt chunks read the text cache's host pages
+    // through; null where the pool is too small for one.
+    std::unique_ptr<KvPromptWindow> kv_prompt_window;
     std::unique_ptr<LogicalKVPageStore> backend_kv_pages;
     std::unique_ptr<KVAddressSpaceStore> backend_kv_addresses;
     std::unique_ptr<HostKVExtentStore> host_kv_extents;
@@ -2063,9 +2071,17 @@ private:
     void prepare_kv_reads(std::span<const std::uint32_t> lanes);
     // Whether pages may change places between the device and the host part of the KV pool now.
     [[nodiscard]] bool kv_tiers_may_exchange();
-    // Moves the pages of the sequence's first `tokens` tokens from the pool's host part into device
-    // pages that no running sequence maps: a prompt step and an exact decode step read all of them.
+    // Moves the pages of the first `tokens` tokens, which a prompt step reads, from the pool's host
+    // part into device pages that no running sequence maps.
     void raise_read_pages(const SequenceState& sequence, std::uint32_t tokens);
+    // The same for all pages of sequences that decode; those whose prompts still run give way.
+    void raise_reply_pages(std::span<const std::uint32_t> lanes);
+    // Starts the steps of an admitted request's prompt. Its lane may have been another request's,
+    // whose pages the replies then look for.
+    void begin_prefill(RequestControl& request) noexcept;
+    // The host pages that a prompt pass over `parts`, mapped to their ends, reads through device
+    // memory; null where it reads its pages in place.
+    [[nodiscard]] const KvPromptPages* prompt_pages(std::span<const KvPromptWindow::Part> parts);
 
     void ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32_t main_tokens,
                                    std::uint32_t backend_tokens = 0);

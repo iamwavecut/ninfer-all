@@ -514,6 +514,15 @@ bool HybridPrefixCache::await_snapshot_write() {
     return true;
 }
 
+std::uint64_t HybridPrefixCache::transfer_bytes() const noexcept {
+    std::uint64_t bytes = landing_bytes();
+    for (const PendingWrite& write : pending_) {
+        bytes += write.nodes.size() * std::uint64_t(host_layout_.block_payload_bytes) +
+                 (write.snapshot ? std::uint64_t(host_layout_.image_bytes) : 0);
+    }
+    return bytes;
+}
+
 void HybridPrefixCache::drain() {
     while (!pending_.empty()) {
         CUDA_CHECK(ninfer::wait_for_event(pending_.front().done));

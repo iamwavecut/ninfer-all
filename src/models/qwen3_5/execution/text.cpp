@@ -1624,6 +1624,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     const auto chunk_view = [&] {
         PagedKVBatchLayerView view = cache_view(nullptr, linear_state_destination_slot_);
         view.edges.taps            = std::span(edge_taps.data(), gdn_live_taps_);
+        if (prompt_pages_ != nullptr) { prompt_pages_->redirect(view); }
         return view;
     };
     // The text cache's split schedule: fixed key segments under invariant reductions.
@@ -1874,6 +1875,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             Tensor partial = positions ? partial_of(segment.column, segment.columns) : Tensor{};
             PagedKVBatchLayerView view = cache_view(nullptr, segment.state_edge_slot);
             view.edges.transient       = segment.state_destination_slot < 0;
+            if (prompt_pages_ != nullptr) { prompt_pages_->redirect(view); }
             ops::causal_softmax_attention(
                 qn.slice(2, segment.column, segment.columns),
                 kn.slice(2, segment.column, segment.columns),
@@ -2913,6 +2915,10 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                     full ? (prefill ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
                          : (prefill ? nvtx::Name::PrefillGdn : nvtx::Name::VerifyGdn),
                     full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
+                const KvPromptPages* const host_pages = full ? prompt_pages_ : nullptr;
+                if (host_pages != nullptr) {
+                    host_pages->load(static_cast<std::uint32_t>(compact), ctx_.stream);
+                }
                 in_pieces(!full, [&](Tensor& part, bool, bool rows_only) {
                     if (full) {
                         attn_mix(block, part, compact, ph, kv_only || (last_layer && rows_only));
@@ -2920,6 +2926,9 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                         gdn_mix(block, part, compact, ph);
                     }
                 });
+                if (host_pages != nullptr) {
+                    host_pages->store(static_cast<std::uint32_t>(compact), ctx_.stream);
+                }
             }
             if (kv_only) { continue; }
             steer(ops::SteerResidualStep::Write, mixer_steering_site(layer), -1, x);

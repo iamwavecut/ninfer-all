@@ -14,6 +14,7 @@
 #include "ninfer/ops/softmax_attention_envelope.h"
 #include "ninfer/ops/sparse_moe.h"
 #include "models/qwen3_5/state/decoder_state.h"
+#include "models/qwen3_5/state/kv_prompt_pages.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/execution/rotation.h"
@@ -216,6 +217,10 @@ public:
 
     // The part of the cache a sequence batch's text attention reads; null reads it whole.
     void set_kv_recall(const KvRecallView* recall) noexcept { recall_ = recall; }
+
+    // The host pages of a prompt pass that its full-attention layers read through device memory;
+    // null reads every page where it lies.
+    void set_prompt_pages(const KvPromptPages* pages) noexcept { prompt_pages_ = pages; }
 
     // Present when the model is split over several devices; see StageRuntime.
     void set_stage_runtime(StageRuntime* runtime) noexcept { stage_runtime_ = runtime; }
@@ -656,6 +661,7 @@ private:
     ops::RopeYarn rope_yarn_;
     MtpAttentionWindow mtp_attention_window_;
     const KvRecallView* recall_                 = nullptr;
+    const KvPromptPages* prompt_pages_          = nullptr;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
     const SteeringView* steering_               = nullptr;

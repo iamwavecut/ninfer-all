@@ -362,10 +362,27 @@ pool gives, byte for byte. `auto` adds the pages that every request needs to rea
 `--max-context` (`--kv-capacity` when given), within the host's available memory less 4 GiB, the
 hybrid cache's host budget and the media caches. Requests take device pages first: a request runs at
 full speed until its context outgrows the device pages, and from then on every decode step reads the
-host part across the bus once, and every prompt chunk reads it several times.
+host part across the bus once. When a reply begins, its host pages move to the device in place of those
+of ended conversations and of prompts that still run.
+
+A prompt chunk would read each host page many times, so each attention layer brings them to the device
+once and reads them there. The memory for that is part of the pool's own device pages: while a prompt
+needs them their contents move to host memory, and once no prompt runs they hold KV pages again.
+Ternary Bonsai 2 9B on an RTX 5070 12 GB (PCIe 4.0 x16) read 130,874 tokens of BF16 KV in 37.3 s,
+with 157,504 of the pool's 262,144 tokens on the host, against 62.6 s in place, with the same answer.
+An RTX 3060 12 GB (PCIe 3.0 x16) read them in 80.9 s, against 97.3 s.
+
+A conversation that returns gets its device pages back before its next turn. Three conversations of
+40,000 tokens, more than the device holds, each with a second turn of 300 tokens (`--max-concurrency 3
+--max-context 65536 --kv-headroom-mib 7168 --kv-host-mib auto`, 2026-12-26):
+
+| Card, bus | First tokens of the second turns | Second turns |
+|---|---:|---:|
+| RTX 5070 12 GB, PCIe 4.0 x16 | 0.10–0.18 s | 152–154 tok/s |
+| RTX 3060 12 GB, PCIe 3.0 x16 | 0.16–0.37 s | 92–93 tok/s |
 
 Measured with Qwen3.8-27B GSQ-RCO IQ3_S, `--kv-dtype rk8v4 --gdn-state-fp16`, one request,
-128 greedy tokens (2026-11-27):
+128 greedy tokens (2026-11-27, when prompts still read their host pages in place):
 
 | Card, bus | Pool | Prompt | Of it on the host | Prefill | Decode |
 |---|---|---:|---:|---:|---:|
@@ -429,11 +446,12 @@ their place in host memory (`--kv-headroom-mib 6144 --kv-host-mib auto`):
 
 | `--kv-recall` | Codes found | Decode | Prompt |
 |---|---:|---:|---:|
-| off | 12 of 12 | 22.4 tok/s | 62.6 s |
-| 4096 | 12 of 12 | 160.7 tok/s | 78.9 s |
-| 2048 | 12 of 12 | 181.5 tok/s | 79.3 s |
+| off | 12 of 12 | 22.3 tok/s | 37.3 s |
+| 4096 | 12 of 12 | 158.3 tok/s | 38.0 s |
+| 2048 | 12 of 12 | 178.6 tok/s | 37.9 s |
 
-The prompt took longer with the index: it needs device memory, so more of the cache lies on the host.
+An RTX 3060 12 GB (170 W, PCIe 3.0 x16) found all 12 codes too: 15.7 tok/s without the option and
+85.0 tok/s with 4096, after prompts of 80.9 and 80.6 s.
 
 With the whole cache on the device and the experts of Qwen3.6-35B-A3B in host memory, the same kind of
 text at 31,900 and 105,487 tokens. The last two columns compare the next 64 tokens with those of the

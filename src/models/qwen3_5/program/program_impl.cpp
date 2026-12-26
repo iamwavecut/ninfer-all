@@ -110,7 +110,13 @@ std::unique_ptr<EvictableKVPool> make_kv_arena(DeviceContext& device,
         window = pool->window_capacity_bytes() <= lendable ? pool->window_capacity_bytes() : 0;
     }
     std::vector<std::size_t> host_granules;
-    if (plan.kv_host_pages != 0) { host_granules = kv_host_granules(plan, granularity); }
+    std::vector<std::size_t> shadow_granules;
+    if (plan.kv_host_pages != 0) {
+        host_granules   = kv_host_granules(plan, granularity);
+        shadow_granules = plan_kv_prompt_window(plan.persistent.decoder.text_kv, plan.kv_host_pages,
+                                                host_granules, granularity)
+                              .shadow_granules;
+    }
     if (window == 0 && !expert_loan && host_granules.empty()) { return nullptr; }
     return std::make_unique<EvictableKVPool>(
         device, EvictableKVPool::Config{
@@ -118,6 +124,7 @@ std::unique_ptr<EvictableKVPool> make_kv_arena(DeviceContext& device,
                     .lendable_prefix_bytes = plan.persistent.lendable_kv_end_bytes,
                     .window_capacity_bytes = window,
                     .host_granules         = std::move(host_granules),
+                    .shadow_granules       = std::move(shadow_granules),
                 });
 }
 
@@ -511,6 +518,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     text_kv_addresses = std::make_unique<KVAddressSpaceStore>(
         *text_kv_pages, decoder->text_kv.execution_tables(), address_capacity,
         decoder->text_kv.execution_tables().logical_page_capacity());
+    if (kv_arena && kv_arena->shadow_offset() != 0) {
+        const std::size_t granularity = kv_arena->granularity();
+        kv_prompt_window              = std::make_unique<KvPromptWindow>(
+            decoder->text_kv,
+            plan_kv_prompt_window(plan.persistent.decoder.text_kv, plan.kv_host_pages,
+                                  kv_host_granules(plan, granularity), granularity),
+            kv_arena->shadow_offset());
+    }
     if (vision_broker && kv_arena && kv_arena->window_capacity_bytes() != 0) {
         // A loan changes the admission capacity, so it may not race a sealed plan: refuse one while
         // a context transaction or a pressure-planning session is in flight, or while any lane has

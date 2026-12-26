@@ -35,6 +35,7 @@ struct EvictableKVPool::Impl {
     std::size_t lendable_granules = 0; // granules covering the KV payload prefix
     CUdeviceptr home              = 0;
     CUdeviceptr overlay           = 0;
+    CUdeviceptr shadow            = 0; // arena_reserved bytes, or none
     // One handle per piece: the lendable prefix in granules, the remainder in large pieces.
     // Offsets are arena offsets; the vectors are parallel and piece i of the prefix is granule i.
     std::vector<CUmemGenericAllocationHandle> handles;
@@ -73,6 +74,34 @@ struct EvictableKVPool::Impl {
 
     void map_home(std::size_t piece) {
         vmm::map(home + offsets[piece], sizes[piece], handles[piece], std::span(&device.device, 1));
+    }
+
+    // Maps the whole shadow range; every piece is mapped home.
+    void map_shadow() {
+        if (shadow == 0) { return; }
+        std::size_t mapped = 0;
+        std::size_t next   = 0; // host_granules and shadow_granules run in piece order
+        try {
+            for (std::size_t piece = 0; piece < handles.size(); ++piece) {
+                std::size_t backing = piece;
+                if (host[piece]) {
+                    const std::size_t granule = config.shadow_granules[next++];
+                    if (granule != kInPlace) { backing = granule; }
+                }
+                vmm::check_device_allocation(
+                    cuMemMap(shadow + offsets[piece], sizes[piece], 0, handles[backing], 0),
+                    "cuMemMap(shadow)");
+                mapped = offsets[piece] + sizes[piece];
+            }
+            set_access(shadow, arena_reserved);
+        } catch (...) {
+            if (mapped != 0) { (void)vmm::unmap(shadow, mapped); }
+            throw;
+        }
+    }
+
+    void unmap_shadow() noexcept {
+        if (shadow != 0) { (void)vmm::unmap(shadow, arena_reserved); }
     }
 
     void map_overlay(std::size_t piece, std::size_t rank) {
@@ -195,6 +224,20 @@ EvictableKVPool::EvictableKVPool(DeviceContext& device, const Config& config)
             impl.host_bytes += impl.sizes[granule];
         }
     }
+    if (!config.shadow_granules.empty()) {
+        if (config.shadow_granules.size() != config.host_granules.size()) {
+            throw std::invalid_argument("evictable KV shadow does not name every host granule");
+        }
+        for (const std::size_t granule : config.shadow_granules) {
+            if (granule != kInPlace &&
+                (granule >= impl.lendable_granules || impl.host[granule] != 0)) {
+                throw std::invalid_argument(
+                    "evictable KV shadow is backed by device granules of the lendable prefix");
+            }
+        }
+        NINFER_CU_CHECK(
+            cuMemAddressReserve(&impl.shadow, impl.arena_reserved, impl.granularity, 0, 0));
+    }
     restore_backing();
 }
 
@@ -205,6 +248,7 @@ EvictableKVPool::~EvictableKVPool() {
         (void)vmm::unmap(impl.overlay + rank * impl.granularity, impl.granularity);
     }
     if (impl.backed) {
+        impl.unmap_shadow();
         for (std::size_t piece = 0; piece < impl.handles.size(); ++piece) {
             if (impl.released[piece]) { continue; }
             const bool away =
@@ -215,6 +259,7 @@ EvictableKVPool::~EvictableKVPool() {
     }
     (void)cuMemAddressFree(impl.home, impl.arena_reserved);
     if (impl.overlay != 0) { (void)cuMemAddressFree(impl.overlay, impl.window_reserved); }
+    if (impl.shadow != 0) { (void)cuMemAddressFree(impl.shadow, impl.arena_reserved); }
 }
 
 bool EvictableKVPool::backed() const noexcept { return impl_->backed; }
@@ -228,6 +273,7 @@ void EvictableKVPool::release_backing() {
     if (impl.released_count != 0) {
         throw std::logic_error("evictable KV pool cannot release its backing while granules are released");
     }
+    impl.unmap_shadow();
     for (std::size_t piece = 0; piece < impl.handles.size(); ++piece) {
         (void)vmm::unmap(impl.home + impl.offsets[piece], impl.sizes[piece]);
         (void)cuMemRelease(impl.handles[piece]);
@@ -250,6 +296,7 @@ void EvictableKVPool::restore_backing() {
                 throw;
             }
         }
+        impl.map_shadow();
     } catch (...) {
         for (std::size_t piece = 0; piece < created; ++piece) {
             (void)vmm::unmap(impl.home + impl.offsets[piece], impl.sizes[piece]);
@@ -277,6 +324,12 @@ bool EvictableKVPool::host_granule(std::size_t granule) const noexcept {
 }
 
 std::size_t EvictableKVPool::host_bytes() const noexcept { return impl_->host_bytes; }
+
+std::ptrdiff_t EvictableKVPool::shadow_offset() const noexcept {
+    return impl_->shadow == 0 ? 0
+                              : static_cast<std::ptrdiff_t>(impl_->shadow) -
+                                    static_cast<std::ptrdiff_t>(impl_->home);
+}
 
 bool EvictableKVPool::lease_open() const noexcept { return !impl_->lent.empty(); }
 
@@ -358,6 +411,9 @@ void EvictableKVPool::release_granules(std::span<const std::size_t> granules) {
     Impl& impl = *impl_;
     if (!impl.backed || !impl.lent.empty() || impl.poisoned) {
         throw std::logic_error("evictable KV granules can be released only from a resident pool");
+    }
+    if (impl.shadow != 0) {
+        throw std::logic_error("evictable KV granules with a shadow stay resident");
     }
     for (const std::size_t granule : granules) {
         if (granule >= impl.lendable_granules || impl.released[granule]) {
