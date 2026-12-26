@@ -120,9 +120,13 @@ Decode tok/s after about 4,500 and 17,500 tokens, one greedy request without dra
 | | | 6 in one group (default) | 53.2 to 54.7 | 50.5 |
 | | | 5 in one group | 52.3 to 53.9 | 49.4 |
 | | | 8 | 49.3 to 50.5 | 47.0 |
+| | Gemma 4 26B-A4B QAT Q4_0 | 10, the earlier default | 39.8 to 45.6 | 39.5 |
+| | | 6 in one group (default) | 47.4 to 55.2 | 46.4 |
 | EPYC 7502 (8 groups of 4 cores), Tesla V100 | Qwen4-35B-A3B UD-IQ4_XS | 4 in one group | 32.0 to 32.3 | 31.8 |
 | | | 12 | 37.7 to 38.4 | 37.6 |
 | | | 24 (default) | 38.4 to 38.6 | 38.6 |
+| | Gemma 4 26B-A4B QAT Q4_0 | 4 in one group | 39.9 to 40.9 | 31.3 |
+| | | 24 (default) | 50.3 to 50.9 | 35.4 |
 
 Gemma's first token of 4,500 tokens came after 0.49 to 0.50 s instead of 0.56 to 0.58. The answers
 do not depend on the threads. Experts in host memory (`--expert-residency host`) keep a thread for
