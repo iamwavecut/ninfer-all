@@ -87,6 +87,34 @@ int main() {
     check(events.size() == 3 && events.back().name == "forward.mark_filled",
           "an error stops every later graph and fence");
 
+    using ninfer::models::mistral5::ScopedPipelinePrompt;
+    bool rank_zero = false;
+    bool rank_one  = true;
+    {
+        ScopedPipelinePrompt owner(rank_zero, true);
+        check(rank_zero, "the owner enters prompt mode");
+        {
+            ScopedPipelinePrompt child(rank_one, rank_zero);
+            check(rank_one, "the child inherits the owner's prompt mode");
+        }
+        check(rank_one, "the child restores its previous true prompt mode");
+        check(rank_zero, "the child scope does not change the owner");
+    }
+    check(!rank_zero && rank_one, "both ranks restore their previous prompt modes");
+
+    rank_zero = false;
+    rank_one  = false;
+    bool prompt_failed = false;
+    try {
+        ScopedPipelinePrompt owner(rank_zero, true);
+        ScopedPipelinePrompt child(rank_one, rank_zero);
+        throw std::runtime_error("injected prompt failure");
+    } catch (const std::runtime_error&) {
+        prompt_failed = true;
+    }
+    check(prompt_failed, "the injected prompt failure reaches the caller");
+    check(!rank_zero && !rank_one, "an exception restores both ranks' prompt modes");
+
     if (failures) { return 1; }
     std::cout << "Mistral 5 PP2 graph fence checks passed\n";
     return 0;

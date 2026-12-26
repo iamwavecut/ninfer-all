@@ -68,8 +68,9 @@ when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
 Pipeline stages use device, host or disk experts, with a separate expert delivery and cache on each
 rank; PP2 supports sealed KV, per-rank paged or growing KV, structured output and per-request LoRA
-scales (with rank-local holds, directions and graph families), but still requires no lookup or fast
-prefill.
+scales (with rank-local holds, directions and graph families), but still requires no lookup.
+`--fast-prefill` uses each rank's own dense and expert workspaces, while StageLink carries the
+residual between the ranks.
 A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. After decode borrows the two layer
@@ -766,8 +767,8 @@ and off by default, a prompt's products of the text layers' matrices round the w
 the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
 which keep their FP16 tensor cores, and the A100 class and cards whose
 [profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) names BF16 (RTX A6000), which keep BF16.
-The first device runs the dense products, including with expert parallelism. The
-routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
+Each rank runs the dense products of the layers it owns; with expert parallelism, the first device
+runs its share. The routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
 int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 

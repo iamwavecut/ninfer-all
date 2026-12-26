@@ -107,9 +107,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     if (pipeline &&
         ((spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::Mtp) ||
          spec.ngram_draft_tokens != 0 || spec.lookup_ngram != 0 ||
-         spec.lookup_draft_tokens != 0 || spec.automatic || options.fast_prefill)) {
-        throw std::invalid_argument(
-            "Mistral 5 PP2 does not support lookup or fast-prefill options");
+         spec.lookup_draft_tokens != 0 || spec.automatic)) {
+        throw std::invalid_argument("Mistral 5 PP2 does not support lookup options");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {

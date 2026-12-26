@@ -253,7 +253,8 @@ struct Core {
     // --fast-prefill: a prompt's wide products of the text layers' matrices with BF16 outputs (not
     // the router's FP32 ones) in integer arithmetic on the MMQ kernels, the weights rounded to
     // ggml Q8_0 rows (`rounded`, each matrix once a layer) and the inputs to Q8_1. The products of
-    // a band of q8_band rows pass through an FP32 plane.
+    // a band of q8_band rows pass through an FP32 plane. Every Core, including a PP2 child,
+    // allocates and rounds these buffers on its own rank.
     DeviceBuffer q8_weights, q8_input, q8_plane, q8_fixup;
     std::vector<std::pair<Weight, std::int64_t>> rounded;
     std::int64_t rounded_end = 0;
@@ -329,6 +330,7 @@ struct Core {
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
     std::unique_ptr<models::WeightReadAhead> ahead;
     bool reads_ahead = false; // the call that runs
+    // Rank-local prompt state; PP2 inherits it through ScopedPipelinePrompt.
     bool prompting   = false; // the call that runs is a prompt's (forward(), forward_pieces())
 
     // The side stream of fork_experts().
@@ -2495,6 +2497,8 @@ struct Core {
     // positions, but no token ids: only rank zero owns Vision and MTP, so its input is the residual.
     void run_pipeline(Parts parts, int n, int limit, int rows, int first) {
         if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
+        // The child selects its own dense and expert kernels from the same prompt mode.
+        ScopedPipelinePrompt child_prompt(next->prompting, prompting);
         auto call = make_pipeline_call(parts);
         RankBinding bind(device, rank);
         const bool image = run(parts, n, limit, 0, 0, nullptr, true, false, true);
@@ -2548,6 +2552,8 @@ struct Core {
             run(parts, n, limit, 0, 0, nullptr, true, false, true);
             forward_link->send_payload(streams.p, bytes, 0, stream);
         });
+        // Capture the child's route with the same rank-local prompt state as eager execution.
+        ScopedPipelinePrompt child_prompt(next->prompting, prompting);
         out.middle = record(*next, [&] {
             forward_link->recv_payload(next->stage_input.p, bytes, 0, next->stream);
             next->run(Parts(call.child), n, limit, 0, 0,
@@ -3136,9 +3142,8 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
     const bool pipeline = m.stages.stages() > 1;
     if (pipeline &&
         (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
-         options.expert_parallel || options.lookup_tokens || options.fast_prefill)) {
-        throw std::invalid_argument(
-            "Mistral 5 PP2 does not support lookup or fast prefill");
+         options.expert_parallel || options.lookup_tokens)) {
+        throw std::invalid_argument("Mistral 5 PP2 does not support lookup");
     }
     if (m.flash) {
         impl_->core = std::make_unique<Core<Flash>>(m, device, std::move(options), 0, pipeline);
@@ -3610,9 +3615,8 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
 
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
     (*impl_)([&](auto& p) {
-        p.prompting = true;
+        ScopedPipelinePrompt prompt_scope(p.prompting, true);
         p.step(slot, input, rows);
-        p.prompting = false;
     });
 }
 
@@ -3647,12 +3651,11 @@ void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens
 void Executor::forward_pieces(std::span<const Piece> pieces) {
     (*impl_)([&](auto& p) {
         std::uint32_t row = 0;
-        p.prompting       = true;
+        ScopedPipelinePrompt prompt_scope(p.prompting, true);
         for (const auto& piece : pieces) {
             p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
             row += piece.logits;
         }
-        p.prompting = false;
     });
 }
 
