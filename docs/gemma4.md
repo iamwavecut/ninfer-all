@@ -760,13 +760,13 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   block's bank arrives. Each chunk computes the bits it would alone, so the outputs equal
   chunk-by-chunk and resident execution. The span keeps its chunks' residual streams (FP32) and
   normalized inputs (BF16) between blocks, 264 MiB for 16,384 tokens of the 26B. Beside the
-  automatic cache it borrows them from the cache while it runs and takes at most an eighth of the
-  cache and the banks together (a span the cache cannot lend to at that moment runs chunk by
-  chunk); beside a fixed `--expert-cache-mib` they stay in the workspace, at most half the memory
-  left. Where the cache would hold every expert a chunk copies nothing, so prompts run chunk by
-  chunk; so they do where a span's other chunks would copy less than its rows displace from the
-  automatic cache. The startup log names the span (`prompt chunks of 2048 tokens block by block in
-  spans of 16384 tokens`). A span is one prompt step: other requests decode before and after it,
+  automatic cache it borrows them from the cache while it runs, up to all the memory the cache can
+  lend; a span the cache cannot lend to at that moment runs as two halves of whole chunks, down to
+  chunk by chunk. Beside a fixed `--expert-cache-mib` they stay in the workspace, at most half the
+  memory left. Where the cache would hold every expert a chunk copies nothing, so prompts run chunk
+  by chunk; so they do where a span's other chunks would copy less than twice what its rows displace
+  from the automatic cache, which the span and then decode copy again. The startup log names the
+  span (`prompt chunks of 2048 tokens block by block in spans of 16384 tokens`). A span is one prompt step: other requests decode before and after it,
   not between its chunks, and a request is cancelled and reports its progress at its end. A step
   that reaches an image or a video frame takes one chunk, a span runs alone (not in a [shared
   prompt pass](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)), and a message checkpoint moves to a span's end
