@@ -191,6 +191,10 @@ To change the number of routed experts per token, see
   --tensor-parallel --devices 0,1 --max-context 32768
 ```
 
+A prompt runs in chunks of 2,048 tokens, or of 1,024 or 512 where the device memory is short. With every
+expert on the devices, the first keeps at least 320 MiB for CUDA graphs and kernels, or 256 MiB with
+`--no-cuda-graph`.
+
 The full Q2_K_M model with the Q4_0 table produced the same total negative log-likelihood,
 379.2275899511633, on one RTX 3090 with host experts and on four that divide the experts, across 135
 targets in the first 560 bytes of the repository's

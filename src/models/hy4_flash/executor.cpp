@@ -760,6 +760,7 @@ struct Executor::Impl {
             }
             device.activate_rank(0);
         }
+        if (!offload) { require_launch_reserve(); }
 
         // Host / Disk ExpertDelivery + CPU experts
         if (offload) {
@@ -824,6 +825,23 @@ struct Executor::Impl {
         if (engram_reader && model.expert_residency() != ExpertResidency::Disk) {
             (void)engram_reader->warm(qwen4_exp::NgramTableReader::kWarmReserve);
         }
+    }
+
+    // Refuses a start that leaves the first device less than its CUDA graphs and the kernels loaded
+    // at their first launch take. An expert cache keeps its own reserve. The first of two RTX 4090
+    // holding Hy4.1-flash with experts of 1.5 to 3 bits had 47 MiB left beside the workspace of
+    // 2,048-token chunks and could not create the graph of its first decode step.
+    void require_launch_reserve() const {
+        const std::size_t reserve = std::size_t(options.cuda_graphs ? 320 : 256) << 20;
+        std::size_t free = 0, total = 0;
+        check_cuda(cudaMemGetInfo(&free, &total), "free memory");
+        if (free >= reserve) { return; }
+        throw InsufficientMemory(
+            "Hy4-Flash: the caches and the workspace of " + std::to_string(workspace_bytes_total >> 20) +
+            " MiB for prompt chunks of " + std::to_string(options.prefill_chunk) + " tokens leave " +
+            std::to_string(free >> 20) + " MiB of the " + std::to_string(reserve >> 20) +
+            " MiB kept free for CUDA graphs and kernel loading; lower --max-concurrency or "
+            "--max-context");
     }
 
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T
