@@ -822,8 +822,8 @@ struct EngineOptions {
     std::uint32_t pending_timeout_ms   = 30000;
     // Prompt tokens per prefill chunk; 0 is automatic: 1024, or 4096 for a native Qwen3.5-family
     // MoE whose routed experts live in host memory or files (each chunk carries the whole expert
-    // bank across the bus once), and 8192 for one request where the expert cache has room for less
-    // than two fifths of them and the context asked for still fits. Gemma 4 and Flint choose their
+    // bank across the bus once), and 16384 for one request of it on one device where the context
+    // asked for still fits (its layers take 4096 tokens at a time). Gemma 4 and Flint choose their
     // own chunk; Mistral 5 Nano takes 8192 wherever its experts are; DeepSeek-V4.1-Flash takes 2048
     // by default and at most 4096, and the widest of 2048, 1024 and 512 below that where the device
     // lacks room for its workspace.
