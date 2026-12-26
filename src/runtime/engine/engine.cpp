@@ -1252,6 +1252,31 @@ public:
         }
     }
 
+    // A start whose chosen drafter leaves the expert cache too few of the experts.
+    struct DraftsOutgrowCache : DeviceMemoryExhausted {
+        using DeviceMemoryExhausted::DeviceMemoryExhausted;
+    };
+
+    // Before its core is built, refuses an instance with host or disk experts whose drafter the
+    // Engine chose where the cache beside it holds less than a kAutomaticDraftCacheShare'th of the
+    // experts (docs/drafting.md).
+    template <typename Instance>
+    void require_draft_cache(const Instance& instance) const {
+        if (!options.speculative.automatic ||
+            options.speculative.backend == SpeculativeBackend::None ||
+            options.expert_residency == ExpertResidency::Device) {
+            return;
+        }
+        const ExpertDeliveryMemory experts = instance.executor->memory().experts;
+        if (std::uint64_t{experts.cache_slots} * SpeculativeOptions::kAutomaticDraftCacheShare >=
+            experts.experts) {
+            return;
+        }
+        throw DraftsOutgrowCache("the expert cache beside the drafter holds " +
+                                 std::to_string(experts.cache_slots) + " of " +
+                                 std::to_string(experts.experts) + " experts");
+    }
+
     // What the first device needs beside its weights for whole prompt chunks: a start without
     // reading the weights (EngineOptions::memory_plan), with as few experts there as the other
     // devices' memory allows, and 1 GiB for the kernels' code and the buffers of a request. Empty
@@ -1389,7 +1414,16 @@ public:
                     replay();
                     throw;
                 }
-                if (tower && resident) {
+                if (const auto* small = dynamic_cast<const DraftsOutgrowCache*>(&error)) {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Info,
+                        "speculation: %s, too few for the drafts to pay; loading again without "
+                        "drafts (--spec keeps them)",
+                        small->what());
+                    requested.speculative           = asked;
+                    requested.speculative.automatic = false;
+                    requested.speculative.draft_min_p.reset();
+                } else if (tower && resident) {
                     runtime::publish_diagnostic(
                         options.diagnostic_observer, DiagnosticLevel::Warning,
                         "Vision: the tower does not fit the device beside the other weights, the "
@@ -1441,7 +1475,9 @@ public:
     void attempt_family() {
         try {
             construct_family();
-        } catch (const NarrowedChunk&) { throw; } catch (...) {
+        } catch (const NarrowedChunk&) { throw; } catch (const DraftsOutgrowCache&) {
+            throw;
+        } catch (...) {
             if (const std::string memory = video_memory_report(device); !memory.empty()) {
                 runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                             "WDDM memory when the start failed: %s",
@@ -1486,6 +1522,7 @@ public:
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
             require_whole_chunks(*constructed.instance);
+            require_draft_cache(*constructed.instance);
             gemma               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1525,6 +1562,7 @@ public:
             require_own_core_concurrency(options, "Mistral5", kMaximumConcurrency);
             auto constructed    = runtime::construct_mistral5(options, device);
             require_whole_chunks(*constructed.instance);
+            require_draft_cache(*constructed.instance);
             mistral5               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1560,6 +1598,7 @@ public:
             require_own_core_concurrency(options, "Inkling 2", kMaximumConcurrency);
             auto constructed    = runtime::construct_inkling2(options, device);
             require_whole_chunks(*constructed.instance);
+            require_draft_cache(*constructed.instance);
             inkling             = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
