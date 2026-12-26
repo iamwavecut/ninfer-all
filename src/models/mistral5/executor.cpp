@@ -775,7 +775,7 @@ struct Core {
             }
             // Under expert parallelism every device leaves a share of a narrow call's misses to
             // CPU threads too, each with a pool of its own on cores of its own: the pools divide
-            // the threads one device's pool takes alone (shared_pool_threads()), and a device
+            // the threads of shared_pool_threads(), and a device
             // past them copies all its misses.
             const std::uint32_t pools = std::uint32_t(std::max<std::size_t>(peers.size(), 1));
             const std::vector<std::uint32_t> threads =

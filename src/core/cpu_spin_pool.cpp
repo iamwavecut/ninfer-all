@@ -113,20 +113,22 @@ std::optional<double> cgroup_cpu_quota(const std::filesystem::path& cgroup_root,
                            });
 }
 
-unsigned usable_cpus() {
-    unsigned count = std::max(1U, std::thread::hardware_concurrency());
+double usable_cpu_time() {
+    double count = std::max(1U, std::thread::hardware_concurrency());
 #ifdef __linux__
-    count = std::min(count, unsigned(allowed_cpus().size()));
+    count = std::min(count, double(allowed_cpus().size()));
     std::ostringstream groups;
     groups << std::ifstream("/proc/self/cgroup").rdbuf();
     if (const auto quota = cgroup_cpu_quota("/sys/fs/cgroup", groups.str())) {
-        count = std::min(count, std::max(1U, unsigned(*quota)));
+        count = std::min(count, *quota);
     }
 #elif defined(_WIN32)
-    count = std::max(1U, unsigned(std::popcount(allowed_group().Mask)));
+    count = std::popcount(allowed_group().Mask);
 #endif
-    return count;
+    return std::max(1.0, count);
 }
+
+unsigned usable_cpus() { return unsigned(usable_cpu_time()); }
 
 std::vector<int> parse_cpu_list(const std::string& list) {
     std::vector<int> cpus;
@@ -208,24 +210,26 @@ std::vector<int> physical_core_cpus() {
     return out;
 }
 
-std::uint32_t pool_cpu_count() {
+std::uint32_t pool_cpu_count(std::uint32_t devices) {
 #ifdef __linux__
     const auto logical = std::uint32_t(allowed_cpus().size());
 #else
     const auto logical = std::uint32_t(usable_cpus());
 #endif
-    return pool_cpu_count(std::uint32_t(physical_core_cpus().size()), logical, usable_cpus());
+    return pool_cpu_count(std::uint32_t(physical_core_cpus().size()), logical, usable_cpu_time(),
+                          devices);
 }
 
-std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical, std::uint32_t usable) {
-    const auto share =
-        std::uint32_t(std::uint64_t{usable} * cores / std::max({1U, cores, logical}));
-    const auto spare = (usable + 7) / 8;
-    return std::max(1U, std::min(share, usable - spare));
+std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical, double usable,
+                             std::uint32_t devices) {
+    double threads = usable * cores / std::max({1U, cores, logical});
+    if (devices <= 1) { threads = std::max(threads, double(std::min(cores, kQuotaPoolThreads))); }
+    const double spare = usable < logical ? usable / 8 + 0.5 : std::ceil(usable / 8);
+    return std::uint32_t(std::max(1.0, std::min(threads, usable - spare)));
 }
 
 std::vector<std::uint32_t> shared_pool_threads(std::uint32_t pools, std::uint32_t threads) {
-    std::uint32_t total = threads != 0 ? threads : pool_cpu_count();
+    std::uint32_t total = threads != 0 ? threads : pool_cpu_count(pools);
 #ifdef _WIN32
     total = std::min(total, std::max(1U, std::uint32_t(physical_core_cpus().size())));
 #endif

@@ -120,7 +120,7 @@ and n-gram copy drafts, DSpark drafts while three or more requests decode, rotat
 the CPU vision tower and pipeline stages.
 Several GPUs divide the routed experts instead (`--devices 0,1
 --tensor-parallel` with host or disk experts: each device its own banks, cache, copies and CPU
-share (each device's CPU pool on cores of its own; the pools share the threads one device's pool takes alone, the default or `--expert-cpu-threads`), prompts in [spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) as on one device; the [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
+share (each device's CPU pool on cores of its own; the pools divide `--expert-cpu-threads`, by default one thread per physical core or [a quota's share of them](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota)), prompts in [spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) as on one device; the [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
 uses cache room and measured bandwidth to balance transfer times across devices; a device whose cache holds its whole share loads it at startup; with
 `--tensor-split 0,1` the first device holds no routed experts; [expert
 parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
