@@ -34,6 +34,9 @@ a Ryzen 9 9950X and a Samsung 990 PRO drive, driver 620.70.06, 2026-12-26. "Befo
 | Gemma 4 26B-A4B QAT Q4_0 | 4,056 | 2.19 to 2.35 | 1.72 to 1.80 | 0.57 to 0.61 | 0.54 |
 | | 17,362 | 3.01 to 3.03 | 2.54 to 2.64 | 1.85 to 1.87 | 1.82 |
 | | 32,787 | 4.68 to 4.71 | 4.20 to 4.22 | 3.46 to 3.47 | 3.45 |
+| Qwen4-35B-A3B UD-IQ4_XS | 4,114 | 3.23 to 3.32 | 2.68 to 2.74 | 1.28 | 1.24 to 1.25 |
+| | 17,607 | 3.36 to 3.42 | 2.81 to 2.91 | 2.19 | 2.19 to 2.20 |
+| | 33,159 | 4.18 to 4.21 | 3.79 to 3.83 | 3.58 | 3.57 to 3.59 |
 
 With Gemma's file kept out of the page cache the whole time, as on a computer short of RAM, decode
 rose from 18.4 to 21.9 tok/s after 4,504 tokens and from 16.4 to 19.3 after 17,528. Hard drives gain
@@ -47,11 +50,10 @@ cache and no drafts, halves of 64 MiB took 2.03 to 2.05 and 9.39 to 9.40 s to th
 0.69 and 6.52 to 6.57 s against 0.46 to 0.49 and 5.88 to 5.89 s for 4,782 and 72,014 tokens of Gemma
 4 26B-A4B with a 4 GiB cache on the RTX 5090, and Nano's 2.89 to 3.06 and 19.13 to 19.44 s against
 2.46 to 2.49 and 18.94 to 18.97 s on an RTX 3090 with an EPYC 7B12; decode kept its rate. Halves of
-4 MiB were slower on the RTX 4090 (2.00 to 2.01 and 9.38 to 9.39 s), about as fast on the RTX
-5090 and slightly faster on the RTX 3090 (2.34 to 2.37 and 18.73 to 18.78 s); halves of 2 and 1 MiB
-were slower on the RTX 5090. Qwen3.8-Flash-Next has readers
-of its own, also with several threads. The reads are ordinary positioned reads, which containers
-allow.
+4 MiB were slower on the RTX 4090 (2.00 to 2.01 and 9.38 to 9.39 s), about as fast on the RTX 5090
+and slightly faster on the RTX 3090 (2.34 to 2.37 and 18.73 to 18.78 s); halves of 2 and 1 MiB were
+slower on the RTX 5090. Qwen3.8-Flash-Next and Qwen4-35B-A3B read whole layers with the same threads
+into halves of 128 MiB. The reads are ordinary positioned reads, which containers allow.
 
 A decode or verification call's CPU share (`--expert-dma-share`) reads its experts in the same
 submission as the call's last copies, so its reads overlap theirs instead of starting after the last

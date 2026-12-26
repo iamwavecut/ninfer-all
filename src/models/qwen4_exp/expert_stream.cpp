@@ -5,13 +5,11 @@
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
 #include "core/file_read_error.h"
+#include "core/file_read_pool.h"
 #include "core/growable_region.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
-#include "core/read_pool.h"
-#include "core/stream_copy.h"
 #include "core/weight.h"
-#include "core/windows_read.h"
 
 #include <algorithm>
 #include <chrono>
@@ -24,21 +22,12 @@
 #include <string>
 #include <utility>
 
-#ifndef _WIN32
-#    include <cerrno>
-#    include <fcntl.h>
-#    include <sys/stat.h>
-#    include <unistd.h>
-#endif
-
 namespace ninfer::models::qwen4_exp {
 namespace {
 
 constexpr std::uint64_t kAlign = 256;
 // Two halves of the page-locked ring: one fills from the files while the other's copies run.
 constexpr std::size_t kStagingHalf = 128ULL << 20;
-// Reads in flight at once: an NVMe drive reaches its bandwidth only with several requests queued.
-constexpr std::size_t kReadThreads = 8;
 // Zero bytes after every slot's down matrix. The expert matrix kernel reads whole 256-value K steps
 // past a 640-value down row's end and decodes what follows as the down's blocks: another format's
 // bytes there (the next slot's gate, or a larger down an earlier layer left) can hold a non-finite
@@ -77,82 +66,6 @@ Weight fp8_expert_weight(const ExpertLocation& location, std::byte* target) {
     out.scales      = target + location.bytes;
     return out;
 }
-
-// A read-only file read at explicit offsets, through the page cache.
-class File {
-public:
-    explicit File(const std::filesystem::path& path) {
-#ifdef _WIN32
-        handle_ = CreateFileW(
-            path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (handle_ == INVALID_HANDLE_VALUE) {
-            throw std::runtime_error("expert stream: cannot open " + path.string());
-        }
-#else
-        descriptor_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (descriptor_ < 0) {
-            throw std::runtime_error("expert stream: cannot open " + path.string() + ": " +
-                                     std::strerror(errno));
-        }
-#    if defined(POSIX_FADV_RANDOM)
-        (void)::posix_fadvise(descriptor_, 0, 0, POSIX_FADV_RANDOM);
-#    endif
-#endif
-    }
-
-    ~File() {
-#ifdef _WIN32
-        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-#else
-        if (descriptor_ >= 0) ::close(descriptor_);
-#endif
-    }
-
-    File(const File&)            = delete;
-    File& operator=(const File&) = delete;
-
-    void read(std::uint64_t offset, std::byte* destination, std::size_t bytes) const {
-        while (bytes > 0) {
-#ifdef _WIN32
-            const auto read = read_overlapped(handle_, offset, destination, bytes);
-            if (!read) {
-                throw FileReadError("expert stream: read failed (error " +
-                                    std::to_string(GetLastError()) + ")");
-            }
-            if (*read == 0) { throw FileReadError("expert stream: read failed: end of file"); }
-            const std::size_t done = *read;
-#else
-            const ssize_t done =
-                ::pread(descriptor_, destination, bytes, static_cast<off_t>(offset));
-            if (done < 0 && errno == EINTR) continue;
-            if (done <= 0) {
-                throw FileReadError(std::string("expert stream: read failed: ") +
-                                    (done < 0 ? std::strerror(errno) : "end of file"));
-            }
-#endif
-            destination += done;
-            offset += static_cast<std::uint64_t>(done);
-            bytes -= static_cast<std::size_t>(done);
-        }
-    }
-
-private:
-#ifdef _WIN32
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
-#else
-    int descriptor_ = -1;
-#endif
-};
-
-// One read of a staged batch.
-struct Read {
-    const File* file       = nullptr;
-    std::uint64_t offset   = 0;
-    std::byte* destination = nullptr;
-    std::size_t bytes      = 0;
-    const std::byte* source = nullptr; // ExpertLocation::locked: copied from there, not read
-};
 
 struct Slot {
     std::int32_t layer  = -1;
@@ -285,7 +198,9 @@ struct ExpertStream::Impl {
     DeviceContext& device;
     // The misses' service thread admits while the engine's thread may call anything else.
     mutable std::mutex mutex;
-    std::vector<std::unique_ptr<File>> files, mirror_files; // the artifact's, a drive mirror's
+    std::size_t originals = 0; // the artifact's files; a drive mirror's follow them
+    bool mirrored         = false;
+    FileReadPool reads;
     std::vector<Layer> layers;
     std::vector<Pool> pools;
     std::unique_ptr<PinnedHostBuffer> staging;
@@ -299,7 +214,6 @@ struct ExpertStream::Impl {
     std::uint64_t call       = 0;
     bool grew                = false;
     ExpertStreamStats stats;
-    ReadPool reads{kReadThreads - 1, "expert stream"}; // the caller reads too
 
     // One layer at a time. Reuse its routing scratch across calls.
     std::vector<std::int32_t> needed, missing;
@@ -313,7 +227,7 @@ struct ExpertStream::Impl {
         std::size_t bytes       = 0;
     };
 
-    std::vector<Read> batch_reads;
+    std::vector<FileRead> batch_reads;
     std::vector<Copy> batch_copies;
     // Direct reads (core/expert_direct.h): a window per rank that serves layers, by rank, in place
     // of the host staging (its halves at the same offsets); the batch's reads, by window file (the
@@ -324,11 +238,8 @@ struct ExpertStream::Impl {
     Impl(DeviceContext& d, const std::vector<std::filesystem::path>& paths,
          std::vector<ExpertStreamLayer> specs, std::span<const std::uint64_t> bytes_by_rank,
          bool grows, const ExpertDiskReads& disk)
-        : device(d) {
-        for (const auto& path : paths) { files.push_back(std::make_unique<File>(path)); }
-        for (const auto& path : expert_mirror_files(paths, disk.mirror)) {
-            mirror_files.push_back(std::make_unique<File>(path));
-        }
+        : device(d), originals(paths.size()), mirrored(!disk.mirror.empty()),
+          reads(expert_read_files(paths, disk.mirror)) {
         for (auto& spec : specs) {
             Layer layer;
             const std::size_t experts = spec.experts[0].size();
@@ -440,9 +351,7 @@ struct ExpertStream::Impl {
             }
         }
         if (disk.direct != ExpertDirect::Off && !on_rank.empty() && !locked) {
-            std::vector<std::filesystem::path> all = paths;
-            const auto mirror                      = expert_mirror_files(paths, disk.mirror);
-            all.insert(all.end(), mirror.begin(), mirror.end());
+            const auto all = expert_read_files(paths, disk.mirror);
             windows.resize(device.size());
             for (const auto& [rank, members] : on_rank) {
                 RankBinding bind(device, rank);
@@ -769,20 +678,22 @@ struct ExpertStream::Impl {
         batch_copies.clear();
     }
 
+    // The file a run is read from: the artifact's, or its copy on the other drive.
+    [[nodiscard]] std::size_t file_of(const ExpertLocation::Run& run) const {
+        return run.file + (mirrored && expert_mirror_copy(run.offset) == 1 ? originals : 0);
+    }
+
+    static std::span<std::uint8_t> bytes_at(std::byte* at, std::uint64_t bytes) {
+        return {reinterpret_cast<std::uint8_t*>(at), static_cast<std::size_t>(bytes)};
+    }
+
     // Reads the staged batch in parallel and queues its copies on `stream`.
     void flush(cudaStream_t stream) {
         try {
             if (!windows.empty()) {
                 if (!direct_batch.empty()) { windows.at(half_rank[half])->read(direct_batch); }
             } else {
-                reads.run(batch_reads.size(), [&](std::size_t i) {
-                    const Read& read = batch_reads[i];
-                    if (read.source != nullptr) {
-                        stream_copy(read.destination, read.source, read.bytes);
-                    } else {
-                        read.file->read(read.offset, read.destination, read.bytes);
-                    }
-                });
+                reads.read(batch_reads);
             }
         } catch (const FileReadError&) {
             forget_residents();
@@ -1105,10 +1016,7 @@ struct ExpertStream::Impl {
                         if (run.bytes == 0) { continue; }
                         const std::uint64_t window_at = stage_direct(
                             direct_cover(run.offset, run.bytes), layer.spec.rank, stream);
-                        const bool mirrored =
-                            !mirror_files.empty() && expert_mirror_copy(run.offset) == 1;
-                        direct_batch.push_back({run.file + (mirrored ? files.size() : 0),
-                                                run.offset, run.bytes, window_at});
+                        direct_batch.push_back({file_of(run), run.offset, run.bytes, window_at});
                         batch_copies.push_back({target + at,
                                                 window.data() + window_at + direct_lead(run.offset),
                                                 static_cast<std::size_t>(run.bytes)});
@@ -1119,10 +1027,7 @@ struct ExpertStream::Impl {
                         if (run.bytes == 0) { continue; }
                         const std::uint64_t window_at = stage_direct(
                             direct_cover(run.offset, run.bytes), layer.spec.rank, stream);
-                        const bool mirrored =
-                            !mirror_files.empty() && expert_mirror_copy(run.offset) == 1;
-                        direct_batch.push_back({run.file + (mirrored ? files.size() : 0),
-                                                run.offset, run.bytes, window_at});
+                        direct_batch.push_back({file_of(run), run.offset, run.bytes, window_at});
                         batch_copies.push_back({target + scale_at,
                                                 window.data() + window_at + direct_lead(run.offset),
                                                 static_cast<std::size_t>(run.bytes)});
@@ -1138,24 +1043,19 @@ struct ExpertStream::Impl {
                         if (location.scale_bytes != 0 && !location.locked_scales) {
                             throw std::invalid_argument("expert stream: missing locked FP8 scales");
                         }
-                        batch_reads.push_back({nullptr, 0, buffer,
-                                               static_cast<std::size_t>(location.bytes),
-                                               location.locked});
+                        batch_reads.push_back(
+                            {0, 0, bytes_at(buffer, location.bytes),
+                             reinterpret_cast<const std::uint8_t*>(location.locked)});
                         if (location.scale_bytes != 0) {
                             batch_reads.push_back(
-                                {nullptr, 0, buffer + location.bytes,
-                                 static_cast<std::size_t>(location.scale_bytes),
-                                 location.locked_scales});
+                                {0, 0, bytes_at(buffer + location.bytes, location.scale_bytes),
+                                 reinterpret_cast<const std::uint8_t*>(location.locked_scales)});
                         }
                     }
                     for (const auto& run : location.runs) {
                         if (run.bytes == 0 || location.locked != nullptr) { continue; }
-                        const auto& copies =
-                            mirror_files.empty() || expert_mirror_copy(run.offset) == 0
-                                ? files
-                                : mirror_files;
-                        batch_reads.push_back({copies.at(run.file).get(), run.offset, buffer + at,
-                                               static_cast<std::size_t>(run.bytes)});
+                        batch_reads.push_back(
+                            {file_of(run), run.offset, bytes_at(buffer + at, run.bytes)});
                         at += run.bytes;
                     }
                     // The BF16 scale plane follows the codes in the staging buffer, so the one copy
@@ -1163,13 +1063,8 @@ struct ExpertStream::Impl {
                     std::uint64_t scale_at = location.bytes;
                     for (const auto& run : location.scale_runs) {
                         if (run.bytes == 0 || location.locked != nullptr) { continue; }
-                        const auto& copies =
-                            mirror_files.empty() || expert_mirror_copy(run.offset) == 0
-                                ? files
-                                : mirror_files;
-                        batch_reads.push_back({copies.at(run.file).get(), run.offset,
-                                               buffer + scale_at,
-                                               static_cast<std::size_t>(run.bytes)});
+                        batch_reads.push_back(
+                            {file_of(run), run.offset, bytes_at(buffer + scale_at, run.bytes)});
                         scale_at += run.bytes;
                     }
                     batch_copies.push_back({target, buffer, region});

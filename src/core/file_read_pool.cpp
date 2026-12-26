@@ -55,6 +55,10 @@ struct FileReadPool::File {
             throw std::runtime_error("file read pool: cannot open " + path.string() + ": " +
                                      std::strerror(errno));
         }
+#    if defined(POSIX_FADV_RANDOM)
+        // One request for each whole part, not pieces of the kernel's read-ahead.
+        (void)::posix_fadvise(handle, 0, 0, POSIX_FADV_RANDOM);
+#    endif
     }
     ~File() { ::close(handle); }
 #endif

@@ -628,9 +628,12 @@ The [repacker](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.ht
 places the gate, up and down projections of each routed expert together when you select
 `--group-experts`. The default layout is linear. Both layouts support parallel reads.
 
-For buffered Flash-Next expert reads, the engine splits each projection into requests of up to
-512 KiB on Linux or 1 MiB on Windows. Workers can read adjacent file ranges at the same time.
-Each request has its own file offset and destination in the staging buffer.
+For buffered Flash-Next expert reads, the engine splits each projection into requests of up to 512
+KiB, or 256 KiB while a drive serves them ([how disk experts are
+read](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read)).
+The reads of a decode call's missing experts, which other threads make, always take up to 512 KiB,
+or 1 MiB on Windows. Workers can read adjacent file ranges at the same time. Each request has its
+own file offset and destination in the staging buffer.
 
 The experiment below also used parallel workers for the combined reads. Combining adjacent
 ranges into requests of up to 2 MiB left fewer independent requests for the workers.
