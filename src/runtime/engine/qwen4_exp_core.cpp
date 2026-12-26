@@ -983,6 +983,13 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                            "%s: released %.0f MiB of unused context memory until requests grow",
                            family.c_str(), double(growing) / 1048576.0);
     }
+    if (const std::uint64_t pool = instance->executor->memory().borrowed_pool_bytes; pool != 0) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "%s: prompts take a prefill buffer of %.0f MiB a device (two with memory to spare) "
+            "from unused context memory while they run; without enough of it they run slower",
+            family.c_str(), double(pool) / 1048576.0);
+    }
     const auto& ranks = instance->executor->memory().ranks;
     for (std::size_t r = 0; r < ranks.size(); ++r) {
         const auto& rank = ranks[r];

@@ -269,7 +269,9 @@ in arrival order. Prompts prefill a step at a time, each step from the prompt wi
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is
 one chunk or, on one GPU, a span of chunks. With host or disk experts the limit is eight
-chunks, or sixteen at `--max-concurrency 1`; a long prompt with disk experts and the automatic cache
+chunks, or sixteen at `--max-concurrency 1`. With host experts a card that is short of memory takes
+sixteen only while the [buffers](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#prompt-spans-on-small-cards) for a whole layer's experts still
+fit beside them. A long prompt with disk experts and the automatic cache
 then runs in [longer ones](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#long-prompts-with-disk-experts). With device experts, spans usually hold
 two, four or eight chunks depending on the memory left after snapshots and holds. A single
 sequence with streamed KV can group more small chunks as described above. These limits

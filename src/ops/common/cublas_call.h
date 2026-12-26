@@ -6,6 +6,8 @@
 // until it goes out of scope. Let one live over the launches it serves and no longer, and open no
 // second one for the same device meanwhile.
 
+#include "../../core/device_buffer.h"
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -26,7 +28,7 @@ struct CublasModes {
 
 class CublasCall {
 public:
-    // Throws where cuBLAS cannot start.
+    // Throws where cuBLAS cannot start: DeviceMemoryExhausted where its handle lacks memory.
     explicit CublasCall(cudaStream_t stream, CublasModes modes = {})
         : CublasCall(shared(), stream, modes, true) {}
 
@@ -91,6 +93,13 @@ private:
         check(cudaThreadExchangeStreamCaptureMode(&mode), "cudaThreadExchangeStreamCaptureMode");
         if (created == CUBLAS_STATUS_SUCCESS) { return; }
         device.handle = nullptr;
+        if (required && created == CUBLAS_STATUS_ALLOC_FAILED) {
+            (void)cudaGetLastError();
+            device.given_up = false; // a caller with less in memory may try again
+            throw DeviceMemoryExhausted(
+                std::string("cuBLAS: no device memory left for its handle (cublasCreate: ") +
+                cublasGetStatusString(created) + "); lower --max-context or --max-concurrency");
+        }
         if (required) { check(created, "cublasCreate"); }
         device.given_up = true;
         std::fprintf(stderr,
