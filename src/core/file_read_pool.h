@@ -64,7 +64,8 @@ private:
         std::unique_ptr<std::atomic<std::uint32_t>[]> left; // of each read, the parts under way
         std::size_t capacity = 0;
         std::atomic<bool> failed{false}; // the parts not yet begun read nothing
-        std::size_t bytes = 0;           // of the files' parts
+        bool wide         = false;       // begun while the extra threads read
+        std::size_t bytes = 0, file_parts = 0; // what comes from the files
         std::atomic<std::uint64_t> busy_ns{0}; // the threads' time in them
     };
 
