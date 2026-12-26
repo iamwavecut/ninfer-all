@@ -98,8 +98,8 @@ private:
 #endif
 };
 
-FileReadPool::FileReadPool(std::span<const std::filesystem::path> paths)
-    : pool_(kThreads, "file reads", kBatches, kExtra) {
+FileReadPool::FileReadPool(std::span<const std::filesystem::path> paths, std::vector<int> cpus)
+    : pool_(kThreads, "file reads", kBatches, kExtra, std::move(cpus)) {
     for (const auto& path : paths) { files_.push_back(std::make_unique<File>(path)); }
 }
 

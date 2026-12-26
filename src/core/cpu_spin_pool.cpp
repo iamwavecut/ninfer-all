@@ -60,13 +60,7 @@ long topology(int cpu, const char* field) {
     return value;
 }
 
-bool pin_current(int cpu) {
-    if (cpu < 0 || cpu >= CPU_SETSIZE) { return false; }
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
-    return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
-}
+bool pin_current(int cpu) { return keep_on({&cpu, 1}); }
 #elif defined(_WIN32)
 // A process mask names CPUs in one group only. When Windows returns zero masks
 // for a multi-group process, stay within the calling thread's allowed group.
@@ -80,12 +74,26 @@ GROUP_AFFINITY allowed_group() {
     return group;
 }
 
-bool pin_current(int cpu) {
-    if (cpu < 0) { return false; }
-    GROUP_AFFINITY group{};
-    group.Group = WORD(cpu / 64);
-    group.Mask  = KAFFINITY{1} << (cpu % 64);
-    return SetThreadGroupAffinity(GetCurrentThread(), &group, nullptr) != 0;
+bool pin_current(int cpu) { return keep_on({&cpu, 1}); }
+
+// The records of one relation of GetLogicalProcessorInformationEx.
+template <typename Each>
+void each_processor_record(LOGICAL_PROCESSOR_RELATIONSHIP relation, Each&& each) {
+    DWORD length = 0;
+    GetLogicalProcessorInformationEx(relation, nullptr, &length);
+    std::vector<char> buffer(length);
+    if (length == 0 ||
+        !GetLogicalProcessorInformationEx(
+            relation, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()),
+            &length)) {
+        return;
+    }
+    for (DWORD at = 0; at < length;) {
+        const auto* entry =
+            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
+        each(*entry);
+        at += entry->Size;
+    }
 }
 #else
 bool pin_current(int) { return false; }
@@ -165,6 +173,78 @@ std::vector<int> select_core_cpus(std::span<const CpuCore> cores, unsigned group
     return cpus;
 }
 
+bool keep_on(std::span<const int> cpus) {
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (const int cpu : cpus) {
+        if (cpu < 0 || cpu >= CPU_SETSIZE) { return false; }
+        CPU_SET(cpu, &set);
+    }
+    return !cpus.empty() && pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+#elif defined(_WIN32)
+    GROUP_AFFINITY group{};
+    for (const int cpu : cpus) {
+        if (cpu < 0 || (group.Mask != 0 && group.Group != WORD(cpu / 64))) { return false; }
+        group.Group = WORD(cpu / 64);
+        group.Mask |= KAFFINITY{1} << (cpu % 64);
+    }
+    return group.Mask != 0 && SetThreadGroupAffinity(GetCurrentThread(), &group, nullptr) != 0;
+#else
+    (void)cpus;
+    return false;
+#endif
+}
+
+CacheCpus cache_cpus(int cpu) {
+#ifdef __linux__
+    std::ifstream in("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                     "/cache/index3/shared_cpu_list");
+    std::string list;
+    return in >> list ? parse_cpu_list(list) : CacheCpus{};
+#elif defined(_WIN32)
+    CacheCpus out;
+    each_processor_record(RelationCache, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& entry) {
+        const GROUP_AFFINITY& group = entry.Cache.GroupMask;
+        if (entry.Cache.Level != 3 || group.Group != WORD(cpu / 64) ||
+            (group.Mask >> (cpu % 64) & 1) == 0) {
+            return;
+        }
+        for (KAFFINITY mask = group.Mask; mask; mask &= mask - 1) {
+            out.push_back(int(group.Group) * 64 + std::countr_zero(mask));
+        }
+    });
+    return out;
+#else
+    (void)cpu;
+    return {};
+#endif
+}
+
+std::vector<int> cores_by_cache(std::span<const int> cores, std::span<const CacheCpus> caches) {
+    std::vector<int> out;
+    std::vector<bool> placed(cores.size(), false);
+    for (std::size_t i = 0; i < cores.size(); ++i) {
+        for (std::size_t j = i; !placed[i] && j < cores.size(); ++j) {
+            if (j != i && (placed[j] || caches[j] != caches[i])) { continue; }
+            out.push_back(cores[j]);
+            if (j != i) { placed[j] = true; }
+        }
+        placed[i] = true;
+    }
+    return out;
+}
+
+namespace {
+
+std::vector<CacheCpus> caches_of(std::span<const int> cores) {
+    std::vector<CacheCpus> out;
+    for (const int cpu : cores) { out.push_back(cache_cpus(cpu)); }
+    return out;
+}
+
+} // namespace
+
 std::vector<int> physical_core_cpus() {
     std::vector<int> out;
 #ifdef __linux__
@@ -178,27 +258,18 @@ std::vector<int> physical_core_cpus() {
         }
         if (seen.emplace(package, core).second) { out.push_back(cpu); }
     }
+    out = cores_by_cache(out, caches_of(out));
     const std::set<int> efficiency = efficiency_cpus();
     std::stable_partition(out.begin(), out.end(),
                           [&](int cpu) { return !efficiency.contains(cpu); });
 #elif defined(_WIN32)
     // The class of each core: the higher, the faster; all alike on a processor of one kind.
     std::vector<CpuCore> cores;
-    DWORD length = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
-    std::vector<char> buffer(length);
-    if (length != 0 &&
-        GetLogicalProcessorInformationEx(
-            RelationProcessorCore,
-            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &length)) {
-        for (DWORD at = 0; at < length;) {
-            const auto* entry =
-                reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
-            const GROUP_AFFINITY& group = entry->Processor.GroupMask[0];
-            cores.push_back({group.Group, group.Mask, entry->Processor.EfficiencyClass});
-            at += entry->Size;
-        }
-    }
+    each_processor_record(
+        RelationProcessorCore, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& entry) {
+            const GROUP_AFFINITY& group = entry.Processor.GroupMask[0];
+            cores.push_back({group.Group, group.Mask, entry.Processor.EfficiencyClass});
+        });
     const auto allowed = allowed_group();
     return select_core_cpus(cores, allowed.Group, allowed.Mask);
 #endif
@@ -208,6 +279,30 @@ std::vector<int> physical_core_cpus() {
         }
     }
     return out;
+}
+
+FilePoolPlace file_pool_place(std::uint32_t threads, std::uint32_t first, std::uint32_t devices) {
+    const auto cores = physical_core_cpus();
+    return file_pool_place(cores, caches_of(cores), pool_cpu_count(devices), threads, first);
+}
+
+FilePoolPlace file_pool_place(std::span<const int> cores, std::span<const CacheCpus> caches,
+                              std::uint32_t most, std::uint32_t threads, std::uint32_t first) {
+    FilePoolPlace place{.threads = threads != 0 ? threads : most};
+    if (first >= cores.size() || caches[first].empty()) { return place; }
+    std::size_t under = 0; // the cores from `first` on under its cache
+    while (first + under < cores.size() && caches[first + under] == caches[first]) { ++under; }
+    const bool several = std::ranges::any_of(
+        caches, [&](const CacheCpus& cache) { return cache != caches[first]; });
+    // Unlike caches belong to unlike cores: which of them suit the pool is not known here.
+    const bool alike = std::ranges::all_of(
+        caches, [&](const CacheCpus& cache) { return cache.size() == caches[first].size(); });
+    if (!several || !alike) { return place; }
+    if (threads == 0 && under >= kCacheCores) {
+        place.threads = std::min(most, std::uint32_t(under));
+    }
+    if (place.threads <= under) { place.readers = caches[first]; }
+    return place;
 }
 
 std::uint32_t pool_cpu_count(std::uint32_t devices) {

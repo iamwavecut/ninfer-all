@@ -679,13 +679,18 @@ struct ExpertDelivery::Impl {
             layer.tables.fill();
             allocation.metadata_bytes += layer.tables.backing_bytes();
         }
+        FilePoolPlace place{options.cpu.threads != 0 ? options.cpu.threads : pool_cpu_count(), {}};
         if (disk) {
             part_bytes = aligned(std::max<std::uint64_t>(options.staging_bytes / kStagingParts, 256));
             const auto mirror = expert_mirror_files(paths, options.disk.mirror);
             artifact_files    = mirror.empty() ? 0 : paths.size();
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
-            files = std::make_unique<FileReadPool>(all);
+            // The CPU share computes from the staging that these threads fill.
+            if (options.cpu.products) {
+                place = file_pool_place(options.cpu.threads, options.cpu.first_core);
+            }
+            files = std::make_unique<FileReadPool>(all, place.readers);
             // Direct reads fill two parts of whole blocks and a round area that holds the largest
             // expert's covers; host staging is then unused.
             const std::uint64_t direct_part =
@@ -886,9 +891,7 @@ struct ExpertDelivery::Impl {
             products.fill();
             cpu_flag.fill();
             allocation.metadata_bytes += products.backing_bytes() + cpu_flag.backing_bytes();
-            pool = std::make_unique<CpuSpinPool>(
-                options.cpu.threads != 0 ? options.cpu.threads : pool_cpu_count(), true,
-                options.cpu.first_core);
+            pool = std::make_unique<CpuSpinPool>(place.threads, true, options.cpu.first_core);
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(max_experts * 4)));

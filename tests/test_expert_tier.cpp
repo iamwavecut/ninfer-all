@@ -645,6 +645,44 @@ void pool() {
         }
     }
     require(!physical_core_cpus().empty(), "every machine has a core");
+    {
+        // Two dies of four cores with two threads each, their CPUs numbered in turn.
+        const CacheCpus even{0, 2, 4, 6, 8, 10, 12, 14}, odd{1, 3, 5, 7, 9, 11, 13, 15};
+        const auto caches_of = [&](std::span<const int> cores) {
+            std::vector<CacheCpus> out;
+            for (const int cpu : cores) { out.push_back(cpu % 2 ? odd : even); }
+            return out;
+        };
+        const std::vector<int> numbered{0, 1, 2, 3, 4, 5, 6, 7};
+        const auto cores = cores_by_cache(numbered, caches_of(numbered));
+        require(cores == std::vector<int>{0, 2, 4, 6, 1, 3, 5, 7},
+                "cores of one cache side by side");
+        const auto caches = caches_of(cores);
+        const auto place  = [&](std::uint32_t threads, std::uint32_t first) {
+            const auto out = file_pool_place(cores, caches, 7, threads, first);
+            return std::pair{out.threads, out.readers};
+        };
+        require(place(0, 0) == std::pair{4U, even} && place(0, 4) == std::pair{4U, odd},
+                "by default the workers and the readers stay under one cache");
+        require(place(3, 0) == std::pair{3U, even} && place(4, 4) == std::pair{4U, odd} &&
+                    place(6, 0) == std::pair{6U, CacheCpus{}} &&
+                    place(4, 2) == std::pair{4U, CacheCpus{}},
+                "a given count stands, and workers under two caches leave the readers free");
+        require(place(0, 1) == std::pair{7U, CacheCpus{}},
+                "fewer cores than kCacheCores under the cache do not bound the default");
+        // One cache, unlike caches and none known: as without the rule.
+        const std::vector<CacheCpus> one(8, even), none(8);
+        std::vector<CacheCpus> unlike = caches;
+        for (auto& cache : unlike) {
+            if (cache == odd) { cache = {1, 3}; }
+        }
+        for (const auto& given : {one, none, unlike}) {
+            const auto out = file_pool_place(cores, given, 7, 0, 0);
+            require(out.threads == 7 && out.readers.empty(), "no caches to keep to");
+        }
+        const auto here = file_pool_place(0);
+        require(here.threads >= 1 && here.threads <= pool_cpu_count(), "this machine's place");
+    }
     require(parse_cpu_list("0-3,8,10-11") == std::vector<int>{0, 1, 2, 3, 8, 10, 11} &&
                 parse_cpu_list("5") == std::vector<int>{5} && parse_cpu_list("").empty(),
             "a kernel CPU list names each of its CPUs");

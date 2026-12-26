@@ -30,7 +30,8 @@ struct FileRead {
 
 class FileReadPool {
 public:
-    explicit FileReadPool(std::span<const std::filesystem::path> paths);
+    // `cpus`: where the threads read; empty: on any (cpu_spin_pool.h: file_pool_place()).
+    explicit FileReadPool(std::span<const std::filesystem::path> paths, std::vector<int> cpus = {});
     ~FileReadPool();
     FileReadPool(const FileReadPool&)            = delete;
     FileReadPool& operator=(const FileReadPool&) = delete;
