@@ -203,20 +203,21 @@ A calibration of the whole text model needs no GGUF. The recipe `hy4_flash_orbit
 ```bash
 python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_orbitquant \
   --source orbitquant=/path/to/Hy4.1-flash-orbitquant \
-  --components text,engram --device cpu --out models/hy4.1-flash-stq.ninfer
+  --source dfly2=/path/to/Hy4.1-flash-orbitquant/draft-cal5.safetensors \
+  --components text,dfly2,engram --device cpu --out models/hy4.1-flash-stq.ninfer
 ```
 
 `$hf` needs the checkpoint's `config.json`, tokenizer files, chat template and `generation_config.json`,
 no weights. `--components text` and `--components engram` write the model and its table as two
-artifacts. Tiles, norms, table rows and BF16 tensors are copied as they are.
+artifacts. Tiles, norms, table rows and BF16 tensors are copied as they are. The `dfly2` component is the
+[draft model](#drafts-by-the-dfly2-draft-model); leave it and its source out for a model without one.
 
 The multipliers of the n-gram hash are drawn from the seed in `config.json`, as the checkpoint's own
 code draws them, and the token map is the checkpoint's `lookup_table`. As there, a token past the map
 counts as the padding token, and the padding token owns no n-gram. The GGUFs map those tokens
 to themselves.
 
-The checkpoint's image encoder and draft layers stay out of the artifact: the engine has no code for
-either on this family.
+The checkpoint's image encoder stays out of the artifact: the engine has no code for it on this family.
 
 The attention keeps its latent keys and values in the rotated basis of `kv_b_proj`, so queries and sums
 are multiplied by its decoded rows without another rotation. The latents are not quantized, while a
@@ -427,10 +428,37 @@ Two 24 GB cards do not hold every expert of this conversion beside its state: a 
 repeated request, whose experts the caches had seen, decoded at 39.4 to 41.7 tok/s. The process took 43 GiB of
 host memory in `ninfer` and 51 GiB in `ninfer-serve`; the table stays on disk.
 
+## Drafts by the DFly2 draft model
+
+Hy4.1-flash comes with a draft model, DFly2.1 (`dfly_layers` in the checkpoint): five layers that propose
+the next seven tokens in one pass. The `dfly2` component of an artifact holds it, and `--spec dfly2`
+drafts with it. The recipes `hy4_flash_gguf` and `hy4_flash_orbitquant` read it with
+`--source dfly2=FILE`, from the checkpoint's own BF16 tensors or from OrbitQuant's 5-bit STQ file, for a
+target of the same width, vocabulary and attention geometry.
+
+- A pass reads the newest token, which the target has not computed yet, and the target's last hidden
+  state at the token before it. The block's rows are that token and six mask tokens. The embedding and the
+  output head are the target's.
+- Layer `i` of the draft model attends to what one sparse layer of the target (25, 29, 33, 37 and 41) keeps
+  in its latent cache: at the positions which that layer's index chose for its last token, and at the
+  block's rows up to its own. The draft model has no cache of its own, so a prompt, a restored prefix and
+  a rejected draft cost it nothing.
+- A correction of low rank adds to each row's logits what follows from the token before it, so the
+  seven drafts are drawn one after another from one pass.
+- A confidence head scores each draft. `--draft-confidence C` ends a round before the first draft that
+  scores below `C`; `0` verifies all. `--draft-tokens N` takes the first `N` of the seven.
+
+A context lookup may run beside it (`--lookup-ngram`): where it finds a copy, the copy is verified, else
+the draft model's block. Requests that decode together share one pass of the draft model and one
+verification of at most eight rows, which the Engine divides by the drafts' confidence. The experts may
+be on the GPUs, in host memory or in files, on one card or divided over several; the draft model runs on
+the first card. With `--gumbel-sampling` a sampled request draws its drafts with the keys its own tokens
+use, so more of them are accepted.
+
 ## Drafts by context lookup
 
-Without `--spec`, servers of up to eight slots with the experts on the GPUs or in host memory draft with
-`--lookup-ngram 8`: where the reply repeats its context, the tokens that followed there are proposed, and
+Without `--spec` and without a draft model in the artifact, servers of up to eight slots with the experts
+on the GPUs or in host memory draft with `--lookup-ngram 8`: where the reply repeats its context, the tokens that followed there are proposed, and
 one pass verifies them. `--spec none` turns it off. Requests that decode together share a round of at
 most eight rows, which the Engine
 [divides](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots) by
@@ -469,8 +497,8 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. Several
-  requests [share a round](#drafts-by-context-lookup) of at most eight rows. The
-  releases' DFly2 drafters (`dfly_layers`), the multi-token-prediction block of some GGUFs and the
-  vision encoder are not read, so images are refused.
+  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) and the
+  [DFly2 draft model](#drafts-by-the-dfly2-draft-model) are the only drafting. Several requests
+  [share a round](#drafts-by-context-lookup) of at most eight rows. The multi-token-prediction block of
+  some GGUFs and the vision encoder are not read, so images are refused.
 - No pipeline stages (`--devices` without `--tensor-parallel`).

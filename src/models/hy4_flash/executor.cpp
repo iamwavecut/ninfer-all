@@ -19,6 +19,7 @@
 #include "models/expert_bank_formats.h"
 #include "models/kv_page_pool.h"
 #include "models/score_rows.h"
+#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/ngram_rows.h"
@@ -97,6 +98,17 @@ LinearMatrix bind_linear(const Model& model, WeightId id, bool has_use = true) {
         throw std::invalid_argument(bw.name +
                                     ": Hy4-Flash supports GGUF block, STQ or BF16 matrices");
     }
+    return m;
+}
+
+// The fused key and value rows of a draft layer, STQ or BF16, over latents in `basis`.
+LinearMatrix bind_latent_rows(const Model& model, WeightId id,
+                              const std::optional<qwen3_5::RpbhUse>& basis) {
+    LinearMatrix m = bind_linear(model, id, false);
+    if (!m.is_bf16 && !m.is_stq) {
+        throw std::invalid_argument(model.weight(id).name + " must be stored as STQ or BF16 rows");
+    }
+    if (basis) { m.w.rpbh = model.input_basis(*basis, 0); }
     return m;
 }
 
@@ -462,6 +474,57 @@ struct Executor::Impl {
     };
     std::map<int, GraphEntry> decode_graphs;
 
+    struct DraftLayer {
+        const float* input_norm          = nullptr;
+        const float* post_attention_norm = nullptr;
+        const float* ffn_norm            = nullptr;
+        const float* q_a_norm            = nullptr;
+        const float* kv_a_norm           = nullptr;
+        const float* sinks               = nullptr;
+        LinearMatrix q_a, q_b, kv_a_mqa, gate, output, kv_b;
+        LinearMatrix mlp_gate, mlp_up, mlp_down;
+        int target = 0; // the sparse layer whose cache it reads (PreparedLayer::sparse_idx)
+        int place  = 0; // of that layer's choice in a selection
+    };
+
+    // The draft model (Model::dfly2()) and what the target leaves it. A selection holds, for each
+    // target layer that a draft layer reads, the count and the positions its indexer chose for one
+    // token (d_vis_count, d_vis_pos).
+    struct Drafter {
+        static constexpr std::uint32_t kNowhere = ~0U;
+
+        Dfly2Config cfg;
+        const float *embedding_norm = nullptr, *hidden_norm = nullptr, *gates = nullptr;
+        const float *final_norm = nullptr, *pair_hidden_norm = nullptr, *pair_embedding_norm = nullptr;
+        const float *slot_scale = nullptr, *confidence_weight = nullptr, *confidence_bias = nullptr;
+        LinearMatrix projection, correction_gate, correction_up, correction_down, correction_output;
+        std::vector<DraftLayer> layers;
+        std::vector<int> place_of; // of each target block in a selection, or -1
+        int domain          = 0;   // the tokens it may draft
+        int sequences       = 0;   // of one call, at most
+        int choice          = 0;   // I32 values of one layer's choice, 1 + index_topk
+        std::int64_t select = 0;   // I32 values of one selection
+        int call_rows       = 0;
+        DeviceBuffer call_selections; // [call_rows][select]: those of the target's last call
+        DeviceBuffer selections;      // [sequences of the executor][select]
+        DeviceBuffer hidden;          // [sequences of the executor][H] BF16, the head's inputs
+        std::vector<std::uint32_t> at; // the position both belong to, kNowhere without them
+        // I32 [5][rows]: tokens, positions, the last one read, sequences, row numbers; then the
+        // sequence of each block.
+        DeviceBuffer d_inputs;
+        DeviceBuffer d_ids;            // I32 [1 + drafts][sequences]
+        DeviceBuffer d_confidence;     // FP32 [drafts][sequences]
+        std::unique_ptr<PinnedHostBuffer> h_inputs, h_outputs;
+        std::unique_ptr<CudaCompletionEvent> copied;
+        // With sampled_drafts: a SamplingConfig a row, then the rows' first keys (I32).
+        DeviceBuffer d_samplers;
+        std::unique_ptr<PinnedHostBuffer> h_samplers;
+        std::unique_ptr<WorkspaceArena> sampling;
+        std::map<int, GraphEntry> graphs; // by the sequences of a call, negative where it samples
+    };
+
+    std::unique_ptr<Drafter> drafter;
+
     std::uint64_t kv_bytes_total        = 0;
     std::uint64_t workspace_bytes_total = 0;
 
@@ -778,6 +841,7 @@ struct Executor::Impl {
             d_ones.copy_from_host(ones.data(), ones.size() * sizeof(float));
         }
 
+        if (options.dfly2) { bind_drafter(alloc); }
         const int max_k = std::max({H, max_nh * v_dim, max_ff, int(cfg.expert_latent_size),
                                     int(cfg.moe_intermediate)});
         d_guard_bf16 = alloc(std::size_t(max_t) * max_k * 2);
@@ -873,7 +937,9 @@ struct Executor::Impl {
         regions.add(d_moe_up_f32, std::size_t(max_t) * H * 4, 35, 38);
         regions.add(d_shared_f32, std::size_t(max_t) * H * 4, 37, 38);
 
-        d_regions = alloc(regions.pack());
+        // A draft pass runs between the target's calls, in the same memory.
+        d_regions = alloc(std::max(regions.pack(), drafter ? draft_rows(nullptr, drafter->sequences).bytes
+                                                           : std::size_t(0)));
         regions.bind(d_regions.p);
 
         d_head_in     = alloc(std::size_t(kMaxLogitRows) * H * 2);
@@ -1221,6 +1287,18 @@ struct Executor::Impl {
                 if (m->rows > 0) { visit(*m); }
             }
         }
+        if (!drafter) { return; }
+        for (const LinearMatrix* m :
+             {&drafter->projection, &drafter->correction_gate, &drafter->correction_up,
+              &drafter->correction_down, &drafter->correction_output}) {
+            visit(*m);
+        }
+        for (const DraftLayer& dl : drafter->layers) {
+            for (const LinearMatrix* m : {&dl.q_a, &dl.q_b, &dl.kv_a_mqa, &dl.gate, &dl.output,
+                                          &dl.mlp_gate, &dl.mlp_up, &dl.mlp_down}) {
+                visit(*m);
+            }
+        }
     }
 
     // The workspace of the STQ products of max_t tokens, which d_mat_act holds; 0 without them.
@@ -1362,10 +1440,10 @@ struct Executor::Impl {
 
     // The keys (or the values) of every head from the STQ rows of kv_b, [heads][rows][kv_lora] BF16
     // in the basis of the cached latent.
-    const __nv_bfloat16* fused_head_weights(const PreparedLayer& pl, bool values) {
+    const __nv_bfloat16* fused_head_weights(const LinearMatrix& kv_b, bool values) {
         const int keys = int(cfg.qk_nope_head_dim), rows = int(cfg.v_head_dim);
         auto* out = static_cast<__nv_bfloat16*>(d_dequant.p);
-        ops::detail::orbit_decode_rows(pl.kv_b.w, keys + rows, values ? keys : 0,
+        ops::detail::orbit_decode_rows(kv_b.w, keys + rows, values ? keys : 0,
                                        values ? rows : keys, out, stream);
         return out;
     }
@@ -1675,6 +1753,7 @@ struct Executor::Impl {
         int sequence                  = 0;
         int first_position            = -1;
         bool prompt                   = false;
+        int drafted_after             = 0; // the last rows whose selections the drafter keeps
         // The Engram rows [engram block][engram_tokens][column] from this chunk's first token of
         // block 0 on, and which of the chunk's tokens have them.
         const std::uint8_t* engram       = nullptr;
@@ -1695,6 +1774,7 @@ struct Executor::Impl {
             .sequence       = single_seq,
             .first_position = first_position,
             .prompt         = is_prefill,
+            .drafted_after  = logit_rows == 0 ? 0 : is_prefill ? 1 : T,
             .engram         = static_cast<const std::uint8_t*>(d_engram_raw.p),
             .engram_tokens  = std::size_t(T),
             .engram_valid   = static_cast<const std::uint8_t*>(d_engram_valid.p)};
@@ -1811,7 +1891,7 @@ struct Executor::Impl {
         // Absorbed q_nope: [T][heads][qk_n] @ k_b[heads][kv_l][qk_n].T -> [T][heads][kv_l]
         const bool fused = pl.kv_b.is_stq;
         const __nv_bfloat16* kb_bf16 =
-            fused ? fused_head_weights(pl, false) : head_weights_bf16(pl.k_b);
+            fused ? fused_head_weights(pl.kv_b, false) : head_weights_bf16(pl.k_b);
         kernels::batched_head_gemm_bf16_f32(
             T, pl.heads, kv_l, qk_n, static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
             pl.heads * qk_n, kb_bf16, static_cast<float*>(d_q_abs.p), kv_l, pl.heads * kv_l, stream,
@@ -1882,6 +1962,9 @@ struct Executor::Impl {
                                           d_pos, kpool, int(cfg.index_topk), cfg.index_select_tail,
                                           static_cast<std::int32_t*>(d_vis_pos.p),
                                           static_cast<std::int32_t*>(d_vis_count.p), stream);
+            if (drafter && drafter->place_of[il] >= 0 && rows.drafted_after > 0) {
+                keep_choices(drafter->place_of[il], T, rows.drafted_after);
+            }
         }
 
         // Absorbed MLA attention
@@ -1932,7 +2015,7 @@ struct Executor::Impl {
         // Project latent value output: [T][heads][kv_l] @ v_b[heads][v_dim][kv_l].T ->
         // [T][heads][v_dim]
         const __nv_bfloat16* vb_bf16 =
-            fused ? fused_head_weights(pl, true) : head_weights_bf16(pl.v_b);
+            fused ? fused_head_weights(pl.kv_b, true) : head_weights_bf16(pl.v_b);
         kernels::batched_head_gemm_bf16_f32(
             T, pl.heads, v_dim, kv_l, static_cast<const __nv_bfloat16*>(d_attn_lat.p), kv_l,
             pl.heads * kv_l, vb_bf16, static_cast<float*>(d_attn_v.p), v_dim, pl.heads * v_dim,
@@ -2253,6 +2336,7 @@ struct Executor::Impl {
                                .sequence       = int(sequence),
                                .first_position = int(pos0) + row,
                                .prompt         = true,
+                               .drafted_after  = logit_rows > 0 && row + t == n ? 1 : 0,
                                .engram = engram + std::size_t(row) * n_cols * engram_row_bytes,
                                .engram_tokens = std::size_t(n),
                                .engram_valid  = valid + row});
@@ -2269,6 +2353,7 @@ struct Executor::Impl {
         if (span_borrow) { return_span(*delivery, borrowed, stream); }
         positions[sequence]     = pos0 + std::uint32_t(n);
         rewind_floors[sequence] = positions[sequence];
+        keep_state(sequence, 0, int(logit_rows) - 1);
     }
 
     // The first `rows` logit rows.
@@ -2324,6 +2409,462 @@ struct Executor::Impl {
                      int(pos0));
         positions[sequence]     = pos0 + std::uint32_t(T);
         rewind_floors[sequence] = positions[sequence];
+        keep_state(sequence, 0, int(logit_rows) - 1);
+    }
+
+    // ---- The draft model --------------------------------------------------------------------------
+
+    template <class Alloc>
+    void bind_drafter(Alloc&& alloc) {
+        if (!model.dfly2()) {
+            throw std::invalid_argument("Hy4-Flash: the model was loaded without its draft model");
+        }
+        drafter               = std::make_unique<Drafter>();
+        Drafter& d            = *drafter;
+        const Dfly2Weights& w = *model.dfly2();
+        d.cfg                 = *model.dfly2_config();
+        const std::int64_t h  = cfg.hidden_size;
+        d.embedding_norm      = fp32_ptr(model, w.embedding_norm, h);
+        d.hidden_norm         = fp32_ptr(model, w.hidden_norm, h);
+        d.gates               = fp32_ptr(model, w.gates, kDfly2FusedRows * h);
+        d.final_norm          = fp32_ptr(model, w.final_norm, h);
+        d.pair_hidden_norm    = fp32_ptr(model, w.pair_hidden_norm, h);
+        d.pair_embedding_norm = fp32_ptr(model, w.pair_embedding_norm, h);
+        d.slot_scale          = fp32_ptr(model, w.slot_scale, d.cfg.drafts);
+        d.confidence_weight   = fp32_ptr(model, w.confidence, h + d.cfg.correction_rank);
+        d.confidence_bias     = fp32_ptr(model, w.confidence_bias, 1);
+        d.projection          = bind_linear(model, w.projection);
+        d.correction_gate     = bind_linear(model, w.correction_gate);
+        d.correction_up       = bind_linear(model, w.correction_up);
+        d.correction_down     = bind_linear(model, w.correction_down);
+        d.correction_output   = bind_linear(model, w.correction_output);
+        d.place_of.assign(cfg.num_hidden_layers, -1);
+        int places = 0;
+        for (std::size_t i = 0; i < w.layers.size(); ++i) {
+            const Dfly2LayerWeights& lw = w.layers[i];
+            const std::uint32_t target  = d.cfg.target_layers[i];
+            if (d.place_of[target] < 0) { d.place_of[target] = places++; }
+            DraftLayer dl;
+            dl.input_norm          = fp32_ptr(model, lw.input_norm, h);
+            dl.post_attention_norm = fp32_ptr(model, lw.post_attention_norm, h);
+            dl.ffn_norm            = fp32_ptr(model, lw.ffn_norm, h);
+            dl.q_a_norm            = fp32_ptr(model, lw.q_a_norm, cfg.q_lora_rank);
+            dl.kv_a_norm           = fp32_ptr(model, lw.kv_a_norm, cfg.kv_lora_rank);
+            dl.sinks               = fp32_ptr(model, lw.sinks, cfg.num_attention_heads);
+            dl.q_a                 = bind_linear(model, lw.q_a);
+            dl.q_b                 = bind_linear(model, lw.q_b);
+            dl.kv_a_mqa            = bind_linear(model, lw.kv_a_mqa);
+            dl.gate                = bind_linear(model, lw.gate);
+            dl.output              = bind_linear(model, lw.output);
+            dl.kv_b                = bind_latent_rows(model, lw.kv_b, lw.kv_basis);
+            dl.mlp_gate            = bind_linear(model, lw.mlp_gate);
+            dl.mlp_up              = bind_linear(model, lw.mlp_up);
+            dl.mlp_down            = bind_linear(model, lw.mlp_down);
+            dl.target              = layers[target].sparse_idx;
+            dl.place               = d.place_of[target];
+            d.layers.push_back(std::move(dl));
+        }
+        d.domain = int(std::min(model.resources().public_token_count, cfg.vocab_size));
+        d.sequences =
+            int(std::min(options.sequences, std::uint32_t(Executor::kMaxDraftSequences)));
+        d.choice = 1 + int(cfg.index_topk);
+        d.select = std::int64_t(places) * d.choice;
+        d.call_rows =
+            std::max(int(options.sequences), d.sequences * int(1 + options.draft_tokens));
+        const std::size_t rows = std::size_t(d.sequences) * d.cfg.drafts;
+        d.call_selections      = alloc(std::size_t(d.call_rows) * d.select * 4);
+        d.selections           = alloc(std::size_t(options.sequences) * d.select * 4);
+        d.hidden               = alloc(std::size_t(options.sequences) * h * 2);
+        d.at.assign(options.sequences, Drafter::kNowhere);
+        const std::size_t staged_values = 5 * rows + 2 * std::size_t(d.sequences);
+        d.d_inputs     = alloc(staged_values * 4);
+        d.d_ids        = alloc(std::size_t(d.sequences) * (1 + d.cfg.drafts) * 4);
+        d.d_confidence = alloc(rows * 4);
+        d.h_inputs     = std::make_unique<PinnedHostBuffer>(staged_values * 4);
+        d.h_outputs    = std::make_unique<PinnedHostBuffer>(rows * 2 * 4);
+        d.copied       = std::make_unique<CudaCompletionEvent>(device);
+        if (options.sampled_drafts) {
+            const std::size_t bytes = d.sequences * (sizeof(ops::SamplingConfig) + 4);
+            d.d_samplers            = alloc(bytes);
+            d.h_samplers            = std::make_unique<PinnedHostBuffer>(d.d_samplers.bytes);
+            d.sampling              = std::make_unique<WorkspaceArena>(
+                ops::sampling_workspace_capacity_bytes(d.domain, 1, d.sequences));
+            workspace_bytes_total += d.sampling->capacity();
+        }
+    }
+
+    // The choices of the last `count` of a call's T rows, by one of the layers the drafter reads.
+    void keep_choices(int place, int T, int count) {
+        Drafter& d = *drafter;
+        if (count > d.call_rows) {
+            throw std::invalid_argument("Hy4-Flash: more rows than the draft model keeps");
+        }
+        const std::size_t row = std::size_t(cfg.index_topk) * 4;
+        auto* to = static_cast<std::int32_t*>(d.call_selections.p) + std::int64_t(place) * d.choice;
+        const auto copy = [&](std::int32_t* at, const Region& from, std::size_t width) {
+            check_cuda(cudaMemcpy2DAsync(at, std::size_t(d.select) * 4,
+                                         static_cast<const std::byte*>(from.p) + (T - count) * width,
+                                         width, width, std::size_t(count), cudaMemcpyDeviceToDevice,
+                                         stream),
+                       "keep the indexer's choices");
+        };
+        copy(to, d_vis_count, 4);
+        copy(to + 1, d_vis_pos, row);
+    }
+
+    // Keeps for draft() what the last call computed for the token before the sequence's position:
+    // its selection, row `selected` of the call's, and the head's input, row `head_row` of
+    // d_head_in; none where that is negative.
+    void keep_state(std::uint32_t sequence, int selected, int head_row) {
+        if (!drafter) { return; }
+        if (head_row < 0) {
+            forget_state(sequence);
+            return;
+        }
+        Drafter& d = *drafter;
+        const auto copy = [&](const DeviceBuffer& to, const DeviceBuffer& from, int row,
+                              std::size_t bytes) {
+            check_cuda(cudaMemcpyAsync(static_cast<std::byte*>(to.p) + sequence * bytes,
+                                       static_cast<const std::byte*>(from.p) + row * bytes, bytes,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "keep a sequence's state");
+        };
+        copy(d.selections, d.call_selections, selected, std::size_t(d.select) * 4);
+        copy(d.hidden, d_head_in, head_row, std::size_t(cfg.hidden_size) * 2);
+        d.at[sequence] = positions[sequence];
+    }
+
+    void forget_state(std::uint32_t sequence) {
+        if (drafter) { drafter->at[sequence] = Drafter::kNowhere; }
+    }
+
+    // The buffers of a draft pass over n sequences, one after another from `base` on.
+    struct DraftRows {
+        float *h, *q_a, *q_b, *q_pe, *q_abs, *kv_pe, *gate, *values, *sub, *mlp_gate, *mlp_up, *last;
+        __nv_bfloat16 *normed, *q_a_bf16, *q_nope, *latent, *gated, *mlp_mid, *base;
+        __half *q_packed, *own;
+        float *embedding, *hidden, *fused, *pair_gate, *pair_up, *low, *logits; // of n rows
+        __nv_bfloat16 *pair, *pair_mid, *low_bf16;
+        std::size_t bytes;
+    };
+
+    [[nodiscard]] DraftRows draft_rows(void* base, int n) const {
+        const Drafter& d     = *drafter;
+        const std::size_t R = std::size_t(n) * d.cfg.drafts, H = cfg.hidden_size;
+        const std::size_t heads = cfg.num_attention_heads, lora = cfg.kv_lora_rank;
+        const std::size_t W = d.cfg.intermediate_size, M = d.cfg.correction_intermediate;
+        std::size_t at = 0;
+        const auto take = [&]<class T>(T*& to, std::size_t count) {
+            to = reinterpret_cast<T*>(static_cast<std::byte*>(base) + at);
+            at += round_up(count * sizeof(T), kAlign);
+        };
+        DraftRows b{};
+        take(b.h, R * H);
+        take(b.normed, R * H);
+        take(b.q_a, R * cfg.q_lora_rank);
+        take(b.q_a_bf16, R * cfg.q_lora_rank);
+        take(b.q_b, R * heads * cfg.qk_head_dim());
+        take(b.q_nope, R * heads * cfg.qk_nope_head_dim);
+        take(b.q_pe, R * heads * cfg.qk_rope_head_dim);
+        take(b.q_abs, R * heads * lora);
+        take(b.q_packed, R * heads * lat_dim);
+        take(b.kv_pe, R * lat_dim);
+        take(b.own, R * lat_dim);
+        take(b.latent, R * heads * lora);
+        take(b.gate, R * heads * cfg.v_head_dim);
+        take(b.values, R * heads * cfg.v_head_dim);
+        take(b.gated, R * heads * cfg.v_head_dim);
+        take(b.sub, R * H);
+        take(b.mlp_gate, R * W);
+        take(b.mlp_up, R * W);
+        take(b.mlp_mid, R * W);
+        take(b.last, R * H);
+        take(b.base, R * cfg.vocab_size);
+        take(b.embedding, n * H);
+        take(b.hidden, n * H);
+        take(b.fused, n * H);
+        take(b.pair, n * 2 * H);
+        take(b.pair_gate, n * M);
+        take(b.pair_up, n * M);
+        take(b.pair_mid, n * M);
+        take(b.low, n * std::size_t(d.cfg.correction_rank));
+        take(b.low_bf16, n * std::size_t(d.cfg.correction_rank));
+        take(b.logits, n * std::size_t(cfg.vocab_size));
+        b.bytes = at;
+        return b;
+    }
+
+    void token_rows(const std::int32_t* ids, int n, float* out) {
+        if (token_embedding.is_stq) {
+            ops::detail::orbit_table_rows(token_embedding.w, ids, n, out, cfg.hidden_size, stream);
+        } else {
+            ops::detail::table_rows(token_embedding.w, ids, n, out, cfg.hidden_size, stream);
+        }
+    }
+
+    // One layer of the draft model over the block's R rows at h, at positions `at`. Row j of a
+    // sequence's block reads what its target layer cached and chose for the token at `last`, and
+    // the rows 0 to j of the block.
+    void draft_layer(const DraftLayer& dl, const DraftRows& b, int R, const std::int32_t* at,
+                     const std::int32_t* last, const std::int32_t* sequences) {
+        const Drafter& d   = *drafter;
+        const int H        = int(cfg.hidden_size), heads = int(cfg.num_attention_heads);
+        const int lora     = int(cfg.kv_lora_rank), rope = int(cfg.qk_rope_head_dim);
+        const int keys     = int(cfg.qk_nope_head_dim), values = int(cfg.v_head_dim);
+        const float eps    = d.cfg.rms_norm_eps;
+        const float* freq  = static_cast<const float*>(freq_sparse.p);
+        const bool stq     = dl.kv_b.is_stq;
+        const auto stride  = std::int64_t(keys + values) * lora; // of a head's BF16 rows
+        const auto weights = [&](bool value_rows) {
+            return stq ? fused_head_weights(dl.kv_b, value_rows)
+                       : dl.kv_b.bf16 + (value_rows ? std::int64_t(keys) * lora : 0);
+        };
+
+        kernels::rms_rows(b.h, H, H, R, dl.input_norm, eps, b.normed, nullptr, stream);
+        project_shared({{&dl.q_a, b.q_a}, {&dl.gate, b.gate}}, b.normed, R);
+        kernels::rms_rows(b.q_a, cfg.q_lora_rank, int(cfg.q_lora_rank), R, dl.q_a_norm, eps,
+                          b.q_a_bf16, nullptr, stream);
+        project_f32(dl.q_b, b.q_a_bf16, R, b.q_b);
+        kernels::split_rotate_q(b.q_b, R, heads, keys, rope, at, freq, b.q_nope, b.q_pe, stream);
+        kernels::batched_head_gemm_bf16_f32(R, heads, lora, keys, b.q_nope, keys, heads * keys,
+                                            weights(false), b.q_abs, lora, heads * lora, stream,
+                                            true, stq ? 0 : stride);
+        kernels::pack_absorbed_q(b.q_abs, b.q_pe, R, heads, lora, rope, b.q_packed, stream);
+
+        project_f32(dl.kv_a_mqa, b.normed, R, b.kv_pe);
+        kernels::MlaKvPostArgs own;
+        own.kv_pe     = b.kv_pe;
+        own.tokens    = R;
+        own.kv_lora   = lora;
+        own.qk_rope   = rope;
+        own.kv_norm   = dl.kv_a_norm;
+        own.rms_eps   = eps;
+        own.positions = at;
+        own.slots     = static_cast<const std::int32_t*>(d.d_inputs.p) + 4 * R;
+        own.freq      = freq;
+        own.cache     = b.own;
+        own.basis     = dl.kv_b.w.rpbh;
+        kernels::mla_kv_post(own, stream);
+
+        kernels::MlaAttentionArgs a;
+        a.q                = b.q_packed;
+        a.tokens           = R;
+        a.heads            = heads;
+        a.kv_lora          = lora;
+        a.qk_rope          = rope;
+        a.positions        = last;
+        a.sequences        = sequences;
+        a.cache            = static_cast<const __half*>(sparse_caches[dl.target].p);
+        a.cache_seq_stride = std::int64_t(options.max_context) * lat_dim;
+        a.vis_count =
+            static_cast<const std::int32_t*>(d.selections.p) + std::int64_t(dl.place) * d.choice;
+        a.vis_pos          = a.vis_count + 1;
+        a.top_k            = int(cfg.index_topk);
+        a.block            = b.own;
+        a.block_rows       = int(d.cfg.drafts);
+        a.selection_stride = d.select;
+        a.sinks            = dl.sinks;
+        a.scale            = 1.0F / std::sqrt(float(cfg.qk_head_dim()));
+        a.splits           = R <= kSplitTokens ? attention_splits(false) : 1;
+        a.partial          = static_cast<float*>(d_attn_partial.p);
+        a.out              = b.latent;
+        kernels::mla_attention(a, stream);
+        kernels::batched_head_gemm_bf16_f32(R, heads, values, lora, b.latent, lora, heads * lora,
+                                            weights(true), b.values, values, heads * values, stream,
+                                            false, stq ? 0 : stride);
+        kernels::mla_gate_mul(b.values, b.gate, R, heads * values, b.gated, stream);
+        project_f32(dl.output, b.gated, R, b.sub);
+        kernels::rms_rows(b.sub, H, H, R, dl.post_attention_norm, eps, nullptr, b.sub, stream);
+        kernels::add_f32(b.h, b.sub, std::int64_t(R) * H, stream);
+
+        kernels::rms_rows(b.h, H, H, R, dl.ffn_norm, eps, b.normed, nullptr, stream);
+        project_shared({{&dl.mlp_gate, b.mlp_gate}, {&dl.mlp_up, b.mlp_up}}, b.normed, R);
+        kernels::swiglu(b.mlp_gate, b.mlp_up, R, int(d.cfg.intermediate_size), b.mlp_mid, stream);
+        project_f32(dl.mlp_down, b.mlp_mid, R, b.sub);
+        kernels::add_f32(b.h, b.sub, std::int64_t(R) * H, stream);
+    }
+
+    // The draft model over the staged inputs of n sequences (draft()): d_ids and d_confidence. The
+    // block's rows are the newest token and mask tokens, the first of which take the target's state
+    // of the token before; the head's logits of each row are then corrected by the draft before it,
+    // one place after another.
+    void draft_pass(int n, bool sampled) {
+        Drafter& d        = *drafter;
+        const int drafts  = int(d.cfg.drafts), R = n * drafts, H = int(cfg.hidden_size);
+        const int rank    = int(d.cfg.correction_rank), vocab = int(cfg.vocab_size);
+        const float eps   = d.cfg.rms_norm_eps;
+        const DraftRows b = draft_rows(d_regions.p, n);
+        const auto* ids   = static_cast<const std::int32_t*>(d.d_inputs.p);
+        const auto *at = ids + R, *last = at + R, *sequences = last + R;
+        auto* chain = static_cast<std::int32_t*>(d.d_ids.p); // the newest tokens, then the drafts
+
+        gguf::bf16_rows(static_cast<const __nv_bfloat16*>(d.hidden.p), H, ids + 5 * R,
+                                     n, b.hidden, H, stream);
+        token_rows(ids, R, b.h);
+        token_rows(chain, n, b.embedding);
+        kernels::norm_pairs(b.embedding, H, d.embedding_norm, b.hidden, d.hidden_norm, n, H, eps,
+                            b.pair, stream);
+        project_f32(d.projection, b.pair, n, b.fused);
+        kernels::add_gated_rows(b.h, b.fused, d.gates, int(kDfly2FusedRows), drafts, n, H, stream);
+        for (const DraftLayer& dl : d.layers) { draft_layer(dl, b, R, at, last, sequences); }
+        kernels::rms_rows(b.h, H, H, R, d.final_norm, eps, b.normed, b.last, stream);
+        project_bf16(output_head, b.normed, R, b.base);
+
+        for (int s = 0; s < drafts; ++s) {
+            const float* rows = b.last + std::int64_t(s) * H;
+            if (s > 0) { token_rows(chain + std::int64_t(s) * n, n, b.embedding); }
+            kernels::norm_pairs(rows, std::int64_t(drafts) * H, d.pair_hidden_norm, b.embedding,
+                                d.pair_embedding_norm, n, H, eps, b.pair, stream);
+            project_shared({{&d.correction_gate, b.pair_gate}, {&d.correction_up, b.pair_up}},
+                           b.pair, n);
+            kernels::swiglu(b.pair_gate, b.pair_up, n, int(d.cfg.correction_intermediate),
+                            b.pair_mid, stream);
+            project_f32(d.correction_down, b.pair_mid, n, b.low);
+            kernels::draft_confidence(
+                {.hidden        = rows,
+                 .hidden_stride = std::int64_t(drafts) * H,
+                 .raw           = b.low,
+                 .scale         = d.slot_scale + s,
+                 .weight        = d.confidence_weight,
+                 .bias          = d.confidence_bias,
+                 .rows          = n,
+                 .width         = H,
+                 .rank          = rank,
+                 .low           = b.low_bf16,
+                 .confidence    = static_cast<float*>(d.d_confidence.p) + std::int64_t(s) * n},
+                stream);
+            project_f32(d.correction_output, b.low_bf16, n, b.logits);
+            kernels::add_base_logits(b.logits, b.base + std::int64_t(s) * vocab,
+                                     std::int64_t(drafts) * vocab, n, vocab, stream);
+            Tensor next(chain + std::int64_t(s + 1) * n, DType::I32, {n});
+            const Tensor logits(b.logits, DType::FP32, {vocab, n});
+            if (!sampled) {
+                ops::argmax(logits, next, d.domain, stream);
+                continue;
+            }
+            const auto* samplers = static_cast<const ops::SamplingConfig*>(d.d_samplers.p);
+            auto* first_keys     = reinterpret_cast<std::int32_t*>(
+                static_cast<std::byte*>(d.d_samplers.p) +
+                std::size_t(d.sequences) * sizeof(ops::SamplingConfig));
+            auto scope = d.sampling->scope();
+            ops::sample(logits, next, d.domain, samplers, Tensor(first_keys, DType::I32, {n}),
+                        ops::kSamplePurposeDecode, *d.sampling, stream, s);
+        }
+    }
+
+    void run_draft_pass(int n, bool sampled) {
+        if (!options.cuda_graphs) {
+            draft_pass(n, sampled);
+            return;
+        }
+        GraphEntry& entry = drafter->graphs[sampled ? -n : n];
+        if (!entry.exec.ready()) {
+            entry.def.capture(stream, [&] { draft_pass(n, sampled); });
+            entry.exec.instantiate(entry.def);
+        }
+        entry.exec.launch(stream);
+    }
+
+    // The pass of one sequence once, on zeros, so that its kernels are loaded and its graph is
+    // built before the first request. It reads the first cached position of the target's layers.
+    void warm_up_drafter() {
+        if (!drafter) { return; }
+        Drafter& d = *drafter;
+        device.activate_rank(0);
+        for (const DeviceBuffer* b : {&d.selections, &d.hidden, &d.d_inputs, &d.d_ids}) {
+            check_cuda(cudaMemsetAsync(b->p, 0, b->bytes, stream), "draft warm-up");
+        }
+        back(0, 1);
+        for (const DraftLayer& dl : d.layers) {
+            check_cuda(cudaMemsetAsync(sparse_caches[dl.target].p, 0,
+                                       std::size_t(lat_dim) * sizeof(__half), stream),
+                       "draft warm-up");
+        }
+        run_draft_pass(1, false);
+        if (options.sampled_drafts) {
+            ops::SamplingConfig config;
+            config.temperature = 1.0F;
+            auto* host         = static_cast<std::byte*>(d.h_samplers->data());
+            std::memset(host, 0, d.d_samplers.bytes);
+            std::memcpy(host, &config, sizeof(config));
+            check_cuda(cudaMemcpyAsync(d.d_samplers.p, host, d.d_samplers.bytes,
+                                       cudaMemcpyHostToDevice, stream),
+                       "draft warm-up");
+            run_draft_pass(1, true);
+        }
+        d.copied->record(stream);
+        d.copied->synchronize();
+        trim_pages(0, 0);
+    }
+
+    void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+               std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers,
+               std::span<const std::int32_t> lengths) {
+        if (!drafter) { throw std::logic_error("Hy4-Flash draft: no draft model"); }
+        Drafter& d           = *drafter;
+        const std::size_t n = sequences.size(), k = d.cfg.drafts, rows = n * k;
+        if (n == 0 || n > std::size_t(d.sequences) || tokens.size() != n || drafts.size() != rows ||
+            confidence.size() != rows || samplers.size() != lengths.size() ||
+            (!samplers.empty() && samplers.size() != n)) {
+            throw std::invalid_argument("Hy4-Flash draft: invalid call");
+        }
+        device.activate_rank(0);
+        auto* in = static_cast<std::int32_t*>(d.h_inputs->data());
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint32_t s = sequences[i], p = positions.at(s);
+            if (d.at[s] != p || p == 0) {
+                throw std::logic_error("Hy4-Flash draft: the sequence's last call kept no state");
+            }
+            for (std::size_t j = 0; j < k; ++j) {
+                const std::size_t row = i * k + j;
+                in[row]               = j == 0 ? tokens[i] : d.cfg.mask_token;
+                in[rows + row]        = std::int32_t(p + j);
+                in[2 * rows + row]    = std::int32_t(p) - 1;
+                in[3 * rows + row]    = std::int32_t(s);
+                in[4 * rows + row]    = std::int32_t(row);
+            }
+            in[5 * rows + i]     = std::int32_t(s);
+            in[5 * rows + n + i] = tokens[i];
+        }
+        const auto upload = [&](const DeviceBuffer& to, const std::int32_t* from, std::size_t count) {
+            check_cuda(cudaMemcpyAsync(to.p, from, count * 4, cudaMemcpyHostToDevice, stream),
+                       "draft inputs");
+        };
+        upload(d.d_inputs, in, 5 * rows + n);
+        upload(d.d_ids, in + 5 * rows + n, n);
+        const bool sampled =
+            options.sampled_drafts &&
+            std::ranges::any_of(samplers, [](const auto& c) { return c.temperature > 0.0F; });
+        if (sampled) {
+            auto* host = static_cast<std::byte*>(d.h_samplers->data());
+            auto* keys = host + std::size_t(d.sequences) * sizeof(ops::SamplingConfig);
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::int32_t first = lengths[i] + 1;
+                std::memcpy(host + i * sizeof(ops::SamplingConfig), &samplers[i],
+                            sizeof(ops::SamplingConfig));
+                std::memcpy(keys + i * 4, &first, 4);
+            }
+            check_cuda(cudaMemcpyAsync(d.d_samplers.p, host, d.d_samplers.bytes,
+                                       cudaMemcpyHostToDevice, stream),
+                       "draft samplers");
+        }
+        run_draft_pass(int(n), sampled);
+        auto* ids   = static_cast<std::int32_t*>(d.h_outputs->data());
+        auto* right = reinterpret_cast<float*>(ids + rows);
+        check_cuda(cudaMemcpyAsync(ids, static_cast<const std::int32_t*>(d.d_ids.p) + n, rows * 4,
+                                   cudaMemcpyDeviceToHost, stream),
+                   "drafts");
+        check_cuda(cudaMemcpyAsync(right, d.d_confidence.p, rows * 4, cudaMemcpyDeviceToHost, stream),
+                   "draft confidence");
+        d.copied->record(stream);
+        d.copied->synchronize();
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t s = 0; s < k; ++s) {
+                drafts[i * k + s]     = ids[s * n + i];
+                confidence[i * k + s] = right[s * n + i];
+            }
+        }
     }
 
     // The blocks an image at `position` starts with: none where a block would end inside a pool.
@@ -2428,6 +2969,7 @@ void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->image_floors.lower(sequence, 0);
     impl_->histories.at(sequence)     = {};
     impl_->compressed_ledger.at(sequence).clear();
+    impl_->forget_state(sequence);
     if (!keep_pages) { impl_->trim_pages(sequence, 0); }
 }
 
@@ -2471,6 +3013,7 @@ void Executor::warm_up() {
             }
             from.prime(profile ? &own : nullptr);
         });
+    impl_->warm_up_drafter();
 }
 
 void Executor::check_experts() const {
@@ -2626,7 +3169,10 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     } else {
         impl_->execute_body(T, 0, true, T, nullptr, false);
     }
-    for (int i = 0; i < T; ++i) { ++impl_->positions[sequences[i]]; }
+    for (int i = 0; i < T; ++i) {
+        ++impl_->positions[sequences[i]];
+        impl_->keep_state(sequences[i], i, i);
+    }
 }
 
 Tensor Executor::logits(std::uint32_t rows) const {
@@ -2635,6 +3181,62 @@ Tensor Executor::logits(std::uint32_t rows) const {
 }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::model_drafts() const noexcept {
+    return impl_->drafter ? impl_->drafter->cfg.drafts : 0;
+}
+
+bool Executor::can_draft(std::uint32_t sequence) const {
+    return impl_->drafter && impl_->drafter->at.at(sequence) == impl_->positions.at(sequence);
+}
+
+void Executor::draft(std::span<const std::uint32_t> sequences,
+                     std::span<const std::int32_t> tokens, std::span<std::int32_t> drafts,
+                     std::span<float> confidence, std::span<const ops::SamplingConfig> samplers,
+                     std::span<const std::int32_t> lengths) {
+    impl_->draft(sequences, tokens, drafts, confidence, samplers, lengths);
+}
+
+Executor::DraftState Executor::draft_state(std::uint32_t sequence) const {
+    if (!can_draft(sequence)) { throw std::logic_error("Hy4-Flash: no state to draft from"); }
+    const Impl& m          = *impl_;
+    const Impl::Drafter& d = *m.drafter;
+    m.device.activate_rank(0);
+    check_cuda(cudaStreamSynchronize(m.stream), "draft state");
+    const auto fetch = []<class T>(const T* from, std::size_t count) {
+        std::vector<T> out(count);
+        check_cuda(cudaMemcpy(out.data(), from, count * sizeof(T), cudaMemcpyDeviceToHost),
+                   "draft state");
+        return out;
+    };
+    DraftState state;
+    const std::size_t h = m.cfg.hidden_size;
+    for (const __nv_bfloat16 v :
+         fetch(static_cast<const __nv_bfloat16*>(d.hidden.p) + sequence * h, h)) {
+        state.hidden.push_back(__bfloat162float(v));
+    }
+    const auto chosen = fetch(static_cast<const std::int32_t*>(d.selections.p) + sequence * d.select,
+                              std::size_t(d.select));
+    for (const Impl::DraftLayer& dl : d.layers) {
+        const auto at = chosen.begin() + std::ptrdiff_t(dl.place) * d.choice;
+        DraftState::Layer layer{.positions = {at + 1, at + 1 + *at}, .rows = {}};
+        if (layer.positions.empty()) { // every position so far
+            layer.positions.resize(m.positions.at(sequence));
+            std::iota(layer.positions.begin(), layer.positions.end(), 0);
+        }
+        for (const std::int32_t position : layer.positions) {
+            const std::size_t row =
+                std::size_t(sequence) * m.options.max_context + std::size_t(position);
+            for (const __half v :
+                 fetch(static_cast<const __half*>(m.sparse_caches[dl.target].p) + row * m.lat_dim,
+                       std::size_t(m.lat_dim))) {
+                layer.rows.push_back(__half2float(v));
+            }
+        }
+        state.layers.push_back(std::move(layer));
+    }
+    return state;
+}
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens,
@@ -2705,10 +3307,15 @@ void Executor::commit(std::span<const std::uint32_t> sequences,
     if (sequences.size() != accepted.size()) {
         throw std::invalid_argument("Hy4-Flash commit: size mismatch");
     }
-    std::size_t off = 0;
+    std::size_t off = 0, row = 0;
     for (std::size_t i = 0; i < sequences.size(); ++i) {
         const std::uint32_t seq = sequences[i];
         impl_->positions.at(seq) += accepted[i];
+        if (accepted[i] > 0) {
+            const int last = int(row + accepted[i]) - 1;
+            impl_->keep_state(seq, last, last);
+        }
+        if (i < impl_->verify_widths.size()) { row += impl_->verify_widths[i]; }
         if (impl_->hasher != nullptr && i < impl_->verify_widths.size()) {
             const std::uint32_t keep = impl_->cfg.engram.ngram_size - 1;
             for (std::uint32_t k = 0; k < accepted[i] && off + k < impl_->verify_tokens.size(); ++k) {
@@ -2785,6 +3392,7 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& snap) {
                        tail_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
                    "restore tail_ig");
     }
+    impl_->forget_state(sequence);
     impl_->positions.at(sequence)     = snap.position;
     impl_->rewind_floors.at(sequence) = snap.position;
     impl_->image_floors.lower(sequence, snap.position);
@@ -2827,6 +3435,7 @@ bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
         impl_->histories.at(sequence) = h;
     }
     impl_->positions.at(sequence) = target;
+    impl_->forget_state(sequence);
     impl_->image_floors.lower(sequence, target);
     return true;
 }
@@ -2869,6 +3478,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     impl_->back(sequence, pos);
     impl_->copy_image(sequence, pos, pages, page_bytes, false, false);
     impl_->positions.at(sequence)     = pos;
+    impl_->forget_state(sequence);
     impl_->rewind_floors.at(sequence) = pos;
     impl_->image_floors.loaded(sequence);
     impl_->histories.at(sequence) = image.history;

@@ -25,3 +25,15 @@ ninfer_add_test(ninfer_hy4_flash_prompt_span_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prompt_span_real.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_hy4_flash_prompt_span_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The DFly2 draft model against its FP64 reference: dfly2_check.py converts a small random release
+# with a draft model and runs this driver from the ninfer_tests bundle over it.
+ninfer_bundle_program(ninfer_tests ninfer_hy4_flash_dfly2_driver
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/dfly2_driver.cpp"
+  LIBRARIES ninfer_model_runtime)
+ninfer_test_includes(ninfer_hy4_flash_dfly2_driver)
+
+add_test(NAME ninfer_hy4_flash_dfly2_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/dfly2_check.py"
+    $<TARGET_FILE:ninfer_tests>)
+set_tests_properties(ninfer_hy4_flash_dfly2_test PROPERTIES SKIP_RETURN_CODE 77)

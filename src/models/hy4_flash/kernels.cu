@@ -700,6 +700,7 @@ __global__ void half_to_f32_kernel(const __half* __restrict__ x, float* __restri
 // One block per (token, head, split). Each of its four warps folds every fourth key of the split
 // into running softmax sums of its own: a lane holds 8 consecutive elements of a row per read, two
 // reads of the 512 value elements and one of the rotary ones. The block then joins the warps' sums.
+template <bool Block>
 __global__ void mla_attention_split_kernel(MlaAttentionArgs a) {
     const int th    = blockIdx.x;
     const int split = blockIdx.y;
@@ -711,12 +712,13 @@ __global__ void mla_attention_split_kernel(MlaAttentionArgs a) {
     const int pos     = a.positions[t];
     const int lat_dim = a.kv_lora + a.qk_rope;
     const bool swa    = a.window_size > 0;
-    const int vis_n   = swa ? min(pos + 1, a.window_size)
-                            : (a.vis_count != nullptr && a.vis_count[t] > 0 ? a.vis_count[t]
-                                                                             : (pos + 1));
-    const int lo      = swa ? max(0, pos - a.window_size + 1) : 0;
-    const bool indexed = !swa && a.vis_count != nullptr && a.vis_count[t] > 0;
-    const std::int32_t* vpos = indexed ? (a.vis_pos + std::int64_t(t) * a.top_k) : nullptr;
+    const std::int64_t chosen = Block ? seq * a.selection_stride : t;
+    const bool indexed        = !swa && a.vis_count != nullptr && a.vis_count[chosen] > 0;
+    const int cached = swa ? min(pos + 1, a.window_size) : indexed ? a.vis_count[chosen] : pos + 1;
+    const int vis_n  = Block ? cached + t % a.block_rows + 1 : cached;
+    const int lo     = swa ? max(0, pos - a.window_size + 1) : 0;
+    const std::int32_t* vpos =
+        indexed ? a.vis_pos + (Block ? chosen : std::int64_t(t) * a.top_k) : nullptr;
 
     const int begin = int(std::int64_t(vis_n) * split / a.splits);
     const int end   = int(std::int64_t(vis_n) * (split + 1) / a.splits);
@@ -746,9 +748,15 @@ __global__ void mla_attention_split_kernel(MlaAttentionArgs a) {
     float m_val               = -1e30F;
     float l_val               = 0.0F;
     for (int idx = begin + warp; idx < end; idx += kWarps) {
-        const int kp     = indexed ? vpos[idx] : (lo + idx);
-        const int slot   = a.ring > 0 ? (kp % a.ring) : kp;
-        const uint4* row = kc + std::int64_t(slot) * row_words;
+        const uint4* row;
+        if (Block && idx >= cached) {
+            row = reinterpret_cast<const uint4*>(a.block) +
+                  std::int64_t(t - t % a.block_rows + idx - cached) * row_words;
+        } else {
+            const int kp   = indexed ? vpos[idx] : (lo + idx);
+            const int slot = a.ring > 0 ? (kp % a.ring) : kp;
+            row            = kc + std::int64_t(slot) * row_words;
+        }
         float kv[kReads][8];
         float dot = 0.0F;
         for (int i = 0; i < kReads; ++i) {
@@ -1134,6 +1142,58 @@ __global__ void f32_to_bf16_kernel(const float* __restrict__ in, __nv_bfloat16* 
     if (i < n) { out[i] = __float2bfloat16(in[i]); }
 }
 
+__global__ void norm_pairs_kernel(const float* __restrict__ a, std::int64_t a_stride,
+                                  const float* __restrict__ wa, const float* __restrict__ b,
+                                  const float* __restrict__ wb, int width, float eps,
+                                  __nv_bfloat16* __restrict__ out) {
+    const int t = blockIdx.x, half = blockIdx.y;
+    const float* row =
+        half == 0 ? a + std::int64_t(t) * a_stride : b + std::int64_t(t) * width;
+    const float* w = half == 0 ? wa : wb;
+    float sq       = 0.0F;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { sq += row[i] * row[i]; }
+    __shared__ float smem[8];
+    const float inv_rms = rsqrtf(block_sum(sq, smem) / float(width) + eps);
+    __nv_bfloat16* to   = out + (2 * std::int64_t(t) + half) * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        to[i] = __float2bfloat16(row[i] * inv_rms * w[i]);
+    }
+}
+
+__global__ void add_gated_rows_kernel(float* __restrict__ h, const float* __restrict__ rows,
+                                      const float* __restrict__ gates, int block_rows, int width) {
+    const int t = blockIdx.x, r = blockIdx.y;
+    float* to          = h + (std::int64_t(t) * block_rows + r) * width;
+    const float* from  = rows + std::int64_t(t) * width;
+    const float* gated = gates + std::int64_t(r) * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { to[i] += gated[i] * from[i]; }
+}
+
+__global__ void draft_confidence_kernel(DraftConfidenceArgs a) {
+    const int t         = blockIdx.x;
+    const float* hidden = a.hidden + std::int64_t(t) * a.hidden_stride;
+    const float* raw    = a.raw + std::int64_t(t) * a.rank;
+    float sum           = 0.0F;
+    for (int i = threadIdx.x; i < a.width; i += blockDim.x) { sum += hidden[i] * a.weight[i]; }
+    for (int i = threadIdx.x; i < a.rank; i += blockDim.x) {
+        const float low = raw[i] * *a.scale;
+        sum += low * a.weight[a.width + i];
+        a.low[std::int64_t(t) * a.rank + i] = __float2bfloat16(low);
+    }
+    __shared__ float smem[8];
+    const float total = block_sum(sum, smem);
+    if (threadIdx.x == 0) { a.confidence[t] = sigmoid_f(total + *a.bias); }
+}
+
+__global__ void add_base_logits_kernel(float* __restrict__ logits,
+                                       const __nv_bfloat16* __restrict__ base,
+                                       std::int64_t base_stride, int width) {
+    const int t = blockIdx.y, v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v < width) {
+        logits[std::int64_t(t) * width + v] += __bfloat162float(base[t * base_stride + v]);
+    }
+}
+
 } // namespace
 
 void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
@@ -1179,7 +1239,8 @@ void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bflo
 void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                 int a_head_stride, int a_token_stride, const __nv_bfloat16* b,
                                 float* out, int out_head_stride, int out_token_stride,
-                                cudaStream_t stream, bool b_by_input) {
+                                cudaStream_t stream, bool b_by_input,
+                                std::int64_t b_head_stride) {
     if (tokens <= 0 || heads <= 0) { return; }
     // Column-major view: B_h is [k, n] (stored row-major [n, k] => OP_T, lda=k), or with
     // `b_by_input` [n, k] (row-major [k, n] => OP_N, lda=n),
@@ -1189,7 +1250,9 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
     const float alpha = 1.0F, beta = 0.0F;
     if (cublasGemmStridedBatchedEx(blas.handle(), b_by_input ? CUBLAS_OP_N : CUBLAS_OP_T,
                                    CUBLAS_OP_N, n, tokens, k, &alpha, b, CUDA_R_16BF,
-                                   b_by_input ? n : k, std::int64_t(n) * k, a, CUDA_R_16BF,
+                                   b_by_input ? n : k,
+                                   b_head_stride != 0 ? b_head_stride : std::int64_t(n) * k, a,
+                                   CUDA_R_16BF,
                                    a_token_stride, a_head_stride, &beta, out, CUDA_R_32F,
                                    out_token_stride, out_head_stride, heads, CUBLAS_COMPUTE_32F,
                                    CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
@@ -1379,7 +1442,11 @@ void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
     }
     const int th = args.tokens * args.heads;
     dim3 grid(th, args.splits);
-    mla_attention_split_kernel<<<grid, 128, 0, stream>>>(args);
+    if (args.block != nullptr) {
+        mla_attention_split_kernel<true><<<grid, 128, 0, stream>>>(args);
+    } else {
+        mla_attention_split_kernel<false><<<grid, 128, 0, stream>>>(args);
+    }
     NINFER_CUDA_CHECK(cudaGetLastError());
     if (args.splits > 1) {
         mla_attention_reduce_kernel<<<th, 256, 0, stream>>>(args);
@@ -1630,6 +1697,32 @@ void unscale_columns(float* out, std::int64_t out_stride, int out_rows, int colu
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream) {
     f32_to_bf16_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(in, out, n);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void norm_pairs(const float* a, std::int64_t a_stride, const float* wa, const float* b,
+                const float* wb, int rows, int width, float eps, __nv_bfloat16* out,
+                cudaStream_t stream) {
+    norm_pairs_kernel<<<dim3(rows, 2), 256, 0, stream>>>(a, a_stride, wa, b, wb, width, eps, out);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void add_gated_rows(float* h, const float* rows, const float* gates, int gated, int block_rows,
+                    int count, int width, cudaStream_t stream) {
+    add_gated_rows_kernel<<<dim3(count, gated), 256, 0, stream>>>(h, rows, gates, block_rows,
+                                                                 width);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void draft_confidence(const DraftConfidenceArgs& args, cudaStream_t stream) {
+    draft_confidence_kernel<<<args.rows, 256, 0, stream>>>(args);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+void add_base_logits(float* logits, const __nv_bfloat16* base, std::int64_t base_stride, int rows,
+                     int width, cudaStream_t stream) {
+    add_base_logits_kernel<<<dim3((width + 255) / 256, rows), 256, 0, stream>>>(logits, base,
+                                                                               base_stride, width);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

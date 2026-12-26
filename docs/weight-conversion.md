@@ -106,7 +106,7 @@ python3 -m tools.convert \
 
 `--components` defaults to `text` (`text,ngram` for Qwen3.8-Flash-Next, `text,engram` for
 DeepSeek-V4.1 and Hy4-Flash). Include only the optional
-components you want to distribute.
+components you want to distribute, such as `dfly2`, the draft model of Hy4.1-flash.
 Flash-Next also accepts `--layers A..B` for a zero-based, half-open source layer slice with its
 embedding and head. Source indices survive in provenance; runtime blocks are renumbered from
 zero. A slice without PLE needs no n-gram table. These are qualification models, not full-model

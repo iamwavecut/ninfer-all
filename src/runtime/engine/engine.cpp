@@ -388,6 +388,24 @@ bool drafts_disk_experts(const EngineOptions& options,
     return properties.totalGlobalMem >= memory;
 }
 
+// Whether Hy4-Flash drafts without --spec.
+bool drafts_hy4_flash(const EngineOptions& options) {
+    return options.max_concurrency <= kMaximumSpeculativeRows &&
+           options.expert_residency != ExpertResidency::Disk;
+}
+
+// The speculation of an Engine that starts again without the drafter it chose: what was `asked`,
+// and on Hy4-Flash the context lookup it drafts with by default, which takes no memory.
+SpeculativeOptions without_drafter(SpeculativeOptions asked, const EngineOptions& options) {
+    asked.automatic = false;
+    asked.draft_min_p.reset(); // applies only to drafts
+    if (asked.lookup_ngram == 0 && runtime::is_hy4_flash_artifact(options.artifact_path) &&
+        drafts_hy4_flash(options)) {
+        asked.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+    }
+    return asked;
+}
+
 // Without --spec (SpeculativeOptions::automatic), a Flash-Next artifact with host experts, or a
 // Gemma 4 one with host or disk experts, drafts with the drafter it carries: a verification
 // window's routes share the layer's missing experts, which the CPU computes while the cached ones
@@ -489,16 +507,23 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
-        // Hy4-Flash's DFly2 drafter is not read, so it drafts by context lookup as Flint does. A
-        // server of eight slots, greedy answers of up to 300 tokens, with device experts on four
-        // RTX 3090 decoded file edits at 98.7 tok/s for one client against 45.1 without drafts, 152
-        // against 82 for two and 224 against 221 for eight, chat and code as fast to 4% faster.
-        // With host experts on one RTX 3090 edits decoded at 40.7 against 22.9 for one client, 51.1
-        // against 37.6 for two and 57.1 against 53.4 for four, chat 4% faster for one and 3% slower
-        // for two and four. Disk experts are not measured.
-        if (options.max_concurrency <= kMaximumSpeculativeRows && speculative.lookup_ngram == 0 &&
-            options.expert_residency != ExpertResidency::Disk) {
-            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        // Hy4-Flash drafts with the DFly2 draft model where its artifact carries one, and by a
+        // context lookup without it, as Flint does. Beside the draft model the lookup proposes the
+        // rows of tables alone: on output that copies its input the draft model copies too, up to
+        // seven tokens a round. @DFLY2@
+        // By lookup alone a server of eight slots, greedy answers of up to 300 tokens, with device
+        // experts on four RTX 3090 decoded file edits at 98.7 tok/s for one client against 45.1
+        // without drafts, 152 against 82 for two and 224 against 221 for eight, chat and code as
+        // fast to 4% faster. With host experts on one RTX 3090 edits decoded at 40.7 against 22.9
+        // for one client, 51.1 against 37.6 for two and 57.1 against 53.4 for four, chat 4% faster
+        // for one and 3% slower for two and four. Disk experts are not measured.
+        if (!drafts_hy4_flash(options)) { return options; }
+        const bool drafter =
+            artifact::Reader(options.artifact_path).directory().components.contains("dfly2");
+        if (drafter) { speculative.backend = SpeculativeBackend::DFly2; }
+        if (speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram     = SpeculativeOptions::kAutomaticLookupNgram;
+            speculative.lookup_rows_only = drafter;
         }
         return options;
     }
@@ -1464,9 +1489,7 @@ public:
                         "speculation: %s, too few for the drafts to pay; loading again without "
                         "drafts (--spec keeps them)",
                         small->what());
-                    requested.speculative           = asked;
-                    requested.speculative.automatic = false;
-                    requested.speculative.draft_min_p.reset();
+                    requested.speculative = without_drafter(asked, options);
                 } else if (tower && resident) {
                     runtime::publish_diagnostic(
                         options.diagnostic_observer, DiagnosticLevel::Warning,
@@ -1497,10 +1520,7 @@ public:
                         "beside the weights, the requests' state, KV and workspace (%s); loading "
                         "again without drafts",
                         error.what());
-                    requested.speculative           = asked;
-                    requested.speculative.automatic = false;
-                    // The floor applies only to drafts.
-                    requested.speculative.draft_min_p.reset();
+                    requested.speculative = without_drafter(asked, options);
                 }
                 // The first device needs less now.
                 worked = false;

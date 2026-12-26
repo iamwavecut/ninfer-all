@@ -35,6 +35,7 @@ enum class SpeculativeBackend : std::uint8_t {
     DSpark, // the release's DSpark drafter (DeepSeek-V4.1, Inkling 2)
     DSpine, // a standalone DSpine drafter artifact (SpeculativeOptions::draft_model)
     DMtp, // Qwen4-35B-A3B MTP followed by a standalone DMTP block
+    DFly2, // the DFly2 draft model of a Hy4-Flash artifact
 };
 
 // How many of its drafts an MTP round verifies: always all of them, or a width the Engine adapts

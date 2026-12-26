@@ -50,6 +50,81 @@ void tail(Bindings& b, WeightId id) {
     }
 }
 
+// The tables of a Use's input basis, as bytes; empty without one.
+std::vector<std::byte> basis_tables(const artifact::Reader& reader, const std::string& parameter,
+                                    const std::string& input) {
+    std::vector<std::byte> out;
+    const auto use = reader.directory().uses.find({parameter, input});
+    if (use == reader.directory().uses.end()) { return out; }
+    for (const auto& [role, binding] : use->second.auxiliaries) {
+        for (const auto& part : binding.parts) {
+            const auto bytes = reader.read_object(part.object);
+            out.insert(out.end(), bytes.begin(), bytes.end());
+        }
+    }
+    return out;
+}
+
+Dfly2Weights bind_dfly2(Bindings& b, const artifact::Reader& reader, const TextConfig& target,
+                        const Dfly2Config& config) {
+    const std::uint64_t h = target.hidden_size, heads = target.num_attention_heads;
+    const std::uint64_t q_lora = target.q_lora_rank, kv_lora = target.kv_lora_rank;
+    const std::uint64_t values = target.v_head_dim, width = config.intermediate_size;
+    const std::uint64_t rank = config.correction_rank, middle = config.correction_intermediate;
+    const auto matrix = [&](const std::string& name, std::uint64_t rows, std::uint64_t columns,
+                            const std::string& input) {
+        return b.parameter("dfly2/" + name, {rows, columns}, {"dfly2/" + input});
+    };
+    const auto vector = [&](const std::string& name, std::vector<std::uint64_t> shape) {
+        return b.direct("dfly2/" + name, std::move(shape), QType::FP32);
+    };
+    Dfly2Weights out;
+    out.embedding_norm = vector("fusion/embedding_norm", {h});
+    out.hidden_norm    = vector("fusion/hidden_norm", {h});
+    out.projection     = matrix("fusion/projection", h, 2 * h, "fusion/pair");
+    out.gates          = vector("fusion/gates", {kDfly2FusedRows, h});
+    for (std::size_t i = 0; i < config.target_layers.size(); ++i) {
+        const std::string p = "layers/" + std::to_string(i) + "/", a = p + "attention/";
+        Dfly2LayerWeights layer;
+        layer.input_norm          = vector(p + "input_norm", {h});
+        layer.post_attention_norm = vector(p + "post_attention_norm", {h});
+        layer.ffn_norm            = vector(p + "ffn_norm", {h});
+        layer.q_a                 = matrix(a + "q_a", q_lora, h, p + "attn_input");
+        layer.q_a_norm            = vector(a + "q_a_norm", {q_lora});
+        layer.q_b       = matrix(a + "q_b", heads * target.qk_head_dim(), q_lora, a + "q_a_out");
+        layer.kv_a_mqa  = matrix(a + "kv_a_mqa", target.kv_latent_dim(), h, p + "attn_input");
+        layer.kv_a_norm = vector(a + "kv_a_norm", {kv_lora});
+        layer.gate      = matrix(a + "gate", heads * values, h, p + "attn_input");
+        layer.output    = matrix(a + "output", h, heads * values, a + "gated_out");
+        layer.sinks     = vector(a + "sinks", {heads});
+        const std::string kv_b = "dfly2/" + a + "kv_b", latent = "dfly2/" + a + "kv_latent";
+        const std::string cached =
+            "text/layers/" + std::to_string(config.target_layers[i]) + "/attention/";
+        if (basis_tables(reader, kv_b, latent) !=
+            basis_tables(reader, cached + "kv_b", cached + "kv_latent")) {
+            throw artifact::ArtifactError(
+                kv_b + " lies in another basis than the latents that its target layer caches");
+        }
+        layer.kv_b     = b.parameter(kv_b, {heads * (target.qk_nope_head_dim + values), kv_lora});
+        layer.kv_basis = b.input_basis(kv_b, latent, kv_lora);
+        layer.mlp_gate = matrix(p + "mlp/gate", width, h, p + "mlp_input");
+        layer.mlp_up   = matrix(p + "mlp/up", width, h, p + "mlp_input");
+        layer.mlp_down = matrix(p + "mlp/down", h, width, p + "mlp_product");
+        out.layers.push_back(layer);
+    }
+    out.final_norm          = vector("final_norm", {h});
+    out.pair_hidden_norm    = vector("correction/hidden_norm", {h});
+    out.pair_embedding_norm = vector("correction/embedding_norm", {h});
+    out.correction_gate     = matrix("correction/gate", middle, 2 * h, "correction/pair");
+    out.correction_up       = matrix("correction/up", middle, 2 * h, "correction/pair");
+    out.correction_down     = matrix("correction/down", rank, middle, "correction/product");
+    out.slot_scale          = vector("correction/slot_scale", {config.drafts});
+    out.correction_output   = matrix("correction/output", target.vocab_size, rank, "correction/low");
+    out.confidence          = vector("confidence", {h + rank});
+    out.confidence_bias     = vector("confidence_bias", {1});
+    return out;
+}
+
 } // namespace
 
 Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bound,
@@ -98,11 +173,13 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed,
                                          std::optional<std::uint64_t> reserve,
-                                         bool host_embedding) {
+                                         bool host_embedding, bool dfly2) {
     return models::default_expert_split(
         reader,
-        [host_embedding](std::string_view name) {
-            return name.starts_with("text/") && !(host_embedding && name == "text/token_embedding");
+        [host_embedding, dfly2](std::string_view name) {
+            return (name.starts_with("text/") &&
+                    !(host_embedding && name == "text/token_embedding")) ||
+                   (dfly2 && name.starts_with("dfly2/"));
         },
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/gate") ||
@@ -119,6 +196,10 @@ bool is_hy4_flash(const artifact::Reader& reader) {
     return config.is_object() && config.contains("architectures") &&
            config.at("architectures").is_array() && config.at("architectures").size() == 1 &&
            config.at("architectures")[0] == "HYV4FlashForCausalLM";
+}
+
+bool has_dfly2(const artifact::Reader& reader) {
+    return reader.directory().components.contains("dfly2");
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
@@ -350,6 +431,17 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         weights.layers.push_back(std::move(layer));
     }
 
+    std::optional<Dfly2Config> dfly2_config;
+    std::optional<Dfly2Weights> dfly2;
+    if (options.dfly2) {
+        if (!has_dfly2(reader)) {
+            throw artifact::ArtifactError("the artifact carries no draft model (convert with "
+                                          "--components text,dfly2 and --source dfly2=PATH)");
+        }
+        dfly2_config = parse_dfly2_config(reader.directory().component("dfly2").config, config);
+        dfly2        = bind_dfly2(b, reader, config, *dfly2_config);
+    }
+
     InstanceInfo info;
     info.name            = reader.directory().metadata.value("name", std::string("Hy4-Flash"));
     info.metadata_json   = reader.directory().metadata.dump();
@@ -391,6 +483,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             }
         }
     }
+    model->dfly2_config_     = std::move(dfly2_config);
+    model->dfly2_            = std::move(dfly2);
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);

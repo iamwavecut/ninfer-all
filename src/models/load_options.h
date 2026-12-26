@@ -163,6 +163,8 @@ struct LoadOptions {
             return "dmtp";
         case SpeculativeBackend::DSpine:
             return "dspine";
+        case SpeculativeBackend::DFly2:
+            return "dfly2";
         }
         return {};
     }
