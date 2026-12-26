@@ -488,6 +488,16 @@ void stop_probing() noexcept {
 
 } // namespace
 
+bool serialized_copy_queue() noexcept {
+#ifdef _WIN32
+    return true;
+#else
+    // WSL2 reaches the GPU through the dxgkrnl device; a native Linux driver has no such node.
+    static const bool wsl = ::access("/dev/dxg", F_OK) == 0;
+    return wsl;
+#endif
+}
+
 std::chrono::milliseconds device_stall_limit() {
     static const std::chrono::milliseconds limit = stall_limit_from_environment();
     return limit;

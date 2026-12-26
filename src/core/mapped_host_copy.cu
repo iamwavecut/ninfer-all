@@ -13,10 +13,6 @@
 #include <cstdlib>
 #include <stdexcept>
 
-#ifndef _WIN32
-#include <unistd.h>
-#endif
-
 namespace ninfer {
 namespace {
 
@@ -180,16 +176,6 @@ __global__ void __launch_bounds__(kCopyThreads)
 }
 
 } // namespace
-
-bool serialized_copy_queue() noexcept {
-#ifdef _WIN32
-    return true;
-#else
-    // WSL2 reaches the GPU through the dxgkrnl device; a native Linux driver has no such node.
-    static const bool wsl = ::access("/dev/dxg", F_OK) == 0;
-    return wsl;
-#endif
-}
 
 MappedHostBuffer::MappedHostBuffer(std::size_t bytes) : size_(bytes) {
     if (bytes == 0) { throw std::invalid_argument("MappedHostBuffer size must be nonzero"); }
