@@ -118,7 +118,8 @@ including the FP32 bits of each alternative's log probability.
 The start log names the span. Free memory bounds it, because the span's residual
 streams take 36 KB a token. Beside the automatic cache, the span's streams and the workspace of a
 chunk wider than 2048 tokens come from the expert cache while the prompt runs, and go back to it
-for decoding. On an RTX 5090 a 64,000-token prompt got its first token after 5.8 s instead of 6.8 s
+for decoding. As the context fills, the cache has less to lend, and a span it cannot lend to runs as two
+halves. On an RTX 5090 a 64,000-token prompt got its first token after 5.8 s instead of 6.8 s
 in chunks of 2048, and an RTX 3090 after 17.5 instead of 19.6 s.
 
 On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
