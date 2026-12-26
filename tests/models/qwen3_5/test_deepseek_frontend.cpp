@@ -1264,6 +1264,22 @@ void test_least_image_tokens() {
 
 } // namespace
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = deepseek_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : joined({{kThinkOpenId}, bytes("Plan"), {kThinkCloseId}, bytes("OK")})) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == "<think>Plan</think>OK", "plain text: [" + text + "]");
+}
+
 int main() {
     try {
         test_added_tokens();
@@ -1280,6 +1296,7 @@ int main() {
         test_efforts_and_forced_call();
         test_tool_calls();
         test_prompt_and_output();
+        test_plain_text();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         return 1;
