@@ -1558,11 +1558,11 @@ private:
     hybrid_in_pass_reserve(SequenceState& sequence, std::uint32_t frontier, bool boundary);
     void hybrid_in_pass_keep(SequenceState& sequence, const HybridPendingTap& tap);
     void hybrid_in_pass_release(const HybridPendingTap& tap) noexcept;
-    // Realizes the planned taps a completed prefill chunk reached.
     // Before a step of up to `tokens` tokens from `cursor` that may hold several pieces: settles
     // the flexible taps a prompt of one piece a step realizes inside it (settle_flexible_taps).
     void hybrid_settle_taps(const SequenceState& sequence, std::uint32_t cursor,
                             std::uint32_t tokens, std::uint32_t prompt_tokens);
+    // Realizes the planned taps a completed prefill chunk reached.
     void hybrid_after_prefill_chunk(SequenceState& sequence, std::uint32_t cursor,
                                     std::uint32_t prompt_tokens);
     // Publishes pending taps whose blocks are committed; a finishing lane hands its own last

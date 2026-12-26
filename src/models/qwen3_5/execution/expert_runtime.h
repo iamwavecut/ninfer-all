@@ -105,7 +105,7 @@ private:
     bool elastic_ = false;
     float route_bias_        = 0.0F;
     bool route_bias_prompts_ = false;
-    std::int32_t prompt_piece_ = 0;
+    std::int32_t prompt_piece_ = 0; // set by the Program
 };
 
 } // namespace ninfer::models::qwen3_5::execution
