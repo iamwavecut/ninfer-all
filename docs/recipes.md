@@ -275,7 +275,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   `--spec none`, with the same answers
   ([DFlash2](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#dflash2-speculative-decoding)).
   `--no-tensor-parallel --spec mtp --draft-tokens 3 --draft-min-p 0.5` makes each GPU a pipeline stage
-  instead: a pass crosses between them once, not twice in every layer
+  instead, with the drafts that run there without `--spec`: a pass crosses between them once, not twice in every layer
   ([dividing the layers](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)).
   There the first token after 26,483 tokens came in 5.9 s against 7.5 s, and the same prompts decoded at
   178 to 222 tok/s, on average as fast.

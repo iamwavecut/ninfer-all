@@ -140,35 +140,34 @@ struct SpeculativeOptions {
     // kAutomaticDraftMinP, at max_concurrency 1 on one device beside a lookup for the rows of
     // tables alone (lookup_rows_only), a round of several requests with a CPU share verifying at
     // most the tokens of the widest call the CPU shares (64 with GGUF host experts), with device
-    // experts at max_concurrency 1 with either drafter on one device and with DFlash2 over tensor
-    // parallelism, Edge0's form with device experts at max_concurrency 1 and with disk experts at
-    // max_concurrency 1 on one device with at least kAutomaticLatentDiskDraftMemory bytes,
-    // Qwen4-35B-A3B also with device experts at
-    // max_concurrency up to kMaximumMtpRows on one device, with device or host experts
-    // kAutomaticLongDraftTokens a round ending at the first draft at or below
-    // kAutomaticLongDraftMinP, with its MTP block also where the artifact carries a DFlash2
-    // drafter, its MTP rounds at max_concurrency 1 on one device, device or host experts, with a
-    // context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint
-    // at max_concurrency up to kMaximumSpeculativeRows by a context lookup of kAutomaticLookupNgram
-    // tokens unless lookup_ngram is set, and Hy4-Flash the same with device or host experts; the
-    // Gemma 4 26B-A4B with its assistant,
-    // kAutomaticLongDraftTokens and kAutomaticLongDraftMinP, with host or disk experts and, beside
-    // the context lookup, with device experts on one device at max_concurrency up to
+    // experts at max_concurrency 1 with either drafter on one device, with DFlash2 over tensor
+    // parallelism and with its MTP block over pipeline stages, Edge0's form with device experts at
+    // max_concurrency 1 and with disk experts at max_concurrency 1 on one device with at least
+    // kAutomaticLatentDiskDraftMemory bytes, Qwen4-35B-A3B also with device experts at
+    // max_concurrency up to kMaximumMtpRows, with device or host experts kAutomaticLongDraftTokens
+    // a round ending at the first draft at or below kAutomaticLongDraftMinP, with its MTP block
+    // also where the artifact carries a DFlash2 drafter, its MTP rounds with device experts, or
+    // with host experts at max_concurrency 1 on one device, with a context lookup of
+    // kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint at max_concurrency
+    // up to kMaximumSpeculativeRows by a context lookup of kAutomaticLookupNgram tokens unless
+    // lookup_ngram is set, and Hy4-Flash the same with device or host experts; the Gemma 4 26B-A4B
+    // with its assistant, kAutomaticLongDraftTokens and kAutomaticLongDraftMinP, with host or disk
+    // experts and, beside the context lookup, with device experts at max_concurrency up to
     // kMaximumSpeculativeRows; the dense Gemma 4 31B at max_concurrency 1 on one device with its
     // assistant, or with its DSpark drafter without one, kAutomaticDenseGemmaDraftTokens and
     // kAutomaticDenseGemmaDraftMinP, or kAutomaticDraftTokens without a floor on Volta and Turing;
-    // Inkling 2 at max_concurrency 1, also over tensor parallelism, and with device experts on one
-    // device up to kMaximumSpeculativeRows, with its DSpark drafter, kAutomaticDSparkTokens a round
-    // adapting (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup
-    // of kAutomaticLookupNgram tokens beside it for the rows of tables alone (lookup_rows_only)
-    // unless lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
+    // Inkling 2 at max_concurrency 1 and with device experts up to kMaximumSpeculativeRows, also
+    // over tensor parallelism, with its DSpark drafter, kAutomaticDSparkTokens a round adapting
+    // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup of
+    // kAutomaticLookupNgram tokens beside it for the rows of tables alone (lookup_rows_only) unless
+    // lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
     // kAutomaticNanoDraftTokens a round, with device experts (also at max_concurrency up to
     // kAutomaticNanoDraftConcurrency), with host experts on Volta and newer (also at
     // max_concurrency up to kAutomaticHostDraftConcurrency) and with disk experts on those with at
     // least kAutomaticDiskDraftMemory bytes, ending at the first draft at or below
     // kAutomaticNanoDraftMinP with host or disk experts (kAutomaticNanoTuringDraftMinP on Turing),
     // with a context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set;
-    // a Qwen3.5-core artifact on one Volta or newer device, with copy proposals of
+    // a Qwen3.5-core artifact with every device a Volta or newer, with copy proposals of
     // kDefaultNgramDraftTokens tokens beside its drafts: at max_concurrency 1 the dense model with
     // its DFlash2 drafter where the artifact keeps the official vocabulary
     // (kAutomaticDenseDFlash2Tokens a round on Ampere and newer, kAutomaticVoltaDenseDFlash2Tokens
@@ -179,15 +178,15 @@ struct SpeculativeOptions {
     // DSpark drafter, at max_concurrency 1 with device experts and up to
     // kAutomaticHostDraftConcurrency with host experts that the CPU shares (dma_share below 1) or,
     // on a head device with at least kAutomaticDiskDraftMemory bytes, with disk experts; Muse
-    // Glimmer with its DFlash2 drafter at max_concurrency up to kMaximumSpeculativeRows: on a
-    // single Volta or newer GPU with up to kAutomaticMuseDFlash2Tokens drafts, over a GGUF's text
-    // blocks on Ampere and newer with an adaptive width of up to
-    // kAutomaticGgufAdaptiveDFlash2Tokens and on an older card with kAutomaticGgufDFlash2Tokens, in
-    // other cases with up to kAutomaticDFlash2Tokens. A lookup of kAutomaticLookupNgram tokens runs
-    // beside the drafter unless lookup_ngram is set, or alone without the drafter. Others run
-    // without drafts, and so does Inkling 2 with host or disk experts when the cache beside the
-    // drafter would hold less than one in kAutomaticDraftCacheShare of them (expert_cache_bytes
-    // unset). options() report the backend.
+    // Glimmer with its DFlash2 drafter at max_concurrency up to kMaximumSpeculativeRows: with up to
+    // kAutomaticMuseDFlash2Tokens drafts where every device is a Volta or newer, over a GGUF's text
+    // blocks on a single Ampere or newer GPU with an adaptive width of up to
+    // kAutomaticGgufAdaptiveDFlash2Tokens and on a single older card with
+    // kAutomaticGgufDFlash2Tokens, in other cases with up to kAutomaticDFlash2Tokens. A lookup of
+    // kAutomaticLookupNgram tokens runs beside the drafter unless lookup_ngram is set, or alone
+    // without the drafter. Others run without drafts, and so does Inkling 2 with host or disk
+    // experts when the cache beside the drafter would hold less than one in
+    // kAutomaticDraftCacheShare of them (expert_cache_bytes unset). options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;

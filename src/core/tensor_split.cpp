@@ -17,6 +17,9 @@ void require_positive(std::span<const double> values, const char* what) {
     }
 }
 
+// The share of a rank with no room for more: split_shares gives it the smallest there is.
+constexpr double kLeastShare = 1e-6;
+
 } // namespace
 
 std::vector<std::uint64_t> split_shares(std::uint64_t total, std::span<const std::uint64_t> allowed,
@@ -100,8 +103,13 @@ std::vector<double> shares_beside_first(std::span<const double> speed, double fi
         const double rest = sum - speed[0];
         for (std::size_t rank = 1; rank < speed.size(); ++rank) { out[rank] = speed[rank] / rest; }
     }
-    out[0] = std::max(out[0], 1e-6);
+    out[0] = std::max(out[0], kLeastShare);
     return out;
+}
+
+std::vector<double> nonempty_shares(std::vector<double> fractions) {
+    for (double& share : fractions) { share = std::max(share, kLeastShare); }
+    return fractions;
 }
 
 std::vector<double> fill_shares(std::span<const double> speed, std::span<const double> capacity,

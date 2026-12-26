@@ -168,9 +168,10 @@ output. A round drafts a block of up to 15 tokens in one pass, and the target ve
 call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB beside its weights.
 
 Without `--spec`, a server of up to eight slots (`--max-concurrency` 1 to 8) uses up to 7 DFlash2
-drafts a request on a single Volta or newer GPU, and up to 4 on older GPUs and across devices. With
-[GGUF blocks](#gsq-rco-iq3_xxs) a single Ampere or newer GPU [adapts the width](#gsq-rco-iq3_xxs) of
-each round between 1 and 15 drafts (`--adaptive-mtp`), and an older one uses 3.
+drafts a request on Volta and newer GPUs, over `--tensor-parallel` too, and up to 4 where one of them
+is older. With [GGUF blocks](#gsq-rco-iq3_xxs) a single Ampere or newer GPU
+[adapts the width](#gsq-rco-iq3_xxs) of each round between 1 and 15 drafts (`--adaptive-mtp`), a
+single older one uses 3, and several use up to 4.
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
 has no drafter. Requests that decode together share a round, and the Engine
@@ -198,6 +199,25 @@ the sampled story 384 at temperature 0.7 and seed 7. Seven drafts change these r
 22 December 2026), 4 and 7 drafts decode a 4,097-token summary at 37.9 and 38.3 tok/s, code at 52.0 and
 59.4 and a story at 31.9 and 33.1, with the same text. The [workload measurements](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/workloads.csv)
 hold other widths, cutoffs and INT8 KV.
+
+Two RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access) with `--tensor-parallel`, the
+2026-12-26.3 package, a 32,768-token context and the 8-token lookup, four greedy requests of up to 256
+tokens in turn, decode tok/s, December 26, 2026. The defaults are in bold:
+
+| Artifact | Drafts | Chat | Code | File edit | Table |
+|---|---|---:|---:|---:|---:|
+| NVFP4 | none | 74.0 | 73.8 | 73.1 | 74.0 |
+| | 4 | 149.2 | 168.4 | 395.5 | 239.4 |
+| | **7** | 154.5 | 179.2 | 409.2 | 319.0 |
+| | 1 to 15, adaptive | 147.7 | 168.6 | 399.3 | 253.4 |
+| GSQ-RCO IQ3_XXS | none | 92.2 | 91.8 | 90.7 | 91.4 |
+| | **4** | 147.3 | 162.6 | 343.5 | 229.0 |
+| | 7 | 132.6 | 147.5 | 342.7 | 251.4 |
+| | 1 to 15, adaptive | 146.0 | 159.9 | 326.6 | 240.2 |
+
+With eight slots, one, two, four and eight clients that each send three prompts got 192.6, 307.2, 454.3
+and 679.2 tokens a second together from the NVFP4 artifact with up to 7 drafts, prompts included, and
+185.6, 301.5, 473.4 and 676.8 with up to 4.
 
 #### Drafts with several slots
 

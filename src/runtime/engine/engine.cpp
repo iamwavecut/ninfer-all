@@ -356,6 +356,21 @@ int head_compute_capability(const EngineOptions& options) {
     return 10 * major + minor;
 }
 
+// The lowest compute capability among the devices: each of them verifies its part of every round.
+int lowest_compute_capability(const EngineOptions& options) {
+    int lowest = head_compute_capability(options);
+    int count  = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    for (const int device : options.devices) {
+        // DeviceContext names a device that does not exist.
+        if (device < 0 || device >= count) { continue; }
+        EngineOptions one;
+        one.device = device;
+        lowest     = std::min(lowest, head_compute_capability(one));
+    }
+    return lowest;
+}
+
 // The head device's memory holds a cache large enough for the experts drafted tokens route to when
 // the misses are read from the artifact's files.
 bool drafts_disk_experts(const EngineOptions& options,
@@ -371,34 +386,36 @@ bool drafts_disk_experts(const EngineOptions& options,
 // run (Flash-Next: in calls of up to 64 tokens, past eight only experts with at most eight pairs,
 // so its Engine bounds a round of several requests to 64 tokens). Flash-Next's disk experts have no
 // CPU share: a layer reads every expert its cache lacks before it runs, so a verification's drafts
-// multiply the reads, and four DFlash2 drafts decoded seven prompts 0.89 times as fast as none on an
-// RTX 5090 with the file in the page cache. Flash-Next takes its DFlash2 drafter where the artifact
-// carries one, which drafted faster than its MTP block, else the block; over pipeline stages, where
-// DFlash2 does not run, the block. It also drafts with device experts when it serves one request at a
-// time (GSQ-RCO Q2_0 over the same prompts: 1.46 times as fast on an RTX PRO 6000 and 1.68 on an A40,
-// the slowest prompt 1.13 and 1.16 times). Gemma 4 also takes its assistant with device weights when
-// it serves one request on one device. Edge0's latent-MoE form of Flash-Next also drafts
-// with device experts when it serves one request at a time: each layer's chain of group encoders,
-// latent experts and decoders makes a token's step cost enough that MTP's verification pays on
-// prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
-// 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while eight requests at
-// once decoded 0.84-0.87 times as fast with drafts as without. With disk experts it drafts for one
-// request on a card of 40 GiB or more: on an A40 145B-NVFP4 decoded the seven prompts 1.54 times as
-// fast and 120B-q3k 1.38 times, on an RTX 5090 120B-q3k 1.08 times but prose 0.80-0.84 times
-// (docs/edge0.md#mtp-with-disk-experts). Qwen4-35B-A3B (hidden 2048) drafts
-// with its MTP block with device experts too when it serves up to kMaximumMtpRows requests on one
-// device, through the proposal head of the published artifacts: on an RTX 3090 (UD-IQ4_XS,
-// UD-IQ1_S) two drafts a round decoded 1.35-1.40 times as fast on code, 1.14-1.19 on greedy prose
-// and 1.09-1.15 on prose at the release's sampling. Both MoEs draft up to six tokens a round that
-// ends at the first draft at or below 0.9 (docs/qwen4-performance.md#mtp-with-a-confidence-floor-on-
-// one-gpu, docs/gemma4.md#speculative-decoding-with-the-assistant). Under the batch gate, 1, 2, 4
-// and 8 greedy story requests at once decoded 214.2, 269.6, 359.8 and 472.5 tok/s against 170.8,
-// 250.9, 363.5 and 481.6 without drafts (UD-IQ4_XS, RTX 3090). It keeps the block where the
-// artifact also carries RadixArk's DFlash2 drafter, which on the same card and artifact (four
-// drafts, the floor 0.7, BF16 or Q8_0 projections) decoded an AIME problem with thinking 1.21-1.23
-// times as fast as the block and code without thinking 1.06-1.07 times, but code with thinking
-// 0.92-0.96 times, greedy prose 0.88-0.89, prose with thinking 0.95-0.98 and sampled prose
-// 0.92-0.94. Inkling 2 drafts with its
+// multiply the reads, and four DFlash2 drafts decoded seven prompts 0.89 times as fast as none on
+// an RTX 5090 with the file in the page cache. Flash-Next takes its DFlash2 drafter where the
+// artifact carries one, which drafted faster than its MTP block, else the block; over pipeline
+// stages, where DFlash2 does not run, the block. It also drafts with device experts when it serves
+// one request at a time (GSQ-RCO Q2_0 over the same prompts: 1.46 times as fast on an RTX PRO 6000
+// and 1.68 on an A40, the slowest prompt 1.13 and 1.16 times). Gemma 4 also takes its assistant
+// with device weights when it serves one request on one device. Edge0's latent-MoE form of
+// Flash-Next also drafts with device experts when it serves one request at a time: each layer's
+// chain of group encoders, latent experts and decoders makes a token's step cost enough that MTP's
+// verification pays on prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on
+// code, 1.49 after a 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while
+// eight requests at once decoded 0.84-0.87 times as fast with drafts as without. With disk experts
+// it drafts for one request on a card of 40 GiB or more: on an A40 145B-NVFP4 decoded the seven
+// prompts 1.54 times as fast and 120B-q3k 1.38 times, on an RTX 5090 120B-q3k 1.08 times but prose
+// 0.80-0.84 times (docs/edge0.md#mtp-with-disk-experts). Qwen4-35B-A3B (hidden 2048) drafts with
+// its MTP block with device experts too when it serves up to kMaximumMtpRows requests, through the
+// proposal head of the published artifacts: on an RTX 3090 (UD-IQ4_XS, UD-IQ1_S) two drafts a round
+// decoded 1.35-1.40 times as fast on code, 1.14-1.19 on greedy prose and 1.09-1.15 on prose at
+// the release's sampling. Both MoEs draft up to six tokens a round that ends at the first draft
+// at or below 0.9 (docs/qwen4-performance.md#mtp-with-a-confidence-floor-on-one-gpu,
+// docs/gemma4.md#speculative-decoding-with-the-assistant). Under the batch gate, 1, 2, 4 and 8
+// greedy story requests at once decoded 214.2, 269.6, 359.8 and 472.5 tok/s against 170.8,
+// 250.9, 363.5 and 481.6 without drafts (UD-IQ4_XS, RTX 3090). Over two RTX PRO 4000 Blackwell
+// the same rounds decoded a chat, code, a file edit and a table at 358, 260, 413 and 356 tok/s
+// against 232-233 by tensor parallelism and 238, 242, 336 and 278 against 191-192 by pipeline
+// stages, with the same texts. It keeps the block where the artifact also carries RadixArk's
+// DFlash2 drafter, which on the same card and artifact (four drafts, the floor 0.7, BF16 or Q8_0
+// projections) decoded an AIME problem with thinking 1.21-1.23 times as fast as the block and
+// code without thinking 1.06-1.07 times, but code with thinking 0.92-0.96 times, greedy prose
+// 0.88-0.89, prose with thinking 0.95-0.98 and sampled prose 0.92-0.94. Inkling 2 drafts with its
 // DSpark drafter whenever it serves one request at a time: three passes of its core make a token's
 // step cost enough that verification pays with device experts too. Three drafts a round adapting
 // from one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times
@@ -503,17 +520,19 @@ EngineOptions with_family_speculation(EngineOptions options) {
         const auto& components = reader.directory().components;
         if (const auto it = components.find("dflash2"); it != components.end()) {
             auto width = SpeculativeOptions::kAutomaticDFlash2Tokens;
-            if (options.devices.size() <= 1 && !options.tensor_parallel) {
-                const int capability = head_compute_capability(options);
-                if (models::muse_glimmer::has_gguf_text(reader)) {
-                    if (capability >= 80) {
-                        width = SpeculativeOptions::kAutomaticGgufAdaptiveDFlash2Tokens;
-                        speculative.mtp_policy = MtpDraftPolicy::Adaptive;
-                    } else {
-                        width = SpeculativeOptions::kAutomaticGgufDFlash2Tokens;
-                    }
-                } else if (capability >= 70) {
-                    width = SpeculativeOptions::kAutomaticMuseDFlash2Tokens;
+            // Over two RTX PRO 4000 Blackwell the NVFP4 text decoded a chat, code, a file edit and
+            // a table at 155, 179, 409 and 319 tok/s with up to seven drafts against 149, 168, 396
+            // and 239 with four, and the IQ3_XXS one at 147, 163, 344 and 229 with four against
+            // 146, 160, 327 and 240 with the adaptive width.
+            const int capability = lowest_compute_capability(options);
+            if (!models::muse_glimmer::has_gguf_text(reader)) {
+                if (capability >= 70) { width = SpeculativeOptions::kAutomaticMuseDFlash2Tokens; }
+            } else if (options.devices.size() <= 1 && !options.tensor_parallel) {
+                if (capability >= 80) {
+                    width = SpeculativeOptions::kAutomaticGgufAdaptiveDFlash2Tokens;
+                    speculative.mtp_policy = MtpDraftPolicy::Adaptive;
+                } else {
+                    width = SpeculativeOptions::kAutomaticGgufDFlash2Tokens;
                 }
             }
             // Leave malformed blocks to the model's config validation.
@@ -532,14 +551,15 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // 143, 182 and 231 tok/s for one client (chat, code, file edits) against 129, 134 and 130
         // without drafts, 201, 248 and 296 against 196, 207 and 205 for two, 230, 274 and 316
         // against 245, 263 and 254 for three, and up to 4% less for four to eight, which run plain
-        // steps. GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy tokens of a numbered JSON array: 650
+        // steps; its experts divided over two RTX PRO 4000 Blackwell, one, two, three, four and
+        // eight clients got 156, 228, 266, 282 and 409 tok/s together against 109, 178, 239, 276
+        // and 416. GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy tokens of a numbered JSON array: 650
         // tok/s with a lookup against 459 with device experts and 596 against 417 with host
         // experts, the same texts. Its copies gained nothing on the drafter: a chat, an essay,
         // code, Russian and a proof changed by -2.4 to +2.1% with device experts and -2.9 to +1.8%
         // with host experts, a document's summary and quotes by -1.8 and +0.5%.
-        const bool device     = options.expert_residency == ExpertResidency::Device;
-        const bool one_device = options.devices.size() <= 1;
-        if (options.max_concurrency > (device && one_device ? kMaximumSpeculativeRows : 1) ||
+        const bool device = options.expert_residency == ExpertResidency::Device;
+        if (options.max_concurrency > (device ? kMaximumSpeculativeRows : 1) ||
             !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
             return options;
         }
@@ -643,8 +663,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (!own_family_artifact(options.artifact_path)) {
-        // A Qwen3.5-core artifact drafts on one Volta or newer device with up to
-        // kMaximumSpeculativeRows slots, with the copy proposals --spec mtp and dflash2 give. With
+        // A Qwen3.5-core artifact drafts with up to kMaximumSpeculativeRows slots where every
+        // device is a Volta or newer, with the copy proposals --spec mtp and dflash2 give. With
         // several slots it drafts with the MTP block, whose rounds of several requests stay ahead
         // of plain steps up to eight clients (docs/performance-qwen.md, "Drafts with several
         // slots"); the choice below is for one slot. 512 tokens each of code, prose,
@@ -672,12 +692,17 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // 327.2, 358.6 and 399.1 sampled against 191.6-192.7; with disk experts, the file in the
         // page cache, 184.2, 294.1, 334.6 and 401.7, then 182.2, 305.2, 346.0 and 386.4 against
         // 190.1-192.0.
+        // Several devices draft as the oldest of them does alone: on two RTX PRO 4000 Blackwell the
+        // 27B GSQ-RCO IQ3_S decoded a chat, code, a file edit and a table at 147, 159, 189 and 213
+        // tok/s with five DFlash2 drafts and 145, 157, 163 and 201 with three MTP drafts over
+        // tensor parallelism, 87, 87, 79 and 87 without drafts, and at 104, 112, 128 and 161, then
+        // 92, 98, 101 and 131 over pipeline stages, 47, 52, 47 and 51 without
+        // (docs/performance-qwen.md#drafts-over-several-gpus).
         const bool single = options.max_concurrency == 1;
         // --max-concurrency auto fits as many requests as the memory holds, which drafts would lower.
         if (!single && options.max_concurrency_auto) { return options; }
-        const int capability = options.max_concurrency <= kMaximumSpeculativeRows &&
-                                       options.devices.size() <= 1
-                                   ? head_compute_capability(options)
+        const int capability = options.max_concurrency <= kMaximumSpeculativeRows
+                                   ? lowest_compute_capability(options)
                                    : 0;
         if (capability < 70) { return options; }
         const artifact::Reader reader(options.artifact_path);
@@ -723,22 +748,28 @@ EngineOptions with_family_speculation(EngineOptions options) {
     const bool gemma_dense = !flash_next && !gemma_moe;
     const bool lone        = options.max_concurrency == 1;
     const bool single      = lone && options.devices.size() <= 1;
-    // Qwen4-35B-A3B drafts with up to kMaximumMtpRows requests on one device: the Engine's batch
-    // gate runs plain steps for the counts of requests whose plain steps commit faster.
-    const bool few    = options.max_concurrency <= kMaximumMtpRows && options.devices.size() <= 1;
+    // Qwen4-35B-A3B drafts with up to kMaximumMtpRows requests, on several devices too: the
+    // Engine's batch gate runs plain steps for the counts of requests whose plain steps commit
+    // faster. Over several devices five running requests and more take plain steps
+    // (device_mtp_drafts).
+    const bool few = options.max_concurrency <= kMaximumMtpRows;
     // Gemma 4 26B-A4B with device experts drafts with several slots too: requests that decode
     // together divide a round of eight rows (SharedRoundPlanner). On an RTX 3090 a server of eight
     // slots, greedy answers of up to 300 tokens, decoded 333, 413 and 684 tok/s for one client
     // (chat, code, file edits) against 232, 233 and 225 without drafts, 453-680 against 350-363 for
     // two, 540-685 against 426-456 for three, 589-701 against 508-543 for four, 631-705 against
-    // 607-671 for six, and up to 3% less for eight, which run plain steps.
-    const bool gemma_slots = gemma_moe && options.devices.size() <= 1 &&
-                             options.max_concurrency <= kMaximumSpeculativeRows;
+    // 607-671 for six, and up to 3% less for eight, which run plain steps. Divided over two RTX PRO
+    // 4000 Blackwell one request decoded a chat, code, a file edit and a table at 314, 393, 713 and
+    // 533 tok/s against 189-196, and one, two, four and eight clients got 391, 511, 587 and 731
+    // against 191, 309, 469 and 737.
+    const bool gemma_slots = gemma_moe && options.max_concurrency <= kMaximumSpeculativeRows;
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
-    // Qwen3.8-Flash-Next with device experts takes either drafter on one device, and over tensor
-    // parallelism DFlash2 alone: the MTP block's answers there differed from those without drafts.
-    const bool flash =
-        moe && !a3b && lone && (single || (!stages && components.contains("dflash2")));
+    // Qwen3.8-Flash-Next with device experts takes either drafter on one device, its MTP block over
+    // pipeline stages, and DFlash2 alone over tensor parallelism: the MTP block's answers there
+    // differed from those without drafts. Over two stages on RTX PRO 4000 Blackwell the GSQ-RCO
+    // Q2_0 decoded a chat, code, a file edit and a table at 153, 171, 189 and 215 tok/s against
+    // 112, 121, 112 and 121, the same texts.
+    const bool flash = moe && !a3b && lone && (single || stages || components.contains("dflash2"));
     const bool device_drafts =
         gemma_slots || (single && gemma_dense) || (few && a3b) || (lone && latent) || flash;
     const bool device = options.expert_residency == ExpertResidency::Device;
@@ -806,12 +837,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
         speculative.draft_min_p = long_chain ? SpeculativeOptions::kAutomaticLongDraftMinP
                                              : SpeculativeOptions::kAutomaticDraftMinP;
     }
-    // Qwen4-35B-A3B on one device also verifies a context lookup, up to
-    // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
-    // where the MTP block's chain stops at its first unlikely draft. With device
-    // experts it does for several requests too, which share the round's columns, and so does Gemma
-    // 4 26B-A4B.
-    const bool lookup = (single && a3b) || (device && (gemma_slots || (few && a3b)));
+    // Qwen4-35B-A3B also verifies a context lookup, up to kAutomaticLookupDraftTokens: a copy of
+    // the context then commits several tokens a round, where the MTP block's chain stops at its
+    // first unlikely draft. With device experts it does for several requests and over several
+    // devices too, and so does Gemma 4 26B-A4B; with host experts for one request on one device. KV
+    // streamed from the host over tensor parallelism takes no lookup (validate_tensor_streaming).
+    const bool streams = options.tensor_parallel && options.kv_resident_positions.value_or(0) != 0;
+    const bool lookup  = !streams && ((single && a3b) || (device && (gemma_slots || (few && a3b))));
     if (lookup && speculative.lookup_ngram == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
