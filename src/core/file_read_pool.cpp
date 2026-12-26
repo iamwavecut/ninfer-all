@@ -180,13 +180,14 @@ void FileReadPool::land(const std::function<void(std::size_t)>& landed) {
         --under_way_;
         if (batch.parts.empty()) { return; } // the pool holds no batch without parts
         pool_.finish();
-        // Batches begun at the other width, without a part for each thread, or cut short say
-        // nothing.
-        const std::size_t threads = wide_ ? kThreads + kExtra : kThreads;
-        if (batch.wide != wide_ || batch.file_parts < threads ||
+        // Batches begun at the other width, of a few parts or cut short say nothing. As many
+        // threads read as the batch has parts, at most all of them.
+        if (batch.wide != wide_ || batch.file_parts < kThreads ||
             batch.failed.load(std::memory_order_relaxed)) {
             return;
         }
+        const std::size_t threads =
+            std::min(batch.file_parts, wide_ ? kThreads + kExtra : kThreads);
         const double seconds = double(batch.busy_ns.load(std::memory_order_relaxed)) * 1e-9;
         const bool wide =
             double(batch.bytes) * double(threads) < (wide_ ? kCached : kDrive) * seconds;
