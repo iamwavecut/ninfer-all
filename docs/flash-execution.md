@@ -94,7 +94,8 @@ Trace the model and its buffers through a forward pass.
   thread while the copy queue is full, so the layers in between keep being launched. An engine of
   one sequence (`--max-concurrency 1`, the CLI) keeps no other prompt waiting behind a step, so its
   spans take sixteen chunks where the further eight chunks' planes (46 KiB a token) fit 1/24 of the
-  memory the device has free at startup: in a prompt past eight chunks each layer's uncached experts
+  memory the device has free at startup, or leave the pool its buffers
+  ([small cards](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#prompt-spans-on-small-cards)): in a prompt past eight chunks each layer's uncached experts
   then cross the bus half as often ([Expert placements](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#expert-placements)). Weighted expert
   outputs are summed in fixed point, so the result does not depend on the order experts finish in.
 - With device experts on one GPU, prompts run in the same spans: each layer runs its attention over

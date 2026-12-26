@@ -253,6 +253,23 @@ prompt, the mean of two rounds, the answers the same:
 
 Prompts took between 5% more and 22% less time.
 
+## Prompt spans on small cards
+
+A layer of a prompt span copies its missing experts once, so a longer span copies less for each
+token. At `--max-concurrency 1` with host experts the limit is sixteen chunks. A card with little
+free memory at startup takes sixteen only while its [prefill buffers](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution) stay as many beside
+them, and keeps eight otherwise. A buffer holds a whole layer's experts and may take half of the
+free memory. Without one every chunk brings its own experts, and prompts run about five times
+slower.
+
+One request on an RTX 5060 Ti 8 GB (PCIe 4.0 x8), Qwen4-35B-A3B with host experts and 65,536 tokens
+of context, prompt tokens per second with eight and with sixteen chunks:
+
+| Artifact | 9,252 tokens | 29,820 tokens |
+|---|---:|---:|
+| NVFP4 | 2,574 -> 3,274 | 3,532 -> 3,897 |
+| UD-IQ4_XS | 2,915 -> 3,898 | 4,134 -> 4,186 |
+
 ## Long prompts with disk experts
 
 Each layer of a prompt span reads the experts its cache lacks from the files once, so a longer span
