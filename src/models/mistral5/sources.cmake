@@ -1,4 +1,11 @@
 target_sources(ninfer_model_loading PRIVATE "${CMAKE_CURRENT_LIST_DIR}/model.cpp")
+add_library(ninfer_mistral5_verify_head STATIC
+  "${CMAKE_CURRENT_LIST_DIR}/verify_head.cu")
+ninfer_internal_includes(ninfer_mistral5_verify_head)
+ninfer_cuda_archive(ninfer_mistral5_verify_head)
+target_link_libraries(ninfer_mistral5_verify_head PRIVATE CUDA::cudart)
+target_link_libraries(ninfer_model_runtime PUBLIC ninfer_mistral5_verify_head)
+
 target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/cpu_experts.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/executor.cpp"
@@ -8,7 +15,6 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/experts_e4m3.cu"
   "${CMAKE_CURRENT_LIST_DIR}/experts_i8.cu"
   "${CMAKE_CURRENT_LIST_DIR}/projection.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/verify_head.cu"
   "${CMAKE_CURRENT_LIST_DIR}/recurrence.cu"
   "${CMAKE_CURRENT_LIST_DIR}/attention.cu")
 target_link_libraries(ninfer_model_runtime PRIVATE ${NINFER_CUBLAS_TARGET})
