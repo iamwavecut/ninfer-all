@@ -740,6 +740,23 @@ ninfer-serve models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-ninfer-v3.ninfer \
   --config configs/inkling2-mini-host.ini
 ```
 
+## Neutrino-2
+
+Fermion Research's quantization of Inkling 2 Mini to 1 to 5 bits a weight, with Inkling 2 Mini's vision
+tower and DSpark drafter ([Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html)). Powered by Neutrino, Fermion Research: read
+[its license](https://huggingface.co/FermionResearch/Neutrino-2/blob/main/LICENSE.md) before commercial use.
+
+```bash
+hf download WaveCut/Neutrino-2-NInfer-all Neutrino-2-ninferall-v4.ninfer --local-dir models
+
+# 8 GB: the whole model on the GPU, one request over a 32K-token context, images. The engine keeps
+# the vision tower in RAM and leaves the drafter out when the card has no room for them.
+ninfer-serve --config configs/neutrino-2.ini
+
+# 6 GB: the experts in 3.8 GiB of pinned host memory.
+ninfer-serve --config configs/neutrino-2.ini --expert-residency host --max-context 16384
+```
+
 ## Qwen3.6-35B-A3B NVFP4
 
 RTX 50 series and RTX PRO 6000 only.

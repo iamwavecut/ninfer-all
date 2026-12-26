@@ -11,16 +11,19 @@ namespace ninfer::models {
 namespace {
 
 // Zero bytes after a GGUF or BF16 expert whose rows are not whole 256-value steps: the matrix
-// kernels read past the last row's end (gguf_project, moe_matrix_product). The MXFP8 and STQ
+// kernels read past the last row's end (gguf_project, moe_matrix_product). The MXFP8, STQ and TCQ
 // products read no byte past a row.
 constexpr std::uint64_t kRowTail = 512;
+
+// Formats of which each expert may take its own.
+bool own_format(QType format) { return is_stq(format) || is_tcq(format); }
 
 // Where an expert's rows of one bank lie.
 struct StoredRows {
     artifact::ObjectHandle object;
     QType format{};
     std::uint64_t first_row = 0, row_bytes = 0;
-    std::uint64_t scale_offset = 0, scale_row_bytes = 0; // of scales that lie apart: MXFP8, STQ
+    std::uint64_t scale_offset = 0, scale_row_bytes = 0; // of scales that lie apart
     bool tiles = false;                                  // QuantLayout::ColumnTiles
 };
 
@@ -33,12 +36,15 @@ StoredRows stored_rows(const artifact::Reader& reader,
     const bool bf16      = geometry.format == QType::BF16;
     const bool mxfp8     = shape.mxfp8_rows && geometry.format == QType::MXFP8;
     const bool stq       = shape.stq_rows && is_stq(geometry.format);
-    if ((!is_gguf(geometry.format) && !bf16 && !mxfp8 && !stq) || geometry.shape.size() != 2 ||
-        geometry.shape[1] != k || part.begin % k || (part.end - part.begin) % (rows * k)) {
+    const bool tcq       = shape.tcq_rows && is_tcq(geometry.format);
+    if ((!is_gguf(geometry.format) && !bf16 && !mxfp8 && !stq && !tcq) ||
+        geometry.shape.size() != 2 || geometry.shape[1] != k || part.begin % k ||
+        (part.end - part.begin) % (rows * k)) {
         throw artifact::ArtifactError(reference.name + ": experts must be stored GGUF block" +
-                                      (shape.mxfp8_rows ? ", BF16 or MXFP8 rows"
-                                       : shape.stq_rows ? ", BF16 or STQ rows"
-                                                        : " or BF16 rows"));
+                                      (shape.tcq_rows     ? ", BF16, MXFP8 or TCQ rows"
+                                       : shape.mxfp8_rows ? ", BF16 or MXFP8 rows"
+                                       : shape.stq_rows   ? ", BF16 or STQ rows"
+                                                          : " or BF16 rows"));
     }
     StoredRows out{part.object, geometry.format, part.begin / k};
     if (bf16) {
@@ -53,9 +59,10 @@ StoredRows stored_rows(const artifact::Reader& reader,
         out.row_bytes       = k;
         out.scale_offset    = geometry.scale_offset;
         out.scale_row_bytes = k / 32;
-    } else if (stq) {
-        // Sixteen rows' tiles are one run, of which each row counts for a sixteenth.
-        if (geometry.layout != QuantLayout::TrellisTiles || out.first_row % kTrellisTileRows != 0) {
+    } else if (stq || tcq) {
+        // Sixteen STQ rows' tiles are one run, of which each row counts for a sixteenth.
+        if (stq && (geometry.layout != QuantLayout::TrellisTiles ||
+                    out.first_row % kTrellisTileRows != 0)) {
             throw artifact::ArtifactError(reference.name +
                                           ": STQ experts need whole 16-row trellis tiles");
         }
@@ -79,8 +86,8 @@ StoredRows stored_rows(const artifact::Reader& reader,
     return out;
 }
 
-// Every expert's rows of a bank: one stored region, or, of STQ experts, whose widths may differ, a
-// region for each run of experts that lie together.
+// Every expert's rows of a bank: one stored region, or, of STQ and TCQ experts, whose widths may
+// differ, a region for each run of experts that lie together.
 std::vector<StoredRows> stored_bank(const artifact::Reader& reader,
                                     const artifact::ParameterReference& reference,
                                     std::uint64_t rows, std::uint64_t k,
@@ -89,7 +96,7 @@ std::vector<StoredRows> stored_bank(const artifact::Reader& reader,
     out.reserve(shape.experts);
     for (const auto& part : reference.binding.parts) {
         StoredRows at = stored_rows(reader, reference, part, rows, k, shape, takes_tiles);
-        if (reference.binding.parts.size() != 1 && !is_stq(at.format)) {
+        if (reference.binding.parts.size() != 1 && !own_format(at.format)) {
             throw artifact::ArtifactError(reference.name +
                                           ": expert bank must be one stored region");
         }
@@ -169,16 +176,17 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
         const auto downs = stored_bank(reader, down_reference, down_rows, shape.width, shape,
                                        shape.down_tiles);
         const StoredRows &gate_up = gate_ups.front(), &up = ups.front(), &down = downs.front();
-        const bool apart = gate_up.scale_row_bytes != 0; // MXFP8 or STQ
+        const bool apart = gate_up.scale_row_bytes != 0; // MXFP8, STQ or TCQ
         if (split && (apart || up.scale_row_bytes != 0)) {
             throw artifact::ArtifactError(
                 gate_up_reference.name +
-                ": MXFP8 and STQ experts keep gate and up rows in one bank");
+                ": MXFP8, STQ and TCQ experts keep gate and up rows in one bank");
         }
-        if (apart != (down.scale_row_bytes != 0)) {
+        if (apart != (down.scale_row_bytes != 0) || is_stq(gate_up.format) != is_stq(down.format) ||
+            is_tcq(gate_up.format) != is_tcq(down.format)) {
             throw artifact::ArtifactError(
                 gate_up_reference.name +
-                ": a layer's expert banks are both MXFP8, both STQ or neither");
+                ": a layer's expert banks are both MXFP8, both STQ, both TCQ or none of them");
         }
         if (is_stq(gate_up.format) &&
             (gate_up_rows % kTrellisTileRows != 0 || down_rows % kTrellisTileRows != 0)) {
@@ -212,8 +220,8 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
                           down.row_bytes,
                           split,
                           down.tiles,
-                          is_stq(gate_up.format) ? formats(gate_ups) : std::vector<QType>{},
-                          is_stq(down.format) ? formats(downs) : std::vector<QType>{},
+                          own_format(gate_up.format) ? formats(gate_ups) : std::vector<QType>{},
+                          own_format(down.format) ? formats(downs) : std::vector<QType>{},
                           {}});
     }
 }
@@ -224,7 +232,7 @@ StoredExpertBanks::resolve(const artifact::Reader& reader,
     for (std::size_t layer = 0; layer < banks_.size(); ++layer) {
         ExpertBanks& bank = banks_[layer];
         // Scales that lie apart from their codes.
-        const bool apart = bank.gate_up_type == QType::MXFP8 || is_stq(bank.gate_up_type);
+        const bool apart = bank.gate_up_type == QType::MXFP8 || own_format(bank.gate_up_type);
         for (const ExpertPieces& expert : pieces_[layer]) {
             auto& blobs = bank.delivery.experts.emplace_back();
             for (const auto& piece : expert) {
@@ -232,7 +240,7 @@ StoredExpertBanks::resolve(const artifact::Reader& reader,
             }
         }
         // The executors' expert tables: gate rows, up rows, the [gate; up] parent (split banks: the
-        // gate rows again) and down rows, or for MXFP8 and STQ the [gate; up] scales, down scales,
+        // gate rows again) and down rows, or for scales apart the [gate; up] scales, down scales,
         // [gate; up] codes and down codes.
         if (apart) {
             bank.delivery.aliases = {{2, 0}, {3, 0}, {0, 0}, {1, 0}};

@@ -48,6 +48,11 @@ from .deepseek_v41 import build_model as build_deepseek_v41
 from .inkling2 import ARCHITECTURES as INKLING2_ARCHITECTURES
 from .inkling2 import RECIPES as INKLING2_RECIPES
 from .inkling2 import build_model as build_inkling2
+from .neutrino2 import ARCHITECTURES as NEUTRINO2_ARCHITECTURES
+from .neutrino2 import RECIPES as NEUTRINO2_RECIPES
+from .neutrino2 import WEIGHTS as NEUTRINO2_WEIGHTS
+from .neutrino2 import build_model as build_neutrino2
+from .sources.fermion import FermionSource
 from .muse_glimmer import ARCHITECTURES as MUSE_GLIMMER_ARCHITECTURES
 from .muse_glimmer import RECIPES as MUSE_GLIMMER_RECIPES
 from .muse_glimmer import build_model as build_muse_glimmer
@@ -189,8 +194,8 @@ def _function(value: str):
     recipes = {**RECIPES, **TERNARY_RECIPES, **ORBITQUANT_RECIPES, **GGUF_RECIPES,
                **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **MUSE_GLIMMER_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES,
-               **DEXTER_RECIPES}
+               **INKLING2_RECIPES, **NEUTRINO2_RECIPES, **MUSE_GLIMMER_RECIPES,
+               **HY4_FLASH_RECIPES, **DSPINE_RECIPES, **DEXTER_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -566,6 +571,52 @@ def main(argv=None):
                 model, recipe, args.out, name=args.name,
                 provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": source_paths},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(describe(report), flush=True)
+            return
+        if architectures[0] in NEUTRINO2_ARCHITECTURES:
+            wanted = (args.components or "text").split(",")
+            extras = set(wanted) - {"text"}
+            if (args.layers or wanted[0] != "text" or len(set(wanted)) != len(wanted)
+                    or not extras <= {"vision", "dspark", "dflash2"}
+                    or set(paths) - {"weights", "inkling"} != extras
+                    or ("inkling" in paths) != bool(extras & {"vision", "dspark"})):
+                raise ValueError(f"Neutrino-2 converts its text component from {NEUTRINO2_WEIGHTS} in "
+                                 "--model or from --source weights=FILE. --components text,vision "
+                                 "adds Inkling 2 Mini's vision tower from --source "
+                                 "vision=MMPROJ.gguf, text,dspark its DSpark drafter from --source "
+                                 "dspark=DRAFTER.gguf, both with --source inkling=DIR, the folder of "
+                                 "its config.json, and text,dflash2 its DFlash2 drafter from "
+                                 "--source dflash2=DIR")
+            stored = Path(paths.get("weights", Path(args.model) / NEUTRINO2_WEIGHTS))
+            weights = stack.enter_context(FermionSource(stored))
+            print(f"checking {stored}", flush=True)
+            weights.verify()
+            opened = {name: stack.enter_context(
+                (SafetensorsSource if name == "dflash2" else GGUFFile)(paths[name]))
+                for name in sorted(extras)}
+            release = (json.loads((Path(paths["inkling"]) / "config.json").read_text())
+                       if "inkling" in paths else None)
+            model = build_neutrino2(base, weights, release=release, resource_overrides=overrides,
+                                    **opened)
+            recipe = Recipe(model)
+            neutrino_sources = {"base": base, "weights": weights} | opened
+            _function(args.recipe)(model, recipe, neutrino_sources)
+            if args.override:
+                _function(args.override)(model, recipe, neutrino_sources)
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
+                            "sources": {"base": {"path": str(args.model)},
+                                        "weights": {"path": str(stored)}}
+                            | {name: {"path": str(paths[name])}
+                               for name in ("inkling", *sorted(extras)) if name in paths}},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 artifact_version=args.artifact_version,

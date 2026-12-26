@@ -1139,7 +1139,8 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
     }
     if (architecture == Architecture::Inkling2) {
         // Inkling 2's generation_config.json (temperature 1.0, no truncation), thinking or not,
-        // with top_k held at the 64 candidates the sampler keeps.
+        // with top_k held at the 64 candidates the sampler keeps. A model of its architecture may
+        // name its own (artifact_sampling).
         sampling.thinking      = {.temperature       = 1.0F,
                                   .top_k             = kSamplingTopKCap,
                                   .top_p             = 1.0F,
@@ -1209,6 +1210,32 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
                              .frequency_penalty = 0.0F};
     return with_post_thinking(sampling);
 }
+
+namespace {
+
+// `sampling` with the temperature and top-p of the artifact's generation_config.json where it names
+// them: Neutrino-2, an Inkling 2 by its architecture, recommends 0.6 and 0.95.
+ModelSamplingDefaults artifact_sampling(ModelSamplingDefaults sampling,
+                                        const FrontendResources& resources) {
+    const Json config =
+        parse_resource_json(resources.generation_config_json, "generation_config.json");
+    const auto value = [&](const char* name, float fallback, float least, float most) {
+        if (!config.contains(name) || config.at(name).is_null()) { return fallback; }
+        const Json& stated = config.at(name);
+        const float out    = stated.is_number() ? stated.get<float>() : -1.0F;
+        if (!(out >= least && out <= most)) {
+            throw std::invalid_argument(std::string("generation_config.json: ") + name +
+                                        " outside its range");
+        }
+        return out;
+    };
+    sampling.thinking.temperature = value("temperature", sampling.thinking.temperature, 0.0F, 2.0F);
+    sampling.thinking.top_p       = value("top_p", sampling.thinking.top_p, 1e-6F, 1.0F);
+    sampling.non_thinking         = sampling.thinking;
+    return with_post_thinking(sampling);
+}
+
+} // namespace
 
 class Frontend::Impl {
 public:
@@ -1356,6 +1383,9 @@ public:
             }
         }
         sampling = default_sampling(options.architecture);
+        if (options.architecture == Architecture::Inkling2) {
+            sampling = artifact_sampling(sampling, resources);
+        }
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
                 throw std::invalid_argument(

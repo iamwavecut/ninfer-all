@@ -140,6 +140,12 @@ DFlash2 one (the `dflash2` component), a DSpine one (`--spec dspine`) or by cont
 images with the release's vision tower (the `vision` component; resident or streamed from pinned
 memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
+Neutrino-2 (`docs/neutrino2.md`) is a form of this family converted from Fermion Research's release
+(`neutrino2`): each matrix's rows are normal-float (3 to 5 bits) or trellis codes (experts, 1 to 2 bits)
+over an input rotated by signs, Walsh-Hadamard blocks and a mix (`rotated.cpp`), its token table and
+head in rows of four formats. It takes the family's placements, KV formats, drafters and vision tower;
+its trellis experts have no CPU kernel, so the GPU copies every miss. The release's own draft head is
+not implemented.
 Mistral 5 Nano (`Mistral5ForCausalLM`, NemoChonk Nano 95B-A7B Preview; `src/models/mistral5`,
 `runtime/engine/mistral5_core`, `docs/mistral5.md`) is a seventh explicit family, converted from
 Mistral's release (`mistral5_mxfp4`) with its MXFP4 routed experts kept as stored, the matrices the

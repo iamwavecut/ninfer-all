@@ -49,6 +49,26 @@ FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& con
     return out;
 }
 
+// The rotation of the input of `k` values that `name` names.
+BasisWeights basis(Bindings& b, const std::string& name, std::uint64_t k) {
+    const std::uint64_t blocks = k == 3072 ? 3 : 9;
+    return {b.direct(name + "_rotation/signs", {k}, QType::FP32),
+            b.direct(name + "_rotation/mix", {blocks, blocks}, QType::FP32)};
+}
+
+// The low-rank term of the matrix `name` [n][k], when the artifact has one.
+std::optional<LowRankWeights> low_rank(Bindings& b, const artifact::Reader& reader,
+                                       const std::string& name, std::uint64_t n, std::uint64_t k) {
+    if (!b.binder.contains(name + "_left")) { return std::nullopt; }
+    const std::uint64_t rank = reader.directory().bindings.at(name + "_left").elements / n;
+    if (rank == 0 || rank > 64 || rank % 8 != 0) {
+        throw artifact::ArtifactError(name + ": a low-rank term of whole eights up to rank 64");
+    }
+    return LowRankWeights{b.direct(name + "_left", {n, rank}, QType::FP32),
+                          b.direct(name + "_right", {rank, k}, QType::FP32),
+                          static_cast<std::uint32_t>(rank)};
+}
+
 void tail(Bindings& b, WeightId id) {
     for (const auto& part : b.at(id).reference.binding.parts) {
         if (is_gguf(b.binder.geometry(part.object).format)) {
@@ -169,11 +189,18 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (options.expert_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument("expert parallelism needs one share per device rank");
         }
-        owners = place_experts(config.num_experts, config.num_hidden_layers,
-                               split_shares(config.num_experts,
-                                            unit_positions(config.num_experts, 1),
-                                            options.expert_split),
-                               options.expert_counts);
+        // A rotated model's experts differ in width, so a device's share is of each layer's bytes.
+        std::vector<std::vector<std::uint64_t>> bytes;
+        for (std::uint32_t i = 0; config.rotated() && i < config.num_hidden_layers; ++i) {
+            const std::string m = "text/layers/" + std::to_string(i) + "/moe/";
+            bytes.push_back(expert_bytes(
+                reader, std::vector<std::string>{m + "gate_up", m + "down"}, config.num_experts));
+        }
+        owners =
+            place_experts(config.num_experts, config.num_hidden_layers,
+                          split_shares(config.num_experts, unit_positions(config.num_experts, 1),
+                                       options.expert_split),
+                          options.expert_counts, bytes);
     } else if (!options.expert_counts.empty()) {
         throw std::invalid_argument("Inkling 2: an expert placement needs expert parallelism");
     } else if (device.size() != 1) {
@@ -192,13 +219,31 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         return b.direct(name, std::move(shape), QType::FP32);
     };
     TextWeights weights;
-    weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
-    weights.embedding_norm  = vector("text/embedding_norm", {h});
-    weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
-                                          {"text/final_hidden"});
-    weights.final_norm      = vector("text/final_norm", {h});
-    weights.output_mix      = vector("text/output_mix", {h});
-    tail(b, weights.output_head);
+    if (config.rotated()) {
+        RotatedTextWeights& r       = weights.rotated.emplace();
+        const std::string embedding = "text/token_embedding", head = "text/output_head";
+        for (const RowPart& part : config.token_embedding_rows) {
+            r.token_embedding.push_back(b.parameter(embedding + "/" + part.name, {part.rows, h}));
+        }
+        for (const RowPart& part : config.output_head_rows) {
+            r.output_head.push_back(
+                b.parameter(head + "/" + part.name, {part.rows, h}, {"text/final_hidden"}));
+        }
+        r.token_embedding_basis = basis(b, embedding, h);
+        r.output_head_basis     = basis(b, head, h);
+        r.token_embedding_rows  = b.direct(embedding + "/rows", {config.vocab_size}, QType::INT32);
+        r.output_head_tokens    = b.direct(head + "/tokens", {config.vocab_size}, QType::INT32);
+        r.vocabulary_codes      = b.direct("text/vocabulary_codes", {1024, 4}, QType::INT8);
+        r.expert_codes          = b.direct("text/expert_codes", {1024, 4}, QType::INT8);
+    } else {
+        weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+        weights.output_head =
+            b.parameter("text/output_head", {config.vocab_size, h}, {"text/final_hidden"});
+        tail(b, weights.output_head);
+    }
+    weights.embedding_norm = vector("text/embedding_norm", {h});
+    weights.final_norm     = vector("text/final_norm", {h});
+    weights.output_mix     = vector("text/output_mix", {h});
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const std::string p = "text/layers/" + std::to_string(i) + "/";
         const std::string a = p + "attention/", m = p + "moe/";
@@ -213,6 +258,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         at.value    = b.parameter(a + "value", {kv * d, h}, {a + "value_input"});
         at.output   = b.parameter(a + "output", {h, q}, {a + "gated_output"});
         tail(b, at.output);
+        if (config.rotated()) {
+            RotatedLayerWeights& r = layer.rotated.emplace();
+            r.input                = basis(b, a + "input", h);
+            r.output               = basis(b, a + "output", q);
+            r.gate_up              = basis(b, m + "gate_up", h);
+            r.down                 = basis(b, m + "down", w);
+            r.low_rank = {low_rank(b, reader, a + "query", q, h),
+                          low_rank(b, reader, a + "gate", q, h),
+                          low_rank(b, reader, a + "relative", config.num_attention_heads * rel, h),
+                          low_rank(b, reader, a + "key", kv * d, h),
+                          low_rank(b, reader, a + "value", kv * d, h),
+                          low_rank(b, reader, a + "output", h, q)};
+        }
         at.sinks         = vector(a + "sinks", {config.num_attention_heads, h});
         at.query_clip    = vector(a + "query_clip", {config.num_attention_heads, d});
         at.relative_clip = vector(a + "relative_clip", {config.num_attention_heads, rel});
@@ -468,7 +526,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto materialization = std::move(binder).finish();
     StoredExpertBanks stored_experts(
         reader, expert_references,
-        {.experts = e, .width = w, .input = h, .mxfp8_rows = true});
+        {.experts = e, .width = w, .input = h, .mxfp8_rows = true, .tcq_rows = true});
     if (options.experts == ExpertResidency::Host) {
         order_pinned_experts(materialization, device, reader, "inkling2", stored_experts.pieces(),
                              options.expert_pinning);

@@ -32,6 +32,8 @@ enum class QuantLayout : std::uint16_t {
     // An STQ matrix: its 16 x 16 tiles, the tiles of 16 consecutive rows together from the first
     // column to the last, then one BF16 norm per row.
     TrellisTiles = 9,
+    // The TCQ and NF formats: every row's codes in turn, then every row's FP16 scales.
+    CodeRows = 10,
 };
 
 inline constexpr int kColumnTileRows  = 64;

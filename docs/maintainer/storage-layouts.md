@@ -17,6 +17,7 @@ The storage registry contains exactly these identities:
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `row_interleaved_v1` | tensor layout | `fp8_e4m3fn_row_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `trellis_tiles_m16_v1` | tensor layout | `stq1_5_row_bf16`, `stq1_75_row_bf16`, `stq2_row_bf16`, `stq2_5_row_bf16`, `stq3_row_bf16`, `stq4_row_bf16` | rank 2 `[N,K]`, `N % 16 == 0`, `K % 16 == 0` (`K % 32 == 0` in `stq1_75_row_bf16`) | 256 bytes |
+| `code_rows_v1` | tensor layout | `tcq1_row_fp16`, `tcq1_25_row_fp16`, `tcq1_5_row_fp16`, `tcq1_75_row_fp16`, `tcq2_row_fp16`, `nf3_g128_fp16`, `nf4_g128_fp16`, `nf5_g64_fp16` | rank 2 `[N,K]`, `K` whole trellises or scale groups, a row's codes whole 32-bit words | 256 bytes |
 | `gguf_blocks_v1` | tensor layout | the thirty-one `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `row_blocks_v1` | tensor layout | `bf16_c12_g256`, `bf16_c12_g320`, `fractional_q4_g256`, `fractional_q4_g256_mma` | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `column_tiles_m64_v1` | tensor layout | `gguf_mxfp4` | rank 2 `[N,K]`, `N % 64 == 0`, `K % 32 == 0` | 256 bytes |
@@ -378,6 +379,23 @@ plane, which holds one little-endian BF16 norm per row. `row_bytes` is a row's s
 the place of its weights: a row slice, gather or rank piece takes whole 16-row tiles and their norms,
 and all `K` columns.
 [`stq*_row_bf16`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) defines the values.
+
+### 5.3 `code_rows_v1`
+
+The rows' codes one after the other, then their scales. `bits` is the format's code width: 1 to 2 for
+`tcq*_row_fp16`, 3, 4 or 5 for `nf*`; `S` is the number of scales a row: 1 for `tcq*_row_fp16`, `K / 128`
+for `nf3_g128_fp16` and `nf4_g128_fp16`, `K / 64` for `nf5_g64_fp16`.
+
+```text
+row_bytes          = K * bits / 8
+code_plane_bytes   = N * row_bytes
+scale_plane_offset = align_up(code_plane_bytes, 256)
+payload_bytes      = scale_plane_offset + 2 * N * S
+```
+
+Zero bytes fill the interval between the planes. The scales are little-endian binary16 words, `S` a row.
+A row slice, gather or rank piece copies whole rows of both planes.
+[Trellis and centroid rows](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#310-trellis-and-centroid-rows) defines the values.
 
 ## 6. `gguf_blocks_v1`
 

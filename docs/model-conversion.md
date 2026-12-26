@@ -449,3 +449,15 @@ every row as stored. `--components text,vision,dspark` adds the vision tower fro
 (the release's mmproj, projector `inkling2v`) and the DSpark drafter from `--source dspark=`
 (llama.cpp's mainline architecture `dflash`, Unsloth's root `dspark-Inkling-2-Mini-Q8_0.gguf`, its
 Markov output folded with the head; the earlier `dspark-Inkling-2-Mini-Q8_0_Old.gguf` is refused). Commands, runtime defaults and measurements: [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html).
+
+## Neutrino-2
+
+`neutrino2` ([`neutrino2.py`](../tools/convert/neutrino2.py)) imports Fermion Research's
+`neutrino-2-server.weights` with `--model` holding the release's `config.json`, tokenizer and
+`chat_template.jinja`, or `--source weights=` naming the file. It checks the file's directory and the
+SHA-256 of every entry, and stores the normal-float and trellis codes, their FP16 scales and the
+rotations unchanged ([code rows](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#53-code_rows_v1)).
+`--components text,vision,dspark` takes Inkling 2 Mini's tower and drafter from the same GGUFs as
+`inkling2_gguf`, with `--source inkling=` the folder of Inkling 2 Mini's `config.json`; `dflash2` works
+the same way.
+Commands and measurements: [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html).

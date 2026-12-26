@@ -101,6 +101,30 @@ class TrellisFormat:
         return k * self.rate // 128
 
 
+@dataclass(frozen=True, slots=True)
+class CodeRowFormat:
+    """Rows of codes of `rate` bits per four weights with FP16 scales, as Fermion Research stores them.
+
+    With a `group_size`, a code of rate / 4 bits stands for one of the 2 ** (rate / 4) centroids of
+    the normal distribution (NF_CENTROIDS, ascending) and every `group_size` columns have a scale;
+    the first code takes the lowest bits of the first byte. Without one, a row is whole trellises of
+    576 weights, each a circular bit stream of 144 steps, the first bit the highest of the first
+    byte: the 16 bits that end with a step's last bit, hashed, select four signed codes of a table
+    that the parameter's Use names, and the row has one scale.
+    """
+
+    name: str
+    rate: int
+    group_size: int | None = None
+
+    def row_bytes(self, k: int) -> int:
+        return k * self.rate // 32
+
+    def scales(self, k: int) -> int:
+        """The FP16 words of a row of k values."""
+        return 1 if self.group_size is None else k // self.group_size
+
+
 NumericFormat: TypeAlias = (
     DirectFormat
     | QuantFormat
@@ -109,6 +133,7 @@ NumericFormat: TypeAlias = (
     | GgufFormat
     | RowBlockFormat
     | TrellisFormat
+    | CodeRowFormat
 )
 
 
@@ -198,6 +223,14 @@ STQ2_ROW_BF16 = TrellisFormat("stq2_row_bf16", 32)
 STQ2_5_ROW_BF16 = TrellisFormat("stq2_5_row_bf16", 40)
 STQ3_ROW_BF16 = TrellisFormat("stq3_row_bf16", 48)
 STQ4_ROW_BF16 = TrellisFormat("stq4_row_bf16", 64)
+NF3_G128_FP16 = CodeRowFormat("nf3_g128_fp16", 12, 128)
+NF4_G128_FP16 = CodeRowFormat("nf4_g128_fp16", 16, 128)
+NF5_G64_FP16 = CodeRowFormat("nf5_g64_fp16", 20, 64)
+TCQ1_ROW_FP16 = CodeRowFormat("tcq1_row_fp16", 4)
+TCQ1_25_ROW_FP16 = CodeRowFormat("tcq1_25_row_fp16", 5)
+TCQ1_5_ROW_FP16 = CodeRowFormat("tcq1_5_row_fp16", 6)
+TCQ1_75_ROW_FP16 = CodeRowFormat("tcq1_75_row_fp16", 7)
+TCQ2_ROW_FP16 = CodeRowFormat("tcq2_row_fp16", 8)
 
 
 DIRECT_FORMATS = MappingProxyType(
@@ -278,6 +311,22 @@ TRELLIS_FORMATS = MappingProxyType(
     {item.name: item for item in (STQ1_5_ROW_BF16, STQ1_75_ROW_BF16, STQ2_ROW_BF16,
                                   STQ2_5_ROW_BF16, STQ3_ROW_BF16, STQ4_ROW_BF16)}
 )
+# The columns of one trellis of the tcq*_row_fp16 formats.
+TCQ_COLUMNS = 576
+CODE_ROW_FORMATS = MappingProxyType(
+    {item.name: item for item in (NF3_G128_FP16, NF4_G128_FP16, NF5_G64_FP16, TCQ1_ROW_FP16,
+                                  TCQ1_25_ROW_FP16, TCQ1_5_ROW_FP16, TCQ1_75_ROW_FP16,
+                                  TCQ2_ROW_FP16)}
+)
+# The positive centroids of the nf formats by bits, FP32, ascending; the negative ones mirror them.
+NF_CENTROIDS = MappingProxyType(
+    {
+        3: (0.2450942, 0.7560053, 1.3439093, 2.1519456),
+        4: (0.128395, 0.3880483, 0.6567591, 0.9423405, 1.2562312, 1.6180464, 2.0690172, 2.7325895),
+        5: (0.0659805, 0.1983227, 0.3318240, 0.4673115, 0.6057003, 0.7480425, 0.8955948, 1.0499164,
+            1.2130193, 1.3876137, 1.5775354, 1.7885486, 2.0300245, 2.3189867, 2.6922829, 3.2617583),
+    }
+)
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -287,6 +336,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **GGUF_FORMATS,
         **ROW_BLOCK_FORMATS,
         **TRELLIS_FORMATS,
+        **CODE_ROW_FORMATS,
     }
 )
 
