@@ -80,15 +80,20 @@ struct Buffer {
 };
 
 std::vector<B> words_for(int rows, int cols) {
+    if (rows <= 0 || cols <= 0 || cols % 256 != 0) {
+        throw std::invalid_argument("test fixture requires whole 256-value C12 blocks");
+    }
     std::vector<B> words(std::size_t(rows) * cols);
     for (int row = 0; row < rows; ++row) {
         for (int col = 0; col < cols; ++col) {
-            const float value = ((row * 13 + col * 7) % 9 - 4) * 0.25F;
+            float value = ((row * 13 + col * 7) % 9 - 4) * 0.25F;
+            // C12 permits at most seven exceptions below a block's base. Keep the other rows
+            // free of zeros; the first row below supplies an entirely zero, valid C12 block.
+            if (value == 0.0F && row != 0) { value = 0.25F; }
             words[std::int64_t(row) * cols + col] = __float2bfloat16_rn(value);
         }
     }
-    // Exercise a completely zero T2 group as well as signed and threshold groups.
-    std::fill_n(words.begin(), 128, B(0.0F));
+    std::fill_n(words.begin(), cols, B(0.0F));
     return words;
 }
 
@@ -181,6 +186,7 @@ std::uint8_t mxfp8_code(float value) {
 
 void run_case(const std::vector<B>& words, const std::vector<B>& hidden, int rows, int cols,
               int columns, int form, const Reference& expected) {
+    if (form < 0 || form > 2) { throw std::invalid_argument("unsupported verify head test form"); }
     const std::size_t values = std::size_t(rows) * cols;
     Buffer plain(values * sizeof(B));
     plain.upload(words.data());
@@ -264,7 +270,8 @@ void selection_case() {
     }
 }
 
-void invalid_case(const std::vector<B>& words, const std::vector<B>& hidden) {
+void invalid_case(const std::vector<B>& words, const std::vector<B>& hidden,
+                  const Reference& expected) {
     constexpr int rows = 128, cols = 256, columns = 2;
     const std::size_t values = std::size_t(rows) * cols;
     Buffer plain(values * sizeof(B)), codes(values / 4), scales(values / 128 * sizeof(std::uint16_t));
@@ -291,10 +298,22 @@ void invalid_case(const std::vector<B>& words, const std::vector<B>& hidden) {
     check(refused, "column capacity was not refused");
     refused = false;
     try {
+        const Matrix ambiguous{plain.p, true, std::int64_t(values), plain.p};
+        fused_verify(ambiguous, rows, cols, static_cast<const B*>(hidden_device.p), columns, work,
+                     static_cast<B*>(logits.p), nullptr);
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "ambiguous encoded head was not refused");
+    refused = false;
+    try {
         quantize_t2(static_cast<const B*>(plain.p), rows, 100,
                     static_cast<std::uint8_t*>(codes.p), static_cast<std::uint16_t*>(scales.p), nullptr);
     } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "invalid T2 width was not refused");
+    refused = false;
+    try {
+        run_case(words, hidden, rows, cols, columns, 3, expected);
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "unsupported head form was not refused");
 }
 
 } // namespace
@@ -310,6 +329,9 @@ int main(int argc, char** argv) {
             const auto words = words_for(rows, cols);
             const auto hidden = hidden_for(columns, cols);
             const auto expected = reference(words, hidden, rows, cols, columns);
+            std::vector<std::uint16_t> bits(words.size());
+            std::memcpy(bits.data(), words.data(), words.size() * sizeof(B));
+            (void)ninfer::test::encode_coded_bf16(bits, 256);
             check(expected.logits.size() == std::size_t(rows) * columns,
                   "host reference output shape");
             check(expected.approximate[0] == 0.0F, "zero T2 group in host reference");
@@ -326,7 +348,7 @@ int main(int argc, char** argv) {
         const auto expected = reference(words, hidden, rows, cols, columns);
         for (int form = 0; form < 3; ++form) { run_case(words, hidden, rows, cols, columns, form, expected); }
         selection_case();
-        invalid_case(words, hidden);
+        invalid_case(words, hidden, expected);
         std::puts("PASS Mistral 5 fused verify head");
         return 0;
     } catch (const std::exception& error) {

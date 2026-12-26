@@ -262,6 +262,9 @@ void fused_verify(const Matrix& exact, int rows, int cols, const B* hidden, int 
     require(rows > 0 && cols > 0 && cols % 256 == 0 && cols % 128 == 0 &&
                 exact.values == std::int64_t(rows) * cols,
             "invalid exact head geometry");
+    require(!(exact.coded && exact.scales), "head cannot be both C12 and MXFP8");
+    require(!exact.coded || cols % 256 == 0, "C12 head requires 256-value blocks");
+    require(!exact.scales || cols % 32 == 0, "MXFP8 head requires 32-value groups");
     require(columns > 0 && columns <= work.capacity, "verification column capacity exceeded");
 
     const dim3 approximate_grid((rows + kWarps - 1) / kWarps, static_cast<unsigned>(columns));
