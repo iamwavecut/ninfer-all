@@ -486,7 +486,7 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. Several
+  round, at most 7; by default 3 of a copy, 7 while a single request's copies are accepted whole, and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. Several
   requests [share a round](#drafts-by-context-lookup) of at most eight rows. The
   releases' DFly2 drafters (`dfly_layers`), the multi-token-prediction block of some GGUFs and the
   vision encoder are not read, so images are refused.
