@@ -1,11 +1,13 @@
 #include "models/mistral5/pipeline_graph.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -114,6 +116,61 @@ int main() {
     }
     check(prompt_failed, "the injected prompt failure reaches the caller");
     check(!rank_zero && !rank_one, "an exception restores both ranks' prompt modes");
+
+    {
+        using ninfer::models::mistral5::PipelineCallGate;
+        PipelineCallGate gate;
+        constexpr int thread_count = 4;
+        constexpr int rounds       = 16;
+        std::atomic<int> active{0};
+        std::atomic<bool> overlapped{false};
+        std::atomic<std::size_t> event_count{0};
+        std::vector<std::thread> threads;
+        for (int thread = 0; thread < thread_count; ++thread) {
+            threads.emplace_back([&] {
+                for (int round = 0; round < rounds; ++round) {
+                    gate.run([&] {
+                        if (active.fetch_add(1) != 0) { overlapped.store(true); }
+                        std::this_thread::yield();
+                        std::vector<Event> local_events;
+                        FakeLink forward{"forward", &local_events, {}};
+                        FakeLink backward{"backward", &local_events, {}};
+                        const auto from = reinterpret_cast<cudaStream_t>(std::uintptr_t{0x3000});
+                        const auto to   = reinterpret_cast<cudaStream_t>(std::uintptr_t{0x4000});
+                        launch_pipeline_graphs(
+                            forward, backward, from, to, 0,
+                            [&] { local_events.push_back({"forward.graph", 0, from}); },
+                            [&] { local_events.push_back({"middle.graph", 0, to}); },
+                            [&] { local_events.push_back({"head.graph", 0, from}); });
+                        event_count.fetch_add(local_events.size());
+                        active.fetch_sub(1);
+                    });
+                }
+            });
+        }
+        for (auto& thread : threads) { thread.join(); }
+        check(!overlapped.load(), "the pipeline call gate serializes concurrent graph launches");
+        check(event_count.load() == std::size_t(thread_count * rounds * 10),
+              "every serialized graph launch preserves all fence halves");
+
+        int nested = 0;
+        gate.run([&] {
+            ++nested;
+            gate.run([&] { ++nested; });
+        });
+        check(nested == 2, "the gate permits nested Executor calls");
+
+        bool gate_error = false;
+        try {
+            gate.run([]() -> void { throw std::runtime_error("injected gate failure"); });
+        } catch (const std::runtime_error&) {
+            gate_error = true;
+        }
+        check(gate_error, "a callback error reaches the pipeline call gate caller");
+        bool reused = false;
+        gate.run([&] { reused = true; });
+        check(reused, "an exception releases the pipeline call gate");
+    }
 
     if (failures) { return 1; }
     std::cout << "Mistral 5 PP2 graph fence checks passed\n";

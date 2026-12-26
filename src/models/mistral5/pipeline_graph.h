@@ -3,9 +3,26 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <mutex>
 #include <utility>
 
 namespace ninfer::models::mistral5 {
+
+// Serialize complete calls that share PP2's rank-local workspaces and StageLink slots. The mutex
+// is recursive because high-level Executor methods call other public Executor methods while the
+// outer call still holds the gate (for example memory() calls rank_memory()). The caller keeps the
+// gate through the stream drains; PP2's one-slot links are therefore sufficient.
+class PipelineCallGate {
+public:
+    template <class F>
+    decltype(auto) run(F&& f) const {
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
+        return std::forward<F>(f)();
+    }
+
+private:
+    mutable std::recursive_mutex mutex_;
+};
 
 // Prompt mode is host-side, rank-local state.  A pipeline pass sets it on both ranks, and the
 // scope restores the previous value on every exit so a failed prompt cannot leave a later decode

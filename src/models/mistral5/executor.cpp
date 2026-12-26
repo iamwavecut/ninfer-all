@@ -209,6 +209,10 @@ struct Core {
     // Pipeline ranks borrow a rank-local model view, so sequence and workspace allocations contain
     // only the layers and state owned by that rank.
     std::unique_ptr<Core> next;
+    // Every public Executor call passes through this gate. In PP2 it protects the shared
+    // rank-local workspaces and the single StageLink slot in each direction until both streams
+    // have drained in finish_pipeline_call().
+    PipelineCallGate pipeline_calls;
     std::unique_ptr<StageLink> forward_link, backward_link;
     DeviceBuffer stage_input;
     // Routed experts a token: the trained ten, or --experts-per-token's.
@@ -3129,8 +3133,10 @@ struct Executor::Impl {
     decltype(auto) operator()(F&& f) const {
         return std::visit(
             [&](const auto& p) -> decltype(auto) {
-                RankBinding bind(p->device, p->rank);
-                return f(*p);
+                return p->pipeline_calls.run([&]() -> decltype(auto) {
+                    RankBinding bind(p->device, p->rank);
+                    return f(*p);
+                });
             },
             core);
     }
@@ -3621,11 +3627,15 @@ void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std
 }
 
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
-    score_chunks(input, std::min(kMaxLogitRows, options().prefill_chunk), {&take, first},
-                 [&](Tokens part, std::uint32_t rows) {
-                     forward(slot, part, rows);
-                     return rows ? logits(rows) : Tensor{};
-                 });
+    // forward() and logits() nest inside this operation; the recursive gate keeps PP2's complete
+    // scoring call serialized with generation calls.
+    (*impl_)([&](auto&) {
+        score_chunks(input, std::min(kMaxLogitRows, options().prefill_chunk), {&take, first},
+                     [&](Tokens part, std::uint32_t rows) {
+                         forward(slot, part, rows);
+                         return rows ? logits(rows) : Tensor{};
+                     });
+    });
 }
 
 void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices lengths) {
@@ -3644,8 +3654,10 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
 
 void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens input,
                                        Indices lengths) {
-    forward(slot, prompt, 0);
-    forward_branches(slot, input, lengths);
+    (*impl_)([&](auto&) {
+        forward(slot, prompt, 0);
+        forward_branches(slot, input, lengths);
+    });
 }
 
 void Executor::forward_pieces(std::span<const Piece> pieces) {
