@@ -1,10 +1,10 @@
 # Tencent Hy4-Flash
 
-NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 125B total / 13B active parameters, 42
-layers) as an explicit model family (`src/models/hy4_flash`, `src/runtime/engine/hy4_flash_core`)
-converted directly from community GGUF releases with their ggml block formats kept as stored.
-Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with other weights and
-uses the same family ([Hy4.1-flash](#hy41-flash)).
+NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 42 layers, 220B parameters with the 64B of its
+Engram table, about 12B active per token) as an explicit model family (`src/models/hy4_flash`,
+`src/runtime/engine/hy4_flash_core`) converted directly from community GGUF releases with their ggml block
+formats kept as stored. Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with
+other weights and uses the same family ([Hy4.1-flash](#hy41-flash)).
 
 Hy4-Flash uses the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families). Before
 its first prefill step a request can reuse a longer prefix that another request just stored.
@@ -279,10 +279,13 @@ Prompt attention and the ranking of the experts have become faster since this ru
 
 ### Hy4.1-flash with STQ experts
 
-An OrbitQuant calibration of Hy4.1-flash, which is not published, gives every expert 1.5, 1.75, 2, 2.5 or
-3 bits within the size of 2 bits for all, 37.3 GB. The other matrices and the table are those of Xylolabs'
-`IQ2_M`, whose own experts are `IQ2_S` and `IQ3_S` blocks. Measured on RTX 4090 cards (450 W, PCIe 4.0
-x16, driver 610.57.04, CUDA 13.4) with two EPYC 7742 and 1,007 GB of RAM, December 26, 2026.
+The published [Hy4.1-flash OrbitQuant
+STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact
+([recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#hy41-flash)) gives every expert 1.5,
+1.75, 2, 2.5 or 3 bits within the size of 2 bits for all, 37.3 GB. The other matrices and the table are
+those of Xylolabs' `IQ2_M`, whose own experts are `IQ2_S` and `IQ3_S` blocks. Measured on RTX 4090 cards
+(450 W, PCIe 4.0 x16, driver 610.57.04, CUDA 13.4) with two EPYC 7742 and 1,007 GB of RAM, December 26,
+2026.
 
 The loss over 95 answers that the original model wrote (130,077 tokens, at most 2,048 a row), in nats a
 token, and how often the most likely token is the original's:
@@ -310,8 +313,9 @@ keeps the experts in host memory (`--expert-residency host`), two divide them (`
 | 2 | 4,089 | STQ, 1.5 to 3 bits | 1.9 s | 2,100 tok/s | 53.3 tok/s |
 | 2 | 63,989 | STQ, 1.5 to 3 bits | 23.5 s | 2,720 tok/s | 51.4 tok/s |
 
-The device cache of one card held 6,416 STQ experts in 9.2 GiB and 5,184 of the others in 8.9 GiB. Two
-cards run the prompt in chunks of 1,024 tokens; the other artifact does not fit on them.
+These one-card prompts ran chunk by chunk. The [prompt spans](#serving-and-placements) of later builds are
+not in the table. The device cache of one card held 6,416 STQ experts in 9.2 GiB and 5,184 of the others in
+8.9 GiB. Two cards run the prompt in chunks of 1,024 tokens; the other artifact does not fit on them.
 
 With the experts divided over two cards, in host memory and on disk, the model returned the same log
 probabilities for 18,672 prompt tokens, bit for bit. So it did for the 288 tokens of three greedy answers to
@@ -344,9 +348,9 @@ of 4,096 tokens, the Q2_K_M model, RTX 3090 (400 W), one run, December 25, 2026:
 
 Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
-- **Reasoning:** `<think:opensource>` / `</think:opensource>`, with `reasoning_effort=no_think`
-  (or `enable_thinking: false` / `reasoning_effort=off`) disabling reasoning through the official
-  chat template.
+- **Reasoning:** `<think:opensource>` / `</think:opensource>`. `reasoning_effort` `none` or `off`, or
+  `enable_thinking: false`, turns it off; the engine passes the official chat template its own value
+  for that, `no_think`, which requests do not accept.
 - **Tool calls:** `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
   A forced `tool_choice` ends the generation prompt with the function's name, and
   `<arg_key:opensource>` where the function requires a parameter; a reply that makes another
