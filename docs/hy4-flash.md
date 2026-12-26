@@ -151,9 +151,9 @@ by the number of tokens (random weights, stock power limits, December 26, 2026).
 
 | Card | Experts | 1 | 4 | 8 | 32 | 128 | 512 | 2,048 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| GeForce GTX 1080 Ti, 250 W | IQ2_S, IQ3_S | 628 | 1,305 | 2,501 | 7,645 | 13,356 | 19,048 | 37,415 |
-|  | STQ, 1.5 to 3 bits | 3,555 | 13,084 | 23,929 | 63,364 | 127,429 | 159,487 | 247,285 |
-|  | STQ, 2 bits | 3,523 | 12,743 | 23,293 | 61,711 | 119,702 | 144,766 | 221,782 |
+| GeForce GTX 1080 Ti, 260 W | IQ2_S, IQ3_S | 582 | 1,218 | 2,308 | 8,054 | 13,966 | 19,018 | 36,482 |
+|  | STQ, 1.5 to 3 bits | 550 | 2,008 | 3,734 | 10,928 | 34,974 | 56,482 | 95,848 |
+|  | STQ, 2 bits | 522 | 1,922 | 3,577 | 10,566 | 25,559 | 40,580 | 71,400 |
 | Tesla V100-SXM2-32GB, 300 W | IQ2_S, IQ3_S | 104 | 398 | 800 | 9,806 | 17,096 | 20,966 | 21,260 |
 |  | STQ, 1.5 to 3 bits | 178 | 606 | 1,129 | 3,451 | 8,223 | 13,208 | 25,487 |
 |  | STQ, 2 bits | 178 | 587 | 1,074 | 3,324 | 8,234 | 13,264 | 25,596 |
@@ -177,11 +177,11 @@ by the number of tokens (random weights, stock power limits, December 26, 2026).
 |  | STQ, 2 bits | 32 | 115 | 257 | 798 | 1,534 | 1,830 | 2,860 |
 
 At 128 tokens and fewer STQ rows mostly take longer than IQ blocks: 1.7 times as long for one token on a
-Tesla V100, 1.4 times at 128 tokens on an RTX 4090. At 512 tokens they are faster on the V100, the
-RTX 2080 Ti and the RTX 3090, and at 2,048 tokens on every card from the RTX 2080 Ti on, while the V100
-takes 20 % longer there. On a GTX 1080 Ti they take 6 to 10 times as long: decoding them takes FP16
-instructions, which GTX 10 cards run at 1/64 of the FP32 rate. Experts of 2 bits alone take from 14 % less to
-5 % more time than those of several widths.
+Tesla V100, 1.4 times at 128 tokens on an RTX 4090. At 512 tokens they are faster on the V100, the RTX 2080
+Ti and the RTX 3090, and at 2,048 tokens on every card from the RTX 2080 Ti on, while the V100 takes 20 %
+longer there. On a GTX 1080 Ti they take 5 % less time for one token and up to 3 times as long beyond, most
+at 512 tokens. Experts of 2 bits alone take from 14 % less to 5 % more time than those of several widths,
+and up to 28 % less on the GTX 1080 Ti.
 
 STQ experts gain where the bus carries most misses and lose where the CPU computes them. On an RTX 4060 Ti
 (PCIe 3.0 x4) with a six-core Ryzen 5 5600G, a decode step of a random three-layer model at 2 bits took

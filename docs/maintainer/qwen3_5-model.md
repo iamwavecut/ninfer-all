@@ -422,18 +422,17 @@ The kernels round the values `v` of the tiles to INT8. OrbitQuant's CPU layers m
 unrounded values, so a column of their output differs from the engine's by up to 1.3 % of its norm (13
 projections of two Qwen3.8-27B layers at 2, 3 and 4 bits).
 
-Time of the four products of one GDN layer of Qwen3.8-27B (input projection, mixer output, FFN gate
-and up, FFN down) by the columns of the call, in microseconds, the mean of two runs (one on the GTX
-1080 Ti) with the weights read from device memory. The packages have one rotation round and INT8
-activations; Q4_0 is the GGUF format with the routes of each card's built-in profile. Every card ran at
-its default power limit:
+Time of the four products of one GDN layer of Qwen3.8-27B (input projection, mixer output, FFN gate and
+up, FFN down) by the columns of the call, in microseconds, the mean of two runs with the weights read
+from device memory. The packages have one rotation round and INT8 activations; Q4_0 is the GGUF format
+with the routes of each card's built-in profile. Every card ran at its default power limit:
 
 | Card | Weights | 1 | 4 | 8 | 32 | 128 | 512 | 2,048 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| GeForce GTX 1080 Ti, 250 W | Q4_0 | 2,110 | 3,689 | 5,054 | 2,126 | 6,527 | 25,334 | 100,197 |
-|  | STQ 4 bits | 12,186 | 12,155 | 12,159 | 12,357 | 48,076 | 188,829 | 755,244 |
-|  | STQ 3 bits | 12,174 | 12,161 | 12,167 | 12,408 | 48,139 | 189,066 | 756,224 |
-|  | STQ 2 bits | 12,165 | 13,080 | 13,079 | 12,434 | 48,123 | 188,999 | 755,999 |
+| GeForce GTX 1080 Ti, 260 W | Q4_0 | 2,430 | 3,367 | 4,750 | 2,056 | 6,337 | 24,238 | 96,124 |
+|  | STQ 4 bits | 1,080 | 1,321 | 1,379 | 2,793 | 6,092 | 22,796 | 90,454 |
+|  | STQ 3 bits | 1,096 | 1,360 | 1,397 | 2,798 | 6,158 | 22,867 | 91,041 |
+|  | STQ 2 bits | 1,221 | 1,443 | 1,495 | 2,857 | 6,234 | 23,542 | 93,592 |
 | Tesla V100 SXM2, 300 W | Q4_0 | 301 | 397 | 665 | 1,170 | 6,981 | 9,328 | 23,862 |
 |  | STQ 4 bits | 400 | 518 | 523 | 1,056 | 2,184 | 8,132 | 32,656 |
 |  | STQ 3 bits | 399 | 521 | 525 | 1,149 | 2,144 | 8,074 | 32,376 |
@@ -466,10 +465,11 @@ its default power limit:
 The tiles take fewer bytes than Q4_0 blocks and more arithmetic to read. At 2 bits they take less time
 than Q4_0 at nearly every width on Ada and Blackwell cards, and half of it for one column on the RTX
 4060 Ti, whose memory is the slowest for its arithmetic. At 4 bits calls of up to 4 columns take from
-9 % less (RTX 4060 Ti) to 10 % more time (RTX 2080 Ti and 3090). At 512 columns every card from Volta
-on is faster with STQ, by 13 to 30 %. The Tesla V100 takes a third longer than with Q4_0 for one column
-at 3 and 4 bits and at 2,048 columns, where Q4_0 runs through cuBLAS. The GTX 1080 Ti takes the same
-time from 1 to 32 columns, 2.4 to 5.9 times that of Q4_0, and 7.4 to 7.6 times beyond.
+9 % less (RTX 4060 Ti) to 10 % more time (RTX 2080 Ti and 3090) from Turing on. At 512 columns every card
+from Volta on is faster with STQ, by 13 to 30 %. The Tesla V100 takes a third longer than with Q4_0 for
+one column at 3 and 4 bits and at 2,048 columns, where Q4_0 runs through cuBLAS. The GTX 1080 Ti takes
+at most half the time of Q4_0 for up to 8 columns, 36 to 39 % more at 32 and 2 to 6 % less from 128 on.
+It decodes the tiles in FP32, because GTX 10 cards run FP16 instructions at 1/64 of that rate.
 
 The tables of one basis are uploaded once for all matrices that share it, and once to each further
 device whose layers read them. A tensor-parallel rank can hold rows of an STQ matrix, not columns, so

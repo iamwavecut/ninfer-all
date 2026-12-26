@@ -232,8 +232,9 @@ struct Octets {
   }
 };
 
-// kOctets * 8 rows of the blocks of interleave_kernel, for GPUs without tensor cores for INT8.
-template <int kOctets>
+// kOctets * 8 rows of the blocks of interleave_kernel, for GPUs without tensor cores for INT8. The
+// rows of an octet from kOctetRows on are absent.
+template <int kOctets, int kOctetRows = kOctet>
 struct DotOctets {
   static constexpr int kRows = kOctets * kOctet, kSums = kRows * 2, kLanes = 8;
   static constexpr int kBlocks = 2;
@@ -250,28 +251,45 @@ struct DotOctets {
     blocks += lane % 4;
   }
   __device__ __forceinline__ void load(int group) { at = blocks + std::size_t(group) * 32; }
-  __device__ __forceinline__ void multiply(int (&sums)[kSums],
-                                           const uint2 (&codes)[kGroupTiles]) const {
+  template <int kBands>
+  __device__ __forceinline__ void multiply_bands(int (&sums)[kBands][kSums],
+                                                 const uint2 (&codes)[kBands][kGroupTiles]) const {
 #pragma unroll
     for (int o = 0; o < kOctets; ++o) {
       if (o >= octets) break;
 #pragma unroll
-      for (int r = 0; r < kOctet; ++r) {
+      for (int r = 0; r < kOctetRows; ++r) {
         const uint4 values = at[std::size_t(o) * groups * 32 + r * 4];
-        int* sum = &sums[(o * kOctet + r) * 2];
 #pragma unroll
-        for (int i = 0; i < kGroupTiles; ++i) {
-          sum[0] = dot4(int(part_of(values, i)), int(codes[i].x), sum[0]);
-          sum[1] = dot4(int(part_of(values, i)), int(codes[i].y), sum[1]);
+        for (int b = 0; b < kBands; ++b) {
+          int* sum = &sums[b][(o * kOctet + r) * 2];
+#pragma unroll
+          for (int i = 0; i < kGroupTiles; ++i) {
+            sum[0] = dot4(int(part_of(values, i)), int(codes[b][i].x), sum[0]);
+            sum[1] = dot4(int(part_of(values, i)), int(codes[b][i].y), sum[1]);
+          }
         }
       }
     }
+  }
+  __device__ __forceinline__ void multiply(int (&sums)[kSums],
+                                           const uint2 (&codes)[kGroupTiles]) const {
+    multiply_bands<1>(reinterpret_cast<int(&)[1][kSums]>(sums),
+                      reinterpret_cast<const uint2(&)[1][kGroupTiles]>(codes));
   }
   __device__ __forceinline__ static void finish(const Epilogue& epilogue, int first_row, int band,
                                                 int i, int lane, int sum) {
     epilogue(first_row + i / 2, band * kTile + i % 2 * 8 + lane, sum);
   }
 };
+
+// Kernels that no GPU from Volta on runs have an empty body in the code for these GPUs.
+template <class Inputs>
+inline constexpr bool kOnlyPascal = false;
+template <>
+inline constexpr bool kOnlyPascal<DotOctets<2>> = true;
+template <>
+inline constexpr bool kOnlyPascal<DotOctets<1, kOctet / 2>> = true;
 
 template <int kBits, bool kWarpWindow>
 struct Decoder {
@@ -290,6 +308,9 @@ template <int kBits, int kBands, class Inputs>
 __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
     tiles_kernel(const void* __restrict__ x, Tiles tiles, int first_row, int band_warps,
                  Epilogue epilogue) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  if constexpr (kOnlyPascal<Inputs>) return;
+#endif
   constexpr int kSums = Inputs::kSums, kLanes = Inputs::kLanes, kMaxBandWarps = 4 / kBands;
   __shared__ int total[kMaxBandWarps * kBands * kSums][kLanes];
   const int thread = threadIdx.x, lane = thread % 32, warp = thread / 32;
@@ -312,11 +333,16 @@ __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
   int sums[kBands][kSums] = {};
   for (int g = part; g < groups; g += parts) {
     uint2 codes[kBands][kGroupTiles];
+    std::int64_t at = 0;
 #pragma unroll
     for (int i = 0; i < kGroupTiles; ++i) {
       // The inputs past the last tile are zero.
       const int column = g * kGroupTiles + i;
-      const std::int64_t at = (column < last ? column : last) * tiles.column_words;
+      if (kPascalCode && i > 0) {  // 64-bit products take many instructions there
+        if (column <= last) at += tiles.column_words;
+      } else {
+        at = (column < last ? column : last) * tiles.column_words;
+      }
 #pragma unroll
       for (int b = 0; b < kBands; ++b) codes[b][i] = window.words(bands[b] + at);
     }
@@ -344,6 +370,78 @@ __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
       Inputs::finish(epilogue, first_row, band, at % kSums, i % kLanes, total[at][i % kLanes]);
     }
   }
+}
+
+// The product for many rows of the blocks of interleave_kernel on GPUs of compute
+// capability 6.1, where decoding a tile and reading the activations take more time than the
+// products. A warp multiplies 8 rows by 64 outputs,
+// so that it reads the activations once for four bands. While a block multiplies one chunk of 64
+// inputs it decodes the tiles of the next one into shared memory, once for its kWarps * 8 rows. The
+// grid is [bands, rows].
+template <int kBits, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32, 16 / kWarps)
+    pascal_product_kernel(const void* __restrict__ x, Tiles tiles, Epilogue epilogue) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 610
+  using Inputs = DotOctets<1>;
+  constexpr int kBands = 4, kSums = Inputs::kSums, kLanes = Inputs::kLanes;
+  constexpr int kTiles = kBands * kGroupTiles, kOwnTiles = kTiles / kWarps;
+  __shared__ uint2 codes[2][kTiles][32];
+  __shared__ int total[kWarps][kBands * kSums][kLanes];
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, first_band = blockIdx.x * kBands;
+  const int first_row = (blockIdx.y * kWarps + warp) * Inputs::kRows;
+  const int chunks = (tiles.columns + kGroupTiles - 1) / kGroupTiles;
+  const LaneWindow<kBits> window(lane);
+  Inputs inputs(x, tiles, first_row, epilogue.rows, lane);
+
+  uint2 words[kOwnTiles];
+  const auto fetch = [&](int chunk) {
+#pragma unroll
+    for (int j = 0; j < kOwnTiles; ++j) {
+      const int at = warp + j * kWarps, band = first_band + at / kGroupTiles;
+      const int column = chunk * kGroupTiles + at % kGroupTiles;
+      // The inputs past the last tile are zero, whatever the codes for them.
+      if (band < tiles.bands && column < tiles.columns) {
+        words[j] = window.words(tiles.at(band, column));
+      }
+    }
+  };
+  const auto decode = [&](int chunk) {
+#pragma unroll
+    for (int j = 0; j < kOwnTiles; ++j) {
+      codes[chunk % 2][warp + j * kWarps][lane] = window.codes(words[j]);
+    }
+  };
+  int sums[kBands][kSums] = {};
+  fetch(0);
+  decode(0);
+  fetch(1);
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    __syncthreads();
+    decode(chunk + 1);
+    fetch(chunk + 2);
+    uint2 tile_codes[kBands][kGroupTiles];
+#pragma unroll
+    for (int i = 0; i < kTiles; ++i) {
+      tile_codes[i / kGroupTiles][i % kGroupTiles] = codes[chunk % 2][i][lane];
+    }
+    inputs.load(chunk);
+    inputs.multiply_bands(sums, tile_codes);
+  }
+#pragma unroll
+  for (int i = 0; i < kBands * kSums; ++i) {
+    int sum = sums[i / kSums][i % kSums];
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    if (lane % 4 == 0) total[warp][i][lane / 4] = sum;
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int i = lane; i < kBands * kSums * kLanes; i += 32) {
+    const int at = i / kLanes, band = first_band + at / kSums;
+    if (band >= tiles.bands) break;
+    Inputs::finish(epilogue, first_row, band, at % kSums, i % kLanes, total[warp][at][i % kLanes]);
+  }
+#endif
 }
 
 __device__ __forceinline__ void copy_async(uint4* to, const uint4* from) {
