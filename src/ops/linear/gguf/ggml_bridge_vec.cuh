@@ -3978,13 +3978,8 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
             vec::launch_columns<type, false, Cooperative>(args.job[0], columns, stream);
         }
     };
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
         if (vec::cooperative_loads<type>(std::min(columns, 8))) {
-            return launch.template operator()<true>();
-        }
-    }
-    if constexpr (type == GGML_TYPE_Q5_K) {
-        if (!fused && vec::cooperative_loads<type>(std::min(columns, 8))) {
             return launch.template operator()<true>();
         }
     }

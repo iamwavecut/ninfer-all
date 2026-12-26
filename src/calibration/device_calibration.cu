@@ -961,10 +961,8 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                     fused_output.p, static_cast<std::size_t>(17408) * tokens};
             },
             {}, false, ptq};
-        // A dense model runs both forms under one route, so their summed time decides. The fused
-        // Q5_K product does not read its key.
-        auto bands = q5 ? sweep(family, timer, options)
-                        : sweep_together({&family, &fused_family}, timer, options);
+        // A dense model runs both forms under one route, so their summed time decides.
+        auto bands = sweep_together({&family, &fused_family}, timer, options);
         if (!bands.empty()) {
             profile.routes[family.key] = std::move(bands);
             ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
