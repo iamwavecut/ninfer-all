@@ -313,8 +313,27 @@ keeps the experts in host memory (`--expert-residency host`), two divide them (`
 | 2 | 4,089 | STQ, 1.5 to 3 bits | 1.9 s | 2,100 tok/s | 53.3 tok/s |
 | 2 | 63,989 | STQ, 1.5 to 3 bits | 23.5 s | 2,720 tok/s | 51.4 tok/s |
 
-These one-card prompts ran chunk by chunk. The [prompt spans](#serving-and-placements) of later builds are
-not in the table. The device cache of one card held 6,416 STQ experts in 9.2 GiB and 5,184 of the others in
+These one-card prompts ran chunk by chunk, before [prompt spans](#serving-and-placements). Release
+2026-12-26.10 has them. Its `ninfer-serve` with the settings of the [launch
+files](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#hy41-flash), a 65,536-token context and the
+default drafts, on RTX 4090 cards (450 W, PCIe 4.0 x16, driver 595.99.02) with 23 threads of an EPYC 7402,
+one greedy request of up to 256 tokens a cell, one run:
+
+| Cards | Experts | Prompt | First token | Decode |
+|---:|---|---:|---:|---:|
+| 1 | `host` | 4,058 | 1.6 s | 33.9 tok/s |
+| 1 | `host` | 58,324 | 20.9 s | 31.1 tok/s |
+| 1 | `disk`, the file in the page cache | 4,058 | 2.5 s | 24.4 tok/s |
+| 1 | `disk`, the file in the page cache | 58,324 | 20.8 s | 23.7 tok/s |
+| 2 | divided | 4,058 | 1.4 s | 49.2 tok/s |
+| 2 | divided | 58,324 | 21.1 s | 46.7 tok/s |
+
+A file of 45 lines returned with one change decoded at 107 tok/s on one card with `host` and at 185 on two,
+against 50 on two without drafts. The process took 44 GiB of host memory with `host` and 9 GiB with `disk`.
+Six short requests, a tool call and the answer to its result among them, had the same greedy answers in all
+three placements, and on two cards also without drafts.
+
+In the first table the device cache of one card held 6,416 STQ experts in 9.2 GiB and 5,184 of the others in
 8.9 GiB. Two cards run the prompt in chunks of 1,024 tokens; the other artifact does not fit on them.
 
 With the experts divided over two cards, in host memory and on disk, the model returned the same log

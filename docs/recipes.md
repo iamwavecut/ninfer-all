@@ -691,9 +691,10 @@ ninfer-serve --config configs/hy4.1-flash-host.ini
 ninfer-serve --config configs/hy4.1-flash-two-gpus.ini
 ```
 
-On RTX 4090 cards one GPU decoded 35.9 tok/s after 4,089 tokens and two 53.3
-([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts)). With less RAM add
-`--expert-residency disk` to the first command.
+On RTX 4090 cards one GPU decoded 33.9 tok/s after 4,058 tokens and two 49.2
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts)). The first command takes 44 GiB
+of host memory in all. With less, add `--expert-residency disk`: 9 GiB and 24.4 tok/s with
+the file in the page cache.
 
 ## Inkling 2 Mini
 
