@@ -583,16 +583,23 @@ void pool() {
         } catch (const std::runtime_error&) { thrown = true; }
         require(thrown && late.load() == 32, "a failing side waits for every job");
     }
-    require(pool_cpu_count() >= 1 && pool_cpu_count() <= std::max(1U, usable_cpus() - 1),
-            "the default pool leaves a CPU to the rest of the process");
-    require(pool_cpu_count(16, 32, 32) == 16 && pool_cpu_count(128, 256, 61) == 30 &&
-                pool_cpu_count(64, 128, 30) == 15,
-            "cores with siblings get a thread each, as many as a quota's share of them");
-    require(pool_cpu_count(24, 24, 23) == 20 && pool_cpu_count(8, 8, 8) == 7 &&
-                pool_cpu_count(24, 32, 32) == 24,
+    require(pool_cpu_count() >= 1 && pool_cpu_count() <= std::max(1.0, usable_cpu_time() - 0.5),
+            "the default pool leaves CPU time to the rest of the process");
+    require(pool_cpu_count(16, 32, 32) == 16 && pool_cpu_count(6, 12, 12) == 6 &&
+                pool_cpu_count(128, 256, 256) == 128,
+            "cores with siblings get a thread each");
+    require(pool_cpu_count(6, 6, 2.88) == 2 && pool_cpu_count(6, 12, 5.76) == 4 &&
+                pool_cpu_count(16, 32, 10.24) == 8 && pool_cpu_count(64, 128, 30) == 24 &&
+                pool_cpu_count(128, 256, 61.44) == 30,
+            "a quota leaves an eighth and half a CPU, up to 24 threads or its share of the cores");
+    require(pool_cpu_count(6, 12, 5.76, 2) == 2 && pool_cpu_count(64, 128, 30, 4) == 15 &&
+                pool_cpu_count(16, 32, 32, 2) == 16,
+            "pools of several devices keep to the quota's share of the cores");
+    require(pool_cpu_count(24, 24, 24) == 21 && pool_cpu_count(24, 24, 23) == 19 &&
+                pool_cpu_count(8, 8, 8) == 7 && pool_cpu_count(24, 32, 32) == 24,
             "cores without siblings leave one CPU in eight");
     require(pool_cpu_count(1, 1, 1) == 1 && pool_cpu_count(1, 2, 2) == 1 &&
-                pool_cpu_count(2, 2, 2) == 1,
+                pool_cpu_count(2, 2, 2) == 1 && pool_cpu_count(8, 16, 1.5) == 1,
             "the smallest machines keep one thread");
     {
         using Split = std::vector<std::uint32_t>;
@@ -603,9 +610,9 @@ void pool() {
                     divide_pool_threads(1, 5) == Split{5},
                 "pools divide their threads as evenly as they go, the first pools first");
         for (std::uint32_t pools = 2; pools <= 8; ++pools) {
-            require(sum(shared_pool_threads(pools, 0)) == pool_cpu_count() &&
+            require(sum(shared_pool_threads(pools, 0)) == pool_cpu_count(pools) &&
                         shared_pool_threads(pools, 0).front() >= 1,
-                    "devices' pools together take one pool's default threads");
+                    "devices' pools together take the default threads of their count");
 #ifdef _WIN32
             const auto cores = std::uint32_t(physical_core_cpus().size());
             require(sum(shared_pool_threads(pools, 256)) == std::min(256U, cores),

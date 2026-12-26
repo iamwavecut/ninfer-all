@@ -1875,7 +1875,7 @@ struct Executor::Impl {
         }
         // The CPU's share of a call's missing experts, on every rank that copies them: under
         // expert parallelism each rank's delivery has a pool of its own on cores of its own, the
-        // pools dividing the threads one rank's pool takes alone (shared_pool_threads()); a rank
+        // pools dividing the threads of shared_pool_threads(); a rank
         // past them copies all its misses. Disk experts need the same read for CPU compute as for
         // copying. Only split them at an explicit share.
         std::vector<CpuExpertLayer> cpu_layers;

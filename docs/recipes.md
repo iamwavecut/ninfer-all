@@ -321,8 +321,8 @@ With 32,768 tokens of BF16 KV and experts in RAM the 8 GB card decoded the same 
 
 | GPU | Experts | Drafts | Cached | Chat | Code | An edit | A table |
 |---|---|---|---:|---:|---:|---:|---:|
-| RTX 3060 12 GB | RAM | MTP, by default | 7,056 MiB | 91.5 | 95.0 | 134.8 | 103.2 |
-| RTX 3060 12 GB | RAM | `--spec none` | 7,171 MiB | 66.4 | 69.5 | 57.6 | 65.5 |
+| RTX 3060 12 GB | RAM | MTP, by default | 7,056 MiB | 100.5 | 102.9 | 145.7 | 118.0 |
+| RTX 3060 12 GB | RAM | `--spec none` | 7,171 MiB | 74.2 | 76.6 | 65.0 | 69.8 |
 | RTX 3060 12 GB | disk | none, by default | 7,307 MiB | 59.8 | 61.8 | 55.6 | 57.5 |
 | RTX 3060 8 GB | RAM | MTP, by default | 2,950 MiB | 73.8 | 73.0 | 89.5 | 82.2 |
 | RTX 3060 8 GB | RAM | `--spec none` | 3,087 MiB | 55.6 | 56.0 | 47.0 | 55.0 |
@@ -331,9 +331,11 @@ With 32,768 tokens of BF16 KV and experts in RAM the 8 GB card decoded the same 
 - The [published layer formats](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts) and
   [block sizes](../src/core/qtype.h) give 11,548 MiB (11.28 GiB) for the routed experts.
   The host needs that much free RAM to pin all of them. Disk mode reads them as needed.
-- Both cards ran at 170 W on PCIe 3.0 x16 in rented containers with a CPU limit. Two threads of an
-  i7-4930K computed experts beside the 12 GB card, one thread of an i5-9600K beside the 8 GB card. A
-  computer without such a limit uses all its cores.
+- Both cards ran at 170 W on PCIe 3.0 x16 in rented containers with a CPU limit. With the experts in
+  RAM, four threads of an i7-4930K computed them beside the 12 GB card and one thread of an i5-9600K
+  beside the 8 GB card, where
+  [the default](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota)
+  is two. A computer without such a limit uses all its cores.
 - The disk rows had the model file in the page cache of 62 GB of RAM. A host with less RAM reads the
   drive and is slower.
 - A fixed `--expert-cache-mib 512` with `--spec none` decoded the same requests with experts in RAM at
