@@ -358,10 +358,27 @@ void test_engram_hasher() {
 
 } // namespace
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = hy4_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : tokens_of("plan" + std::string(kHy4ThinkClose) + "OK")) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    require(text == "planOK", "plain text: [" + text + "]");
+}
+
 int main() {
     try {
         test_hy4_tool_decoder();
         test_hy4_grammars();
+        test_plain_text();
         test_engram_hasher();
         std::cout << "hy4_flash_frontend_test: PASS\n";
     } catch (const std::exception& e) {

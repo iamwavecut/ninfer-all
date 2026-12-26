@@ -43,16 +43,6 @@ void tiles(const CpuRowsCall& call, ops::GgufCpuBackend backend) {
     cpu_tiles_scalar(call);
 }
 
-// The kernels here multiply FP32 values: where the processor has AVX-512, its sixteen lanes run
-// before the AVX2 kernels that the GGUF products' AVX-VNNI choice would give.
-ops::GgufCpuBackend chosen(ops::GgufCpuBackend backend) {
-    if (backend == ops::GgufCpuBackend::Automatic &&
-        ops::gguf_cpu_backend_available(ops::GgufCpuBackend::Avx512Vnni)) {
-        return ops::GgufCpuBackend::Avx512Vnni;
-    }
-    return ops::gguf_cpu_backend_selected(backend);
-}
-
 constexpr float kValues[16] = {0.F,  .5F,  1.F,  1.5F,  2.F,  3.F,  4.F,  6.F,
                                -0.F, -.5F, -1.F, -1.5F, -2.F, -3.F, -4.F, -6.F};
 
@@ -123,8 +113,8 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
 
 CpuExperts::CpuExperts(int latent, int width, int routes, bool tiled, std::vector<Formats> formats,
                        ops::GgufCpuBackend backend)
-    : latent_(latent), width_(width), routes_(routes), backend_(chosen(backend)),
-      blocks_backend_(ops::gguf_cpu_backend_selected(backend)), tiled_(tiled),
+    : latent_(latent), width_(width), routes_(routes),
+      backend_(ops::gguf_cpu_backend_selected(backend)), tiled_(tiled),
       formats_(std::move(formats)) {}
 
 bool CpuExperts::blocks(std::size_t layer) const {
@@ -182,7 +172,7 @@ ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
         Job& job            = jobs_[task.part];
         const ops::GgufCpuMatrix w{format.up, job.up, row_bytes(format.up, latent), width, latent};
         ops::gguf_cpu_rows(w, job.input, task.begin, task.end, job.rows.data(), std::size_t(width),
-                           blocks_backend_);
+                           backend_);
         for (std::size_t c = 0; c < job.pairs.size(); ++c) {
             const float* row = job.rows.data() + c * width;
             auto* out        = job.activated.data() + c * width;
@@ -204,7 +194,7 @@ ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
         const ops::GgufCpuMatrix w{format.down, job.down, row_bytes(format.down, width), latent,
                                    width};
         ops::gguf_cpu_rows(w, job.middle, task.begin, task.end, job.rows.data(),
-                           std::size_t(latent), blocks_backend_);
+                           std::size_t(latent), backend_);
         for (std::size_t c = 0; c < job.pairs.size(); ++c) {
             const float* row = job.rows.data() + c * latent;
             auto* out        = reinterpret_cast<std::uint16_t*>(work.products) +

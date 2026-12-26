@@ -1046,6 +1046,9 @@ std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decode
 
 class OutputSession::Impl {
 public:
+    // Whether every token is content, whatever the family's markers say.
+    static bool undivided(const OutputOptions& output) { return output.raw || output.plain_text; }
+
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, OutputOptions output,
          bool starts_in_reasoning, ThinkingControlOptions thinking,
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
@@ -1057,24 +1060,24 @@ public:
          std::shared_ptr<const fi::Hy4Markers> hy4_,
          std::shared_ptr<const fi::Mistral5Markers> mistral5_,
          std::shared_ptr<const fi::MuseMarkers> muse_, std::optional<fi::MuseBlock> muse_start)
-        : gemma(output.raw ? nullptr : std::move(gemma_)),
-          flint(output.raw ? nullptr : std::move(flint_)),
-          deepseek(output.raw ? nullptr : std::move(deepseek_)),
-          inkling(output.raw ? nullptr : std::move(inkling_)),
-          hy4(output.raw ? nullptr : std::move(hy4_)),
-          mistral5(output.raw ? nullptr : std::move(mistral5_)),
-          muse(output.raw ? nullptr : std::move(muse_)), tokenizer(std::move(tokenizer_)),
+        : gemma(undivided(output) ? nullptr : std::move(gemma_)),
+          flint(undivided(output) ? nullptr : std::move(flint_)),
+          deepseek(undivided(output) ? nullptr : std::move(deepseek_)),
+          inkling(undivided(output) ? nullptr : std::move(inkling_)),
+          hy4(undivided(output) ? nullptr : std::move(hy4_)),
+          mistral5(undivided(output) ? nullptr : std::move(mistral5_)),
+          muse(undivided(output) ? nullptr : std::move(muse_)), tokenizer(std::move(tokenizer_)),
           policy(std::move(policy_)), thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
-          split_reasoning(starts_in_reasoning && !output.raw),
+          split_reasoning(starts_in_reasoning && !undivided(output)),
           // Copied, not moved: the body still asks whether the request declared tools. Gemma's,
           // Flint's, DeepSeek's, Inkling's, Hy4's and Muse's calls go through their own decoders;
           // the Qwen decoder would seed its own opener for a forced call.
-          tool_call_output(output.raw || gemma || flint || deepseek || inkling || hy4 || muse
+          tool_call_output(undivided(output) || gemma || flint || deepseek || inkling || hy4 || muse
                                ? nullptr
                                : tool_call_output_,
                            output.tool_name_max_length) {
-        if (!output.raw) { tool_call_output_contract = tool_call_output_; }
+        if (!undivided(output)) { tool_call_output_contract = tool_call_output_; }
         if (muse) { state.muse_block = muse_start.value_or(fi::MuseBlock::Header); }
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
@@ -1149,7 +1152,7 @@ public:
                                        .close_tag  = fi::kMuseCallsClose,
                                        .open_slip  = fi::kMuseCallsOpenSlip,
                                        .close_slip = fi::kMuseCallsCloseSlip};
-        } else if (!output.raw && tool_call_output_ != nullptr) {
+        } else if (!undivided(output) && tool_call_output_ != nullptr) {
             qwen_tools_active = true;
             tool_guard = ToolCallGuard{.open_tag    = fi::kToolOpen,
                                        .close_tag   = fi::kToolClose,
