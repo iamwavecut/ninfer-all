@@ -187,6 +187,26 @@ int main() {
     }
     failures += check(within, "a prompt's steps must not charge more than its planned steps");
 
+    // A lone prompt's steps of several pieces: two at first, then as many as the time allows.
+    using ninfer::runtime::PromptStepPacing;
+    const auto seconds = [](double value) { return static_cast<std::uint64_t>(value * 1e9); };
+    PromptStepPacing steps(4096, 16384);
+    failures += check(steps.step_cap(16384) == 8192, "the first step takes two pieces");
+    failures += check(steps.step_cap(8192) == 0 && steps.step_cap(5000) == 0,
+                      "a step within the pieces is not cut");
+    steps.step_done(8192, seconds(3.0));
+    failures += check(steps.step_cap(16384) == 0, "a fast card takes the whole chunk");
+    steps.step_done(16384, seconds(9.0));
+    failures += check(steps.step_cap(16384) == 8192, "a slower step shortens the next");
+    steps.step_done(1000, seconds(5.0));
+    failures += check(steps.step_cap(16384) == 8192, "a step short of a piece changes nothing");
+    steps.step_done(8192, seconds(60.0));
+    failures += check(steps.step_cap(16384) == 4096, "a step keeps one piece at least");
+    PromptStepPacing whole(1024, 1024);
+    whole.step_done(1024, seconds(60.0));
+    failures += check(whole.step_cap(1024) == 0 && PromptStepPacing().step_cap(16384) == 0,
+                      "a chunk without pieces is never cut");
+
     if (failures == 0) { std::cout << "prefill pacing tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

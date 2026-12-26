@@ -62,8 +62,6 @@ private:
 // The compute capability of each rank's device as 10 * major + minor (89 for an RTX 4090), 0 when
 // a device cannot be queried, in rank order.
 [[nodiscard]] std::vector<int> rank_compute_capabilities(const DeviceContext& device);
-// The stored bytes of the text model's routed experts; 0 for a dense model.
-[[nodiscard]] std::uint64_t routed_expert_bytes(const artifact::Reader& reader);
 // Whether `--embedding-residency auto` may keep this artifact's token table in host memory: the
 // gather alone reads the table (the output head shares no stored object with it), nothing needs a
 // device copy (--embedding-q4/q6, a Vision overlay window), the driver is not WDDM (Windows and

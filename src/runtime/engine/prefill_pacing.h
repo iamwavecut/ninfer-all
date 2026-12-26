@@ -148,4 +148,39 @@ private:
     double correction_ = 1.0;
 };
 
+// How many pieces of a wide prompt chunk the next step takes while no other request generates. A
+// Program whose layers take a chunk in pieces (Program::prefill_batch_capacity below its chunk)
+// computes the same bits however many pieces a step holds: a wide step brings the experts of host
+// memory or files in once for all of them, a short one returns sooner to the boundary where a
+// cancellation or a new request is seen. A step grows while the last one's rate keeps it within
+// kStepTimeNs, so a card whose arithmetic takes longer than the experts' copies keeps short steps.
+class PromptStepPacing {
+public:
+    static constexpr double kStepTimeNs = 6e9;
+
+    PromptStepPacing() = default;
+
+    PromptStepPacing(std::uint32_t piece, std::uint32_t chunk) noexcept
+        : piece_(piece != 0 && piece < chunk ? piece : 0), pieces_(2) {}
+
+    // The tokens the next step may take, or 0 for the planned step.
+    [[nodiscard]] std::uint32_t step_cap(std::uint32_t planned) const noexcept {
+        return piece_ != 0 && planned / piece_ >= pieces_ && planned != pieces_ * piece_
+                   ? pieces_ * piece_
+                   : 0;
+    }
+
+    // Folds in one finished step of `tokens`. A step short of a piece says little of a whole one.
+    void step_done(std::uint64_t tokens, std::uint64_t elapsed_ns) noexcept {
+        if (piece_ == 0 || tokens < piece_ || elapsed_ns == 0) { return; }
+        const double fits = kStepTimeNs * static_cast<double>(tokens) /
+                            static_cast<double>(elapsed_ns) / static_cast<double>(piece_);
+        pieces_           = static_cast<std::uint32_t>(std::clamp(fits, 1.0, 1024.0));
+    }
+
+private:
+    std::uint32_t piece_  = 0;
+    std::uint32_t pieces_ = 0;
+};
+
 } // namespace ninfer::runtime
