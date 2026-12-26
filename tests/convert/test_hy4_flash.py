@@ -486,6 +486,14 @@ def test_orbitquant_experts_replace_the_ggufs(tmp_path: Path):
                                              reader.by_id)[0][0])
         assert shared.format == "gguf_q8_0"
 
+    # A recipe's change of a bank that lies in objects of several widths.
+    override = tmp_path / "override.py"
+    override.write_text("def edit(model, recipe, sources):\n"
+                        "    recipe.assign('text/layers/2/moe/gate_up', format='bf16')\n")
+    changed = subprocess.run([*cmd, "--override", f"{override}:edit"], cwd=root,
+                             capture_output=True, text=True)
+    assert changed.returncode != 0 and "objects of several formats" in changed.stderr
+
     # An expert in no list of the layer's widths.
     kept = pack / "experts-layer-02.safetensors"
     save_file({f"layers.2.{name}": value for name, value in layers[2].items()}

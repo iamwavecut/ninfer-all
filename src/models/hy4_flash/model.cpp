@@ -144,11 +144,24 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (options.expert_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument("expert parallelism needs one share per device rank");
         }
+        // STQ experts may differ in width, so a device's share is of each layer's bytes.
+        std::vector<std::vector<std::uint64_t>> bytes;
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            if (config.is_dense(i)) { continue; }
+            const std::string m = "text/layers/" + std::to_string(i) + "/moe/";
+            std::vector<std::string> banks{m + "down"};
+            if (split_expert_banks(binder, m)) {
+                banks.insert(banks.end(), {m + "gate", m + "up"});
+            } else {
+                banks.push_back(m + "gate_up");
+            }
+            bytes.push_back(expert_bytes(reader, banks, config.num_experts));
+        }
         owners = place_experts(config.num_experts, config.moe_layer_count(),
                                split_shares(config.num_experts,
                                             unit_positions(config.num_experts, 1),
                                             options.expert_split),
-                               options.expert_counts);
+                               options.expert_counts, bytes);
     } else if (!options.expert_counts.empty()) {
         throw std::invalid_argument("Hy4-Flash: expert placement requires --tensor-parallel");
     } else if (device.size() != 1) {

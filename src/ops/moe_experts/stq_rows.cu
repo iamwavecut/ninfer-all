@@ -330,7 +330,7 @@ __global__ void __launch_bounds__(kThreads)
     ninfer::pdl::arch_enter();
     if (int(blockIdx.y) >= *listed_count) { return; }
     __shared__ Inputs xs;
-    __shared__ BandCodes codes;
+    __shared__ __align__(16) BandCodes codes; // read as uint4
     const int e = listed[blockIdx.y] & 0xFFFF, tile = listed[blockIdx.y] >> 16;
     NINFER_STQ_WIDTH(shared_rows, c, e, tile, xs, codes)
 }

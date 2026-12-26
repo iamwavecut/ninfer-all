@@ -721,6 +721,14 @@ struct ExpertDelivery::Impl {
         while (bank_count > 1 && bank_count * physical(bank_bytes) + explicit_cache > available) {
             --bank_count;
         }
+        // A lent bank needs slots of the widest expert for half a layer (below), more than the
+        // packed experts of a layer whose sizes differ may take.
+        const auto lendable =
+            checked_mul((std::uint64_t(max_experts) + 1) / 2, slot_bytes);
+        if (options.lend_banks && lendable > bank_bytes &&
+            bank_count * physical(lendable) + explicit_cache <= available) {
+            bank_bytes = lendable;
+        }
         if (physical(bank_bytes) > available) {
             throw DeviceMemoryExhausted(short_of("a layer bank of the experts the cache lacks",
                                                  physical(bank_bytes), bank_room, options));

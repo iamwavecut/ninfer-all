@@ -1336,6 +1336,81 @@ int slot_pools(DeviceContext& device, bool mixed) {
     return failures ? 1 : 0;
 }
 
+// Lent banks where one of a layer's 64 experts takes 64 KiB and the others 16 KiB. Packed, a layer
+// fills 1,072 KiB, sixteen slots of the widest expert; a bank lent to narrow calls has room for half
+// of the layer's experts, and a call of every expert takes it back. Every pair reads its expert's
+// bytes.
+int lent_uneven(DeviceContext& device) {
+    constexpr int layer_count = 4, experts = 64;
+    const auto size = [](int expert) { return std::uint64_t(expert == 1 ? 65536 : 16384); };
+    std::vector<std::unique_ptr<PinnedHostBuffer>> sources;
+    std::vector<ExpertDeliveryLayer> layers(layer_count);
+    for (int l = 0; l < layer_count; ++l) {
+        auto& layer   = layers[std::size_t(l)];
+        layer.aliases = {{0, 0}};
+        sources.push_back(std::make_unique<PinnedHostBuffer>(std::size_t(63 * 16384 + 65536)));
+        auto* base = static_cast<std::byte*>(sources.back()->data());
+        auto* data = base;
+        for (int e = 0; e < experts; ++e) {
+            for (std::uint64_t at = 0; at < size(e); ++at) {
+                data[at] = std::byte(signature(l, e, 0, at));
+            }
+            layer.experts.push_back(
+                {ExpertBlob{.pinned        = data,
+                            .pinned_region = reinterpret_cast<std::uintptr_t>(base),
+                            .bytes         = size(e)}});
+            data += size(e);
+        }
+    }
+    ExpertDeliveryOptions options;
+    options.copy_kernel   = copy_kernel;
+    options.pair_capacity = experts;
+    options.cache_bytes   = 0;
+    ExpertDelivery delivery(device.rank(0), {}, layers, options);
+    DeviceBuffer ids(experts * 4), bad(8);
+    bad.fill();
+    const auto pass = [&](int count) {
+        std::vector<std::int32_t> routed(experts, -1);
+        for (int e = 0; e < count; ++e) { routed[std::size_t(e)] = e; }
+        ids.copy_from_host(routed.data(), ids.bytes);
+        const auto before = delivery.stats();
+        for (int l = 0; l < layer_count; ++l) {
+            const auto call = delivery.begin(std::size_t(l), static_cast<const std::int32_t*>(ids.p),
+                                             std::uint32_t(count), device.stream);
+            // The widest expert's first 16 KiB with the others'.
+            sampled<<<1, 64, 0, device.stream>>>(delivery.tables(std::size_t(l)), call.cached_ids,
+                                                 count, l, size(0), size(3),
+                                                 static_cast<unsigned long long*>(bad.p));
+            delivery.await(device.stream);
+            sampled<<<1, 64, 0, device.stream>>>(delivery.tables(std::size_t(l)), call.missing_ids,
+                                                 count, l, size(0), size(3),
+                                                 static_cast<unsigned long long*>(bad.p));
+            CUDA_CHECK(cudaGetLastError());
+        }
+        delivery.drain();
+        return delivery.stats() - before;
+    };
+    int failures      = 0;
+    const auto expect = [&](bool condition, const char* what) {
+        if (!condition) {
+            std::printf("lent banks of uneven experts: %s\n", what);
+            ++failures;
+        }
+    };
+    for (int i = 0; i < 3; ++i) { pass(8); }
+    const auto lent = delivery.memory().lent_slots;
+    expect(lent == delivery.memory().banks * experts / 2, "each bank lends half a layer's slots");
+    expect(pass(8).hits == layer_count * 8, "and its slots hit");
+    expect(pass(experts).lent_evictions != 0 && delivery.memory().lent_slots == 0,
+           "a call of every expert takes them back");
+    unsigned long long wrong = 0;
+    bad.copy_to_host(&wrong, 8);
+    expect(wrong == 0, "every pair reads its expert");
+    std::printf("lent banks of uneven experts slots=%u bad=%llu %s\n", lent, wrong,
+                failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}
+
 // Entries of alias `alias` (of `experts` per alias) that are set and not a multiple of `bytes`.
 __global__ void misaligned(const void* const* table, int alias, int experts, std::uint64_t bytes,
                            unsigned long long* count) {
@@ -1492,6 +1567,7 @@ int main(int argc, char** argv) {
             failures += admission_boundaries(device);
             failures += tier_policy(device);
             for (const bool mixed : {false, true}) { failures += slot_pools(device, mixed); }
+            failures += lent_uneven(device);
             failures += alignment(device);
             for (bool disk : {false, true}) {
                 for (auto cache : {0ULL, 6ULL << 20, 64ULL << 20}) {

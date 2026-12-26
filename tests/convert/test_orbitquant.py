@@ -160,6 +160,10 @@ def test_trellis_tiles_need_whole_tiles():
     for shape in ((40, 32), (48, 40)):
         with pytest.raises(ValueError, match="divisible by 16"):
             trellis_tiles_geometry("stq3_row_bf16", shape)
+    # A row's share of one 56-byte tile is not whole bytes.
+    assert trellis_tiles_geometry("stq1_75_row_bf16", (16, 96)).code_plane_bytes == 6 * 56
+    with pytest.raises(ValueError):
+        trellis_tiles_geometry("stq1_75_row_bf16", (16, 48))
 
 
 def _convert(base, package, out):

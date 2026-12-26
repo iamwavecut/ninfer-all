@@ -199,6 +199,11 @@ class Recipe:
                 for value in (format, layout, method, source, parameters)
             )
             if physical:
+                if any(previous.runs for previous in self.selections[name]):
+                    raise ValueError(
+                        f"{name}: its rows are in objects of several formats, which an "
+                        "assignment cannot change"
+                    )
                 self.aliases.pop(name, None)
                 updated = []
                 for previous in self.selections[name]:

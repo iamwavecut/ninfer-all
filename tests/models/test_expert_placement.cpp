@@ -89,6 +89,25 @@ void hot_cases() {
                  "a rank without experts");
 }
 
+// Shares of a layer's bytes. Layer 0's experts are equal, so its shares are those of the count.
+// Layer 1 holds 4 + 6 x 1 + 2 = 12 bytes: half of them are experts 0 to 2.
+void sized_cases() {
+    const std::vector<std::uint64_t> ends{0, 4, 8};
+    const Counts bytes{{3, 3, 3, 3, 3, 3, 3, 3}, {4, 1, 1, 1, 1, 1, 1, 2}};
+    const ExpertOwners owners = place_experts(8, 2, ends, {}, bytes);
+    check(owners[0] == std::vector<Held>{{0, 1, 2, 3}, {4, 5, 6, 7}}, "equal experts by count");
+    check(owners[1] == std::vector<Held>{{0, 1, 2}, {3, 4, 5, 6, 7}}, "half of the bytes");
+    check(describe_expert_owners(owners, {}) == "3 to 4, 4 to 5 a block",
+          "counts without a profile: " + describe_expert_owners(owners, {}));
+    // By routes layer 1's order is 0, 7, 6, ..., 1, and its two widest are half of the bytes.
+    const Counts counts{{8, 7, 6, 5, 4, 3, 2, 1}, {9, 1, 2, 3, 4, 5, 6, 7}};
+    const ExpertOwners hot = place_experts(8, 2, ends, counts, bytes);
+    check(hot[0] == std::vector<Held>{{0, 1, 2, 3}, {4, 5, 6, 7}} &&
+              hot[1] == std::vector<Held>{{0, 7}, {1, 2, 3, 4, 5, 6}},
+          "the most routed up to half of the bytes");
+    check_throws([&] { (void)place_experts(8, 3, ends, {}, bytes); }, "sizes of other layers");
+}
+
 void builtin_cases() {
     // Inkling 2: 24 layers of 128 experts; Gemma 4 26B-A4B: 30 blocks of 128; Flint: 47 MoE
     // blocks of 256. Rank 0 takes a fifth of them (--tensor-split 1,4).
@@ -155,6 +174,7 @@ int main() {
     try {
         contiguous_cases();
         hot_cases();
+        sized_cases();
         builtin_cases();
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';

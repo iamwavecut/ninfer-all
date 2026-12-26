@@ -126,8 +126,9 @@ number.
 
 The artifact runs with every placement below: experts on the GPU, in host memory or in the artifact's
 files, a CPU share of the decode misses, and `--tensor-parallel`. The cache of host and disk experts
-gives each width slots for the same share of its experts. On random three-layer models at 2, 3 and 4
-bits all placements returned the same logits bit for bit.
+gives each width slots for the same share of its experts. `--tensor-parallel` divides the bytes of
+each layer's experts, so a device's count may differ between layers. On random three-layer models at
+2, 3 and 4 bits all placements returned the same logits bit for bit.
 `src/ops/moe_experts/stq_expert_cpu.h` computes the products of `stq_rows.h`; a change to either keeps
 their bits equal. CPUs with AVX-512 run the AVX2 code.
 

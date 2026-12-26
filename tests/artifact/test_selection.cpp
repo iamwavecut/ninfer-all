@@ -207,6 +207,11 @@ void trellis_tiles() {
     require(
         refused([] { (void)stored(QType::STQ4_ROW_BF16, QuantLayout::TrellisTiles, {40, 32}); }),
         "part of a tile is refused");
+    require(stored(QType::STQ1_75_ROW_BF16, QuantLayout::TrellisTiles, {48, 32}).code_bytes == 336 &&
+                refused([] {
+                    (void)stored(QType::STQ1_75_ROW_BF16, QuantLayout::TrellisTiles, {48, 48});
+                }),
+            "1.75 bits take pairs of tiles");
     require(refused([] { (void)stored(QType::STQ4_ROW_BF16, QuantLayout::RowScale, {48, 32}); }),
             "STQ weights are only in trellis tiles");
 }
