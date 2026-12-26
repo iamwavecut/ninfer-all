@@ -230,8 +230,10 @@ ORBITQUANT_STQ_TARGET void decode_tile_units(const std::uint8_t* packed, std::in
   for (int lane = 0; lane < kTileValues / 8; ++lane) {
     // The last bit of the lane is bit `end` of word `last`, counted from the most significant one.
     const int last = ((lane + 1) * kLaneBits - 1) / 32, end = ((lane + 1) * kLaneBits - 1) % 32;
-    const std::uint64_t bits =
-        ((std::uint64_t(words[last]) << 32) | words[last + 1]) >> (31 - end);
+    std::uint64_t bits = ((std::uint64_t(words[last]) << 32) | words[last + 1]) >> (31 - end);
+    if constexpr (kBits == 5) {  // the windows take 50 bits, which can begin in the word before
+      if (end < 31) bits |= std::uint64_t(words[last - 1]) << (33 + end);
+    }
     std::uint16_t* row = windows + (lane / 4) * (kTile / kValues) + (lane % 4) * 2 / kValues;
     for (int i = 0; i < kLane; ++i) {
       const int slot = i * kValues;
@@ -252,7 +254,7 @@ ORBITQUANT_STQ_TARGET void decode_tile_units(const std::uint8_t* packed, std::in
         std::int16_t(half_units16(low & std::uint16_t(c.masks[0])) +
                      half_units16(high & std::uint16_t(c.masks[0] >> 16)));
     if constexpr (kValues == 1) {
-      units[i] = first;  // The masks leave multiples of 16, which binary16 holds exactly.
+      units[i] = exact_sums(kBits) ? first : round_units16(first);
     } else {
       // A turn by 16 more bits swaps the halves.
       constexpr int kTurn = c.turn % 16;
@@ -274,6 +276,7 @@ ORBITQUANT_STQ_TARGET void encode(const float* targets, int bits, std::uint8_t* 
   if (bits == 2) encode_tile<2>(targets, packed);
   if (bits == 3) encode_tile<3>(targets, packed);
   if (bits == 4) encode_tile<4>(targets, packed);
+  if (bits == 5) encode_tile<5>(targets, packed);
   if (bits == 24) encode_tile<24>(targets, packed);
   if (bits == 28) encode_tile<28>(targets, packed);
   if (bits == 40) encode_tile<40>(targets, packed);
@@ -284,6 +287,7 @@ ORBITQUANT_STQ_TARGET void decode(const std::uint8_t* tile, int bits, std::int16
   if (bits == 2) decode_tile_units<2>(tile, values, stride);
   if (bits == 3) decode_tile_units<3>(tile, values, stride);
   if (bits == 4) decode_tile_units<4>(tile, values, stride);
+  if (bits == 5) decode_tile_units<5>(tile, values, stride);
   if (bits == 24) decode_tile_units<24>(tile, values, stride);
   if (bits == 28) decode_tile_units<28>(tile, values, stride);
   if (bits == 40) decode_tile_units<40>(tile, values, stride);

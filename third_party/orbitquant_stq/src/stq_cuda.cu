@@ -31,6 +31,7 @@ void launch_decode(const std::uint8_t* packed, std::int64_t outputs, std::int64_
     case 2: launch(decode_kernel<2, Value>); break;
     case 3: launch(decode_kernel<3, Value>); break;
     case 4: launch(decode_kernel<4, Value>); break;
+    case 5: launch(decode_kernel<5, Value>); break;
     case 24: launch(decode_kernel<24, Value>); break;
     case 28: launch(decode_kernel<28, Value>); break;
     case 40: launch(decode_kernel<40, Value>); break;
@@ -67,6 +68,7 @@ void encode(const float* weight, std::int64_t stride, std::int64_t outputs, std:
       case 2: launch(encode_kernel<2>); break;
       case 3: launch(encode_kernel<3>); break;
       case 4: launch(encode_kernel<4>); break;
+      case 5: launch(encode_kernel<5>); break;
       case 24: launch(encode_kernel<24>); break;
       case 28: launch(encode_kernel<28>); break;
       case 40: launch(encode_kernel<40>); break;

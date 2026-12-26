@@ -2,12 +2,12 @@
 // CUDA code. The codebooks, the bit order and the slot order are those of
 // https://github.com/beamivalice/sushi.
 //
-// The width of a weight is 2, 3 or 4 bits, or a fraction with the name of its bits per 16 weights:
+// The width of a weight is 2 to 5 bits, or a fraction with the name of its bits per 16 weights:
 // 24, 28 and 40 are 1.5, 1.75 and 2.5 bits.
 //
 // A 16x16 tile is a circular stream of 16 * rate bits, stored as little-endian 32-bit words that
 // are read from their most significant bit. Step t of the stream reads the 16-bit window that ends
-// after bit end(t). PAIR1 (up to 2.5 bits) decodes a window to two weights, SPEC1 (3 and 4 bits)
+// after bit end(t). PAIR1 (up to 2.5 bits) decodes a window to two weights, SPEC1 (3 to 5 bits)
 // to one.
 #pragma once
 
@@ -40,7 +40,7 @@ struct Format {
   int values_per_window;  // weights one window decodes to
 
   // Bits per 16 weights.
-  ORBITQUANT_STQ_HD constexpr int rate() const { return bits <= 4 ? 16 * bits : bits; }
+  ORBITQUANT_STQ_HD constexpr int rate() const { return bits <= 5 ? 16 * bits : bits; }
   ORBITQUANT_STQ_HD constexpr int steps() const { return kTileValues / values_per_window; }
   ORBITQUANT_STQ_HD constexpr int end(int step) const {
     return (step + 1) * rate() * values_per_window / 16;
@@ -55,14 +55,14 @@ struct Format {
 };
 
 ORBITQUANT_STQ_HD constexpr bool supported(int bits) {
-  return (bits >= 2 && bits <= 4) || bits == 24 || bits == 28 || bits == 40;
+  return (bits >= 2 && bits <= 5) || bits == 24 || bits == 28 || bits == 40;
 }
 
 ORBITQUANT_STQ_HD constexpr Format format(int bits) {
-  return bits == 3 || bits == 4 ? Format{bits, 15, 1} : Format{bits, 16, 2};
+  return bits >= 3 && bits <= 5 ? Format{bits, 15, 1} : Format{bits, 16, 2};
 }
 
-// The width with `rate` bits per 16 weights: 32, 48 and 64 are 2, 3 and 4.
+// The width with `rate` bits per 16 weights: 32, 48, 64 and 80 are 2, 3, 4 and 5.
 ORBITQUANT_STQ_HD constexpr int width_of_rate(int rate) {
   return rate % 16 == 0 ? rate / 16 : rate;
 }
@@ -105,7 +105,7 @@ ORBITQUANT_STQ_HD inline std::uint32_t read_window(const std::uint32_t* words, F
 // The codebook of a format: which bits of the hash `window * multiplier` hold the two binary16
 // numbers whose sum is the weight. The second value of a PAIR1 window takes them from the hash
 // rotated left by `turn` bits. The rows are those of sushi's tables pair1-w16-v1 (up to 2.5 bits)
-// and spec1-w15 (3 and 4 bits), which have one row per width.
+// and spec1-w15 (3 to 5 bits), which have one row per width.
 struct Codebook {
   std::uint32_t multiplier;
   std::uint32_t masks[2];
@@ -118,8 +118,13 @@ ORBITQUANT_STQ_HD constexpr Codebook codebook_constants(int bits) {
          : bits == 2  ? Codebook{0x3B22BE15u, {0x8ED78C13u, 0x8ECE8C03u}, 3}
          : bits == 40 ? Codebook{0x46C63E17u, {0x8F9A8E6Eu, 0x8E258FFEu}, 19}
          : bits == 3  ? Codebook{0x84181FB5u, {0x8FE08F80u, 0u}, 0}
-                      : Codebook{0x3FED4CEFu, {0x8FF08FF0u, 0u}, 0};
+         : bits == 4  ? Codebook{0x3FED4CEFu, {0x8FF08FF0u, 0u}, 0}
+                      : Codebook{0x8000387Bu, {0x8FE08FF7u, 0u}, 0};
 }
+
+// Whether binary16 holds the sum of every window of a width. A decoder of the other widths has to
+// round the sum before it scales it.
+ORBITQUANT_STQ_HD constexpr bool exact_sums(int bits) { return bits == 3 || bits == 4; }
 
 // A binary16 number below 2^-11, the range the codebook masks leave, in units of 2^-24.
 ORBITQUANT_STQ_HD constexpr int half_units(std::uint32_t half) {

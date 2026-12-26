@@ -100,8 +100,8 @@ with its own experts and with [STQ experts](#hy41-flash-with-stq-experts).
 
 The routed experts can come from an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration
 of the checkpoint in place of the GGUF's: rows of
-[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 1.5, 1.75, 2, 2.5, 3 or
-4 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may differ in
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 1.5, 1.75, 2, 2.5, 3, 4
+or 5 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may differ in
 width. All other matrices stay the GGUF's. The 20,992 experts take 37.3 GB at 2 bits, 55.9 GB at 3 and
 74.5 GB at 4; `IQ2_S` gate and up rows with `IQ3_S` down rows take 53.0 GB.
 
@@ -119,7 +119,7 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
 
 The files must hold every expert layer, with INT8 activations of one scale a row (`absmax_int8`). A
 layer of one width has the tensors `gate_up_codes` and `down_codes`. A layer of several has
-`experts_nR`, the numbers of its experts of `R` bits per 16 weights (24, 28, 32, 40, 48 or 64), with
+`experts_nR`, the numbers of its experts of `R` bits per 16 weights (24, 28, 32, 40, 48, 64 or 80), with
 their tiles in that order in `gate_up_codes_nR` and `down_codes_nR`. The norms are every expert's, in
 order. The artifact stores each width of a layer as an object of its own, and an expert keeps its
 number.

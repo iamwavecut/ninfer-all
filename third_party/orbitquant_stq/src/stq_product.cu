@@ -8,6 +8,12 @@
 #include "orbitquant/stq.h"
 #include "orbitquant/stq_product.cuh"
 
+// The widest weights that `multiply` takes, 4 or 5 bits. Without the kernels for 5 bits the library is
+// smaller.
+#ifndef ORBITQUANT_STQ_PRODUCT_BITS
+#define ORBITQUANT_STQ_PRODUCT_BITS 5
+#endif
+
 namespace orbitquant::stq::cuda {
 namespace {
 
@@ -308,7 +314,10 @@ std::size_t product_workspace_bytes(std::int64_t rows, std::int64_t inputs) {
 
 void multiply(const Product& p, void* workspace, cudaStream_t stream) {
   packed_bytes(p.outputs, p.inputs, p.bits);  // validates
-  if (p.bits > 4) throw std::invalid_argument("STQ products take 2, 3 or 4 bits");
+  if (p.bits > ORBITQUANT_STQ_PRODUCT_BITS) {
+    throw std::invalid_argument("STQ products take 2 to " +
+                                std::to_string(ORBITQUANT_STQ_PRODUCT_BITS) + " bits");
+  }
   if (p.rows <= 0) return;
   // Not every GPU uses it for a few rows: a missing one must not depend on the GPU.
   if (p.rows > kRowsWithoutWorkspace && workspace == nullptr) {
@@ -318,8 +327,12 @@ void multiply(const Product& p, void* workspace, cudaStream_t stream) {
     launch<2>(p, workspace, stream);
   } else if (p.bits == 3) {
     launch<3>(p, workspace, stream);
-  } else {
+  } else if (p.bits == 4) {
     launch<4>(p, workspace, stream);
+  } else {
+#if ORBITQUANT_STQ_PRODUCT_BITS >= 5
+    launch<5>(p, workspace, stream);
+#endif
   }
   check(cudaGetLastError());
 }

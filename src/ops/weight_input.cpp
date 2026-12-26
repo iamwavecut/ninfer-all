@@ -169,8 +169,6 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
     const auto* rpbh = std::get_if<RpbhInput>(&basis);
     require(is_stq(result.weight.qtype) == (rpbh != nullptr),
             "an STQ matrix requires an RPBH input basis, and no other matrix takes one");
-    require(stq_width(result.weight.qtype) <= 4,
-            "STQ rows of 1.5, 1.75 and 2.5 bits have products as routed experts only");
     if (rpbh != nullptr) { result.weight.rpbh = *rpbh; }
     return result;
 }

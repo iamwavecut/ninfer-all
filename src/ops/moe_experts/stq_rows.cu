@@ -30,16 +30,24 @@ constexpr int kMmaPairs = 64, kMmaTileList = 2; // MoeRouting's list of 64-pair 
 constexpr int kOctets = kMmaPairs / 8, kChunkTiles = 4;
 
 // kBits is a width as the library names it (stq_width), or 0 for experts of several ones.
-constexpr int kWidths = 6;
-constexpr QType kFormat[kWidths] = {QType::STQ1_5_ROW_BF16, QType::STQ1_75_ROW_BF16,
-                                    QType::STQ2_ROW_BF16,   QType::STQ2_5_ROW_BF16,
-                                    QType::STQ3_ROW_BF16,   QType::STQ4_ROW_BF16};
+constexpr int kWidths            = 7;
+constexpr QType kFormat[kWidths] = {
+    QType::STQ1_5_ROW_BF16, QType::STQ1_75_ROW_BF16, QType::STQ2_ROW_BF16, QType::STQ2_5_ROW_BF16,
+    QType::STQ3_ROW_BF16,   QType::STQ4_ROW_BF16,    QType::STQ5_ROW_BF16};
 
 // The place in kFormat of a width.
 __host__ __device__ constexpr int width_index(int bits) {
-    return bits == 24 ? 0 : bits == 28 ? 1 : bits == 2 ? 2 : bits == 40 ? 3 : bits == 3 ? 4 : 5;
+    return bits == 24   ? 0
+           : bits == 28 ? 1
+           : bits == 2  ? 2
+           : bits == 40 ? 3
+           : bits == 3  ? 4
+           : bits == 4  ? 5
+                        : 6;
 }
 
+// The rows of the pairs of a layer's experts, or, where `tiles` is null, of one matrix, "expert" 0,
+// whose pairs are the columns in their order.
 struct Call {
     const void* const* tiles;
     const void* const* norms;
@@ -51,12 +59,40 @@ struct Call {
     const std::uint8_t* widths; // of each expert, where they differ
     float factors[kWidths];     // of kFormat's formats
     int rows, k, x_div;
+    const void* matrix;       // the one matrix's tiles
+    const void* matrix_norms; // and norms
+    int columns;              // and pairs
+    bool bf16;                // whether out holds BF16
+
+    __device__ __forceinline__ const std::uint32_t* tiles_of(int e) const {
+        return static_cast<const std::uint32_t*>(tiles != nullptr ? tiles[e] : matrix);
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* norms_of(int e) const {
+        return static_cast<const __nv_bfloat16*>(tiles != nullptr ? norms[e] : matrix_norms);
+    }
+
+    __device__ __forceinline__ int begin_of(int e) const {
+        return tiles != nullptr ? bounds[e] : 0;
+    }
+
+    __device__ __forceinline__ int end_of(int e) const {
+        return tiles != nullptr ? bounds[e + 1] : columns;
+    }
+
+    __device__ __forceinline__ int pair(int g) const { return tiles != nullptr ? sorted[g] : g; }
 
     // Row `row` of pair `pair` from its integer sum, as OrbitQuant's own product scales it.
     __device__ __forceinline__ void store(int pair, int row, float norm, int sum,
                                           float factor) const {
         const float scaled = __fmul_rn(__fmul_rn(float(sum), scales[pair / x_div]), norm);
-        out[std::int64_t(pair) * rows + row] = __fmul_rn(scaled, factor);
+        const float value  = __fmul_rn(scaled, factor);
+        const auto at      = std::int64_t(pair) * rows + row;
+        if (bf16) {
+            reinterpret_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16(value);
+        } else {
+            out[at] = value;
+        }
     }
 };
 
@@ -83,12 +119,11 @@ template <int kBits>
 __device__ __forceinline__ void few_pairs(const Call& c, int e, Partial& partial) {
     constexpr int kWords = orbit::format(kBits).tile_words(), kIndex = width_index(kBits);
     const float factor = c.factors[kIndex];
-    const int begin = c.bounds[e], end = c.bounds[e + 1];
+    const int begin = c.begin_of(e), end = c.end_of(e);
     const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32, column = lane % 4;
     const int band = int(blockIdx.x), columns = c.k / kTile;
-    const auto* tiles =
-        static_cast<const std::uint32_t*>(c.tiles[e]) + std::int64_t(band) * columns * kWords;
-    const auto* norms = static_cast<const __nv_bfloat16*>(c.norms[e]) + band * kTile;
+    const auto* tiles = c.tiles_of(e) + std::int64_t(band) * columns * kWords;
+    const auto* norms = c.norms_of(e) + band * kTile;
     const FewPairsWindow<kBits> window(lane); // the lanes of a warp decode one tile
     const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
     for (int g = begin; g < end; g += kPairs) {
@@ -97,7 +132,7 @@ __device__ __forceinline__ void few_pairs(const Call& c, int e, Partial& partial
         int sums[kPairs][2];
 #pragma unroll
         for (int p = 0; p < kPairs; ++p) {
-            at[p] = p < n ? c.sorted[g + p] / c.x_div * (c.k / 4) + column / 2 : 0;
+            at[p]      = p < n ? c.pair(g + p) / c.x_div * (c.k / 4) + column / 2 : 0;
             sums[p][0] = sums[p][1] = 0;
         }
         for (int t = warp; t < columns; t += kWarps) {
@@ -129,23 +164,38 @@ __device__ __forceinline__ void few_pairs(const Call& c, int e, Partial& partial
             int sum = 0;
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) { sum += partial[w][p][row]; }
-            c.store(c.sorted[g + p], band * kTile + row, __bfloat162float(norms[row]), sum, factor);
+            c.store(c.pair(g + p), band * kTile + row, __bfloat162float(norms[row]), sum, factor);
         }
     }
 }
 
 // Runs BODY for the call's width, or for expert e's own one where they differ (kBits == 0).
-#define NINFER_STQ_WIDTH(BODY, ...)                                                               \
+#define NINFER_STQ_WIDTH(BODY, ...)                                                                \
     if constexpr (kBits != 0) {                                                                    \
         BODY<kBits>(__VA_ARGS__);                                                                  \
     } else {                                                                                       \
         switch (c.widths[e]) {                                                                     \
-        case 24: BODY<24>(__VA_ARGS__); break;                                                     \
-        case 28: BODY<28>(__VA_ARGS__); break;                                                     \
-        case 40: BODY<40>(__VA_ARGS__); break;                                                     \
-        case 3: BODY<3>(__VA_ARGS__); break;                                                       \
-        case 4: BODY<4>(__VA_ARGS__); break;                                                       \
-        default: BODY<2>(__VA_ARGS__); break;                                                      \
+        case 24:                                                                                   \
+            BODY<24>(__VA_ARGS__);                                                                 \
+            break;                                                                                 \
+        case 28:                                                                                   \
+            BODY<28>(__VA_ARGS__);                                                                 \
+            break;                                                                                 \
+        case 40:                                                                                   \
+            BODY<40>(__VA_ARGS__);                                                                 \
+            break;                                                                                 \
+        case 3:                                                                                    \
+            BODY<3>(__VA_ARGS__);                                                                  \
+            break;                                                                                 \
+        case 4:                                                                                    \
+            BODY<4>(__VA_ARGS__);                                                                  \
+            break;                                                                                 \
+        case 5:                                                                                    \
+            BODY<5>(__VA_ARGS__);                                                                  \
+            break;                                                                                 \
+        default:                                                                                   \
+            BODY<2>(__VA_ARGS__);                                                                  \
+            break;                                                                                 \
         }                                                                                          \
     }
 
@@ -154,9 +204,9 @@ __global__ void __launch_bounds__(kThreads)
     stq_rows_kernel(Call c, const std::int32_t* __restrict__ active,
                     const std::int32_t* __restrict__ active_count) {
     ninfer::pdl::arch_enter();
-    if (int(blockIdx.y) >= *active_count) { return; }
+    if (active_count != nullptr && int(blockIdx.y) >= *active_count) { return; }
     __shared__ Partial partial;
-    const int e = active[blockIdx.y];
+    const int e = active != nullptr ? active[blockIdx.y] : 0;
     NINFER_STQ_WIDTH(few_pairs, c, e, partial)
 }
 
@@ -171,7 +221,7 @@ struct ExpertInput {
         : row(thread / 4), tile(thread % 4), tiles(c.k / kTile) {
         if (row < n) {
             from = reinterpret_cast<const uint4*>(
-                       c.codes + std::int64_t(c.sorted[g + row] / c.x_div) * (c.k / 4)) +
+                       c.codes + std::int64_t(c.pair(g + row) / c.x_div) * (c.k / 4)) +
                    tile;
         }
     }
@@ -200,14 +250,13 @@ __device__ __forceinline__ void tensor_core_rows(const Call& c, int e, int tile_
 #if defined(NINFER_SM75_FORMS) // Pascal and Volta run the other kernels
     constexpr int kWords = orbit::format(kBits).tile_words(), kIndex = width_index(kBits);
     const float factor = c.factors[kIndex];
-    const int g        = c.bounds[e] + tile_of_pairs * kMmaPairs;
-    const int n = min(kMmaPairs, c.bounds[e + 1] - g);
+    const int g        = c.begin_of(e) + tile_of_pairs * kMmaPairs;
+    const int n        = min(kMmaPairs, c.end_of(e) - g);
     const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32;
     const int band = int(blockIdx.x) * kWarps + warp, columns = c.k / kTile;
     const int chunks    = (columns + kChunkTiles - 1) / kChunkTiles;
     const bool computes = band * kTile < c.rows;
-    const auto* tiles =
-        static_cast<const std::uint32_t*>(c.tiles[e]) + std::int64_t(band) * columns * kWords;
+    const auto* tiles   = c.tiles_of(e) + std::int64_t(band) * columns * kWords;
     const ExpertInput input(c, g, n, thread);
     const orbit::cuda::WarpWindow<kBits> window(lane); // the lanes of a warp decode one tile
     const int octets = (n + 7) / 8;
@@ -238,7 +287,7 @@ __device__ __forceinline__ void tensor_core_rows(const Call& c, int e, int tile_
     }
     if (!computes) { return; }
     // Value i of an octet: output lane / 4 + 8 (i / 2) for its pair 2 (lane % 4) + i % 2.
-    const auto* norms = static_cast<const __nv_bfloat16*>(c.norms[e]) + band * kTile + lane / 4;
+    const auto* norms   = c.norms_of(e) + band * kTile + lane / 4;
     const float norm[2] = {__bfloat162float(norms[0]), __bfloat162float(norms[8])};
 #pragma unroll
     for (int o = 0; o < kOctets; ++o) {
@@ -246,8 +295,8 @@ __device__ __forceinline__ void tensor_core_rows(const Call& c, int e, int tile_
         for (int i = 0; i < 4; ++i) {
             const int p = 8 * o + lane % 4 * 2 + i % 2;
             if (p < n) {
-                c.store(c.sorted[g + p], band * kTile + lane / 4 + i / 2 * 8, norm[i / 2],
-                        sums[o][i], factor);
+                c.store(c.pair(g + p), band * kTile + lane / 4 + i / 2 * 8, norm[i / 2], sums[o][i],
+                        factor);
             }
         }
     }
@@ -259,9 +308,10 @@ __global__ void __launch_bounds__(kThreads)
     stq_rows_mma_kernel(Call c, const std::int32_t* __restrict__ listed,
                         const std::int32_t* __restrict__ listed_count) {
     ninfer::pdl::arch_enter();
-    if (int(blockIdx.y) >= *listed_count) { return; }
+    if (listed_count != nullptr && int(blockIdx.y) >= *listed_count) { return; }
     __shared__ Inputs xs;
-    const int e = listed[blockIdx.y] & 0xFFFF, tile = listed[blockIdx.y] >> 16;
+    const int e    = listed != nullptr ? listed[blockIdx.y] & 0xFFFF : 0;
+    const int tile = listed != nullptr ? listed[blockIdx.y] >> 16 : int(blockIdx.y);
     NINFER_STQ_WIDTH(tensor_core_rows, c, e, tile, xs)
 }
 
@@ -277,14 +327,13 @@ __device__ __forceinline__ void shared_rows(const Call& c, int e, int tile_of_pa
     constexpr int kWords = orbit::format(kBits).tile_words(), kIndex = width_index(kBits);
     constexpr int kWarpPairs = kMmaPairs * kBands / kWarps;
     const float factor       = c.factors[kIndex];
-    const int g              = c.bounds[e] + tile_of_pairs * kMmaPairs;
-    const int n = min(kMmaPairs, c.bounds[e + 1] - g);
+    const int g              = c.begin_of(e) + tile_of_pairs * kMmaPairs;
+    const int n              = min(kMmaPairs, c.end_of(e) - g);
     const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32;
     const int columns = c.k / kTile, chunks = (columns + kChunkTiles - 1) / kChunkTiles;
     const ExpertInput input(c, g, n, thread);
     const int decoded = int(blockIdx.x) * kBands + warp / kChunkTiles, tile = warp % kChunkTiles;
-    const auto* tiles = static_cast<const std::uint32_t*>(c.tiles[e]) +
-                        (std::int64_t(decoded) * columns + tile) * kWords;
+    const auto* tiles = c.tiles_of(e) + (std::int64_t(decoded) * columns + tile) * kWords;
     const orbit::cuda::WarpWindow<kBits> window(lane); // the lanes of a warp decode one tile
     const auto fill = [&](int chunk) {
         if (chunk >= chunks) { return; }
@@ -319,7 +368,7 @@ __device__ __forceinline__ void shared_rows(const Call& c, int e, int tile_of_pa
     }
     const int band = int(blockIdx.x) * kBands + half;
     if (band * kTile >= c.rows) { return; }
-    const auto* norms = static_cast<const __nv_bfloat16*>(c.norms[e]) + band * kTile + lane / 4;
+    const auto* norms   = c.norms_of(e) + band * kTile + lane / 4;
     const float norm[2] = {__bfloat162float(norms[0]), __bfloat162float(norms[8])};
 #pragma unroll
     for (int p = 0; p < kWarpPairs; ++p) {
@@ -330,7 +379,7 @@ __device__ __forceinline__ void shared_rows(const Call& c, int e, int tile_of_pa
             sum += __shfl_xor_sync(0xFFFFFFFFU, sum, 1);
             sum += __shfl_xor_sync(0xFFFFFFFFU, sum, 2);
             if (lane % 4 == 0) {
-                c.store(c.sorted[g + first + p], band * kTile + lane / 4 + 8 * i, norm[i], sum,
+                c.store(c.pair(g + first + p), band * kTile + lane / 4 + 8 * i, norm[i], sum,
                         factor);
             }
         }
@@ -342,10 +391,11 @@ __global__ void __launch_bounds__(kThreads)
     stq_rows_wide_kernel(Call c, const std::int32_t* __restrict__ listed,
                          const std::int32_t* __restrict__ listed_count) {
     ninfer::pdl::arch_enter();
-    if (int(blockIdx.y) >= *listed_count) { return; }
+    if (listed_count != nullptr && int(blockIdx.y) >= *listed_count) { return; }
     __shared__ Inputs xs;
     __shared__ __align__(16) BandCodes codes; // read as uint4
-    const int e = listed[blockIdx.y] & 0xFFFF, tile = listed[blockIdx.y] >> 16;
+    const int e    = listed != nullptr ? listed[blockIdx.y] & 0xFFFF : 0;
+    const int tile = listed != nullptr ? listed[blockIdx.y] >> 16 : int(blockIdx.y);
     NINFER_STQ_WIDTH(shared_rows, c, e, tile, xs, codes)
 }
 #undef NINFER_STQ_WIDTH
@@ -373,6 +423,21 @@ void launch(const Call& c, const gguf::MoeRouting& routing, int max_active, int 
     pdl::launch_arch(dim3(blocks_for(c.rows, (mma ? kWarps : 2) * kTile), unsigned(most)), kThreads,
                      0, stream, mma ? stq_rows_mma_kernel<kBits> : stq_rows_wide_kernel<kBits>, c,
                      listed, count);
+}
+
+// The rows of one matrix: every block of 64 columns is full but the last.
+template <int kBits>
+void launch_matrix(const Call& c, cudaStream_t stream) {
+    if (c.columns <= kStqMatrixSimtColumns) {
+        pdl::launch_arch(dim3(unsigned(c.rows / kTile)), kThreads, 0, stream,
+                         stq_rows_kernel<kBits>, c, nullptr, nullptr);
+        return;
+    }
+    const bool mma = tensor_cores();
+    pdl::launch_arch(
+        dim3(blocks_for(c.rows, (mma ? kWarps : 2) * kTile), blocks_for(c.columns, kMmaPairs)),
+        kThreads, 0, stream, mma ? stq_rows_mma_kernel<kBits> : stq_rows_wide_kernel<kBits>, c,
+        nullptr, nullptr);
 }
 
 } // namespace
@@ -436,18 +501,18 @@ void stq_expert_rows(const StqExpertBank& bank, int rows, int k, const RpbhInput
         throw std::invalid_argument("stq_expert_rows: whole 16 x 16 tiles over a quantized input");
     }
     if (max_active <= 0 || pairs <= 0) { return; }
-    Call c{bank.tiles,
-           bank.norms,
-           reinterpret_cast<const std::uint32_t*>(x.codes),
-           x.scales,
-           routing.bounds,
-           routing.sorted,
-           out,
-           bank.widths->table(),
-           {},
-           rows,
-           k,
-           x_div};
+    Call c{};
+    c.tiles  = bank.tiles;
+    c.norms  = bank.norms;
+    c.codes  = reinterpret_cast<const std::uint32_t*>(x.codes);
+    c.scales = x.scales;
+    c.bounds = routing.bounds;
+    c.sorted = routing.sorted;
+    c.out    = out;
+    c.widths = bank.widths->table();
+    c.rows   = rows;
+    c.k      = k;
+    c.x_div  = x_div;
     for (int i = 0; i < kWidths; ++i) {
         c.factors[i] = stq_expert_factor(kFormat[i], k, basis);
     }
@@ -456,9 +521,58 @@ void stq_expert_rows(const StqExpertBank& bank, int rows, int k, const RpbhInput
     case 2: launch<2>(c, routing, max_active, pairs, stream); break;
     case 3: launch<3>(c, routing, max_active, pairs, stream); break;
     case 4: launch<4>(c, routing, max_active, pairs, stream); break;
+    case 5:
+        launch<5>(c, routing, max_active, pairs, stream);
+        break;
     case 24: launch<24>(c, routing, max_active, pairs, stream); break;
     case 28: launch<28>(c, routing, max_active, pairs, stream); break;
     default: launch<40>(c, routing, max_active, pairs, stream); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void stq_matrix_rows(const Weight& w, const StqExpertInput& x, int columns, void* out, bool bf16,
+                     cudaStream_t stream) {
+    if (!is_stq(w.qtype) || w.n <= 0 || w.n % kTile != 0 || w.k <= 0 || w.k % kTile != 0 ||
+        x.codes == nullptr || x.scales == nullptr) {
+        throw std::invalid_argument("stq_matrix_rows: whole 16 x 16 tiles over a quantized input");
+    }
+    if (columns <= 0) { return; }
+    Call c{};
+    c.codes                      = reinterpret_cast<const std::uint32_t*>(x.codes);
+    c.scales                     = x.scales;
+    c.out                        = static_cast<float*>(out);
+    c.rows                       = w.n;
+    c.k                          = w.k;
+    c.x_div                      = 1;
+    c.matrix                     = w.qdata;
+    c.matrix_norms               = w.scales;
+    c.columns                    = columns;
+    c.bf16                       = bf16;
+    const int bits               = stq_width(w.qtype);
+    c.factors[width_index(bits)] = stq_expert_factor(w.qtype, w.k, w.rpbh);
+    switch (bits) {
+    case 2:
+        launch_matrix<2>(c, stream);
+        break;
+    case 3:
+        launch_matrix<3>(c, stream);
+        break;
+    case 4:
+        launch_matrix<4>(c, stream);
+        break;
+    case 5:
+        launch_matrix<5>(c, stream);
+        break;
+    case 24:
+        launch_matrix<24>(c, stream);
+        break;
+    case 28:
+        launch_matrix<28>(c, stream);
+        break;
+    default:
+        launch_matrix<40>(c, stream);
+        break;
     }
     CUDA_CHECK(cudaGetLastError());
 }

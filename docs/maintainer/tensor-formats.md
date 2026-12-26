@@ -69,6 +69,7 @@ The trellis formats hold OrbitQuant's STQ weights ([3.9](#39-stq-trellis-tiles))
 | `stq2_5_row_bf16` | 16 × 16 tiles, 2.5 bits/weight | one BF16 norm per row | 2.5 |
 | `stq3_row_bf16` | 16 × 16 tiles, 3 bits/weight | one BF16 norm per row | 3 |
 | `stq4_row_bf16` | 16 × 16 tiles, 4 bits/weight | one BF16 norm per row | 4 |
+| `stq5_row_bf16` | 16 × 16 tiles, 5 bits/weight | one BF16 norm per row | 5 |
 
 The code-row formats hold the weights of [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html)
 ([3.10](#310-trellis-and-centroid-rows)):
@@ -520,11 +521,11 @@ FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a gro
 ### 3.9 STQ trellis tiles
 
 The `stq*_row_bf16` formats are the weights of an
-[OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package at 1.5, 1.75, 2, 2.5, 3 and 4 bits. Dense
-matrices take 2, 3 and 4 bits; the other three widths have products as routed experts only, where the
-experts of one layer may differ in width. Both dimensions of `[N,K]` are multiples of 16. A tile of 16 rows and 16 columns is one circular bit stream; a window of
-15 or 16 bits hashes to a value `v[n,k]` of unit variance, as `orbitquant/stq_format.h` of the
-`orbitquant_stq` library defines it. Each row has a finite BF16 norm `r[n]`, and
+[OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package at 1.5, 1.75, 2, 2.5, 3, 4 and 5 bits.
+Dense matrices, token tables and routed experts take every width, and the experts of one layer may differ
+in it. Both dimensions of `[N,K]` are multiples of 16. A tile of 16 rows and 16 columns is one circular
+bit stream; a window of 15 or 16 bits hashes to a value `v[n,k]` of unit variance, as
+`orbitquant/stq_format.h` of the `orbitquant_stq` library defines it. Each row has a finite BF16 norm `r[n]`, and
 
 ```text
 w_hat[n,k] = r[n] / sqrt(K) * v[n,k]
@@ -547,6 +548,11 @@ over one width share them. The rotation mixes all `K` columns: a matrix can be d
 by columns. The only layout is
 [`trellis_tiles_m16_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#52-trellis_tiles_m16_v1).
 The converter copies tiles and norms and does not encode them.
+
+A token table in this format is read by rows. The rows of a prompt's tokens are decoded, turned back
+with the inverse rotation `R^T` and rounded to BF16, so the table acts as a BF16 one. A matrix whose
+input the model already keeps in the rotated basis, as Hy4-Flash keeps its attention latents, is used as
+`w_hat` without a rotation.
 
 ### 3.10 Trellis and centroid rows
 

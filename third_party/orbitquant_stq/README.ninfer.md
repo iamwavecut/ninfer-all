@@ -1,10 +1,10 @@
 # Vendored orbitquant_stq
 
-NInfer vendors OrbitQuant's C++ library for STQ weight tiles and RPBH rotations, version 2.3.0:
+NInfer vendors OrbitQuant's C++ library for STQ weight tiles and RPBH rotations, version 2.4.0:
 
 - upstream: <https://github.com/iamwavecut/OrbitQuant>, directory
   `native-kernels/orbitquant-packed-matmul/orbitquant_stq`
-- commit: `1faa591b9ed73d3bc8a57009d3c3c225c260d8c6`
+- commit: `724b302e895fb5e306db6a9fb8c0af3b62f15761`
 - license: Apache-2.0; see `LICENSE`. `NOTICE` holds the MIT license of the format constants
 
 The committed `include/` and `src/` directories are unchanged upstream files. The library's README,

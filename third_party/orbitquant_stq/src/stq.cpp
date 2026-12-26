@@ -31,7 +31,7 @@ constexpr int kClosingValues = 64;
 
 void check(std::int64_t outputs, std::int64_t inputs, int bits) {
   if (!supported(bits)) {
-    throw std::invalid_argument("STQ widths are 2, 3, 4, and 24, 28, 40 for 1.5, 1.75, 2.5 bits");
+    throw std::invalid_argument("STQ widths are 2 to 5, and 24, 28, 40 for 1.5, 1.75, 2.5 bits");
   }
   if (outputs <= 0 || inputs <= 0 || outputs % kTile != 0 || inputs % kTile != 0) {
     throw std::invalid_argument("STQ dimensions must be positive multiples of 16");
@@ -45,7 +45,8 @@ struct Row {
   float int8_factor;
 };
 constexpr Row kRows[] = {{2, 1.0325839, 46.545f}, {3, 0.867, 32.0f},   {4, 0.8897471, 32.0f},
-                         {24, 0.985, 46.545f},    {28, 1.0, 46.545f}, {40, 0.925, 32.0f}};
+                         {5, 1.02, 32.0f},        {24, 0.985, 46.545f}, {28, 1.0, 46.545f},
+                         {40, 0.925, 32.0f}};
 
 std::size_t row_of(int bits) {
   std::size_t row = 0;
