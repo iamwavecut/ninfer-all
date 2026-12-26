@@ -157,6 +157,14 @@ DeviceKVPagePoolLayout plan_device_kv_page_pool(std::span<LayoutBuilder* const> 
                 plane.dtype, {plane.leading_extent, kPagedKVPageSize, pages, plane.head_extent},
                 plane.alignment, label);
         }
+        // Each page adds the same bytes to the pool, whole alignments: the memory plan prices one
+        // page for all, and a sealed page of an odd or twice odd count of heads ends between two.
+        const std::size_t page_bytes =
+            planned.storage.region.bytes / static_cast<std::size_t>(pages);
+        const std::size_t past = page_bytes % plane.alignment;
+        if (past != 0) {
+            (void)builder.add(static_cast<std::size_t>(pages) * (plane.alignment - past), 1, label);
+        }
         layout.planes.push_back(planned);
     }
     return layout;
