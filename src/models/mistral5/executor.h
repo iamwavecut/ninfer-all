@@ -16,6 +16,13 @@
 
 namespace ninfer::models::mistral5 {
 
+// The bytes of a sequence's recurrent state, of which it keeps the running one and a checkpoint.
+[[nodiscard]] std::uint64_t recurrent_state_bytes(const artifact::Reader& reader, bool mtp);
+// The bytes of an image tower's activations for images of up to `cells` merged cells.
+[[nodiscard]] constexpr std::uint64_t vision_activation_bytes(std::uint64_t cells) {
+    return 4 * cells * 8 * 2048 * sizeof(std::uint16_t);
+}
+
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
