@@ -179,3 +179,22 @@ carries the work of several forks; [CONTRIBUTORS.md](https://iamwavecut.github.i
 Apache-2.0, as upstream. The Bonsai artifacts' weights come from PrismML, ProCreations and Qwen,
 all Apache-2.0; their cards list the notices. The Qwen3.8-Flash-Next artifacts carry the Qwen
 Community License 1.0 of their model.
+
+## Mistral 5 PP2 (this fork)
+
+This fork adds Mistral 5 Nano pipeline parallelism (PP2) and related serving features that are not in the original NInfer upstream. See PR [#1461](https://github.com/iamwavecut/ninfer-all/pull/1461) and `docs/mistral5.md`.
+
+Highlights:
+
+- PP2 rank-local execution, state/KV/workspace ownership and StageLink residual transfers
+- MTP + Vision in PP2, multi-rank CUDA graphs, context image cache
+- Sealed/paged KV and host/disk expert residency in PP2
+- Structured output and LoRA in PP2, fast-prefill, lookup/n-gram/suffix drafting
+- Cache-aware prefix scheduling, CPU expert work-plan caching
+- Opt-in fused verify head (`--fused-verify-head`) and host NUMA KV foundations (`--mistral5-host-numa-kv`)
+- Deadlock fixes: `PipelineCallGate`, bounded waits/watchdog, and client cancellation deferred to the PP2 step boundary
+- Concurrent mixed-load reproducer: `tests/models/mistral5/test_pp2_concurrency_real.cpp`
+
+Validation: full `ninfer-serve`/`ninfer_tests` builds, host/unit tests pass, concurrent mixed-load reproducer passes on 2x RTX 5090, and the fused verify head GPU oracle passes.
+
+Known limits: STQ runtime still needs an STQ artifact for end-to-end GPU validation; host NUMA KV works with non-sealed KV and falls back for sealed `sk4v4`; data-parallel replicas are not feasible on this host; expert parallelism and non-MTP speculative backends remain restricted.
