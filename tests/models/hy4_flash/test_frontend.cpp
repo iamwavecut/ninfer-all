@@ -356,8 +356,6 @@ void test_engram_hasher() {
     require(ids == inc && valid == inc_v, "incremental vs batch EngramHasher mismatch");
 }
 
-} // namespace
-
 // The output of a prompt without a chat template: every token is content, the reasoning too, and
 // special tokens have no text.
 void test_plain_text() {
@@ -373,6 +371,8 @@ void test_plain_text() {
     }
     require(text == "planOK", "plain text: [" + text + "]");
 }
+
+} // namespace
 
 int main() {
     try {
