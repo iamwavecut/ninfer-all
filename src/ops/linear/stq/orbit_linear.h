@@ -13,7 +13,7 @@
 // products for one column, INT8 tensor cores for more from compute capability 7.5 on, on Volta its
 // FP16 ones above 32 columns where they are faster, and dot products elsewhere. A rotation whose
 // column does not fit the shared memory of a block runs in parts. The library multiplies matrices
-// of 2, 3, 4 and 5 bits; those of 1.5, 1.75 and 2.5 bits run in the kernels of the STQ experts
+// of 2, 3, 4 and 5 bits; those of the other widths run in the kernels of the STQ experts
 // (ops::stq_matrix_rows), whose arithmetic is the same.
 
 #include "core/arena.h"

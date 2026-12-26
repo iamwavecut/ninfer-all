@@ -210,7 +210,8 @@ def convert(hf: Path, folder: Path, out: Path, components: str = "text,engram", 
          "--out", str(out), "--device", "cpu"], cwd=ROOT, **options)
 
 
-@pytest.mark.parametrize("rate, stored_format", [(80, "stq5_row_bf16"), (28, "stq1_75_row_bf16")])
+@pytest.mark.parametrize("rate, stored_format", [
+    (80, "stq5_row_bf16"), (28, "stq1_75_row_bf16"), (54, "stq3_375_row_bf16")])
 def test_every_tensor_is_stored_as_the_files_hold_it(tmp_path: Path, rate: int, stored_format: str):
     pytest.importorskip("orbitquant")
     from tools.convert.sources.safetensors import SafetensorsSource

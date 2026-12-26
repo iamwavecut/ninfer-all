@@ -63,13 +63,9 @@ The trellis formats hold OrbitQuant's STQ weights ([3.9](#39-stq-trellis-tiles))
 
 | Canonical name | Code | Row scale | Stored bits/weight |
 |---|---|---|---:|
-| `stq1_5_row_bf16` | 16 × 16 tiles, 1.5 bits/weight | one BF16 norm per row | 1.5 |
-| `stq1_75_row_bf16` | 16 × 16 tiles, 1.75 bits/weight | one BF16 norm per row | 1.75 |
-| `stq2_row_bf16` | 16 × 16 tiles, 2 bits/weight | one BF16 norm per row | 2 |
-| `stq2_5_row_bf16` | 16 × 16 tiles, 2.5 bits/weight | one BF16 norm per row | 2.5 |
-| `stq3_row_bf16` | 16 × 16 tiles, 3 bits/weight | one BF16 norm per row | 3 |
-| `stq4_row_bf16` | 16 × 16 tiles, 4 bits/weight | one BF16 norm per row | 4 |
-| `stq5_row_bf16` | 16 × 16 tiles, 5 bits/weight | one BF16 norm per row | 5 |
+| `stq<b>_row_bf16` | 16 × 16 tiles, `b` bits/weight | one BF16 norm per row | `b` |
+
+`b` is every multiple of 1/8 from 1 to 8, its point written as `_`: `stq2_row_bf16`, `stq2_375_row_bf16`.
 
 The code-row formats hold the weights of [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html)
 ([3.10](#310-trellis-and-centroid-rows)):
@@ -520,12 +516,15 @@ FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a gro
 
 ### 3.9 STQ trellis tiles
 
-The `stq*_row_bf16` formats are the weights of an
-[OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package at 1.5, 1.75, 2, 2.5, 3, 4 and 5 bits.
-Dense matrices, token tables and routed experts take every width, and the experts of one layer may differ
-in it. Both dimensions of `[N,K]` are multiples of 16. A tile of 16 rows and 16 columns is one circular
-bit stream; a window of 15 or 16 bits hashes to a value `v[n,k]` of unit variance, as
-`orbitquant/stq_format.h` of the `orbitquant_stq` library defines it. Each row has a finite BF16 norm `r[n]`, and
+The `stq*_row_bf16` formats are the weights of an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant)
+package, from 1 to 8 bits in steps of 1/8. Dense matrices, token tables and routed experts take every width,
+and the experts of one layer may differ in it. 1.5, 1.75, 2, 2.5, 3, 4 and 5 bits have decoders of their own.
+The other widths share a slower one. On the GPU all experts of a layer that a device holds go through it if
+one of them needs it; the CPU picks the decoder for each expert.
+Both dimensions of `[N,K]` are multiples of 16, and `K * b` is one of 8. A tile of 16 rows and 16 columns is
+one circular bit stream; a window of 15 or 16 bits hashes to a value `v[n,k]` of unit variance, as
+`orbitquant/stq_format.h` of the `orbitquant_stq` library defines it. Each row has a finite BF16 norm
+`r[n]`, and
 
 ```text
 w_hat[n,k] = r[n] / sqrt(K) * v[n,k]
@@ -541,6 +540,10 @@ The rotated row is quantized to INT8, and the format fixes that arithmetic, as `
 - without a codebook, `a[k] = clamp(rtne(x[k] / s), -127, 127)` with `s = max|x| / 127` over the row;
 - with a codebook of 4 to 64 levels, `a[k]` is the code of the level whose cell holds
   `x[k] / (norm(x) + eps)`, and the row's scale is `norm(x) * code_scale`.
+
+The kernels round `v` to INT8. OrbitQuant measures the error of Gaussian weights as 0.27 of their energy at
+1 bit, 0.069 at 2, 0.018 at 3, 0.0046 at 4, 0.0013 at 5, 0.0004 at 6 and 0.0001 at 8, where plain INT8
+weights are more accurate.
 
 The integer sum over `K` is exact. The rotation and the codebook are
 [auxiliaries of the Use](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html), so matrices

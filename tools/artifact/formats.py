@@ -217,13 +217,6 @@ GGUF_T3_2 = GgufFormat("gguf_t3_2", 67, 512, 108)
 GGUF_P5_1 = GgufFormat("gguf_p5_1", 64, 128, 40)
 BF16_C12_G256 = CodedBf16Format("bf16_c12_g256", 256, 400)
 BF16_C12_G320 = CodedBf16Format("bf16_c12_g320", 320, 496)
-STQ1_5_ROW_BF16 = TrellisFormat("stq1_5_row_bf16", 24)
-STQ1_75_ROW_BF16 = TrellisFormat("stq1_75_row_bf16", 28)
-STQ2_ROW_BF16 = TrellisFormat("stq2_row_bf16", 32)
-STQ2_5_ROW_BF16 = TrellisFormat("stq2_5_row_bf16", 40)
-STQ3_ROW_BF16 = TrellisFormat("stq3_row_bf16", 48)
-STQ4_ROW_BF16 = TrellisFormat("stq4_row_bf16", 64)
-STQ5_ROW_BF16 = TrellisFormat("stq5_row_bf16", 80)
 NF3_G128_FP16 = CodeRowFormat("nf3_g128_fp16", 12, 128)
 NF4_G128_FP16 = CodeRowFormat("nf4_g128_fp16", 16, 128)
 NF5_G64_FP16 = CodeRowFormat("nf5_g64_fp16", 20, 64)
@@ -308,9 +301,11 @@ ROW_BLOCK_FORMATS = MappingProxyType({
     FRACTIONAL_Q4_G256_MMA.name: FRACTIONAL_Q4_G256_MMA,
     FRACTIONAL_Q4_G256.name: FRACTIONAL_Q4_G256,
 })
+# Every STQ width: 1 to 8 bits in steps of 1/8, its point written as "_".
 TRELLIS_FORMATS = MappingProxyType(
-    {item.name: item for item in (STQ1_5_ROW_BF16, STQ1_75_ROW_BF16, STQ2_ROW_BF16,
-                                  STQ2_5_ROW_BF16, STQ3_ROW_BF16, STQ4_ROW_BF16, STQ5_ROW_BF16)}
+    {item.name: item for item in (
+        TrellisFormat(f"stq{rate / 16:g}_row_bf16".replace(".", "_"), rate)
+        for rate in range(16, 129, 2))}
 )
 # The columns of one trellis of the tcq*_row_fp16 formats.
 TCQ_COLUMNS = 576

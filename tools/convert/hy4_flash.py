@@ -26,7 +26,7 @@ and an output head reduction):
 `chat_template.jinja` and `generation_config.json` (no weights are read from it).
 
 `--source experts=FOLDER` takes the routed experts from OrbitQuant's calibration of the same model
-(`sources/orbitquant.py`, `ExpertPack`) in place of the GGUF's: STQ rows of 1.5 to 5 bits, of one
+(`sources/orbitquant.py`, `ExpertPack`) in place of the GGUF's: STQ rows of 1 to 8 bits, of one
 width or of several in a layer, imported as stored. It needs the `orbitquant` package for the tables
 of the experts' input basis.
 """

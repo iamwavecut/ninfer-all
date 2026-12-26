@@ -5,6 +5,7 @@
 
 #include "artifact/selection.h"
 
+#include "artifact/formats.h"
 #include "artifact/schema.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -517,10 +518,38 @@ void refusals() {
     require(refused, "a rebased FP32 piece is refused");
 }
 
+// An STQ width's name is its bits: a stored format of every width is read as that width.
+void stq_names() {
+    int widths = 0;
+    for (int rate = 16; rate <= 128; rate += 2, ++widths) {
+        const QType format = stq_format(rate);
+        require(stq_rate(format) == rate, "an STQ format has the width it was made of");
+        require(parse_format(format_name(format)) == format, "an STQ format has a name of its own");
+    }
+    require(widths == 57, "every eighth of a bit from 1 to 8 bits");
+    require(parse_format("stq1_row_bf16") == stq_format(16) &&
+                parse_format("stq1_125_row_bf16") == stq_format(18) &&
+                parse_format("stq2_375_row_bf16") == stq_format(38) &&
+                parse_format("stq5_row_bf16") == QType::STQ5_ROW_BF16 &&
+                parse_format("stq7_5_row_bf16") == stq_format(120),
+            "a name spells the bits");
+    for (const char* name : {"stq0_875_row_bf16", "stq2_3_row_bf16", "stq2_50_row_bf16",
+                             "stq8_125_row_bf16", "stq9_row_bf16", "stq_row_bf16"}) {
+        bool refused = false;
+        try {
+            (void)parse_format(name);
+        } catch (const ArtifactError&) { refused = true; }
+        require(refused, "a name of no width is refused");
+    }
+    require(stq_rate(QType(int(QType::STQ_ROW_BF16) + 17)) == 0 && !is_stq(QType::BF16),
+            "an odd rate is no format");
+}
+
 } // namespace
 
 int main() {
     try {
+        stq_names();
         contiguous_matrix();
         vector_object();
         ggml_blocks();
