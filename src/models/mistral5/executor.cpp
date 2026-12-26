@@ -632,7 +632,10 @@ struct Core {
                 std::make_unique<PinnedHostBuffer>(options.mtp_tokens * rows * 2 * sizeof(float));
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
-        if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
+        // A decode graph that waits for the experts' delivery and exchanges experts with other
+        // devices keeps few branches open (core/expert_parallel.h).
+        const bool graph_waits = options.expert_parallel && !m.banks.empty() && options.cuda_graphs;
+        if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(graph_waits); }
         if (ahead && !ahead->active()) { ahead.reset(); }
         if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
@@ -697,8 +700,8 @@ struct Core {
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * routes * sizeof(int));
-            exchange = std::make_unique<ExpertParallelExchange>(device, input_bytes(int(n)),
-                                                                n * routes * latent * sizeof(B));
+            exchange = std::make_unique<ExpertParallelExchange>(
+                device, input_bytes(int(n)), n * routes * latent * sizeof(B), false, graph_waits);
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);

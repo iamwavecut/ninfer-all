@@ -47,9 +47,9 @@ void destroy_ev(cudaEvent_t& ev) noexcept {
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
                                                std::size_t input_bytes, std::size_t part_bytes,
-                                               bool force_staged)
+                                               bool force_staged, bool graph_waits)
     : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
-      part_bytes_(part_bytes) {
+      part_bytes_(part_bytes), graph_waits_(graph_waits) {
     if (context.size() < 2) {
         throw std::invalid_argument("expert parallelism needs at least two ranks");
     }
@@ -219,13 +219,30 @@ void ExpertParallelExchange::reply(std::size_t rank, std::size_t bytes, std::siz
     }
     Peer& peer = peers_.at(rank);
     peer.up->send(peer.part.p, bytes, slot, stream);
-    peer.up->recv(peer.received.p, bytes, slot, receipt_);
+    if (graph_waits_) {
+        DeviceBinding bind(peer.device);
+        peer.reply_waits = stream_capture_id(stream) != 0;
+    }
+    if (peer.reply_waits) {
+        peer.reply_bytes = bytes;
+        peer.reply_slot  = slot;
+    } else {
+        peer.up->recv(peer.received.p, bytes, slot, receipt_);
+    }
 }
 
 std::vector<void*> ExpertParallelExchange::collect(cudaStream_t stream) {
     DeviceBinding bind(root_device_);
-    CUDA_CHECK(cudaEventRecord(parts_ready_, receipt_));
-    CUDA_CHECK(cudaStreamWaitEvent(stream, parts_ready_, 0));
+    // The replies of a call are alike: the ranks' streams share its capture.
+    if (peers_[1].reply_waits) {
+        for (std::size_t r = 1; r < peers_.size(); ++r) {
+            const Peer& peer = peers_[r];
+            peer.up->recv(peer.received.p, peer.reply_bytes, peer.reply_slot, stream);
+        }
+    } else {
+        CUDA_CHECK(cudaEventRecord(parts_ready_, receipt_));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, parts_ready_, 0));
+    }
     std::vector<void*> out;
     out.reserve(peers_.size() - 1);
     for (std::size_t r = 1; r < peers_.size(); ++r) { out.push_back(peers_[r].received.p); }
