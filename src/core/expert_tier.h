@@ -57,9 +57,12 @@ public:
     // Fixed: held for good, neither a candidate nor a victim.
     enum class State : std::uint8_t { Out, Pending, Held, Fixed };
 
-    // experts[l]: layer l's routed experts; pools[l]: the slot pool layer l's experts live in.
-    ExpertTier(std::vector<std::uint32_t> experts, std::vector<std::uint32_t> pools,
-               ExpertTierOptions options = {});
+    // pools[l][e]: the slot pool expert e of layer l lives in.
+    explicit ExpertTier(const std::vector<std::vector<std::uint32_t>>& pools,
+                        ExpertTierOptions options = {});
+    // experts[l]: layer l's routed experts, which all live in the slot pool pools[l].
+    ExpertTier(const std::vector<std::uint32_t>& experts, const std::vector<std::uint32_t>& pools,
+               ExpertTierOptions options);
 
     [[nodiscard]] const ExpertTierOptions& options() const noexcept { return options_; }
     [[nodiscard]] std::size_t layers() const noexcept { return experts_.size(); }
@@ -96,14 +99,15 @@ public:
         std::int32_t expert = -1; // -1: none qualifies
     };
 
-    // For a miss of `layer` the GPU copies anyway: the coldest held expert of its pool that
-    // `busy` (a flag per expert of `layer`, the call's routes) does not mark.
-    [[nodiscard]] Victim admission_victim(std::size_t layer, std::span<const unsigned char> busy);
+    // For a miss on `expert` of `layer` that the GPU copies anyway: the coldest held expert of its
+    // pool that `busy` (a flag per expert of `layer`, the call's routes) does not mark.
+    [[nodiscard]] Victim admission_victim(std::size_t layer, std::int32_t expert,
+                                          std::span<const unsigned char> busy);
 
-    // `experts` misses of `layer` entered the owner's slots with their calls' copies.
-    void admitted(std::size_t layer, std::uint32_t experts) {
+    // `experts` misses entered the owner's slots of `pool` with their calls' copies.
+    void admitted(std::uint32_t pool, std::uint32_t experts) {
+        admits_.at(pool) = 1;
         admitted_ += experts;
-        admits_[pools_.at(layer)] = 1;
     }
 
     struct Swap {
@@ -143,7 +147,7 @@ private:
     [[nodiscard]] std::size_t index(std::size_t layer, std::int32_t expert) const;
 
     ExpertTierOptions options_;
-    std::vector<std::uint32_t> experts_, pools_;
+    std::vector<std::uint32_t> experts_;
     std::vector<std::size_t> offset_; // first entry of each layer
     std::vector<Entry> entries_;
     std::vector<float> costs_;        // by entry
@@ -158,7 +162,7 @@ private:
     std::vector<std::size_t> cold_next_, cold_ordered_;
     static constexpr std::size_t kColdOrdered = 512;
     void order_cold(std::uint32_t pool, std::size_t at);
-    std::vector<std::uint32_t> layer_of_; // by entry
+    std::vector<std::uint32_t> layer_of_, pool_of_; // by entry
     std::vector<unsigned char> admits_;   // by pool: whether a miss entered it since the last round
     std::uint32_t pass_ = 0, admitted_ = 0; // admitted_: since the last round
 };

@@ -708,7 +708,7 @@ bool ExpertCache::admit(std::size_t index, std::int32_t expert,
         layer.free_slots.pop_back();
         tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
     } else {
-        const auto victim = tier_->admission_victim(index, in_use);
+        const auto victim = tier_->admission_victim(index, expert, in_use);
         if (victim.expert < 0) { return false; }
         slot = layer.slot_of[std::size_t(victim.expert)];
         if (slot < 0 || layer.pending[std::size_t(victim.expert)]) { return false; }
@@ -720,7 +720,7 @@ bool ExpertCache::admit(std::size_t index, std::int32_t expert,
         layer.dirty = owed; // the caller patches the entry
         tier_->set(index, victim.expert, ExpertTier::State::Out);
     }
-    tier_->admitted(index, 1);
+    tier_->admitted(std::uint32_t(index), 1);
     place(layer, index, expert, slot, out);
     return true;
 }

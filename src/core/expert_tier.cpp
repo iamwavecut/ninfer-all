@@ -6,23 +6,43 @@
 
 namespace ninfer {
 
-ExpertTier::ExpertTier(std::vector<std::uint32_t> experts, std::vector<std::uint32_t> pools,
+namespace {
+
+std::vector<std::vector<std::uint32_t>> layer_pools(const std::vector<std::uint32_t>& experts,
+                                                    const std::vector<std::uint32_t>& pools) {
+    if (experts.size() != pools.size()) {
+        throw std::invalid_argument("expert tier: a pool for every layer");
+    }
+    std::vector<std::vector<std::uint32_t>> out;
+    for (std::size_t l = 0; l < experts.size(); ++l) { out.emplace_back(experts[l], pools[l]); }
+    return out;
+}
+
+} // namespace
+
+ExpertTier::ExpertTier(const std::vector<std::uint32_t>& experts,
+                       const std::vector<std::uint32_t>& pools, ExpertTierOptions options)
+    : ExpertTier(layer_pools(experts, pools), options) {}
+
+ExpertTier::ExpertTier(const std::vector<std::vector<std::uint32_t>>& pools,
                        ExpertTierOptions options)
-    : options_(options), experts_(std::move(experts)), pools_(std::move(pools)) {
-    if (experts_.empty() || pools_.size() != experts_.size() || !std::isfinite(options_.decay) ||
+    : options_(options) {
+    if (pools.empty() || !std::isfinite(options_.decay) ||
         options_.decay < 0 || options_.decay > 1 || !std::isfinite(options_.min_count) ||
         options_.min_count < 0 || !std::isfinite(options_.settle_ratio) ||
         options_.settle_ratio < 1) {
         throw std::invalid_argument("expert tier: invalid layers, pools or options");
     }
     std::uint32_t pool_count = 0;
-    for (std::size_t l = 0; l < experts_.size(); ++l) {
-        if (experts_[l] == 0) { throw std::invalid_argument("expert tier: a layer has no experts"); }
+    for (std::size_t l = 0; l < pools.size(); ++l) {
+        if (pools[l].empty()) { throw std::invalid_argument("expert tier: a layer has no experts"); }
+        experts_.push_back(std::uint32_t(pools[l].size()));
         offset_.push_back(entries_.size());
-        entries_.resize(entries_.size() + experts_[l]);
+        entries_.resize(entries_.size() + pools[l].size());
         layer_of_.resize(entries_.size(), std::uint32_t(l));
         costs_.resize(entries_.size(), 1.0F);
-        pool_count = std::max(pool_count, pools_[l] + 1);
+        pool_of_.insert(pool_of_.end(), pools[l].begin(), pools[l].end());
+        pool_count = std::max(pool_count, *std::max_element(pools[l].begin(), pools[l].end()) + 1);
     }
     free_.assign(pool_count, 0);
     admits_.assign(pool_count, 0);
@@ -150,7 +170,7 @@ void ExpertTier::refresh_cold() {
     for (auto& list : cold_) { list.clear(); }
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         if (entries_[i].state == State::Held) {
-            cold_[pools_[layer_of_[i]]].emplace_back(score_of(i), i);
+            cold_[pool_of_[i]].emplace_back(score_of(i), i);
         }
     }
     // Most passes admit a few misses: the coldest few hundred serve every scan of a pass.
@@ -168,9 +188,9 @@ void ExpertTier::order_cold(std::uint32_t pool, std::size_t at) {
     cold_ordered_[pool] = list.size();
 }
 
-ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer,
+ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t expert,
                                                 std::span<const unsigned char> busy) {
-    const std::uint32_t pool = pools_.at(layer);
+    const std::uint32_t pool = pool_of_[index(layer, expert)];
     const auto& list         = cold_[pool];
     std::size_t& first       = cold_next_[pool];
     while (first < list.size()) {
@@ -205,7 +225,7 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap, float rat
     std::vector<std::vector<std::pair<float, std::size_t>>> candidates(cold_.size()),
         victims(cold_.size());
     for (std::size_t i = 0; i < entries_.size(); ++i) {
-        const std::uint32_t pool = pools_[layer_of_[i]];
+        const std::uint32_t pool = pool_of_[i];
         if (entries_[i].state == State::Held) {
             victims[pool].emplace_back(score_of(i), i);
         } else if (entries_[i].state == State::Out && entries_[i].count >= options_.min_count) {
@@ -250,7 +270,7 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap, float rat
     std::vector<Swap> kept;
     for (const Swap& swap : swaps) {
         if (kept.size() == cap) { break; }
-        if (swap.out >= 0 && admits_[pools_[swap.layer]] != 0) {
+        if (swap.out >= 0 && admits_[pool_of_[index(swap.layer, swap.in)]] != 0) {
             if (left == 0) { continue; }
             --left;
         }
