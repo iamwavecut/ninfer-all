@@ -1668,8 +1668,12 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_in_pass_reserve(SequenceStat
         pc::inside_exclusion(frontier, lane.exclusions) || frontier <= lane.last_capture) {
         return std::nullopt;
     }
-    const std::optional<std::uint32_t> slot = index.acquire_device_slot(index.estimate_priority(
-        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_hits));
+    const double claim = index.estimate_priority(lane.last_capture, frontier,
+                                                 frontier % kBlock != 0, lane.lineage_hits);
+    std::optional<std::uint32_t> slot = index.acquire_device_slot(claim);
+    // The snapshots of the step before may hold every slot while they go to Host memory: a few
+    // milliseconds, where a tap that finds none splits its chunk into two passes.
+    while (!slot && hybrid_->await_snapshot_write()) { slot = index.acquire_device_slot(claim); }
     if (!slot) { return std::nullopt; }
     const std::optional<StateImageHandle> image = state_store->reserve_destination();
     if (!image) {

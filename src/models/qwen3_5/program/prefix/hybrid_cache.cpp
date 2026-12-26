@@ -501,6 +501,14 @@ void HybridPrefixCache::poll() {
     }
 }
 
+bool HybridPrefixCache::await_snapshot_write() {
+    if (pending_.empty() || !pending_.front().snapshot) { return false; }
+    CUDA_CHECK(ninfer::wait_for_event(pending_.front().done));
+    publish_write(pending_.front());
+    pending_.pop_front();
+    return true;
+}
+
 void HybridPrefixCache::drain() {
     while (!pending_.empty()) {
         CUDA_CHECK(ninfer::wait_for_event(pending_.front().done));

@@ -167,6 +167,8 @@ public:
                                  RankStreams producers, cudaStream_t transfer);
     // Publishes every completed Host write. Non-blocking.
     void poll();
+    // Waits for the oldest transfer to Host memory and publishes it, if it is a snapshot's.
+    [[nodiscard]] bool await_snapshot_write();
 
     // Nodes and snapshots stay pinned while a Host write or a landing restore is in flight. When
     // those pins are all that stands between the pools and a request, waiting a few milliseconds
