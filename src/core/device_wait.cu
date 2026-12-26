@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/host_service_watch.h"
+#include "core/mapped_host_copy.h"
 
 #include <cuda_runtime.h>
 
@@ -490,6 +491,11 @@ void stop_probing() noexcept {
 std::chrono::milliseconds device_stall_limit() {
     static const std::chrono::milliseconds limit = stall_limit_from_environment();
     return limit;
+}
+
+std::uint64_t host_answer_limit_ns() {
+    if (!serialized_copy_queue()) { return 0; }
+    return static_cast<std::uint64_t>(to_ns(device_stall_limit())) * 3 / 2;
 }
 
 DeviceWaitScope::DeviceWaitScope(const char* kind) noexcept : state_(watched_state()) {

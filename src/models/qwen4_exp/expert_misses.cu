@@ -193,12 +193,11 @@ __global__ void __launch_bounds__(kSplitThreads)
     }
 }
 
-__global__ void wait_kernel(Mailbox* box, const std::uint32_t* need) {
+__global__ void wait_kernel(Mailbox* box, const std::uint32_t* need, std::uint64_t limit_ns) {
     const std::uint32_t sequence = *need;
     if (sequence == 0) { return; }
-    while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) {
-        core::device_poll_pause(128);
-    }
+    core::HostAnswerWait wait(limit_ns);
+    while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) { wait.pause(128); }
 }
 
 // A device table entry change of an admission: `expert` now reads `at`.
@@ -577,7 +576,9 @@ struct ExpertMisses::Impl {
             // device for this service could wait for that layer (see the executor's pass()). The
             // copy kernel loaded with its queue.
             patch_kernel<<<1, 32, 0, rank.copies>>>(nullptr, 0);
-            wait_kernel<<<1, 1, 0, rank.copies>>>(rank.box, static_cast<const std::uint32_t*>(rank.need->data()));
+            wait_kernel<<<1, 1, 0, rank.copies>>>(
+                rank.box, static_cast<const std::uint32_t*>(rank.need->data()),
+                host_answer_limit_ns());
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(ninfer::wait_for_stream(rank.copies));
         }
@@ -1906,7 +1907,7 @@ struct ExpertMisses::Impl {
         // Without CPU products the service publishes the copies once everything else is written:
         // the copy kernel's wait is the call's.
         if (rank.kernel_call && !rank.cpu_input) { return; }
-        wait_kernel<<<1, 1, 0, stream>>>(rank.box, need);
+        wait_kernel<<<1, 1, 0, stream>>>(rank.box, need, host_answer_limit_ns());
         CUDA_CHECK(cudaGetLastError());
     }
 
