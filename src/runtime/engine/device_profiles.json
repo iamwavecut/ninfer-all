@@ -2077,7 +2077,7 @@
         "q8_ksplit/5120x17408": [[8, ""]],
         "q8_ksplit/5120x25600": [[8, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5060-ti-sm120", "multiprocessors": 36, "origin": "built in: RTX 5060 Ti at 180 W, 2026-11-23; ternary small-T 33-64 columns at 180 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 180 W, 2026-12-07; gguf_projection, moe_route, q6_head keys at 180 W, 2026-12-14; gguf_grouped_columns keys at 180 W, 2026-12-15; fractional_q4, gguf_matrix, gguf_moe_matrix, gguf_vector, nvfp4_general_mid, nvfp4_general_prefill keys at 180 W, 2026-12-23; two full calibrations with CUDA 13.4 at 180 W, 2026-12-24",
+    {"hardware_class": "nvidia-geforce-rtx-5060-ti-sm120", "multiprocessors": 36, "origin": "built in: RTX 5060 Ti at 180 W, 2026-11-23; ternary small-T 33-64 columns at 180 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 180 W, 2026-12-07; gguf_projection, moe_route, q6_head keys at 180 W, 2026-12-14; gguf_grouped_columns keys at 180 W, 2026-12-15; fractional_q4, gguf_matrix, gguf_moe_matrix, gguf_vector, nvfp4_general_mid, nvfp4_general_prefill keys at 180 W, 2026-12-23; two full calibrations with CUDA 13.4 at 180 W, 2026-12-24; gguf_moe_columns keys at 180 W, 2026-12-26",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[1048576, ""]],
@@ -2419,7 +2419,13 @@
         "gguf_moe_columns/tqp7/whole/down": [[8, ""]],
         "gguf_moe_columns/tqp7/whole/up": [[8, ""]],
         "gguf_moe_vector/q4_k/down": [[1, "cooperative"], [8, ""]],
-        "gguf_moe_vector/q6_k/down": [[1, "cooperative"], [8, ""]]
+        "gguf_moe_vector/q6_k/down": [[1, "cooperative"], [8, ""]],
+        "gguf_moe_columns/t3_2/spread/down": [[8, ""]],
+        "gguf_moe_columns/t3_2/spread/fused": [[8, "one"]],
+        "gguf_moe_columns/t3_2/spread/up": [[4, "one"], [8, ""]],
+        "gguf_moe_columns/t3_2/whole/down": [[8, ""]],
+        "gguf_moe_columns/t3_2/whole/fused": [[8, "one"]],
+        "gguf_moe_columns/t3_2/whole/up": [[4, "one"], [8, ""]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5070-sm120", "multiprocessors": 48, "origin": "built in: RTX 5070 at 250 W, 2026-11-23; ternary small-T 33-64 columns at 250 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 250 W, 2026-12-07; two full calibrations with CUDA 13.4 at 250 W, 2026-12-24",
      "routes": {
