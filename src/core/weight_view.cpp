@@ -184,12 +184,12 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes         = mul(n, out.code_bytes_per_row);
         out.scale_offset       = out.code_bytes;
     } else if (layout == QuantLayout::TrellisTiles) {
-        // A row's share of its tiles is whole bytes: at 1.75 bits, of two tiles.
+        // A row's share of its tiles is whole bytes: at 1.75 bits of two tiles, at 1.125 of four.
         if (!is_stq(format) || n % kTrellisTileRows || k % kTrellisTileRows ||
             mul(k, stq_rate(format)) % 128) {
             throw std::invalid_argument(
-                "TrellisTiles requires STQ weights over whole 16 x 16 tiles, pairs of them at "
-                "1.75 bits");
+                "TrellisTiles requires STQ weights over whole 16 x 16 tiles, as many as give a row "
+                "whole bytes");
         }
         out.group_size = k;
         // A row's share of the tiles of its 16 rows: whole tiles start on a multiple of 16 rows.

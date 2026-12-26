@@ -2,7 +2,7 @@
 
 `--source orbitquant=FOLDER` names one folder with the files OrbitQuant writes:
 
-- `experts-layer-NN.safetensors`: the routed experts in STQ rows of 1.5 to 3 bits (ExpertPack),
+- `experts-layer-NN.safetensors`: the routed experts in STQ rows of 1 to 8 bits (ExpertPack),
 - `trunk-*.safetensors` and `embed.safetensors`: the other matrices, the output head and the token
   table as STQ tiles (`NAME.codes_nR`, R bits per 16 weights) with a BF16 norm a row (`NAME.norms`),
 - `engram-layer-N.safetensors`: the n-gram table in rows of unequal length (EngramSteps),

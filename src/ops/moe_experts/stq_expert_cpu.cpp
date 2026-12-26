@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,25 +29,29 @@ float bf16_to_float(std::uint16_t word) {
     return value;
 }
 
-// The INT8 codes of every window: [window * values_per_window + index].
-template <int kBits>
-const std::vector<std::int8_t>& window_codes() {
-    static const std::vector<std::int8_t> codes = [] {
-        const std::vector<float>& weights = orbit::codebook(kBits);
+// The INT8 codes of every window of a width: [window * values_per_window + index].
+const std::vector<std::int8_t>& window_codes(int width) {
+    static std::array<std::once_flag, (kStqMaxRate - kStqMinRate) / 2 + 1> made;
+    static std::array<std::vector<std::int8_t>, made.size()> tables;
+    const auto at = std::size_t(orbit::format(width).rate() - kStqMinRate) / 2;
+    std::call_once(made[at], [&] {
+        const std::vector<float>& weights = orbit::codebook(width);
         std::vector<std::int8_t> out(weights.size());
-        std::transform(weights.begin(), weights.end(), out.begin(), [](float weight) {
-            return static_cast<std::int8_t>(std::nearbyint(weight * orbit::int8_factor(kBits)));
+        std::transform(weights.begin(), weights.end(), out.begin(), [&](float weight) {
+            return static_cast<std::int8_t>(std::nearbyint(weight * orbit::int8_factor(width)));
         });
-        return out;
-    }();
-    return codes;
+        tables[at] = std::move(out);
+    });
+    return tables[at];
 }
 
+// kBits: the width where the compiler knows it, or 0.
 template <int kBits>
-void sums_scalar(const std::uint8_t* tiles, const StqCpuActivation& x, std::int32_t* sums) {
-    constexpr orbit::Format format = orbit::format(kBits);
-    const auto& codes              = window_codes<kBits>();
-    std::array<std::uint32_t, format.tile_words()> words;
+void sums_scalar(int width, const std::uint8_t* tiles, const StqCpuActivation& x,
+                 std::int32_t* sums) {
+    const orbit::Format format = orbit::format(kBits != 0 ? kBits : width);
+    const auto& codes          = window_codes(width);
+    std::array<std::uint32_t, orbit::format(kBits != 0 ? kBits : 8).tile_words()> words;
     std::fill_n(sums, std::size_t(x.tokens()) * kTile, 0);
     for (int tile = 0; tile < x.k() / kTile; ++tile) {
         std::memcpy(words.data(), tiles + std::size_t(tile) * format.tile_bytes(),
@@ -77,8 +82,10 @@ stq_cpu_detail::Sums sums_of(int width, [[maybe_unused]] GgufCpuBackend backend)
     case 3: return sums_scalar<3>;
     case 4:
         return sums_scalar<4>;
-    default:
+    case 5:
         return sums_scalar<5>;
+    default:
+        return sums_scalar<0>;
     }
 }
 
@@ -166,11 +173,12 @@ void stq_cpu_rows(const StqCpuMatrix& w, const StqCpuActivation& x, int row_begi
         row_end % kTile != 0 || w.tiles == nullptr || w.norms == nullptr) {
         throw std::invalid_argument("STQ CPU rows: whole tiles over the activation's columns");
     }
-    const auto sums_of_tiles    = sums_of(stq_width(w.format), backend);
+    const int width             = stq_width(w.format);
+    const auto sums_of_tiles    = sums_of(width, backend);
     const std::size_t row_bytes = std::size_t(stq_row_bytes(w.format, w.k));
     std::vector<std::int32_t> sums(std::size_t(x.tokens()) * kTile);
     for (int first = row_begin; first < row_end; first += kTile) {
-        sums_of_tiles(w.tiles + std::size_t(first) * row_bytes, x, sums.data());
+        sums_of_tiles(width, w.tiles + std::size_t(first) * row_bytes, x, sums.data());
         for (int t = 0; t < x.tokens(); ++t) {
             float* out = y + std::size_t(t) * y_stride + first;
             for (int r = 0; r < kTile; ++r) {
