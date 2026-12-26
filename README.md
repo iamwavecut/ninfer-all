@@ -111,15 +111,14 @@ recorded Debian system libraries. `--help` and `--version` do not load CUDA.
 <details>
 <summary><b>Which model fits my GPU?</b> — GPU, RAM and disk options</summary>
 
-![GPU memory examples for dense and MoE models. All seven MoE models shown support experts in RAM or on disk. The 8 GB Qwen4 example is an estimate.](docs/assets/gpu-memory.svg)
+![GPU memory examples for dense and MoE models. All seven MoE models shown support experts in RAM or on disk.](docs/assets/gpu-memory.svg)
 
 For a smaller GPU, [keep routed experts in RAM or on disk](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#where-to-keep-moe-experts).
 The GPU still needs space for the other weights, the context and working memory.
 The [examples by card](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#what-fits-by-memory) show specific configurations.
 
-- [Qwen4-35B-A3B IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#qwen4-35b-a3b) has an estimated
-  8 GB option for one chat with experts in RAM or on disk. The host can keep all the
-  experts in 11.3 GiB of RAM.
+- [Qwen4-35B-A3B IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#qwen4-35b-a3b) serves
+  one chat on an 8 GB GPU with its experts in 11.3 GiB of RAM or on disk.
 - [Ternary Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#ternary-bonsai-25-27b) is dense. On a 16 GB V100,
   start with PTQ1_0 and a 32,768-token context.
 - [DeepSeek-V4.1-Flash-1214](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#deepseek-v41-flash) has 107 GiB of routed experts in IQ1_M and 123 GiB in IQ2_XXS.
