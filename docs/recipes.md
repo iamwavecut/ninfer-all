@@ -290,7 +290,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OpenUncensored-LoRA-NInfer-all) with an unedited Qwen4-35B-A3B base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
 The [IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored) artifact uses
-ISTA-DASLab’s GSQ-RCO quantization. The memory estimate below applies only to this build.
+ISTA-DASLab’s GSQ-RCO quantization. The measurements below apply only to this build.
 For UkisAI’s fine-tune, see [Swift](#swift-qwen4-35b-a3b).
 From the repository root, [download](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) the model and its
 recommended BF16 table. Choose **one** launch command.
@@ -302,29 +302,46 @@ model=qwen4-35b-a3b-iq3_xxs-uncensored
 # Keep all experts on a 24 GB GPU. The server can stream part of the KV cache from RAM.
 ./scripts/run.sh "$model"
 
-# Smaller GPU with room for the experts in system RAM.
-./scripts/run.sh "$model" -- --expert-residency host --expert-cache-mib 512 \
-  --max-context 8192 --max-concurrency 1 --spec none
+# GPU of 8 to 16 GB with room for the experts in system RAM.
+./scripts/run.sh "$model" -- --expert-residency host --max-context 32768 --max-concurrency 1
 
-# Smaller GPU with limited system RAM. Read the experts from the model file.
-./scripts/run.sh "$model" -- --expert-residency disk --expert-cache-mib 512 \
-  --max-context 8192 --max-concurrency 1 --spec none
+# GPU of 8 to 16 GB with limited system RAM. Read the experts from the model file.
+./scripts/run.sh "$model" -- --expert-residency disk --max-context 32768 --max-concurrency 1
 ```
 
-**8 GB is an estimate** for the last two commands. Both use INT8 KV for one text request
-and read the BF16 table from disk. A desktop or another GPU process reduces the available memory.
+The last two commands serve one text request with INT8 KV and read the BF16 table from disk. The
+experts used most often stay in the GPU memory that is free after the start, so do not limit
+`--expert-cache-mib`. With experts in RAM the server drafts by itself. A desktop or another GPU
+process reduces the memory for the cache.
+
+Decode speed on December 26, 2026, in tok/s: one greedy request of 256 tokens at a time, an
+8,192-token context of BF16 KV and the IQ4_NL table on disk. All rows of a request have the same text.
+With 32,768 tokens of BF16 KV and experts in RAM the 8 GB card decoded the same four requests at 73.8,
+72.8, 89.1 and 82.0 tok/s.
+
+| GPU | Experts | Drafts | Cached | Chat | Code | An edit | A table |
+|---|---|---|---:|---:|---:|---:|---:|
+| RTX 3060 12 GB | RAM | MTP, by default | 7,056 MiB | 91.5 | 95.0 | 134.8 | 103.2 |
+| RTX 3060 12 GB | RAM | `--spec none` | 7,171 MiB | 66.4 | 69.5 | 57.6 | 65.5 |
+| RTX 3060 12 GB | disk | none, by default | 7,307 MiB | 59.8 | 61.8 | 55.6 | 57.5 |
+| RTX 3060 8 GB | RAM | MTP, by default | 2,950 MiB | 73.8 | 73.0 | 89.5 | 82.2 |
+| RTX 3060 8 GB | RAM | `--spec none` | 3,087 MiB | 55.6 | 56.0 | 47.0 | 55.0 |
+| RTX 3060 8 GB | disk | none, by default | 3,233 MiB | 37.3 | 38.8 | 31.1 | 36.4 |
 
 - The [published layer formats](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts) and
   [block sizes](../src/core/qtype.h) give 11,548 MiB (11.28 GiB) for the routed experts.
   The host needs that much free RAM to pin all of them. Disk mode reads them as needed.
-- The [RTX 3090 check](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored) measured 14.1 GiB of
-  device weights without drafts. Offloading leaves about 2.8 GiB of weights on the GPU.
-  With a 512 MiB expert cache, a 7,800 MiB budget leaves about 4.3 GiB for context, buffers
-  and runtime allocations.
-- The [7,800 MiB runs](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#experts-in-unused-context-memory) used UD-IQ4_XS
-  with host and disk experts on larger cards with limited free memory. The
+- Both cards ran at 170 W on PCIe 3.0 x16 in rented containers with a CPU limit. Two threads of an
+  i7-4930K computed experts beside the 12 GB card, one thread of an i5-9600K beside the 8 GB card. A
+  computer without such a limit uses all its cores.
+- The disk rows had the model file in the page cache of 62 GB of RAM. A host with less RAM reads the
+  drive and is slower.
+- A fixed `--expert-cache-mib 512` with `--spec none` decoded the same requests with experts in RAM at
+  20 to 26 tok/s on the 12 GB card and at 30 to 38 on the 8 GB card, and with experts on disk at 13 to
+  19 on both.
+- The [7,800 MiB runs](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#experts-in-unused-context-memory) of UD-IQ4_XS and the
   [12 GB RTX 5070 run](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-qwen4-35b-a3b-with-host-experts)
-  used IQ3_S. Neither run tested IQ3_XXS on an 8 GB card.
+  of IQ3_S show longer contexts.
 
 For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
 
@@ -424,6 +441,10 @@ ninfer-serve --config configs/gemma4-26b-a4b.ini
 # 16 GB: one request over a 32K-token context of INT8 KV, images and video with the vision tower
 # streamed from RAM, no drafts.
 ninfer-serve --config configs/gemma4-26b-a4b-16gb.ini
+
+# 8 and 12 GB: the same context, images and video with the experts in 13 GiB of pinned RAM, up to
+# six drafts a round.
+ninfer-serve --config configs/gemma4-26b-a4b-host.ini
 ```
 
 On an RTX 3090 (350 W) the first file takes 19.9 GiB of the card. One request decoded 410 tok/s on code,
@@ -432,8 +453,12 @@ greedy tokens each, one run, December 24, 2026).
 
 On an RTX 5060 Ti (16 GB, 180 W) the second file takes 15.1 GiB of the card. It decoded 157 tok/s
 after prompts of about 40 tokens, 148 after 4,097 (first token after 0.71 s) and 120 after 30,027 (256
-greedy tokens each, one run, December 24, 2026) and answered a question about an image. A 12 GB card
-[keeps the experts in RAM or on disk](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency).
+greedy tokens each, one run, December 24, 2026) and answered a question about an image.
+
+On an RTX 3060 of 8 GB (170 W, PCIe 3.0 x16) the third file decoded 74.4 tok/s for a chat,
+73.8 for code, 103.7 for an edit and 87.3 for a table, 67.7 after a prompt of 4,069 tokens and 52.0
+after 29,961 (256 greedy tokens each, one run, December 26, 2026) and answered a question about an image.
+[Expert residency](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency) explains the placements.
 
 ## Gemma 4 31B
 
@@ -735,10 +760,10 @@ ninfer-serve --config configs/qwen3.8-27b-iq3s-12gb.ini
   `qwen3.8-flash-next-disk.ini` (32,768 tokens of context, no other change). It keeps 2.83 GiB of dense weights on
   the GPU and fills the rest of the card with an expert cache.
 - **Inkling 2 Mini** runs on 8 and 12 GB with its [experts in RAM or on disk](#inkling-2-mini).
-- **Qwen4-35B-A3B** can [move experts to RAM or disk](#qwen4-35b-a3b).
+- **Qwen4-35B-A3B** runs on 8 and 12 GB with its [experts in RAM or on disk](#qwen4-35b-a3b).
 - **Muse Glimmer 1.5 30B** runs on 12 GB with `configs/muse-glimmer-iq2_xs.ini` (65,536 tokens) or
   `configs/muse-glimmer-iq2_s.ini` (32,768), drafts included ([Muse Glimmer](#muse-glimmer-15)).
-- **Gemma 4 26B-A4B** runs on 12 GB with [experts in RAM or on disk](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency).
+- **Gemma 4 26B-A4B** runs on 8 and 12 GB with `configs/gemma4-26b-a4b-host.ini`, its experts in RAM.
   The [16 GB recipe](#gemma-4-26b-a4b) keeps all experts on the GPU.
 - **Output heads.** `--lm-head-q4` and `--embedding-q4` do not apply to Ternary Bonsai 2, whose
   head is not stored as row-split Q8_G32.
