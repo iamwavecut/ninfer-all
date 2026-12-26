@@ -246,6 +246,8 @@ struct SequenceCore<Instance>::Request {
     // the round under way.
     runtime::DraftYield draft_yield, lookup_yield;
     float predicted_drafts = 0.0F;
+    // The most drafts of a lone request's next copy, where copies grow (runtime::copy_width).
+    std::uint32_t copy_width = 0;
 };
 
 template<class Instance>
@@ -297,6 +299,8 @@ struct SequenceCore<Instance>::Impl {
     // (--draft-tokens).
     // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
     const std::uint32_t lookup_drafts, copy_drafts, model_drafts;
+    // Whether a lone request's copies grow past copy_drafts while they are accepted whole.
+    const bool copies_grow = copy_drafts != 0 && copy_drafts < lookup_drafts;
     // Rows a round of several requests may verify, anchors included, which shared_plan spends (0:
     // round_drafts' rule), and the most drafts a request takes there (--batch-draft-tokens).
     const std::uint32_t shared_rows;
@@ -2476,12 +2480,12 @@ struct SequenceCore<Instance>::Impl {
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
-    // output exact. The count proposed, 0 without a match.
-    std::uint32_t lookup(Request& r, std::uint32_t steps, TokenId* out) {
+    // output exact. A copy takes at most `copies` of them. The count proposed, 0 without a match.
+    std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            ledger, lookup_ngram, std::min(steps, copies), out, slots[r.slot].lookup_cursor,
             &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
@@ -2641,7 +2645,10 @@ struct SequenceCore<Instance>::Impl {
                     std::min<std::uint32_t>(request->words_fed ? copy_steps : lookup_steps,
                                             max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
-                std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
+                const std::uint32_t copies =
+                    decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
+                std::uint32_t found =
+                    room != 0 ? lookup(*request, room, copies, proposal.data()) : 0;
                 // In a planned round the drafter takes the rows of a request whose lookups keep
                 // failing or pay no row, for a while (DraftYield::rests).
                 if (planned && found != 0 && steps > 0 && request->lookup_yield.rests()) {
@@ -3229,6 +3236,12 @@ struct SequenceCore<Instance>::Impl {
                 } else {
                     r.draft_yield.observe(predicted, std::uint32_t(drafts_n));
                 }
+            }
+            if (copies_grow && model_prefix[j] == 0 && draft_extents[j] != 0 &&
+                !slots[r.slot].lookup_cursor.rows) {
+                r.copy_width = runtime::copy_width(std::max(copy_drafts, r.copy_width),
+                                                   draft_extents[j], std::uint32_t(drafts_n),
+                                                   copy_drafts, lookup_drafts);
             }
             if (draft_extents[j] > model_prefix[j]) {
                 // A mixed round counts only the verified suffix as lookup drafts.

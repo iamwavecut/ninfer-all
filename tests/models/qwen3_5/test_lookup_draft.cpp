@@ -189,6 +189,12 @@ void a_lookup_round_has_its_own_widths() {
     require(copy_drafts(speculative, 7, 3) == 3 && copy_drafts(speculative, 2, 3) == 2,
             "a copy's width within the Engine's");
     speculative.draft_tokens        = 2;
+    require(copy_width(7, 7, 7, 7, 14) == 14 && copy_width(14, 14, 14, 7, 14) == 14 &&
+                copy_width(7, 7, 7, 7, 31) == 15 && copy_width(15, 15, 15, 7, 31) == 31,
+            "a copy accepted whole widens the next");
+    require(copy_width(14, 14, 13, 7, 14) == 7 && copy_width(7, 7, 0, 7, 14) == 7,
+            "a refuted copy starts over");
+    require(copy_width(14, 5, 5, 7, 14) == 14, "a short copy keeps the width");
     speculative.lookup_draft_tokens = 5;
     require(is(lookup_widths(speculative, 7, 3, "test"), 5, 5) && copy_drafts(speculative, 5, 3) == 5,
             "the lookup's own width, apart from the drafter's");

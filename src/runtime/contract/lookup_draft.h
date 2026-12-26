@@ -369,4 +369,15 @@ inline constexpr std::uint32_t kAutomaticRowDrafts = 31;
     return speculative.lookup_rows_only ? 0 : std::min(most, automatic);
 }
 
+// The most drafts of a copy's next round after one of at most `width` that verified `proposed` and
+// kept `accepted`: about twice as many while whole rounds of that width are accepted, up to `most`,
+// and `least` again once a draft failed. A copy that has held for a round usually goes on, and its
+// further rows cost less than another round.
+[[nodiscard]] constexpr std::uint32_t copy_width(std::uint32_t width, std::uint32_t proposed,
+                                                 std::uint32_t accepted, std::uint32_t least,
+                                                 std::uint32_t most) noexcept {
+    if (accepted < proposed) { return least; }
+    return proposed < width ? width : std::min(most, 2 * width + 1);
+}
+
 } // namespace ninfer::runtime

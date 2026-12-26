@@ -291,8 +291,12 @@ preserves the one-token projection sums at a cost in verification speed.
 
 ### Longer copies
 
-With one decoding request, `--lookup-draft-tokens` takes 1 to 127 (by default 7 for a copy and 31 for a
-[table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)).
+With one decoding request, `--lookup-draft-tokens` takes 1 to 127. Without the option a copy starts with
+7 tokens and takes 15 and then 31 while it is accepted whole, until a draft fails; a
+[table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) take 31 at once.
+On an RTX 3090 (370 W) with the IQ3_XXS artifact and an F16 cache of 32,768 tokens, three file edits
+decoded 525.9 and 524.9 tok/s with it, against 335.7 and 336.5 with 7 tokens throughout; chats, Rust
+programs and JSON lists were as fast or faster within the spread of two runs.
 Sealed KV supports up to 63 because longer calls seal pages before verification ends.
 `--draft-tokens` still limits DFlash2 to 15. A match in the context takes priority.
 At lookup widths above 15, when the lookup misses and the drafter proposes a full
