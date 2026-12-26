@@ -35,6 +35,11 @@ a Ryzen 9 9950X and a Samsung 990 PRO drive, driver 620.70.06, 2026-12-26. "Befo
 | | 17,362 | 3.01 to 3.03 | 2.54 to 2.64 | 1.85 to 1.87 | 1.82 |
 | | 32,787 | 4.68 to 4.71 | 4.20 to 4.22 | 3.46 to 3.47 | 3.45 |
 
+With Gemma's file kept out of the page cache the whole time, as on a computer short of RAM, decode
+rose from 18.4 to 21.9 tok/s after 4,504 tokens and from 16.4 to 19.3 after 17,528. Hard drives gain
+as well: with an RTX 3060 12 GB, two Xeon E5-2673 v4 and a RAID of hard drives, a prompt of 6,208
+tokens of Gemma took 45.9 to 48.6 s from the drives instead of 54.7 to 54.9.
+
 Earlier builds read two halves of that memory in turn, each to its end. With the file in the page
 cache and no drafts, halves of 64 MiB took 2.03 to 2.05 and 9.39 to 9.40 s to the first token of
 4,096 and 64,000 tokens of Mistral 5 Nano on an RTX 4090 against 1.87 to 1.88 and 9.23 to 9.25 s,
