@@ -5,6 +5,7 @@
 #include "core/windows_read.h"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -20,7 +21,11 @@
 namespace ninfer {
 namespace {
 
-constexpr std::size_t kThreads = 8, kPart = 512ULL << 10, kPage = 4096;
+// Copies out of the page cache run as fast with 8 threads as with more, in large parts. A drive's
+// reads also take the threads' time (new pages, then the copy) and wait, so twice the threads with
+// parts half as large keep it busier. Batches slower than kCached bytes a second came from a drive.
+constexpr std::size_t kThreads = 8, kExtra = 8, kPart = 512ULL << 10, kPage = 4096;
+constexpr double kCached = 10e9;
 
 } // namespace
 
@@ -88,7 +93,7 @@ private:
 };
 
 FileReadPool::FileReadPool(std::span<const std::filesystem::path> paths)
-    : pool_(kThreads, "file reads", kBatches) {
+    : pool_(kThreads, "file reads", kBatches, kExtra) {
     for (const auto& path : paths) { files_.push_back(std::make_unique<File>(path)); }
 }
 
@@ -111,6 +116,9 @@ void FileReadPool::begin(std::span<const FileRead> reads) {
     batch.reads.assign(reads.begin(), reads.end());
     batch.parts.clear();
     batch.failed.store(false, std::memory_order_relaxed);
+    batch.busy_ns.store(0, std::memory_order_relaxed);
+    batch.bytes            = 0;
+    const std::size_t most = wide_ ? kPart / 2 : kPart;
     for (std::size_t i = 0; i < reads.size(); ++i) {
         const auto& read        = reads[i];
         const std::size_t whole = read.destination.size();
@@ -121,12 +129,13 @@ void FileReadPool::begin(std::span<const FileRead> reads) {
         std::uint32_t count = 0;
         for (std::size_t at = 0; at < whole; ++count) {
             // Parts end on a page of the file, so no two threads read the same one.
-            const std::size_t room  = kPart - std::size_t((read.offset + at) % kPage);
+            const std::size_t room  = most - std::size_t((read.offset + at) % kPage);
             const std::size_t bytes = std::min(room, whole - at);
             batch.parts.push_back({i, at, bytes});
             at += bytes;
         }
         batch.left[i].store(count, std::memory_order_relaxed);
+        if (read.source == nullptr) { batch.bytes += whole; }
     }
     pool_.start(batch.parts.size(), [this, &batch](std::size_t p) { run(batch, p); });
     ++under_way_;
@@ -143,8 +152,11 @@ void FileReadPool::run(Batch& batch, std::size_t p) {
         if (!batch.failed.load(std::memory_order_relaxed) && read.source != nullptr) {
             stream_copy(read.destination.data() + part.begin, read.source + part.begin, part.bytes);
         } else if (!batch.failed.load(std::memory_order_relaxed)) {
+            const auto begun = std::chrono::steady_clock::now();
             files_[read.file]->read(read.offset + part.begin, read.destination.data() + part.begin,
                                     part.bytes);
+            const std::chrono::nanoseconds took = std::chrono::steady_clock::now() - begun;
+            batch.busy_ns.fetch_add(std::uint64_t(took.count()), std::memory_order_relaxed);
         }
     } catch (...) {
         batch.failed.store(true, std::memory_order_relaxed);
@@ -160,7 +172,13 @@ void FileReadPool::land(const std::function<void(std::size_t)>& landed) {
     const auto leave = [&] {
         oldest_ = (oldest_ + 1) % kBatches;
         --under_way_;
-        if (!batch.parts.empty()) { pool_.finish(); } // the pool holds no batch without parts
+        if (batch.parts.empty()) { return; } // the pool holds no batch without parts
+        pool_.finish();
+        if (batch.bytes == 0) { return; }
+        const double threads = double(wide_ ? kThreads + kExtra : kThreads);
+        const double seconds = double(batch.busy_ns.load(std::memory_order_relaxed)) * 1e-9;
+        const bool wide      = double(batch.bytes) * threads < kCached * seconds;
+        if (wide != wide_) { pool_.widen(wide_ = wide); }
     };
     try {
         for (std::size_t i = 0; landed && i < batch.reads.size(); ++i) {

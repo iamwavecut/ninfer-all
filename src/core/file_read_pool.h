@@ -64,6 +64,8 @@ private:
         std::unique_ptr<std::atomic<std::uint32_t>[]> left; // of each read, the parts under way
         std::size_t capacity = 0;
         std::atomic<bool> failed{false}; // the parts not yet begun read nothing
+        std::size_t bytes = 0;           // of the files' parts
+        std::atomic<std::uint64_t> busy_ns{0}; // the threads' time in them
     };
 
     void run(Batch& batch, std::size_t part);
@@ -71,6 +73,7 @@ private:
     std::vector<std::unique_ptr<File>> files_;
     std::array<Batch, kBatches> batches_;
     std::size_t oldest_ = 0, under_way_ = 0;
+    bool wide_ = false; // the last batches came from a drive
     ReadPool pool_;
 };
 

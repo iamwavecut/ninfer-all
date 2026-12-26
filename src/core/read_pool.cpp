@@ -6,10 +6,10 @@
 
 namespace ninfer {
 
-ReadPool::ReadPool(std::size_t threads, const char* name, std::size_t batches)
-    : name_(name), most_(batches) {
-    for (std::size_t i = 0; i < threads; ++i) {
-        workers_.emplace_back([this] { work(); });
+ReadPool::ReadPool(std::size_t threads, const char* name, std::size_t batches, std::size_t extra)
+    : threads_(threads), name_(name), most_(batches) {
+    for (std::size_t i = 0; i < threads + extra; ++i) {
+        workers_.emplace_back([this, i] { work(i >= threads_); });
     }
 }
 
@@ -19,10 +19,17 @@ ReadPool::~ReadPool() {
         stop_ = true;
     }
     ready_.notify_all();
+    more_.notify_all();
     for (auto& worker : workers_) { worker.join(); }
 }
 
+void ReadPool::widen(bool wide) {
+    std::lock_guard lock(mutex_);
+    wide_ = wide;
+}
+
 void ReadPool::start(std::size_t count, std::function<void(std::size_t)> read) {
+    bool wide = false;
     {
         std::lock_guard lock(mutex_);
         if (batches_.size() >= most_) {
@@ -32,10 +39,12 @@ void ReadPool::start(std::size_t count, std::function<void(std::size_t)> read) {
         }
         if (count == 0) { return; }
         batches_.push_back({std::move(read), count, 0, count, nullptr});
+        wide = wide_;
     }
     // As many workers as the batch has indices: the rest would wake only to find none left.
-    if (count >= workers_.size()) {
+    if (count >= threads_) {
         ready_.notify_all();
+        if (wide && count > threads_) { more_.notify_all(); }
     } else {
         for (std::size_t i = 0; i < count; ++i) { ready_.notify_one(); }
     }
@@ -76,11 +85,13 @@ void ReadPool::take(Batch& batch, std::unique_lock<std::mutex>& lock) {
     if (--batch.remaining == 0) { done_.notify_all(); }
 }
 
-void ReadPool::work() {
+void ReadPool::work(bool extra) {
     std::unique_lock lock(mutex_);
     for (;;) {
         Batch* batch = nullptr;
-        ready_.wait(lock, [&] { return stop_ || (batch = open()) != nullptr; });
+        (extra ? more_ : ready_).wait(lock, [&] {
+            return stop_ || ((!extra || wide_) && (batch = open()) != nullptr);
+        });
         if (stop_) { return; }
         take(*batch, lock);
     }
