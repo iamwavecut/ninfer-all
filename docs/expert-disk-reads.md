@@ -134,9 +134,17 @@ Decode tok/s after about 4,500 and 17,500 tokens, one greedy request without dra
 | | | 24 (default) | 50.3 to 50.9 | 35.4 |
 
 Gemma's first token of 4,500 tokens came after 0.49 to 0.50 s instead of 0.56 to 0.58. The answers
-do not depend on the threads. Experts in host memory (`--expert-residency host`) keep a thread for
-each core: nothing writes them while the model runs, and on the Ryzen 8 and 16 threads were level
-(190.4 to 191.2 and 189.2 tok/s), while the EPYC 7502 decoded 98.5 tok/s with 24 and 82.4 with 8.
+do not depend on the threads.
+
+Qwen3.8-Flash-Next and Qwen4-35B-A3B read a decode call's experts on the CPU threads while the page
+cache holds them, and hand the reads to the sixteen file threads when they come from a drive. With
+the file kept out of the page cache Qwen4-35B-A3B then decoded 20.6 to 21.2 tok/s after 4,500 tokens
+and 20.5 after 17,500 on the Ryzen, against 18.0 to 19.1 and 18.0 with 16 CPU threads that also
+read. Eight CPU threads that also read were slower still (16.8 to 17.8 and 17.0).
+
+Experts in host memory (`--expert-residency host`) keep a thread for each core: nothing writes them
+while the model runs, and on the Ryzen 8 and 16 threads were level (190.4 to 191.2 and 189.2 tok/s),
+while the EPYC 7502 decoded 98.5 tok/s with 24 and 82.4 with 8.
 
 ## A second drive: `--expert-mirror DIR`
 
