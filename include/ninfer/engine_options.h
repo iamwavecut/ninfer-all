@@ -882,6 +882,9 @@ struct EngineOptions {
     // per-slot host state image. Qwen3.8-Flash-Next and Qwen4 take it too.
     bool lm_head_q4                        = false;
     bool gdn_state_fp16                    = false;
+    // Mistral 5 PP2 only: experimental two-stage verification head (T2 shortlist, then exact
+    // candidate rows). Off by default; not a bit-parity guarantee.
+    bool fused_verify_head                 = false;
     // Device-memory trades that store a W8 vocabulary matrix at a narrower group-64 width while
     // the weights load (the artifact is unchanged). lm_head_q6 saves ~26% of the output head for
     // +0.01% perplexity; embedding_q4 halves the token embedding with no measurable perplexity

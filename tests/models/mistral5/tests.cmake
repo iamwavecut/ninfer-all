@@ -2,6 +2,11 @@ ninfer_add_test(ninfer_mistral5_stage_plan_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stage_plan.cpp"
   LIBRARIES ninfer_model_loading)
 
+ninfer_add_op_test(ninfer_mistral5_verify_head_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_verify_head.cu"
+          "${PROJECT_SOURCE_DIR}/src/models/mistral5/verify_head.cu"
+  LIBRARIES CUDA::cudart)
+
 ninfer_add_test(ninfer_mistral5_pipeline_graph_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_graph.cpp"
   LIBRARIES ninfer_core)

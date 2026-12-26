@@ -8,6 +8,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/experts_e4m3.cu"
   "${CMAKE_CURRENT_LIST_DIR}/experts_i8.cu"
   "${CMAKE_CURRENT_LIST_DIR}/projection.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/verify_head.cu"
   "${CMAKE_CURRENT_LIST_DIR}/recurrence.cu"
   "${CMAKE_CURRENT_LIST_DIR}/attention.cu")
 target_link_libraries(ninfer_model_runtime PRIVATE ${NINFER_CUBLAS_TARGET})

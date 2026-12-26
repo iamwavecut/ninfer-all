@@ -8,6 +8,7 @@
 #include "models/score_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
+#include "ninfer/ops/sampling.h"
 
 #include <algorithm>
 #include <array>
@@ -70,6 +71,8 @@ struct Options {
     // MMQ integer kernels, Q8_0 weights against Q8_1 inputs, and its routed experts in E4M3 or
     // int8 (grouped_experts).
     bool fast_prefill{};
+    // Experimental PP2 two-stage verification head. Off preserves the exact dense head.
+    bool fused_verify_head{};
     // The LoRA adapters each sequence may run at its own scales (set_lora); none without --lora.
     std::shared_ptr<const Lora> lora;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
@@ -204,7 +207,8 @@ public:
     }
 
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths);
+                std::span<const std::uint32_t> widths,
+                std::span<const ops::SamplingConfig> sampling = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
     void snapshot(std::uint32_t seq, Snapshot& out);
     void restore(std::uint32_t seq, const Snapshot& from);

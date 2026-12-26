@@ -22,6 +22,7 @@
 #include "models/mistral5/pipeline_experts.h"
 #include "models/mistral5/pipeline_graph.h"
 #include "models/mistral5/pipeline_trail.h"
+#include "models/mistral5/verify_head.h"
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/kv_cache_seal.h"
@@ -281,6 +282,10 @@ struct Core {
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
     DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
+    // Experimental PP2 verification head: a persistent T2 copy and call-scoped candidate planes.
+    DeviceBuffer verify_codes, verify_scales, verify_band, verify_rows, verify_candidates, verify_scores;
+    int verify_columns = 0;
+    bool verify_ready = false, fused_verify_active = false;
     DeviceBuffer router, weights, branch, routing;
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
@@ -738,6 +743,23 @@ struct Core {
         reserve(branch, recurrent_bytes());
         if (rank == 0) {
             reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
+            if (options.fused_verify_head && pipeline) {
+                const int widest = int(std::max({options.lookup_tokens, options.mtp_tokens,
+                                                 options.ngram_tokens})) + 1;
+                const std::int64_t columns = std::int64_t(std::max(1U, options.sequences)) * widest;
+                verify_columns = static_cast<int>(std::min<std::int64_t>(Executor::kMaxLogitRows,
+                                                                         columns));
+                reserve(verify_codes, std::size_t(vocab) * (hidden / 4));
+                reserve(verify_scales, std::size_t(vocab) * (hidden / 128) * sizeof(std::uint16_t));
+                reserve(verify_band, std::size_t(std::min(vocab, kernels::fused_verify_band_rows)) * hidden *
+                                         sizeof(B));
+                reserve(verify_rows, std::size_t(verify_columns) * kernels::fused_verify_candidates * hidden *
+                                         sizeof(B));
+                reserve(verify_candidates,
+                        std::size_t(verify_columns) * kernels::fused_verify_candidates * sizeof(std::int32_t));
+                reserve(verify_scores,
+                        std::size_t(verify_columns) * kernels::fused_verify_candidates * sizeof(B));
+            }
         }
         reserve(position, kSpanChunks * sizeof(int));
         reserve(router, n * experts * sizeof(float));
@@ -1012,6 +1034,7 @@ struct Core {
                     rank, m.files, delivery_sources(ranges[r].first, ranges[r].second), peer);
             }
         }
+        if (options.fused_verify_head && pipeline && rank == 0) { prepare_verify_head(); }
         if (pipeline && rank == 0) {
             next = std::make_unique<Core>(m, device, options, 1, true);
             const auto bytes = span_tokens * span_row;
@@ -1641,6 +1664,29 @@ struct Core {
                     static_cast<float*>(q8_plane.p), q8_fixup.p, stream);
             }
         }
+    }
+
+    // Build the persistent T2 copy on rank zero. Encoded heads are decoded a band at a time;
+    // plain BF16 rows are copied without a temporary full-head materialization.
+    void prepare_verify_head() {
+        if (!options.fused_verify_head || !pipeline || rank != 0) { return; }
+        auto* codes   = static_cast<std::uint8_t*>(verify_codes.p);
+        auto* scales  = static_cast<std::uint16_t*>(verify_scales.p);
+        auto* band    = static_cast<B*>(verify_band.p);
+        for (int first = 0; first < vocab; first += kernels::fused_verify_band_rows) {
+            const int rows = std::min(kernels::fused_verify_band_rows, vocab - first);
+            if (model.head.encoded()) {
+                kernels::decode(model.head, first, rows, hidden, band, stream);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    band, static_cast<const B*>(model.head.data) + std::int64_t(first) * hidden,
+                    std::size_t(rows) * hidden * sizeof(B), cudaMemcpyDeviceToDevice, stream));
+            }
+            kernels::quantize_t2(
+                band, rows, hidden, codes + std::int64_t(first) * (hidden / 4),
+                scales + std::int64_t(first) * (hidden / 128), stream);
+        }
+        verify_ready = true;
     }
 
     void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
@@ -2444,8 +2490,22 @@ struct Core {
                     }
                 }
                 if (kept) {
-                    linear(model.head, x + (outputs - kept) * hidden,
-                           static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                    if (fused_verify_active && verify_ready) {
+                        const kernels::FusedVerifyWorkspace work{
+                            .codes = static_cast<const std::uint8_t*>(verify_codes.p),
+                            .scales = static_cast<const std::uint16_t*>(verify_scales.p),
+                            .exact_rows = static_cast<B*>(verify_rows.p),
+                            .candidate_ids = static_cast<std::int32_t*>(verify_candidates.p),
+                            .candidate_scores = static_cast<B*>(verify_scores.p),
+                            .capacity = verify_columns,
+                        };
+                        kernels::fused_verify(
+                            model.head, vocab, hidden, x + (outputs - kept) * hidden, kept, work,
+                            static_cast<B*>(logits.p) + std::int64_t(first) * vocab, stream);
+                    } else {
+                        linear(model.head, x + (outputs - kept) * hidden,
+                               static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                    }
                 }
             }
         }
@@ -2764,7 +2824,7 @@ struct Core {
         const auto call =
             std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}};
         bool graphed = false;
-        if (slot < graphs.size() && !first && rows == input.size() &&
+        if (!fused_verify_active && slot < graphs.size() && !first && rows == input.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) &&
             seq.next_image == seq.items.size()) {
             if (next) {
@@ -2846,7 +2906,8 @@ struct Core {
             // A mixed width, another slot or a call with adapter scales runs as usual.
             DecodeGraphExecutable* pair  = nullptr;
             PipelineGraph* pipeline_pair = nullptr;
-            if (count == 2 && !row && slots[0] < graphs.size() && slots[1] == (slots[0] ^ 1U) &&
+            if (!fused_verify_active && count == 2 && !row && slots[0] < graphs.size() &&
+                slots[1] == (slots[0] ^ 1U) &&
                 !parts[0].sequence->steered && !parts[1].sequence->steered) {
                 auto& g = graphs[slots[0]];
                 if (!verifies) {
@@ -3762,11 +3823,26 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
     });
 }
 
-void Executor::verify(Indices slots, Tokens input, Indices widths) {
+void Executor::verify(Indices slots, Tokens input, Indices widths,
+                      std::span<const ops::SamplingConfig> sampling) {
     (*impl_)([&](auto& p) {
         p.prepare_verification(slots, widths);
         if (p.next) { p.next->prepare_verification(slots, widths); }
-        p.together(slots, input, widths, true);
+        const bool fused = p.next && !slots.empty() && p.options.fused_verify_head &&
+                           p.verify_ready && sampling.size() == slots.size() &&
+                           std::all_of(sampling.begin(), sampling.end(),
+                                       [](const ops::SamplingConfig& config) {
+                                           return kernels::fused_verify_sampling(config.temperature,
+                                                                                 config.top_k);
+                                       });
+        p.fused_verify_active = fused;
+        try {
+            p.together(slots, input, widths, true);
+        } catch (...) {
+            p.fused_verify_active = false;
+            throw;
+        }
+        p.fused_verify_active = false;
     });
 }
 

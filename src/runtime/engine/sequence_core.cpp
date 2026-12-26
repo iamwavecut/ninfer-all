@@ -1,5 +1,6 @@
 #include "models/dspine/proposal_tree.h"
 #include "runtime/engine/mistral5_core.h"
+#include "models/mistral5/verify_head.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/kv_page_pool.h"
@@ -3011,17 +3012,41 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
+        std::vector<SampleRow> rows;
+        for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
         if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
             if (tree) { executor.verify_tree(tokens, *tree); }
             else { executor.verify(sequences, tokens, widths); }
+        } else if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
+            // The shortlist is only for unpenalized, unmasked sampling without logprob/readout or
+            // banned-token side conditions. Any such row keeps the whole round on the exact head.
+            bool exact = std::any_of(rows.begin(), rows.end(), [](const SampleRow& row) {
+                return row.logprobs || row.counts || row.mask != nullptr || row.ban_token.has_value();
+            }) || std::any_of(column_masks.begin(), column_masks.end(),
+                              [](const auto& job) { return job != nullptr; });
+            std::vector<ops::SamplingConfig> head_configs;
+            if (!exact) {
+                head_configs.reserve(b);
+                for (const SampleRow& row : rows) {
+                    if (!models::mistral5::kernels::fused_verify_sampling(
+                            row.params->temperature, row.params->top_k)) {
+                        exact = true;
+                        break;
+                    }
+                    ops::SamplingConfig config;
+                    config.temperature = row.params->temperature;
+                    config.top_k       = row.params->top_k;
+                    head_configs.push_back(config);
+                }
+            }
+            if (exact) { head_configs.clear(); }
+            executor.verify(sequences, tokens, widths, head_configs);
         } else {
             executor.verify(sequences, tokens, widths);
         }
 
         const cudaStream_t stream = executor.head_stream();
         NINFER_CUDA_STAGE("verify.target");
-        std::vector<SampleRow> rows;
-        for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
         // The rows' sampling, each column of a structured row masked as its drafts before it leave
         // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
         auto* configs = static_cast<ops::SamplingConfig*>(host_sample->data());

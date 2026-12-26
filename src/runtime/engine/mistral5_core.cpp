@@ -60,6 +60,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto& spec   = options.speculative;
     const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
     const bool pipeline = !options.tensor_parallel && options.devices.size() > 1;
+    if (options.fused_verify_head && !pipeline) {
+        throw std::invalid_argument("Mistral 5 fused verification head requires PP2");
+    }
     if (options.prefill_stall_budget_ms != 0) {
         throw std::invalid_argument("Mistral 5 sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
@@ -257,6 +260,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_route_bias  = hybrid.route_bias;
     run.expert_route_bias_prompts = hybrid.route_bias_prompts;
     run.fast_prefill              = options.fast_prefill;
+    run.fused_verify_head         = options.fused_verify_head && pipeline;
     if (lora) {
         run.lora = std::make_shared<const models::mistral5::Lora>(std::move(lora->edits));
         instance->default_lora =
