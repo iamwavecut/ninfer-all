@@ -14,8 +14,11 @@
 //
 // An empty schedule string keeps the compiled route for its band. Entries whose multiprocessor
 // count differs from the device's are not applied: a laptop part can share a desktop part's name
-// and not its SM count. "calibration" is the provenance of a measured entry; an entry in the user's
-// file is applied only when its route_catalog equals the running binary's
+// and not its SM count. "memory_bus_bits" (cudaDeviceProp::memoryBusWidth), where an entry has it,
+// must equal the device's too: the RTX 3060 of 8 GB shares name and SM count with the one of 12 GB
+// and has two thirds of its memory bus. An entry of the device's width goes before one without.
+// "calibration" is the provenance of a measured entry; an entry in the user's file is applied only
+// when its route_catalog equals the running binary's
 // (calibration::calibration_route_catalog_digest()). Another schema_version is refused whole.
 //
 // Profiles layer per route key: the user file's entry over the compiled table's entry over the
@@ -35,7 +38,7 @@
 namespace ninfer::runtime {
 
 // Which binary measured an entry, against which route catalog, on which driver, and when. The SM
-// count is the entry's multiprocessors.
+// count and the bus width are the entry's multiprocessors and memory_bus_bits.
 struct DeviceProfileCalibration {
     std::string route_catalog; // calibration::calibration_route_catalog_digest() of the binary
     std::string ninfer_build;  // NINFER_BUILD_ID
@@ -67,29 +70,31 @@ serialize_device_route_profiles(const std::vector<DeviceProfileEntry>& entries);
                                                                  std::string route_catalog);
 
 // `upper` over `lower`, per route key: a key only one names keeps its bands; for a key both name,
-// `upper`'s bands answer up to their last width and `lower`'s past it. The hardware class and SM
-// count are `upper`'s.
+// `upper`'s bands answer up to their last width and `lower`'s past it. The hardware class, SM
+// count and bus width are `upper`'s.
 [[nodiscard]] ops::DeviceRouteProfile
 layer_device_route_profiles(const ops::DeviceRouteProfile& upper,
                             const ops::DeviceRouteProfile& lower);
 
-// The compiled table's entry for this hardware class and SM count.
+// The compiled table's entry for this hardware class, SM count and memory bus width.
 [[nodiscard]] std::optional<ops::DeviceRouteProfile>
-compiled_device_route_profile(std::string_view hardware_class, int multiprocessors);
+compiled_device_route_profile(std::string_view hardware_class, int multiprocessors,
+                              int memory_bus_bits);
 
-// The profile for this hardware class and SM count: the file's calibrated entry layered over the
-// compiled table's, or whichever of the two exists. A file entry measured against another route
-// catalog than `route_catalog`, and a file this build cannot read, are skipped with a line to
-// `log`; the compiled table's entry still applies.
+// The profile for this hardware class, SM count and memory bus width: the file's calibrated entry
+// layered over the compiled table's, or whichever of the two exists. A file entry measured against
+// another route catalog than `route_catalog`, and a file this build cannot read, are skipped with a
+// line to `log`; the compiled table's entry still applies.
 [[nodiscard]] std::optional<ops::DeviceRouteProfile>
-find_device_route_profile(std::string_view hardware_class, int multiprocessors,
+find_device_route_profile(std::string_view hardware_class, int multiprocessors, int memory_bus_bits,
                           const std::filesystem::path& path, std::string_view route_catalog,
                           const std::function<void(const std::string&)>& log = {});
 
 // Stores the entry in the file, atomically, and returns the entry as stored. An existing entry of
-// the same hardware class and SM count measured against the same route catalog keeps the keys the
-// new one did not measure (a calibration limited by --only); any other existing entry for it is
-// replaced. A file of an older schema_version is replaced as a whole: this build cannot use it.
+// the same card (hardware class, SM count and bus width, or no recorded width) measured against the
+// same route catalog keeps the keys the new one did not measure (a calibration limited by --only);
+// any other existing entry for it is replaced. A file of an older schema_version is replaced as a
+// whole: this build cannot use it.
 DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::path& path,
                                                       const DeviceProfileEntry& entry);
 

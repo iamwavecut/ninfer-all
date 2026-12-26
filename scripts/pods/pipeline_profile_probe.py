@@ -16,6 +16,7 @@ target, = [d for d in builtin["devices"] if d["hardware_class"] == "nvidia-gefor
 forced = copy.deepcopy(entry)
 forced["hardware_class"] = target["hardware_class"]
 forced["multiprocessors"] = target["multiprocessors"]
+forced.pop("memory_bus_bits", None)
 forced["origin"] = "diagnostic A6000 routes on RTX 3090; not calibrated for this device"
 maximum = 2147483647
 for name in set(target["routes"]) | set(forced["routes"]):

@@ -51,6 +51,7 @@ DeviceProfileEntry parse_device(const Json& entry, std::string_view source) {
     profile.hardware_class = entry.at("hardware_class").get<std::string>();
     if (profile.hardware_class.empty()) { fail(source, "hardware_class is empty"); }
     profile.multiprocessors = entry.value("multiprocessors", 0);
+    profile.memory_bus_bits = entry.value("memory_bus_bits", 0);
     profile.origin          = entry.value("origin", std::string(source));
     if (entry.contains("calibration")) {
         const Json& block = entry.at("calibration");
@@ -101,6 +102,7 @@ Json device_json(const DeviceProfileEntry& entry) {
     Json device{{"hardware_class", profile.hardware_class},
                 {"multiprocessors", profile.multiprocessors},
                 {"origin", profile.origin}};
+    if (profile.memory_bus_bits != 0) { device["memory_bus_bits"] = profile.memory_bus_bits; }
     if (entry.calibration) {
         device["calibration"] = Json{{"route_catalog", entry.calibration->route_catalog},
                                      {"ninfer_build", entry.calibration->ninfer_build},
@@ -118,15 +120,22 @@ std::string read_file(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
+// The entry of the card's own bus width, else the first that records none; for a card that reports
+// no width, the first.
 const DeviceProfileEntry* find_in(const std::vector<DeviceProfileEntry>& entries,
-                                  std::string_view hardware_class, int multiprocessors) {
+                                  std::string_view hardware_class, int multiprocessors,
+                                  int memory_bus_bits) {
+    const DeviceProfileEntry* any = nullptr;
     for (const DeviceProfileEntry& entry : entries) {
-        if (entry.profile.hardware_class == hardware_class &&
-            (entry.profile.multiprocessors == 0 || entry.profile.multiprocessors == multiprocessors)) {
-            return &entry;
+        const ops::DeviceRouteProfile& profile = entry.profile;
+        if (profile.hardware_class != hardware_class ||
+            (profile.multiprocessors != 0 && profile.multiprocessors != multiprocessors)) {
+            continue;
         }
+        if (memory_bus_bits == 0 || profile.memory_bus_bits == memory_bus_bits) { return &entry; }
+        if (profile.memory_bus_bits == 0 && any == nullptr) { any = &entry; }
     }
-    return nullptr;
+    return any;
 }
 
 // A ninfer.device-route-profiles document of another schema_version than this build's.
@@ -231,6 +240,7 @@ ops::DeviceRouteProfile layer_device_route_profiles(const ops::DeviceRouteProfil
     ops::DeviceRouteProfile layered = lower;
     layered.hardware_class          = upper.hardware_class;
     layered.multiprocessors         = upper.multiprocessors;
+    layered.memory_bus_bits         = upper.memory_bus_bits;
     layered.origin                  = upper.origin + " over " + lower.origin;
     for (const auto& [key, bands] : upper.routes) {
         const auto found = layered.routes.find(key);
@@ -254,19 +264,22 @@ ops::DeviceRouteProfile layer_device_route_profiles(const ops::DeviceRouteProfil
     return layered;
 }
 
-std::optional<ops::DeviceRouteProfile> compiled_device_route_profile(std::string_view hardware_class,
-                                                                     int multiprocessors) {
+std::optional<ops::DeviceRouteProfile>
+compiled_device_route_profile(std::string_view hardware_class, int multiprocessors,
+                              int memory_bus_bits) {
     static const std::vector<DeviceProfileEntry> compiled =
         parse_device_route_profiles(compiled_device_route_profiles_json(), "compiled device profiles");
-    if (const DeviceProfileEntry* found = find_in(compiled, hardware_class, multiprocessors)) {
+    if (const DeviceProfileEntry* found =
+            find_in(compiled, hardware_class, multiprocessors, memory_bus_bits)) {
         return found->profile;
     }
     return std::nullopt;
 }
 
-std::optional<ops::DeviceRouteProfile> find_device_route_profile(
-    std::string_view hardware_class, int multiprocessors, const std::filesystem::path& path,
-    std::string_view route_catalog, const std::function<void(const std::string&)>& log) {
+std::optional<ops::DeviceRouteProfile>
+find_device_route_profile(std::string_view hardware_class, int multiprocessors, int memory_bus_bits,
+                          const std::filesystem::path& path, std::string_view route_catalog,
+                          const std::function<void(const std::string&)>& log) {
     const auto note = [&](const std::string& line) {
         if (log) { log(line); }
     };
@@ -279,7 +292,8 @@ std::optional<ops::DeviceRouteProfile> find_device_route_profile(
         } catch (const std::exception& failure) {
             note(std::string("device profile file skipped: ") + failure.what());
         }
-        if (const DeviceProfileEntry* found = find_in(entries, hardware_class, multiprocessors)) {
+        if (const DeviceProfileEntry* found =
+                find_in(entries, hardware_class, multiprocessors, memory_bus_bits)) {
             if (!found->calibration) {
                 note(path.string() + ": the entry for " + std::string(hardware_class) +
                      " records no route catalog and is ignored; recalibrate (ninfer-calibrate, or "
@@ -296,7 +310,7 @@ std::optional<ops::DeviceRouteProfile> find_device_route_profile(
         }
     }
     std::optional<ops::DeviceRouteProfile> compiled =
-        compiled_device_route_profile(hardware_class, multiprocessors);
+        compiled_device_route_profile(hardware_class, multiprocessors, memory_bus_bits);
     if (measured && compiled) { return layer_device_route_profiles(*measured, *compiled); }
     return measured ? measured : compiled;
 }
@@ -318,7 +332,9 @@ DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::pat
     bool replaced                          = false;
     for (DeviceProfileEntry& existing : entries) {
         if (existing.profile.hardware_class != profile.hardware_class ||
-            existing.profile.multiprocessors != profile.multiprocessors) {
+            existing.profile.multiprocessors != profile.multiprocessors ||
+            (existing.profile.memory_bus_bits != 0 &&
+             existing.profile.memory_bus_bits != profile.memory_bus_bits)) {
             continue;
         }
         if (!replaced && existing.calibration && entry.calibration &&
