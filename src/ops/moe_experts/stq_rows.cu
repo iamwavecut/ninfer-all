@@ -1,5 +1,5 @@
 // ninfer::ops - routed-expert products over OrbitQuant's STQ rows (contract in
-// ops/moe_experts/stq_rows.h): one kernel on CUDA cores for any card, one on tensor cores for sm_80
+// ops/moe_experts/stq_rows.h): two kernels on CUDA cores for any card, one on tensor cores for sm_75
 // and newer. The decoder of a tile is OrbitQuant's (orbitquant/stq_tile.cuh).
 #include "ops/moe_experts/stq_rows.h"
 
@@ -7,6 +7,7 @@
 #include "core/pdl_arch.cuh"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
+#include "ops/common/pre_sm80.cuh"
 #include "ops/linear/stq/orbit_linear.h"
 
 #include <orbitquant/stq.h>
@@ -60,7 +61,7 @@ __global__ void __launch_bounds__(kThreads)
     const auto* tiles =
         static_cast<const std::uint32_t*>(c.tiles[e]) + std::int64_t(band) * columns * kWords;
     const auto* norms = static_cast<const __nv_bfloat16*>(c.norms[e]) + band * kTile;
-    const orbit::cuda::LaneWindow<kBits> window(lane);
+    const orbit::cuda::WarpWindow<kBits> window(lane); // the lanes of a warp decode one tile
     const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
     for (int g = begin; g < end; g += kPairs) {
         const int n = min(kPairs, end - g);
@@ -142,7 +143,7 @@ __global__ void __launch_bounds__(kThreads)
     stq_rows_mma_kernel(Call c, const std::int32_t* __restrict__ listed,
                         const std::int32_t* __restrict__ listed_count) {
     ninfer::pdl::arch_enter();
-#if !defined(NINFER_PRE_SM80_DEVICE) // Pascal, Volta and Turing run stq_rows_kernel
+#if defined(NINFER_SM75_FORMS) // Pascal and Volta run the other kernels
     if (int(blockIdx.y) >= *listed_count) { return; }
     constexpr int kWords = orbit::format(kBits).tile_words();
     __shared__ uint4 xs[2][kMmaPairs][4];
@@ -156,7 +157,7 @@ __global__ void __launch_bounds__(kThreads)
     const auto* tiles =
         static_cast<const std::uint32_t*>(c.tiles[e]) + std::int64_t(band) * columns * kWords;
     const ExpertInput input(c, g, n, thread);
-    const orbit::cuda::LaneWindow<kBits> window(lane);
+    const orbit::cuda::WarpWindow<kBits> window(lane); // the lanes of a warp decode one tile
     const int octets = (n + 7) / 8;
     int sums[kOctets][4];
 #pragma unroll
@@ -176,10 +177,8 @@ __global__ void __launch_bounds__(kThreads)
             for (int o = 0; o < kOctets; ++o) {
                 if (o >= octets) { break; }
                 const uint4 v = xs[chunk % 2][8 * o + lane / 4][lane % 4];
-                orbit::cuda::multiply_tile(sums[o], w[0].x, w[0].y, v.x);
-                orbit::cuda::multiply_tile(sums[o], w[1].x, w[1].y, v.y);
-                orbit::cuda::multiply_tile(sums[o], w[2].x, w[2].y, v.z);
-                orbit::cuda::multiply_tile(sums[o], w[3].x, w[3].y, v.w);
+                orbit::cuda::multiply_tiles(sums[o], w[0], w[1], v.x, v.y);
+                orbit::cuda::multiply_tiles(sums[o], w[2], w[3], v.z, v.w);
             }
         }
         input.place(xs[(chunk + 1) % 2], next);
@@ -225,7 +224,7 @@ __global__ void __launch_bounds__(kThreads)
     const int decoded = int(blockIdx.x) * kBands + warp / kChunkTiles, tile = warp % kChunkTiles;
     const auto* tiles = static_cast<const std::uint32_t*>(c.tiles[e]) +
                         (std::int64_t(decoded) * columns + tile) * kWords;
-    const orbit::cuda::LaneWindow<kBits> window(lane);
+    const orbit::cuda::WarpWindow<kBits> window(lane); // the lanes of a warp decode one tile
     const auto fill = [&](int chunk) {
         if (chunk >= chunks) { return; }
         input.place(xs[chunk % 2], input.fetch(chunk));
@@ -280,7 +279,7 @@ unsigned blocks_for(std::int64_t n, int each) { return static_cast<unsigned>((n 
 
 bool tensor_cores() {
     const DeviceTier tier = current_device_tier();
-    return tier == DeviceTier::Ampere || tier == DeviceTier::Blackwell;
+    return tier == DeviceTier::Turing || tier == DeviceTier::Ampere || tier == DeviceTier::Blackwell;
 }
 
 template <int kBits>
