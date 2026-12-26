@@ -240,6 +240,11 @@ public:
     // chunk (causal scoring, forced tokens) leaves it off.
     void set_last_layer_kv_only(bool allowed) noexcept { last_layer_kv_only_allowed_ = allowed; }
 
+    // The position that the pieces of a wide prompt chunk (NativeExpertRuntime::prompt_piece) are
+    // counted from, at or before the call's first: a step cut at a split keeps the piece ends of a
+    // whole one, so the layers make the same calls. The call's own first position by default.
+    void set_piece_origin(std::uint32_t position) noexcept { piece_origin_ = position; }
+
     // Lets the next prefill call run chunk after chunk across pipeline stages, overlapping them,
     // while `proceed` allows it. Without stages, or for an empty function, a call runs one chunk.
     void set_prompt_proceed(PromptProceed proceed) { prompt_proceed_ = std::move(proceed); }
@@ -557,6 +562,9 @@ private:
     qwen3_5::RoundState& io_;
     Tensor& prefill_hidden_;
     std::uint32_t prefill_chunk_;
+    // The running prompt chunk's first position, and where its pieces are counted from.
+    std::uint32_t chunk_begin_  = 0;
+    std::uint32_t piece_origin_ = 0;
     bool fast_prefill_kernel_ = false;
     std::uint32_t text_kv_base_;
     const Tensor* active_cache_positions_                                          = nullptr;
@@ -575,7 +583,38 @@ private:
     // from.
     const Tensor* active_column_rows_                                              = nullptr;
     // A later pipeline stage's or tensor-parallel rank's copy of RoundState::loop_lane_omega.
-    const Tensor* active_loop_lane_omega_                                          = nullptr;
+    const Tensor* active_loop_lane_omega_ = nullptr;
+
+    // Columns of a prompt chunk that a layer takes in one call (prompt_pieces): their positions,
+    // the keys they see, the state they continue and the in-pass taps among them.
+    struct PromptPiece {
+        std::int32_t column  = 0;
+        std::int32_t columns = 0;
+        Tensor positions;
+        Tensor rope_positions;
+        ops::CausalAttentionExecutionEnvelope envelope{};
+        std::int32_t state_source_slot      = 0;
+        std::int32_t state_destination_slot = 0;
+        std::array<GdnTap, kMaximumGdnTaps> taps{};
+        std::array<std::int32_t, kMaximumGdnTaps> tap_columns{};
+        std::size_t tap_count = 0;
+        // Those before the piece's end. The state at one that ends the piece is the piece's own,
+        // written to the tap's slot, from which the next piece continues.
+        std::size_t inner_taps = 0;
+        // Nothing reads the piece's final hidden states: the last layer appends its K/V rows only.
+        bool kv_only = false;
+    };
+
+    // The piece ends of a wide prompt chunk; of width 0 where the layers take a chunk whole.
+    [[nodiscard]] runtime::prefix_cache::PieceGrid piece_grid() const noexcept;
+    // The columns a layer takes of a prompt chunk in one call from its column `column` on.
+    [[nodiscard]] std::int32_t piece_columns(std::int32_t column, std::int32_t columns) const;
+    // The pieces of a chunk of `columns` columns, none where the layers take it whole; media
+    // positions are copied into the workspace's current scope.
+    [[nodiscard]] std::vector<PromptPiece>
+    prompt_pieces(std::int32_t columns, const Tensor& positions, const Tensor& rope_positions,
+                  ops::CausalAttentionExecutionEnvelope envelope);
+
     std::int32_t linear_state_source_slot_                                         = 0;
     std::int32_t linear_state_destination_slot_                                    = 0;
     GdnStateAction gdn_state_action_          = GdnStateAction::UpdateInPlace;
@@ -585,6 +624,10 @@ private:
     bool last_layer_kv_only_allowed_          = false;
     // The running prefill pass runs the model's last layer as K/V only.
     bool kv_only_pass_ = false;
+    // The pieces of a wide chunk decide alone (PromptPiece::kv_only): whether they may at all, and
+    // whether something reads the pass's last column.
+    bool kv_only_pieces_ = false;
+    bool pass_end_read_  = true;
     std::array<GdnTap, kMaximumGdnTaps> gdn_taps_{};
     std::size_t gdn_tap_count_ = 0;
     // The running chunk's tap columns; gdn_live_taps_ == 0 runs none.

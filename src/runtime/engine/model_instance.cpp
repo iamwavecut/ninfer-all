@@ -1078,6 +1078,47 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         device.synchronize();
         options.tensor_split = std::move(*refit);
     }
+    // One request with host or disk experts on one device: a prompt step carries every expert its
+    // tokens route to and the device does not hold over the bus or off the drive once, so steps of
+    // several pieces (TextParameters::prompt_piece) carry them for more tokens. The pieces keep the
+    // arithmetic and its workspace; the Engine holds the steps to a few seconds (PromptStepPacing).
+    // The longer chunk's rows take some memory of the expert cache. Where they would push the
+    // context asked for off the device, or a bank of a whole layer's experts, the chunk stays one
+    // piece.
+    std::optional<std::uint32_t> one_piece;
+    std::int64_t banks_held = 0;
+    if (requested.prefill_chunk == 0 && options.expert_residency != ExpertResidency::Device &&
+        options.max_concurrency == 1 && free_by_rank.size() == 1 &&
+        instance->parameters.text.prompt_piece() != 0) {
+        constexpr std::uint64_t kGranule = 2ULL << 20;
+        const std::uint64_t bank =
+            (models::qwen3_5::execution::NativeExpertRuntime::layer_bytes(*instance->model) +
+             kGranule - 1U) /
+            kGranule * kGranule;
+        // The banks, two at most, that fit beside one context's KV, the expert cache asked for and
+        // the memory the delivery leaves free.
+        const auto banks = [&]() -> std::int64_t {
+            const auto& curve = planner->capacity_curve();
+            const std::int64_t spare =
+                kv_capacity_spare(options.kv_capacity, curve,
+                                  (options.max_context + curve.main_page_tokens - 1U) /
+                                      curve.main_page_tokens,
+                                  free_by_rank.front())
+                    .front() -
+                static_cast<std::int64_t>((512ULL << 20) + options.expert_cache_bytes.value_or(0));
+            return spare < 0 ? 0
+                             : std::min<std::int64_t>(2, spare / static_cast<std::int64_t>(bank));
+        };
+        banks_held                 = banks();
+        const std::uint32_t narrow = std::exchange(options.prefill_chunk, 16384U);
+        plan_sequences();
+        if (banks_held != 0 && banks() == banks_held) {
+            one_piece = narrow;
+        } else {
+            options.prefill_chunk = narrow;
+            plan_sequences();
+        }
+    }
     // --max-concurrency auto: the most requests, up to the count asked for, whose recurrent states
     // and one --max-context KV window each fit beside the weights (with an explicit KV capacity,
     // whose windows it holds), the default hybrid snapshot slots yielding as they do to KV.
@@ -1313,35 +1354,55 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // Price startup with the real allocations before the KV plan is finalized: the delivery
         // keeps free what the runtime reserves (expert_admission.h decides how much KV that is),
         // and automatic KV then resolves on what the cache left.
-        std::vector<std::uint64_t> reserved{resolution.runtime_reservation_bytes};
-        reserved.insert(reserved.end(), resolution.extra_rank_reservation_bytes.begin(),
-                         resolution.extra_rank_reservation_bytes.end());
-        const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
-        const std::uint64_t headroom =
-            automatic_kv ? options.kv_capacity.automatic_headroom_bytes : 0;
-        const auto& curve = planner->capacity_curve();
-        reserved[0] = models::qwen3_5::native_expert_runtime_reservation(
-            automatic_kv, options.expert_cache_bytes, reserved[0],
-            curve.minimum_device_reservation_bytes) + headroom;
-        for (std::size_t rank = 1; rank < reserved.size(); ++rank) {
-            reserved[rank] = models::qwen3_5::native_expert_runtime_reservation(
-                automatic_kv, options.expert_cache_bytes, reserved[rank],
-                curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) + headroom;
+        const auto deliver = [&] {
+            std::vector<std::uint64_t> reserved{resolution.runtime_reservation_bytes};
+            reserved.insert(reserved.end(), resolution.extra_rank_reservation_bytes.begin(),
+                            resolution.extra_rank_reservation_bytes.end());
+            const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
+            const std::uint64_t headroom =
+                automatic_kv ? options.kv_capacity.automatic_headroom_bytes : 0;
+            const auto& curve = planner->capacity_curve();
+            reserved[0]       = models::qwen3_5::native_expert_runtime_reservation(
+                                    automatic_kv, options.expert_cache_bytes, reserved[0],
+                                    curve.minimum_device_reservation_bytes) +
+                                headroom;
+            for (std::size_t rank = 1; rank < reserved.size(); ++rank) {
+                reserved[rank] = models::qwen3_5::native_expert_runtime_reservation(
+                                     automatic_kv, options.expert_cache_bytes, reserved[rank],
+                                     curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) +
+                                 headroom;
+            }
+            // The routing profile given, else the one recorded on this family's release.
+            models::qwen3_5::execution::NativeExpertProfile profile;
+            const auto widths =
+                models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
+            profile.counts = models::expert_profile(
+                options.hybrid_experts.routing_profile, instance->model->info().base_artifact_id,
+                "qwen3.5-moe", widths, instance->model->info().expert_counts);
+            profile.record   = options.hybrid_experts.record_profile;
+            profile.artifact = instance->model->info().base_artifact_id;
+            return std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
+                *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
+                models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
+                                                            options.hybrid_experts.cpu_threads},
+                ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
+                options.cuda_graph_mode == CudaGraphMode::On);
+        };
+        try {
+            experts = deliver();
+        } catch (const DeviceMemoryExhausted&) {
+            if (!one_piece) { throw; }
         }
-        // The routing profile given, else the one recorded on this family's release.
-        models::qwen3_5::execution::NativeExpertProfile profile;
-        const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
-                                                instance->model->info().base_artifact_id, "qwen3.5-moe",
-                                                widths, instance->model->info().expert_counts);
-        profile.record   = options.hybrid_experts.record_profile;
-        profile.artifact = instance->model->info().base_artifact_id;
-        experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
-            *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
-            models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
-                                                        options.hybrid_experts.cpu_threads},
-            ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-            options.cuda_graph_mode == CudaGraphMode::On);
+        if (one_piece && experts && std::int64_t(experts->memory(0).banks) < banks_held) {
+            experts.reset();
+        }
+        if (!experts) {
+            // The rows of the wider chunk took what a bank needed after all.
+            options.prefill_chunk = *one_piece;
+            plan_sequences();
+            resolution = resolve_capacity();
+            experts    = deliver();
+        }
         experts->set_route_bias(options.hybrid_experts.route_bias,
                                 options.hybrid_experts.route_bias_prompts);
         if (const std::string cpu = experts->cpu_description(); !cpu.empty()) {

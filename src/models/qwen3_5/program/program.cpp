@@ -488,6 +488,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence,
     if (impl_->experts) { impl_->experts->check(); }
     auto result = impl_->advance_prefill(sequence, failed_timing, max_tokens, proceed);
     if (impl_->experts) { impl_->experts->check(); }
+    impl_->lend_wide_workspace();
     return result;
 }
 
@@ -502,7 +503,19 @@ std::uint32_t Program::prefill_overlap() const noexcept {
     return static_cast<std::uint32_t>(detail::prefill_overlap(impl_->parameters));
 }
 
-std::uint32_t Program::prefill_batch_capacity() const noexcept { return impl_->prefill_chunk; }
+std::uint32_t Program::prefill_batch_capacity() const noexcept {
+    return impl_->shared_pass_columns;
+}
+
+std::uint32_t Program::prefill_short_tail() const noexcept {
+    // Fewer routes than a layer has experts. MEASURED, Qwen3.6-35B-A3B (8 of 256 experts a token),
+    // RTX 5080, a 3 GiB expert cache, a prompt of 4,096 tokens and the tail, in one step / the tail
+    // in its own, experts in host memory and on an NVMe drive: 16 tokens 0.419 / 0.355 s and 0.616
+    // / 0.528 s, 32 tokens 0.420 / 0.394 s and 0.620 / 0.669 s, 64 tokens 0.417 / 0.464 s and 0.614
+    // / 0.713 s.
+    const auto* moe = std::get_if<MoeConfig>(&impl_->parameters.model.config().text.ffn);
+    return moe != nullptr ? moe->num_experts / moe->num_experts_per_tok : 0U;
+}
 
 std::uint32_t Program::prefill_batch_segments() const noexcept {
     return static_cast<std::uint32_t>(execution::kMaximumPrefillSegments);
@@ -600,6 +613,8 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences,
                              std::span<const runtime::RoundBudget> budgets,
                              runtime::ExecutionTiming* failed_timing) {
     if (impl_->experts) { impl_->experts->check(); }
+    // Behind an aborted prompt; a finished one has done it.
+    impl_->lend_wide_workspace();
     auto result = impl_->decode(sequences, budgets, failed_timing);
     if (impl_->experts) { impl_->experts->check(); }
     return result;

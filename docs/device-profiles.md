@@ -228,7 +228,8 @@ Some launch sizes follow the device directly and need no profile:
 - **Prefill chunk.** `--prefill-chunk` is adjusted to the nearby multiple of 128 whose
   prompt-attention grid leaves the least of its last wave idle on this GPU (see
   `causal_softmax_attention_prompt_aligned_chunk`); `NINFER_PREFILL_ALIGN=0` keeps the requested
-  chunk.
+  chunk. Of a chunk that the layers take in
+  [pieces](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html), the piece is adjusted.
 - **Wave counts.** The chunked GDN output kernel and the sparse-MoE prefill size their grids from the
   SM count and the kernel's occupancy, and the small-T attention holds its split count to whole waves
   of the device.

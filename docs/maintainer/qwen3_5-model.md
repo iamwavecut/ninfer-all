@@ -351,7 +351,27 @@ releases the physical granules that lie entirely inside loaned pages and the cac
 reservation the free runs cannot cover recalls the lowest loaned pages, the cache first giving back
 the bytes of the granules they need, and a model suspend recalls every loan before it copies the
 live pages. Host and disk prompts default to 4096-token chunks: each chunk needs nearly every expert
-of every layer, so a wider chunk moves the expert bank across the bus fewer times.
+of every layer, so a wider chunk moves the expert bank across the bus fewer times. A chunk above
+4096 tokens runs each layer in pieces of 4096 while that layer's experts are on the device
+(`TextParameters::prompt_piece`, `TextContext::prompt_pieces`): the first piece brings them in for
+the whole chunk and the workspace of the layers' calls stays that of one piece. Pieces end every
+4096 tokens from the prompt's first step on, whatever cuts a step, and the history snapshots of
+4096-token chunks are taken at those ends inside the pass (`settle_flexible_taps`), so neither the
+text nor what a later turn resumes from depends on the width of the steps. Where the snapshots of a
+step outnumber the device's slots, the step ends with an earlier piece and goes on from there once
+they are in host memory. The last layer appends only its K/V rows in every piece whose final hidden
+states nothing reads. One request on one device
+takes chunks of 16384 where the context asked for and the banks of whole layers still fit. What only
+such steps use, the residual and final hidden states behind the first 4096 rows, lies at the end of
+the workspace region: while no step of several pieces is left, the expert cache holds its granules
+(`core/workspace_expert_loan`), and the next such step takes them back or, where another process took
+the memory, runs one piece. Its steps
+hold the pieces that the steps before predict to run in six seconds, or, where the experts' copies or reads alone take
+most of that, as many as at most double their time (`PromptStepPacing`): a cancellation waits for one
+step, and a tail shorter than the experts a layer has for each one a token takes (32 for 8 of 256)
+runs in a step of its own, since a narrow call has few expert misses to share with the piece before
+it. A pass that several prompts or branches share stays within one piece
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#prompt-chunks-with-host-and-disk-experts)).
 
 MTP has its own MoE source and gets every selected expert through the same full delivery path.
 `--mtp-experts-q4` is an explicit exception: its existing load-time Q4/Q6 transcode keeps the MTP

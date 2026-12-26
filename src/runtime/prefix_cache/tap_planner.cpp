@@ -190,4 +190,38 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
     return accepted;
 }
 
+void settle_flexible_taps(std::vector<PlannedTap>& taps, std::size_t next, PieceGrid grid,
+                          std::uint32_t cursor, std::uint32_t step_end, std::uint32_t prompt_tokens,
+                          std::uint32_t last_capture, std::span<const TapExclusion> exclusions) {
+    if (next >= taps.size()) { return; }
+    std::vector<PlannedTap> settled(taps.begin(), taps.begin() + static_cast<std::ptrdiff_t>(next));
+    for (std::uint32_t end = grid.end_after(cursor); end < step_end; end = grid.end_after(end)) {
+        // The next piece reaches the prompt's end, so a flexible tap inside it is realized here.
+        const bool final_next = prompt_tokens - end <= grid.width;
+        bool exact            = false;
+        bool flexible         = false;
+        for (; next < taps.size(); ++next) {
+            const PlannedTap& tap = taps[next];
+            if (tap.placement == TapPlacement::Exact) {
+                if (tap.position > end) { break; }
+                exact        = exact || tap.position == end;
+                last_capture = std::max(last_capture, tap.position);
+                settled.push_back(tap);
+            } else if (tap.position > end && !final_next) {
+                break;
+            } else {
+                flexible = true;
+            }
+        }
+        if (flexible && !exact && end >= last_capture + kMinimumTapSeparation &&
+            !inside_exclusion(end, exclusions)) {
+            settled.push_back(
+                PlannedTap{.position = end, .placement = TapPlacement::Exact, .settled = true});
+            last_capture = end;
+        }
+    }
+    settled.insert(settled.end(), taps.begin() + static_cast<std::ptrdiff_t>(next), taps.end());
+    taps.swap(settled);
+}
+
 } // namespace ninfer::runtime::prefix_cache

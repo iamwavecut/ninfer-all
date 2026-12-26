@@ -1775,6 +1775,61 @@ void test_tap_planner() {
     require(plan_taps(1, 0, hints, {}, {}, config).empty(), "no taps for a 1-token prompt");
 }
 
+// A prompt whose steps hold several pieces leaves the snapshots of steps of one piece.
+void test_settled_taps() {
+    constexpr std::uint32_t width = 4096;
+    const auto snapshots = [](std::vector<PlannedTap> taps, std::uint32_t prompt, auto&& pieces) {
+        std::vector<std::uint32_t> taken;
+        std::size_t next     = 0;
+        std::uint32_t cursor = 0, last = 0;
+        const auto take = [&](std::uint32_t position) { taken.push_back(last = position); };
+        while (cursor < prompt) {
+            const std::uint32_t end =
+                cursor + std::min(prompt - cursor, width * static_cast<std::uint32_t>(pieces()));
+            settle_flexible_taps(taps, next, {.origin = cursor, .width = width}, cursor, end,
+                                 prompt, last, {});
+            for (std::size_t tap = next; tap < taps.size(); ++tap) {
+                if (taps[tap].placement == TapPlacement::Exact && taps[tap].position < end) {
+                    take(taps[tap].position);
+                }
+            }
+            cursor = end;
+            if (cursor == prompt) { break; }
+            bool exact = false, flexible = false;
+            for (; next < taps.size(); ++next) {
+                const PlannedTap& tap = taps[next];
+                const bool here =
+                    tap.placement == TapPlacement::Flexible && prompt - cursor <= width;
+                if (tap.position > cursor && !here) { break; }
+                exact = exact || (tap.placement == TapPlacement::Exact && tap.position == cursor);
+                flexible = flexible || tap.placement == TapPlacement::Flexible;
+            }
+            if (exact || (flexible && cursor - last >= kMinimumTapSeparation)) { take(cursor); }
+        }
+        return taken;
+    };
+    std::mt19937 random(7);
+    bool same = true, any = false;
+    for (int round = 0; same && round < 4000; ++round) {
+        const std::uint32_t prompt = 1U + random() % 90'000U;
+        std::vector<PlannedTap> taps;
+        for (std::uint32_t position = random() % 9'000U; position != 0 && position < prompt;
+             position += 1U + random() % 9'000U) {
+            const bool exact = random() % 3U == 0U;
+            // Half of the exact ones lie at a piece's end.
+            if (exact && random() % 2U == 0U) { position = (position / width + 1U) * width; }
+            if (position >= prompt) { break; }
+            taps.push_back({.position  = position,
+                            .placement = exact ? TapPlacement::Exact : TapPlacement::Flexible});
+        }
+        const auto single = snapshots(taps, prompt, [] { return 1U; });
+        const auto wide   = snapshots(taps, prompt, [&] { return 1U + random() % 4U; });
+        same              = single == wide;
+        any               = any || single.size() > 3;
+    }
+    require(same && any, "steps of several pieces must leave the snapshots of single ones");
+}
+
 // A Host tier smaller than a saved one restores whole snapshots with their paths, most valuable
 // first, and never a block no chosen snapshot resumes through.
 void test_restore_plan() {
@@ -1860,6 +1915,7 @@ int main() {
         test_image_write_keeps_superseded_tap();
         test_random_stress();
         test_tap_planner();
+        test_settled_taps();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

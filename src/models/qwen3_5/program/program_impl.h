@@ -12,6 +12,7 @@
 #include "core/gdn_replay_records.h"
 #include "core/host_kv_arena.h"
 #include "core/kv_expert_loan.h"
+#include "core/workspace_expert_loan.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
@@ -814,6 +815,11 @@ public:
     void release_device_state_backing();
     // Loans the free KV pages no reservation needs to the elastic expert cache (KvExpertLoan).
     void lend_kv_to_experts();
+    // The workspace of prompt steps wider than one piece, which the elastic expert cache holds
+    // while no request has such a step left (WorkspaceExpertLoan). take_wide_workspace is false
+    // when it cannot come back: the step then takes one piece.
+    void lend_wide_workspace();
+    [[nodiscard]] bool take_wide_workspace();
     void restore_device_state_backing();
     [[nodiscard]] bool has_context_transaction() const noexcept;
     // True while this sequence waits for a media item submitted to a concurrent overlay window:
@@ -970,6 +976,10 @@ public:
     const std::uint32_t continuation_capacity;
     const std::uint32_t shared_prefix_capacity;
     const std::uint32_t prefill_chunk;
+    // What a layer takes of a prompt chunk in one call, the chunk or one of its pieces
+    // (SequencePlanImpl::prompt_piece): the most columns of a pass that several prompts or branches
+    // share, and the spacing of the frontiers that flexible taps settle on.
+    const std::uint32_t shared_pass_columns;
     const bool fast_prefill_kernel;
     const std::uint32_t draft_window;
     const std::uint32_t lookup_ngram;
@@ -1027,6 +1037,9 @@ public:
         bool enabled = false;
     };
     SuspendableStorage suspendable;
+    // Behind workspace_storage where wide prompt steps share their part of it with the expert
+    // cache.
+    std::optional<GrowableRegion> workspace_region;
     DeviceArena persistent;
     // Pipeline stages only: the persistent state of each further device -- its layers' KV planes,
     // block-table copy and recurrent state -- allocated in that device's own memory.
@@ -1113,6 +1126,7 @@ public:
     // One device with host or disk experts: free KV pages fund the elastic expert cache. Declared
     // after the arena, the decoder's pools and the experts, whose recall hooks it clears first.
     std::unique_ptr<KvExpertLoan> kv_expert_loan;
+    std::unique_ptr<WorkspaceExpertLoan> wide_workspace;
     DecodeGraphFamily ordinary_graphs;
     DecodeGraphFamily mtp_graphs;
     DecodeGraphFamily dflash_graphs;
@@ -1548,12 +1562,20 @@ private:
     // Snapshots the lane's committed state at the prefill frontier `frontier`; a boundary tap is
     // published as SnapshotKind::Boundary.
     void hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier, bool boundary);
+    // A Device slot for a tap of this priority. Waits for snapshots on their way to Host memory
+    // where they hold every slot.
+    [[nodiscard]] std::optional<std::uint32_t> hybrid_tap_slot(double claim);
     // An exact tap taken inside a prefill pass: the image and staging slot the pass writes, kept
-    // as a pending tap once the chunk ran (keep) or given back (release).
+    // as a pending tap once the chunk ran (keep) or given back (release), where the tap may still
+    // be taken later in the step unless it is `skipped`.
     [[nodiscard]] std::optional<HybridPendingTap>
     hybrid_in_pass_reserve(SequenceState& sequence, std::uint32_t frontier, bool boundary);
     void hybrid_in_pass_keep(SequenceState& sequence, const HybridPendingTap& tap);
-    void hybrid_in_pass_release(const HybridPendingTap& tap) noexcept;
+    void hybrid_in_pass_release(const HybridPendingTap& tap, bool skipped = true) noexcept;
+    // Before a step of up to `tokens` tokens from `cursor` that may hold several pieces: settles
+    // the flexible taps a prompt of one piece a step realizes inside it (settle_flexible_taps).
+    void hybrid_settle_taps(const SequenceState& sequence, std::uint32_t cursor,
+                            std::uint32_t tokens, std::uint32_t prompt_tokens);
     // Realizes the planned taps a completed prefill chunk reached.
     void hybrid_after_prefill_chunk(SequenceState& sequence, std::uint32_t cursor,
                                     std::uint32_t prompt_tokens);

@@ -45,8 +45,8 @@ passed over eight times runs next, so a long prompt is not starved. Over
 [pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html#overlapped-prompt-chunks)
 a unit may run several chunks at once, one on each device. On a Qwen3.5-core model, when
 that chunk is the last of a text prompt, the last chunks of other staged lanes ride along in the
-same pass, up to `--prefill-chunk` tokens together: one pass over the model instead of one per
-request; a request under a grammar samples its row with its own first mask. A last chunk
+same pass, up to `--prefill-chunk` tokens together (4096 with experts in host memory or files): one
+pass over the model instead of one per request; a request under a grammar samples its row with its own first mask. A last chunk
 shares a pass unless the prompt has media, an exact cache tap or capture lies in the chunk,
 the speculative drafter works over it (a request that drafts runs its drafter over its prompt; a
 decision read does not), or the model is split over several devices. `/v1/load` and `/stats` count

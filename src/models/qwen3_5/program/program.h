@@ -1157,6 +1157,9 @@ public:
     // The most columns and segments one shared pass computes.
     [[nodiscard]] std::uint32_t prefill_batch_capacity() const noexcept;
     [[nodiscard]] std::uint32_t prefill_batch_segments() const noexcept;
+    // Behind the whole pieces of a wide prompt chunk, a tail of fewer columns runs faster in a step
+    // of its own: it routes to a part of a layer's experts only. 0 for a dense model.
+    [[nodiscard]] std::uint32_t prefill_short_tail() const noexcept;
     // Whether a branched read (ResolvedExecutionOptions::branches) can run: its steps need the
     // shared pass, which a staged Program does not have.
     [[nodiscard]] bool runs_branched_reads() const noexcept;

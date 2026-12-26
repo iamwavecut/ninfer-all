@@ -501,6 +501,19 @@ void HybridPrefixCache::poll() {
     }
 }
 
+bool HybridPrefixCache::await_snapshot_write() {
+    // Writes complete in submission order: the blocks ahead of the snapshot come first.
+    auto ahead = std::find_if(pending_.begin(), pending_.end(),
+                              [](const PendingWrite& write) { return write.snapshot.has_value(); });
+    if (ahead == pending_.end()) { return false; }
+    for (auto count = ahead - pending_.begin() + 1; count != 0; --count) {
+        CUDA_CHECK(ninfer::wait_for_event(pending_.front().done));
+        publish_write(pending_.front());
+        pending_.pop_front();
+    }
+    return true;
+}
+
 void HybridPrefixCache::drain() {
     while (!pending_.empty()) {
         CUDA_CHECK(ninfer::wait_for_event(pending_.front().done));

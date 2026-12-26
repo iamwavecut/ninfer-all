@@ -72,6 +72,9 @@ struct PlannedTap {
     // structural boundary): its snapshot is published as SnapshotKind::Boundary, superseded only
     // while no other conversation has continued from it.
     bool boundary = false;
+    // An Exact tap that settle_flexible_taps made of flexible ones: no request asks for the hidden
+    // state there.
+    bool settled = false;
 
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
@@ -99,5 +102,30 @@ struct TapPlannerConfig {
                                                 std::span<const std::uint32_t> existing_frontiers,
                                                 std::span<const TapExclusion> exclusions,
                                                 const TapPlannerConfig& config);
+
+// The piece ends of a prompt whose steps may take several pieces of `width` tokens: every `width`
+// positions from `origin`, where a step began.
+struct PieceGrid {
+    std::uint32_t origin = 0;
+    std::uint32_t width  = 0;
+
+    // The first piece end past `position`.
+    [[nodiscard]] constexpr std::uint32_t end_after(std::uint32_t position) const noexcept {
+        return origin + ((position - origin) / width + 1U) * width;
+    }
+
+    // The last piece end, or the origin, at or before `position`.
+    [[nodiscard]] constexpr std::uint32_t end_before(std::uint32_t position) const noexcept {
+        return origin + (position - origin) / width * width;
+    }
+};
+
+// Settles the flexible taps of `taps` from `next` on that a prompt taken one piece a step realizes
+// at a piece end inside (`cursor`, `step_end`), the step of several pieces ahead: each becomes an
+// Exact tap there, so such a step leaves the snapshots of the shorter ones. Those it realizes at
+// `step_end` or later stay flexible. `last_capture` is the lane's latest snapshot.
+void settle_flexible_taps(std::vector<PlannedTap>& taps, std::size_t next, PieceGrid grid,
+                          std::uint32_t cursor, std::uint32_t step_end, std::uint32_t prompt_tokens,
+                          std::uint32_t last_capture, std::span<const TapExclusion> exclusions);
 
 } // namespace ninfer::runtime::prefix_cache

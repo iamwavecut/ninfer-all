@@ -217,6 +217,19 @@ struct TextParameters {
 
     [[nodiscard]] bool split_execution() const noexcept { return rank_count > 1; }
     [[nodiscard]] bool tensor_parallel() const noexcept { return !rank_layers.empty(); }
+
+    // About how many columns a layer of a prompt chunk takes in one call where its routed experts
+    // come from host memory or files (SequencePlanImpl::prompt_piece aligns them), 0 where it takes
+    // the chunk whole. A wider chunk then brings each layer's experts in once for all its pieces
+    // (TextContext::run_stage_layers), while a layer's scratch and results stay those of a chunk of
+    // one piece.
+    [[nodiscard]] std::int32_t prompt_piece() const noexcept {
+        const bool delivered =
+            std::any_of(layers.begin(), layers.end(), [](const BlockParameters& block) {
+                return std::holds_alternative<StreamedMoeParameters>(block.ffn);
+            });
+        return delivered && !tensor_parallel() && !loop ? 4096 : 0;
+    }
     // Whether every layer's FFN is dense: a prompt's exchanges then run in pieces (Prompt pieces in
     // docs/maintainer/tensor-parallelism.md).
     [[nodiscard]] bool dense_ffns() const noexcept {

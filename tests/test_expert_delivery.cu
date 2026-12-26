@@ -1089,6 +1089,21 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
         expect(delivery.memory().cache_slots == kLayers * kExperts && delivery.memory().banks == 2,
                "and the slots again");
     }
+    {
+        // Idle memory changes hands: the slots pay only for what the device lacks.
+        const auto held = delivery.memory().cache_bytes;
+        expect(delivery.give_way(granule) == 0 && delivery.memory().cache_bytes == held,
+               "free memory spares the slots");
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        delivery.set_keep_free_bytes(total);
+        const auto given = delivery.give_way(granule);
+        expect(given >= granule && delivery.memory().cache_bytes == held - given,
+               "without any the slots give way");
+        delivery.set_keep_free_bytes(options.keep_free_bytes);
+        delivery.grow_cache();
+        expect(delivery.memory().cache_slots == kLayers * kExperts, "and come back");
+    }
     // A copy that has not landed when the next call starts serves only a later one.
     for (int i = 0; i < 4; ++i) { replay(0, 5); }
     const auto again = replay(0, 5);

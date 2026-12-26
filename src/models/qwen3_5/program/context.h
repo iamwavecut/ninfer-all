@@ -118,6 +118,9 @@ struct PrefillContext {
     // How far the rotary positions of a text chunk's tokens lie past their indices: the request's
     // offset after its images and videos, which a chunk behind reused ones follows.
     std::int32_t rope_delta = 0;
+    // The position a wide chunk's pieces are counted from (TextContext::set_piece_origin): the
+    // first of the prompt step that this call continues behind a split. Unset for the call's own.
+    std::optional<std::uint32_t> piece_origin;
 };
 
 struct OrdinaryBatchContext {

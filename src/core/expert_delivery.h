@@ -335,9 +335,11 @@ public:
     // that hold the smallest shares. make_room is for memory that stays taken for long (a growing
     // KV cache): when the slots hold less than `bytes`, it gives the second layer bank back, and
     // the slots keep what that frees beyond `bytes`. grow_cache takes the bank again, with slots
-    // where free memory falls short, once enough of them stay beside it. All return the device
-    // bytes they freed or took. Graphs stay valid.
+    // where free memory falls short, once enough of them stay beside it. give_way shrinks by what
+    // `bytes` need beyond the free memory past keep_free_bytes. All return the device bytes they
+    // freed or took. Graphs stay valid.
     std::uint64_t shrink_cache(std::uint64_t bytes);
+    std::uint64_t give_way(std::uint64_t bytes);
     std::uint64_t make_room(std::uint64_t bytes);
     std::uint64_t grow_cache();
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
