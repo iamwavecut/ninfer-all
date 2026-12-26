@@ -62,6 +62,46 @@ int main() {
     check(pipeline_image_layout(ranks, 0, true).bytes == 300,
           "a zero-position image contains only fixed state");
 
+    const std::array<bool, 2> grants{{true, true}};
+    check(pipeline_page_grants_fit(std::span<const bool>(grants)),
+          "all rank page grants can be preflighted");
+    const std::array<bool, 2> denied{{true, false}};
+    check(!pipeline_page_grants_fit(std::span<const bool>(denied)),
+          "one rank refusing a grant rejects the whole preflight");
+    check_throws([] { (void)pipeline_page_grants_fit(std::span<const bool>{}); },
+                 "an empty page-grant set is rejected");
+
+    std::array<ImageFloors, 2> floor_state;
+    std::array<ImageFloors*, 2> floors{{&floor_state[0], &floor_state[1]}};
+    floor_state[0].assign(1);
+    floor_state[1].assign(1);
+    floor_state[0].loaded(0);
+    floor_state[1].loaded(0);
+    floor_state[0].lower(0, 100);
+    floor_state[1].lower(0, 40);
+    check(take_pipeline_image_floor(std::span<ImageFloors*>(floors), 0) == 40,
+          "the lowest rank floor protects shared pages after a rewind");
+    floor_state[0].loaded(0);
+    floor_state[1].lower(0, 20);
+    check(take_pipeline_image_floor(std::span<ImageFloors*>(floors), 0) == 20,
+          "a rank with no floor does not hide its peer's rewind");
+    floor_state[0].lower(0, 10);
+    floor_state[1].loaded(0);
+    check(take_pipeline_image_floor(std::span<ImageFloors*>(floors), 0) == 10,
+          "the other rank order is conservative too");
+    check(take_pipeline_image_floor(std::span<ImageFloors*>(floors), 0) ==
+              std::numeric_limits<std::uint32_t>::max(),
+          "taking both ranks clears both floors");
+    floor_state[0].lower(0, 7);
+    std::array<ImageFloors*, 2> missing{{floors[0], nullptr}};
+    check_throws([&] { (void)take_pipeline_image_floor(std::span<ImageFloors*>(missing), 0); },
+                 "a missing rank floor is rejected before taking another rank");
+    check(take_pipeline_image_floor(std::span<ImageFloors*>(&floors[0], 1), 0) == 7,
+          "a rejected rank list does not consume the valid rank floor");
+    check_throws([] {
+        (void)take_pipeline_image_floor(std::span<ImageFloors*>{}, 0);
+    }, "an empty rank floor set is rejected");
+
     std::vector<Part> parts;
     for_each_pipeline_image_part(2, 3072, true, [&](std::size_t rank,
                                                    std::optional<std::uint32_t> block) {

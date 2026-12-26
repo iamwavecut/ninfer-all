@@ -3078,6 +3078,25 @@ struct Core {
     }
 
     void back_sequence(std::uint32_t slot, std::uint32_t end) {
+        // Snapshot and image restore may need to grow a rank's pages after a trim. Preflight every
+        // rank before the first map, just as admission does; otherwise rank zero can retain a grant
+        // when rank one rejects the same restore. PP2 configures either both pools or neither.
+        if (pages || (next && next->pages)) {
+            if (!pages || (next && !next->pages)) {
+                throw std::logic_error("Mistral 5 PP2 requires a page pool on every rank");
+            }
+            const std::array<bool, 2> grants{{
+                pages->can_reserve(slot, end),
+                next ? next->pages->can_reserve(slot, end) : true,
+            }};
+            if (!pipeline_page_grants_fit(
+                    std::span<const bool>(grants).first(next ? 2 : 1))) {
+                throw DeviceMemoryExhausted(
+                    "Mistral 5: the KV page pool has no pages left for " + std::to_string(end) +
+                    " positions of sequence " + std::to_string(slot) +
+                    " on every rank; raise --kv-page-budget");
+            }
+        }
         RankBinding bind(device, rank);
         back(sequences.at(slot), end);
         if (next) { next->back_sequence(slot, end); }
@@ -3096,9 +3115,8 @@ struct Core {
     }
 
     std::uint32_t take_image_floor(std::uint32_t slot) {
-        const std::uint32_t out = image_floors.take(slot);
-        if (next) { (void)next->take_image_floor(slot); }
-        return out;
+        std::array<ImageFloors*, 2> ranks{{&image_floors, next ? &next->image_floors : nullptr}};
+        return take_pipeline_image_floor(std::span<ImageFloors*>(ranks).first(next ? 2 : 1), slot);
     }
 
     void branch_save(std::uint32_t slot) {

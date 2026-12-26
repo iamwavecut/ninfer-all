@@ -25,6 +25,35 @@ struct PipelineImageLayout {
     std::uint64_t stable_bytes = 0;
 };
 
+// Whether every rank can grant its pages before any rank maps them. PP2 snapshot and image
+// backing uses this as a preflight: a rank that cannot grant must not leave its peer with a
+// partially admitted grant. An empty set is invalid; a rank without a page pool is not passed here.
+[[nodiscard]] inline bool pipeline_page_grants_fit(std::span<const bool> ranks) {
+    if (ranks.empty()) { throw std::invalid_argument("a pipeline page grant needs a rank"); }
+    for (const bool can_reserve : ranks) {
+        if (!can_reserve) { return false; }
+    }
+    return true;
+}
+
+// The lowest position any rank moved back to since its last image take or load. `ImageFloors`
+// uses UINT32_MAX for no floor; taking every rank and keeping the minimum is conservative. A
+// rank that has not moved back must not hide another rank's rewind and make stale KV pages
+// eligible for host-page reuse.
+[[nodiscard]] inline std::uint32_t
+take_pipeline_image_floor(std::span<ImageFloors*> ranks, std::uint32_t sequence) {
+    if (ranks.empty()) { throw std::invalid_argument("a pipeline image floor needs a rank"); }
+    for (const ImageFloors* rank : ranks) {
+        if (!rank) { throw std::invalid_argument("a pipeline image floor has no rank state"); }
+    }
+    std::uint32_t out = std::numeric_limits<std::uint32_t>::max();
+    for (ImageFloors* rank : ranks) {
+        const std::uint32_t floor = rank->take(sequence);
+        if (floor < out) { out = floor; }
+    }
+    return out;
+}
+
 namespace detail {
 
 inline std::uint64_t image_add(std::uint64_t a, std::uint64_t b) {
