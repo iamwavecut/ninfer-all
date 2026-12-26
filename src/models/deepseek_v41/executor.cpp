@@ -2420,14 +2420,18 @@ struct Executor::Impl {
         const std::uint64_t room = free - fixed;
         const PromptSpanMemory memory =
             span_memory(growing, options.expert_cache_bytes, room, bank * banks.size());
+        // The staging of a span's tokens stays allocated: it must fit beside whole contexts too.
+        const std::uint64_t whole = chunk + launch_reserve() + growable() + bank +
+                                    delivery_metadata() + options.expert_cache_bytes.value_or(0);
         const std::uint64_t row  = 12 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) *
                                                                     engram_row_bytes : 0);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const auto tokens = std::uint32_t(std::min<std::uint64_t>(
                 options.max_context, std::uint64_t(chunks) * options.prefill_chunk));
             if (tokens <= options.prefill_chunk) { continue; }
-            const std::uint64_t extra =
-                plan_workspace(tokens) - chunk + std::uint64_t(tokens - options.prefill_chunk) * row;
+            const std::uint64_t staging = std::uint64_t(tokens - options.prefill_chunk) * row;
+            if (whole + staging > free) { continue; }
+            const std::uint64_t extra = plan_workspace(tokens) - chunk + staging;
             // A first device without experts has no cache to weigh the span against.
             if (empty_root ? 8 * extra <= room
                            : span_pays(memory, extra, (tokens - 1) / options.prefill_chunk)) {
@@ -2680,11 +2684,9 @@ struct Executor::Impl {
         }
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        if (free < need + launch_reserve()) {
-            delivery->shrink_cache(need + launch_reserve() - free);
-        }
+        if (free < need + launch_reserve()) { delivery->make_room(need + launch_reserve() - free); }
         while (!apply()) {
-            if (delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
+            if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                 count_backed();
                 throw InsufficientMemory("DeepSeek-V4.1: no device memory left to grow the "
                                          "compressed caches to " + std::to_string(upto) + " positions");

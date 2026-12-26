@@ -729,15 +729,18 @@ struct Core {
             // every slot but the delivery's two transfer banks. A span that finds less runs as its
             // halves (step()).
             const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
+            // One transfer bank stays whatever the rows need (ExpertDelivery::make_room).
+            const std::uint64_t bank = transfer_slot() * held;
             const auto borrowing     = [&](std::uint32_t tokens) -> std::uint64_t {
-                return borrowed_bytes(tokens) + 2 * transfer_slot() * held;
+                return borrowed_bytes(tokens) + 2 * bank;
             };
             const std::uint64_t lent = growing && kept_tokens < n ? borrowing(std::uint32_t(n)) : 0;
             // Contexts that share their room leave that of a two-chunk span where one fits whole.
             const std::uint64_t context = context_bytes(options.max_context);
             const std::uint64_t pair =
                 borrows ? borrowing(std::min(span_tokens, 2 * std::uint32_t(n))) : 0;
-            const std::uint64_t left = context + keep + pair <= free ? std::max(pair, lent) : lent;
+            const std::uint64_t left =
+                std::max({context + keep + pair <= free ? pair : 0, lent, bank});
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
@@ -746,11 +749,12 @@ struct Core {
                 context <= free - keep - left) {
                 shared          = free - keep - left;
                 memory.kv_bytes = kv_fixed + shared;
-            } else if (unbacked() + keep > free) {
+            } else if (unbacked() + keep + bank > free) {
                 throw DeviceMemoryExhausted(
                     "Mistral 5: " + std::to_string(unbacked() >> 20) +
-                    " MiB of growing attention caches and " + std::to_string(keep >> 20) +
-                    " MiB kept free for CUDA graphs and kernel loading need more than the " +
+                    " MiB of growing attention caches, " + std::to_string(keep >> 20) +
+                    " MiB kept free for CUDA graphs and kernel loading and " +
+                    std::to_string(bank >> 20) + " MiB for a block's experts need more than the " +
                     std::to_string(free >> 20) +
                     " MiB free beside the workspace; lower --max-concurrency or --max-context");
             }
@@ -962,9 +966,9 @@ struct Core {
             const std::uint64_t keep = launch_reserve();
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
+            if (free < need + keep) { delivery->make_room(need + keep - free); }
             while (!apply()) {
-                if (delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
+                if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                     count_backed();
                     throw DeviceMemoryExhausted(
                         "Mistral 5: no device memory left to grow the attention caches to " +

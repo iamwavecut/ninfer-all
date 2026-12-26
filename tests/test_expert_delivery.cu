@@ -1050,8 +1050,17 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
            "everything goes back");
     const auto empty = replay(0, 5);
     expect(empty.hits == 0 && empty.misses == kLayers * 5, "an empty cache serves from the banks");
+    // Then the second bank goes too, never the last.
+    const auto bank = full.bank_bytes / 2;
+    expect(full.banks == 2 && delivery.make_room(1) == bank && delivery.make_room(1) == 0 &&
+               delivery.memory().banks == 1 && delivery.memory().bank_bytes == bank,
+           "an empty cache makes room with its second bank");
+    const auto one = replay(0, 5);
+    expect(one.hits == 0 && one.misses == kLayers * 5, "one bank serves every miss");
     const auto grown = delivery.grow_cache();
-    expect(grown != 0 && delivery.memory().cache_slots == kLayers * kExperts, "growing takes it back");
+    expect(grown == bank + full.cache_bytes &&
+               delivery.memory().cache_slots == kLayers * kExperts && delivery.memory().banks == 2,
+           "growing takes both back");
     // A copy that has not landed when the next call starts serves only a later one.
     for (int i = 0; i < 4; ++i) { replay(0, 5); }
     const auto again = replay(0, 5);
@@ -1327,6 +1336,29 @@ int slot_pools(DeviceContext& device, bool mixed) {
                "growing takes it back");
         pass(delivery);
         expect(pass(delivery).hits == 32, "the grown slots fill and hit");
+    }
+    {
+        // A bank lent to narrow calls goes back to the device with the experts in its slots.
+        ExpertDeliveryOptions options;
+        options.copy_kernel   = copy_kernel;
+        options.pair_capacity = 64;
+        options.cache_bytes   = 0;
+        options.elastic       = true;
+        ExpertDelivery delivery(device.rank(0), {}, layers, options);
+        for (int p = 0; p < 4; ++p) { pass(delivery); }
+        const auto full = delivery.memory();
+        expect(full.banks == 2 && full.lent_slots != 0 && pass(delivery).misses == 0,
+               "two lent banks hold the routed experts");
+        expect(delivery.make_room(1) == full.bank_bytes / 2 &&
+                   delivery.memory().lent_slots == full.lent_slots / 2,
+               "one goes back");
+        for (int p = 0; p < 3; ++p) { pass(delivery); }
+        for (int l = 0; l < layer_count; ++l) { run_call(delivery, l, every); }
+        expect(delivery.grow_cache() == full.bank_bytes / 2 && delivery.memory().banks == 2,
+               "and comes again");
+        for (int l = 0; l < layer_count; ++l) { run_call(delivery, l, every); }
+        for (int p = 0; p < 4; ++p) { pass(delivery); }
+        expect(delivery.memory().lent_slots == full.lent_slots, "both are lent again");
     }
     unsigned long long wrong = 0;
     bad.copy_to_host(&wrong, 8);

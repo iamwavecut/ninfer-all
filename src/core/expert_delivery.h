@@ -329,9 +329,12 @@ public:
     // the cache has fewer, from the pools that hold the largest shares of their experts, keeping
     // each pool's most routed ones (moved into its remaining slots when they sat past them);
     // grow_cache takes free device memory, beyond keep_free_bytes, for empty slots, to the pools
-    // that hold the smallest shares. Both return the device bytes they freed or took. Graphs stay
-    // valid.
+    // that hold the smallest shares. make_room is for memory that stays taken for long (a growing
+    // KV cache): when the slots give less than `bytes`, it gives the second layer bank back too,
+    // which grow_cache takes again before the slots once it fits. All return the device bytes they
+    // freed or took. Graphs stay valid.
     std::uint64_t shrink_cache(std::uint64_t bytes);
+    std::uint64_t make_room(std::uint64_t bytes);
     std::uint64_t grow_cache();
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
     void set_keep_free_bytes(std::uint64_t bytes);
