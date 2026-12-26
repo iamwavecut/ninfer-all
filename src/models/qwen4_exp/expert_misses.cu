@@ -680,12 +680,39 @@ struct ExpertMisses::Impl {
         return at;
     }
 
+    // Cuts reads into pieces of about half a thread's part of them all, at pages of the file, so
+    // that a few experts' misses keep every thread at work.
+    static void cut_evenly(std::vector<FileRead>& reads, std::uint32_t threads) {
+        constexpr std::size_t kPage = 4096, kLeast = 64ULL << 10;
+        std::size_t total = 0;
+        for (const auto& read : reads) { total += read.destination.size(); }
+        const std::size_t piece =
+            std::max(kLeast, (total / (2 * std::size_t(threads)) + kPage) / kPage * kPage);
+        const std::size_t count = reads.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            FileRead rest = reads[i];
+            bool first    = true;
+            while (rest.destination.size() > piece) {
+                const std::size_t bytes = piece - std::size_t(rest.offset % kPage);
+                FileRead part           = rest;
+                part.destination        = rest.destination.first(bytes);
+                if (first) { reads[i] = part; } else { reads.push_back(part); }
+                first            = false;
+                rest.offset     += bytes;
+                rest.destination = rest.destination.subspan(bytes);
+                if (rest.source != nullptr) { rest.source += bytes; }
+            }
+            if (!first) { reads.push_back(rest); }
+        }
+    }
+
     // Runs the planned reads, several at once: a narrow call's on the CPU workers, which spin while
     // requests come; a wide call's, which overlap the workers' products, on the read pool. A failed
     // read leaves the request's admissions out of the cache.
     void read_files(std::uint32_t layer, Rank& rank, bool wide = false) {
         if (file_reads.empty()) { return; }
         const auto started = now_ns();
+        if (pool && !wide) { cut_evenly(file_reads, pool->threads()); }
         auto read = [this](std::size_t i) { reader->run(file_reads[i]); };
         try {
             if (pool && !wide) {
