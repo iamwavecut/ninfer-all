@@ -147,9 +147,10 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     config.host_blocks           = slabs != 0;
     config.cost                  = hybrid_cost_;
     config.cost.chunk_tokens     = prefill_chunk;
+    // The options were settled before the chunk was: a rung finer than a chunk shares its boundary.
     const pc::TapPlannerConfig taps{
         .max_new_taps   = *options.max_new_taps,
-        .ladder_tokens  = *options.tap_ladder_tokens,
+        .ladder_tokens  = std::max(*options.tap_ladder_tokens, prefill_chunk),
         .min_gap_tokens = *options.tap_min_gap_tokens,
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;

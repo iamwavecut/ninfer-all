@@ -1149,7 +1149,9 @@ Hybrid: new prefill state snapshots per request (`0..64`).
 
 `--cache-tap-ladder N` · **Default** `max(4096, 2 * prefill-chunk)`
 
-Hybrid: history-snapshot ladder base G; flexible taps at `prompt − G·2^k`.
+Hybrid: history-snapshot ladder base G; flexible taps at `prompt − G·2^k`. With an automatic
+prompt chunk the default is 4096, and G is never below the chunk the engine chose: snapshots land on
+chunk boundaries.
 
 #### `--cache-tap-min-gap`
 
