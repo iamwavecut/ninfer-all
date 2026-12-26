@@ -22,9 +22,10 @@ using detail::device_facts;
 
 // Shared memory of one flash_attn_ext_f16 tile under configuration `config`, as
 // ggml_cuda_flash_attn_ext_mma_f16_case sizes it: `turing_mma` selects ldmatrix swizzling and 16
-// columns per warp (Volta takes 32), `cp_async` the configuration's multi-stage K/V ring.
+// columns per warp (Volta takes 32), `cp_async` the configuration's multi-stage K/V ring. On Volta
+// the warps of a `wide` tile also exchange their maxima and weights (ninfer_split_channels).
 constexpr std::size_t tile_shared_bytes(const fattn_mma_config& config, int D, int ncols1,
-                                        int ncols2, bool turing_mma, bool cp_async) {
+                                        int ncols2, bool turing_mma, bool cp_async, bool wide) {
     const int ncols         = ncols1 * ncols2;
     const int nstages       = cp_async && ncols2 >= 2 ? config.nstages_target : 0;
     const int cols_per_warp = std::min(ncols, turing_mma ? 16 : 32);
@@ -41,8 +42,12 @@ constexpr std::size_t tile_shared_bytes(const fattn_mma_config& config, int D, i
     const std::size_t mask     = std::size_t(ncols1) * (config.nbatch_fa / 2 + 4) * 4;
     const std::size_t combine =
         std::size_t(nwarps) * cols_per_warp * (config.nbatch_combine + 4) * 4;
-    const std::size_t kv = nstages <= 1 ? kv_1 : kv_2;
-    return std::max(combine, config.Q_in_reg ? std::max(q_bytes, kv + mask) : q_bytes + kv + mask);
+    const std::size_t exchange =
+        !wide || turing_mma
+            ? 0
+            : std::size_t(nwarps) * WARP_SIZE * 2 * 4 + std::size_t(config.nbatch_fa) * ncols * 2;
+    const std::size_t kv = (nstages <= 1 ? kv_1 : kv_2) + mask + exchange;
+    return std::max(combine, config.Q_in_reg ? std::max(q_bytes, kv) : q_bytes + kv);
 }
 
 // The configuration table a tier's device code compiles (ggml_cuda_fattn_mma_get_config's device
@@ -82,7 +87,7 @@ constexpr int fitting_ncols1(int widest) {
         if (ncols < kMinTileColumns<Tier>) { break; }
         const fattn_mma_config config = tier_config<Tier>(D, ncols);
         if (ncols <= kMaxTileColumns<Tier> && config.nbatch_fa > 0 &&
-            tile_shared_bytes(config, D, ncols1, ncols2, kTuringMma<Tier>, kCpAsync<Tier>) <=
+            tile_shared_bytes(config, D, ncols1, ncols2, kTuringMma<Tier>, kCpAsync<Tier>, true) <=
                 std::size_t(shape_max_shared_bytes_per_block(turing_shapes(Tier)))) {
             return ncols1;
         }
@@ -154,7 +159,7 @@ const Launch& launch_for() {
         const int cc                  = device_facts().cc;
         const fattn_mma_config config = ggml_cuda_fattn_mma_get_config(D, D, ncols, cc);
         const std::size_t shared      = tile_shared_bytes(
-            config, D, ncols1, ncols2, turing_mma_available(cc), cp_async_available(cc));
+            config, D, ncols1, ncols2, turing_mma_available(cc), cp_async_available(cc), Wide);
         const int nthreads  = config.nthreads;
         const int nbatch_fa = config.nbatch_fa;
         Launch& out = launches[device & 15];

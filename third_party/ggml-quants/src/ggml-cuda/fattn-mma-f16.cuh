@@ -605,6 +605,20 @@ static __device__ __forceinline__ float2 ninfer_vkq_pair(const float *values, in
     return make_float2(values[col], values[col]);
 }
 
+// NInfer: whether the np warps that share a wide tile's query columns divide the channels of V
+// between them. Each of them otherwise takes a part of the keys and sums every channel, which on
+// Volta, whose warps always have 32 columns, takes DV float registers of a thread. With the
+// channels divided, each warp runs its part over all keys, for the same count of matrix products,
+// with the maxima and the weights of the other warps' keys from shared memory.
+template<int np, bool V_is_K_view, bool wide>
+static constexpr __device__ bool ninfer_split_channels() {
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+    return false;
+#else // Volta
+    return wide && np > 1 && !V_is_K_view;
+#endif // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ, bool wide>
@@ -653,6 +667,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr bool swz = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols1, ncols2);
     constexpr int stride_tile_K = ggml_cuda_fattn_mma_get_stride_tile(nbatch_K2, swz);
     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : ggml_cuda_fattn_mma_get_stride_tile(nbatch_V2, swz);
+
+    constexpr bool ninfer_split = ninfer_split_channels<np, V_is_K_view, wide>();
+    // The warps' maxima, a value for each column of a thread, and after them the weights.
+    float * ninfer_shared = (float *) (tile_mask + ncols1*(nbatch_fa + 8));
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
 #if defined(TURING_MMA_AVAILABLE)
@@ -910,6 +928,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
 
+        if constexpr (ninfer_split) {
+            // The weights of all the group's keys go into one sum, so they need one maximum. The
+            // threads of the same number in the group's warps hold the same columns.
+#pragma unroll
+            for (int col = 0; col < cols_per_thread; ++col) {
+                ninfer_shared[(threadIdx.y*cols_per_thread + col)*warp_size + threadIdx.x] = KQ_max_new[col];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int ip = 0; ip < np; ++ip) {
+                const int warp = threadIdx.y - threadIdx.y % np + ip;
+#pragma unroll
+                for (int col = 0; col < cols_per_thread; ++col) {
+                    KQ_max_new[col] = fmaxf(KQ_max_new[col], ninfer_shared[(warp*cols_per_thread + col)*warp_size + threadIdx.x]);
+                }
+            }
+        }
+
         static_assert(nbatch_fa % (np*T_C_KQ::J) == 0, "bad loop size");
 #pragma unroll
         for (int k0 = 0; k0 < nbatch_fa; k0 += np*T_C_KQ::J) {
@@ -1017,6 +1053,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 
+    // The weights of key block k*np + ip come from warp ip of the group.
+    constexpr int ninfer_blocks = nbatch_fa/(np*2*T_B_VKQ::J);
+    half2 * ninfer_weights = (half2 *) (ninfer_shared + nwarps*cols_per_thread*warp_size);
+    T_B_VKQ ninfer_B[ninfer_split ? np*ninfer_blocks : 1];
+    if constexpr (ninfer_split) {
+#pragma unroll
+        for (int k = 0; k < ninfer_blocks; ++k) {
+#pragma unroll
+            for (int l = 0; l < T_B_VKQ::ne; ++l) {
+                ninfer_weights[((threadIdx.y*ninfer_blocks + k)*T_B_VKQ::ne + l)*warp_size + threadIdx.x] = B[k].x[l];
+            }
+        }
+    }
+
     if constexpr (nstages > 1) {
         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
@@ -1055,6 +1105,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
         const half2 * tile_V_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? tile_V : tile_V + i0_start/2;
 
+        if constexpr (ninfer_split) {
+            if (i0_start == 0) { // Behind the barrier after the first load of V.
+#pragma unroll
+                for (int k = 0; k < np*ninfer_blocks; ++k) {
+                    const int warp = threadIdx.y - threadIdx.y % np + k % np;
+#pragma unroll
+                    for (int l = 0; l < T_B_VKQ::ne; ++l) {
+                        ninfer_B[k].x[l] = ninfer_weights[((warp*ninfer_blocks + k/np)*T_B_VKQ::ne + l)*warp_size + threadIdx.x];
+                    }
+                }
+            }
+        }
+
 #if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 #pragma unroll
         for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += T_A_VKQ::I) {
@@ -1081,6 +1144,35 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
 #else // Volta
         constexpr int i0_stride = 2*T_C_VKQ::J;
+        if constexpr (ninfer_split) {
+            constexpr int own = 2*nbatch_V2/np; // Channels of this load that each warp takes.
+            static_assert(2*nbatch_V2 % np == 0 && own % i0_stride == 0, "bad channel split");
+            const half2 * tile_V_own = tile_V_i + (threadIdx.y % np)*(own/2);
+            // Half the keys of the tile at a time go into a half sum.
+            constexpr int keys = np*ninfer_blocks/2;
+            static_assert(keys > 0 && np*ninfer_blocks % keys == 0, "bad key split");
+#pragma unroll
+            for (int i0 = 0; i0 < own; i0 += i0_stride) {
+#pragma unroll
+                for (int k0 = 0; k0 < np*ninfer_blocks; k0 += keys) {
+                    T_C_VKQ part;
+#pragma unroll
+                    for (int k = k0; k < k0 + keys; ++k) {
+                        T_A_VKQ A;
+                        load_ldmatrix(A, tile_V_own + k*T_A_VKQ::I*stride_tile_V + i0/2, stride_tile_V);
+                        mma(part, ninfer_B[k], A);
+                    }
+#pragma unroll
+                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                        const float2 add = __half22float2(part.x[l]);
+                        float2 & sum = running[((i0_start/np + i0)/i0_stride)*T_C_VKQ::ne + l];
+                        const float2 scale2 = k0 == 0 ? ninfer_vkq_pair<cols_per_warp>(KQ_max_scale, l) : make_float2(1.0f, 1.0f);
+                        sum.x = fmaf(sum.x, scale2.x, add.x);
+                        sum.y = fmaf(sum.y, scale2.y, add.y);
+                    }
+                }
+            }
+        } else {
 #pragma unroll
         for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += i0_stride) {
             static_assert(nbatch_fa % (np*T_A_VKQ::I) == 0, "bad loop size");
@@ -1095,6 +1187,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 mma(VKQ_C[i_VKQ_0/i0_stride], B[k00/(np*T_A_VKQ::I)], A);
             }
         }
+        }
 #endif // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 
         if constexpr (nstages <= 1) {
@@ -1103,7 +1196,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     }
     // NInfer: keep the unnormalized numerator across tiles in float. A long run
     // of similar keys can overflow half before the division by the softmax mass.
-    if constexpr (wide) {
+    if constexpr (wide && !ninfer_split) {
         constexpr int tiles = cols_per_warp == 8 ? DV/T_C_VKQ::I : DV/(2*T_C_VKQ::J);
 #pragma unroll
         for (int i = 0; i < tiles; ++i) {
@@ -1329,7 +1422,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     T_C_VKQ VKQ_C[                                     DV/(2*T_C_VKQ::J)];
 #endif // defined(TURING_MMA_AVAILABLE)
 
-    float2 running[wide ? sizeof(VKQ_C)/sizeof(half2) : 1] = {};
+    constexpr bool ninfer_split = ninfer_split_channels<np, V_is_K_view, wide>();
+    float2 running[wide ? sizeof(VKQ_C)/sizeof(half2)/(ninfer_split ? np : 1) : 1] = {};
     float KQ_rowsum[cols_per_thread] = {0.0f};
     float KQ_max[cols_per_thread];
 #pragma unroll
@@ -1492,6 +1586,29 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 
+    if constexpr (ninfer_split) {
+        // NInfer: each warp's channels hold the sums over all the group's keys, and so take the mass
+        // of all of them. The first barrier shows the masses to the other warps. The second keeps them
+        // until every warp has read them, since the combination below writes over their place.
+        float * ninfer_shared = (float *) (tile_mask + ncols1*(nbatch_fa + 8));
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            ninfer_shared[(threadIdx.y*cols_per_thread + col)*warp_size + threadIdx.x] = KQ_rowsum[col];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            float mass = 0.0f;
+#pragma unroll
+            for (int ip = 0; ip < np; ++ip) {
+                const int warp = threadIdx.y - threadIdx.y % np + ip;
+                mass += ninfer_shared[(warp*cols_per_thread + col)*warp_size + threadIdx.x];
+            }
+            KQ_rowsum[col] = mass;
+        }
+        __syncthreads();
+    }
+
     if constexpr (wide) {
         // NInfer: rebase each partial softmax before the half2 shared-memory
         // exchange. Shift its maximum by log(mass) and divide both sums by
@@ -1504,6 +1621,29 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             KQ_max[col] += logf(mass);
             KQ_rowsum[col] *= inverse[col];
         }
+        if constexpr (ninfer_split) {
+            // The group's first warp hands over the mass, and each warp its channels beside zeros,
+            // so that the combination's sums over the warps leave every value as it is.
+            constexpr int load = nbatch_V2/T_C_VKQ::J; // Tiles of a load of V.
+            constexpr int own  = load/np;
+            const int ip = threadIdx.y % np;
+#pragma unroll
+            for (int i = 0; i < int(sizeof(VKQ_C)/sizeof(T_C_VKQ)); ++i) {
+                const bool mine = (i % load)/own == ip;
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    const float2 sum = running[((i/load)*own + i % own)*T_C_VKQ::ne + l];
+                    const float2 inv = ninfer_vkq_pair<cols_per_warp>(inverse, l);
+                    VKQ_C[i].x[l] = mine ? __floats2half2_rn(sum.x * inv.x, sum.y * inv.y) : make_half2(0.0f, 0.0f);
+                }
+            }
+            if (ip != 0) {
+#pragma unroll
+                for (int col = 0; col < cols_per_thread; ++col) {
+                    KQ_rowsum[col] = 0.0f;
+                }
+            }
+        } else {
 #pragma unroll
         for (int i = 0; i < int(sizeof(VKQ_C)/sizeof(T_C_VKQ)); ++i) {
 #pragma unroll
@@ -1512,6 +1652,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 const float2 inv = ninfer_vkq_pair<cols_per_warp>(inverse, l);
                 VKQ_C[i].x[l] = __floats2half2_rn(sum.x * inv.x, sum.y * inv.y);
             }
+        }
         }
     }
 

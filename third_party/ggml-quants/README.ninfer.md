@@ -54,7 +54,13 @@ Across key tiles, the running numerator and its softmax rescaling use FP32. Simi
 otherwise saturate the half sum or make it infinite before the final division. At head width 512
 with 64 query columns a tile (Ampere and later), each warp of this kernel takes 8 columns instead of
 16. The FP32 sums then take 128 registers of a thread instead of 256. With 16 columns the compiler
-kept them in memory, and the kernel took 4.5 times as long on an RTX 3060. Before the
+kept them in memory, and the kernel took 4.5 times as long on an RTX 3060. Volta's warps always
+take 32 columns, so there the warps that share a tile's columns divide the channels instead of the
+keys (`ninfer_split_channels`): each multiplies its own channels by the
+weights of all the keys, which the warps exchange in shared memory, and adds the products to its FP32
+sums twice a tile. One call of 2,048 prompt rows over 65,536 keys takes 193 ms at width 512 and
+50 ms at width 128 on a Tesla V100 this way, against 1,374 and 61 ms with every channel in every
+warp. Before the
 half-precision exchange between warps, each partial sum with mass greater than one divides
 both numerator and denominator by that mass and adds its logarithm to the local maximum.
 This preserves the relative weight of the partial result in both the warp and stream-k reductions.
