@@ -246,6 +246,26 @@ tokens after a prompt of 4,066 or 64,068 tokens. One card keeps the routed exper
 | 1 | 899 tok/s | 27.3 tok/s | 1,020 tok/s | 23.8 tok/s |
 | 4 | 1,500 tok/s | 47.6 tok/s | 1,530 tok/s | 45.1 tok/s |
 
+[Prompt spans](#serving-and-placements) with the same artifact on an RTX 4090 (24 GB, 450 W, PCIe 4.0
+x16, driver 595.112.13, CUDA 13.4) with an EPYC 7502 and 251 GB of RAM, December 26, 2026:
+`ninfer-serve --max-context 70000 --max-concurrency 1`, one greedy request of 128 tokens a cell, one
+run. Release 2026-12-26.8 ran the prompts chunk by chunk and gave the same answers.
+
+| Experts | Prompt | First token before | With spans | Prefill before | With spans |
+|---|---:|---:|---:|---:|---:|
+| `host` | 3,682 | 3.3 s | 1.9 s | 1,130 tok/s | 1,980 tok/s |
+| `host` | 14,275 | 10.0 s | 5.4 s | 1,430 tok/s | 2,630 tok/s |
+| `host` | 56,931 | 36.2 s | 21.7 s | 1,570 tok/s | 2,620 tok/s |
+| `host`, `--expert-cache-mib 4096` | 56,931 | 40.7 s | 20.3 s | 1,400 tok/s | 2,810 tok/s |
+| `disk`, the file in the page cache | 56,961 | 79.3 s | 21.9 s | 719 tok/s | 2,600 tok/s |
+
+Decode keeps its rate: the two builds in turn gave 22.6 to 23.8 and 22.7 to 23.4 tok/s after 3,700
+tokens with `host`. The log probabilities of 14,418 tokens in windows of 12,288 have the same sum
+with and without spans, 45253.24294351161. A span holds up the other requests for longer than a
+chunk: with two clients, the longest pause of a stream grew from 1.6 to 6.3 s while the other
+request read 48,000 tokens. All pauses above 200 ms together fell from 31.6 to 16.6 s, and that
+request's first token came after 45 s instead of 66 s.
+
 AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25` (384 of 512 experts a block, 139,749,200,640 bytes with its FP8
 Engram table) on an RTX 4090 (450 W, driver 620.73, CUDA 13.4) with 385 GB of RAM, December 23, 2026:
 `--expert-residency host --max-context 66000`, one greedy request through `ninfer`, 256 tokens after a
