@@ -342,7 +342,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --int4-w4a8                   packed INT4 weights (Muse Glimmer INT4): INT8\n"
            "                                activations, one scale a token, as the release was\n"
            "                                trained; default BF16\n"
-           "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
+           "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"           "  --fused-verify-head           fused PP2 verify head (greedy/top-k shortlist)\n"
+
            "                                core: --prefill-cublas. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
            "                                Experts: E4M3 on Ada and Blackwell, int8 on Ampere.\n"
@@ -2037,6 +2038,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "fast-prefill",
                                    [&](bool on) { options.fast_prefill = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "fused-verify-head",
+                                   [&](bool on) { options.fused_verify_head = on; })) {
             continue;
         }
         if (product::switch_option(arg, "gguf-shared-scales",

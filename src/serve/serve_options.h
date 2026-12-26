@@ -185,6 +185,7 @@ struct ServeOptions {
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
     bool fast_prefill       = false;
+    bool fused_verify_head  = false;
     bool gguf_shared_scales = false;
     bool prefill_cublas_projections = true;
     // Explicit total CUDA Graph driver-state allowance in MiB; 0 keeps the computed allowance.

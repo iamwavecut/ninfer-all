@@ -348,6 +348,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;
     engine_options.fast_prefill             = options.fast_prefill;
+    engine_options.fused_verify_head        = options.fused_verify_head;
     engine_options.gguf_shared_scales       = options.gguf_shared_scales;
     engine_options.int4_w4a8                = options.int4_w4a8;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
