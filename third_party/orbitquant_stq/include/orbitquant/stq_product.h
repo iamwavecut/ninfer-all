@@ -12,15 +12,20 @@
 
 namespace orbitquant::stq::cuda {
 
-// More rows than this are multiplied on tensor cores. That needs a GPU of compute capability 8.0
-// (Ampere) or newer and code for 8.0 or newer in the library: nvcc 13 takes 7.5 by default. Other
-// GPUs multiply all rows with the kernel for few rows, which decodes the tiles once for 4 rows.
-inline constexpr std::int64_t kRowsWithoutTensorCores = 4;
+// More rows than this need a workspace, where `multiply` may reorder their activations.
+inline constexpr std::int64_t kRowsWithoutWorkspace = 1;
 
 // out[r][o] = sum_i(x[r][i] * code[o][i]) * x_scales[r] * output_scales[o] * scale + bias[o],
 // where code * int8_scale(bits) approximates the unit-variance weight (see decode_int8).
+//
+// `multiply` picks the kernel and the shape of its blocks from the rows, the outputs, the bits and
+// the GPU. One row is multiplied with integer dot products. More rows are multiplied on tensor
+// cores where the GPU and the code in the library have compute capability 7.5 (Turing) or newer.
+// With 7.0 (Volta) more than 32 rows take its FP16 tensor cores if that is faster. Integer dot
+// products take the rest. nvcc 13 takes 7.5 by default. The kernel for many rows needs 8.0 (Ampere)
+// in both. Whatever the kernel, the results are the same bits.
 struct Product {
-  const std::int8_t* x;     // [rows][inputs], 4-byte aligned
+  const std::int8_t* x;     // [rows][inputs], 4-byte aligned; 16 is faster for 2 to 8 rows
   const float* x_scales;    // [rows]
   const std::uint8_t* packed;  // tiles of [outputs][inputs] weights, 16-byte aligned
   int bits;
@@ -34,8 +39,8 @@ struct Product {
   std::int64_t rows, outputs, inputs;
 };
 
-// Scratch memory of `multiply`, 16-byte aligned; none for up to kRowsWithoutTensorCores rows. It is
-// in use until the stream has run past the call.
+// Scratch memory of `multiply`, 16-byte aligned; none for kRowsWithoutWorkspace rows. It is in use
+// until the stream has run past the call. `multiply` throws std::invalid_argument without it.
 std::size_t product_workspace_bytes(std::int64_t rows, std::int64_t inputs);
 
 void multiply(const Product& product, void* workspace, cudaStream_t stream);

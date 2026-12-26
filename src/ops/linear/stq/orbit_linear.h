@@ -9,9 +9,10 @@
 //
 // This is the format's own arithmetic, as OrbitQuant runs it, so it happens whatever the Use's
 // policy says. The sums are integers: a column has the same bits in a call of any width.
-// Calls wider than four columns take the INT8 tensor cores of compute capability 8.0 and newer;
-// older GPUs decode the tiles again for every four columns. A rotation whose column does not fit
-// the shared memory of a block runs in parts.
+// The library picks the kernel and the shape of its blocks from the call and the card: integer dot
+// products for one column, INT8 tensor cores for more from compute capability 7.5 on, on Volta its
+// FP16 ones above 32 columns where they are faster, and dot products elsewhere. A rotation whose
+// column does not fit the shared memory of a block runs in parts.
 
 #include "core/arena.h"
 #include "core/tensor.h"

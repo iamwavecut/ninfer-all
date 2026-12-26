@@ -15,12 +15,8 @@ __device__ __forceinline__ float load(const void* values, ValueType type, std::s
   return value;
 }
 
-// Rounds to nearest, ties to even, as PyTorch does.
-__device__ __forceinline__ void store(void* values, ValueType type, std::size_t at, float value) {
-  if (type == ValueType::kFloat32) {
-    static_cast<float*>(values)[at] = value;
-    return;
-  }
+// The bits of a BF16 or FP16 value. Rounds to nearest, ties to even, as PyTorch does.
+__device__ __forceinline__ unsigned short half_bits(ValueType type, float value) {
   unsigned short bits;
   if (type == ValueType::kBfloat16) {
     const std::uint32_t wide = __float_as_uint(value);
@@ -28,7 +24,15 @@ __device__ __forceinline__ void store(void* values, ValueType type, std::size_t 
   } else {
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(bits) : "f"(value));
   }
-  static_cast<unsigned short*>(values)[at] = bits;
+  return bits;
+}
+
+__device__ __forceinline__ void store(void* values, ValueType type, std::size_t at, float value) {
+  if (type == ValueType::kFloat32) {
+    static_cast<float*>(values)[at] = value;
+  } else {
+    static_cast<unsigned short*>(values)[at] = half_bits(type, value);
+  }
 }
 
 }  // namespace orbitquant::stq::cuda
