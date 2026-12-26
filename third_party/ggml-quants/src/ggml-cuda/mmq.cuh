@@ -148,7 +148,7 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_get_sram_stride(ggml_cuda
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1:
             return 2*MMQ_TILE_NE_K + 2*MMQ_TILE_NE_K/QI8_1 + 4;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q2_K:
-            return 2*MMQ_TILE_NE_K + MMQ_TILE_NE_K         + 4;
+            return 2*MMQ_TILE_NE_K + MMQ_TILE_NE_K/2       + 4;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K:
             return 2*MMQ_TILE_NE_K + MMQ_TILE_NE_K/2       + 4;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K:
@@ -1133,7 +1133,16 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_async_tiles_supported(
 // and 4090 and lost as much at 65 to 128, and up to 3 % at 65 to 256 on an RTX 5090.
 static constexpr __host__ __device__ bool ggml_cuda_mmq_async_y_only(
         const ggml_type type, const int J, const bool fallback, const int arch) {
-    return type == GGML_TYPE_Q6_K && J % 16 == 0 && J <= 64 && !fallback && ggml_cuda_mmq_q6_K_lean(J, arch);
+    if (fallback || J % 16 != 0 || J > 64) {
+        return false;
+    }
+    if (type == GGML_TYPE_Q6_K) {
+        return ggml_cuda_mmq_q6_K_lean(J, arch);
+    }
+    if (type == GGML_TYPE_Q3_K) {
+        return arch >= GGML_CUDA_CC_AMPERE && arch < GGML_CUDA_CC_BLACKWELL;
+    }
+    return false;
 }
 
 static __host__ bool ggml_cuda_mmq_async_tiles_available(const int cc) {
