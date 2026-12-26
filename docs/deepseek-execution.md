@@ -41,8 +41,9 @@ prompt's chunks block by block instead:
   the chunks compute. A chunk's arithmetic is the same as chunk by chunk, so the outputs are the
   same ([below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#numerical-checks)).
 - **Span length.** Eight chunks (16,384 tokens), four or two, within `--max-context`: the longest
-  whose buffers fit in the memory the expert cache would get and take no more than an eighth of
-  that memory and the two banks together. The startup log names it (`prompt chunks of 2048 tokens
+  whose buffers fit in the memory the expert cache would get and whose other chunks save at least
+  twice the copies its buffers displace. Where a long context leaves the cache less, a span
+  runs as two halves, down to chunk by chunk. The startup log names it (`prompt chunks of 2048 tokens
   block by block in spans of 16384 tokens`); a card without room for two chunks runs chunk by
   chunk.
 - **Memory.** A span keeps its residual streams, coefficients and index selections between blocks:

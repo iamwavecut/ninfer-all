@@ -8,10 +8,13 @@
 // slow and fewer when its products do, and probe a side it left unused. The pinned pool must run
 // every index of a job exactly once, run after run, rethrow a job's failure, run a side once on the
 // calling thread, finish every job before a failing side's error and stamp its last job's end
-// before it returns; row tasks must cover a phase's rows once in about three tasks per thread.
+// before it returns; row tasks must cover a phase's rows once in about three tasks per thread. A
+// prompt span must take what an elastic cache can lend while it saves more copies than it costs,
+// and a bounded share of the memory beside a cache that lends nothing.
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
 #include "core/expert_tier.h"
+#include "core/prompt_span.h"
 
 #include <algorithm>
 #include <atomic>
@@ -721,6 +724,34 @@ void miss_costs() {
     require(refused, "a miss without a cost is refused");
 }
 
+void prompt_spans() {
+    constexpr std::uint64_t MiB = 1ULL << 20, GiB = 1ULL << 30;
+    // A 12 GB card whose cache holds 1% of 48 GiB of experts: the widest span that fits.
+    const auto small = span_memory(true, std::nullopt, 500 * MiB, 48 * GiB);
+    require(span_pays(small, 500 * MiB, 7) && !span_pays(small, 500 * MiB + 1, 7),
+            "a small cache lends all of its memory and no more");
+    // The buffers cost two copies of what they displace, every other chunk one of the 2 GiB that
+    // the cache lacks.
+    const auto large = span_memory(true, std::nullopt, 12 * GiB, 14 * GiB);
+    require(span_pays(large, GiB - 1, 1) && !span_pays(large, GiB, 1) && span_pays(large, GiB, 3),
+            "a span that saves fewer copies than it costs does not pay");
+    require(!span_pays(span_memory(true, std::nullopt, 14 * GiB, 14 * GiB), 1, 7),
+            "nothing to save beside a cache of every expert");
+    const auto given = span_memory(false, 4 * GiB, 2 * GiB, 14 * GiB);
+    require(span_pays(given, GiB, 1) && !span_pays(given, GiB + 1, 1),
+            "half the memory beside a cache of a given size");
+    require(!span_pays(span_memory(false, 14 * GiB, 2 * GiB, 14 * GiB), 1, 1),
+            "nothing to save beside a given cache of every expert");
+    const auto automatic = span_memory(false, std::nullopt, 8 * GiB, 14 * GiB);
+    require(span_pays(automatic, GiB, 1) && !span_pays(automatic, GiB + 1, 1),
+            "an eighth of an automatic cache that lends nothing");
+    // Halves of a span the cache cannot lend to end at whole chunks, down to one chunk or less.
+    require(half_span(16384, 2048) == 8192 && half_span(6000, 2048) == 4096 &&
+                half_span(2049, 2048) == 2048,
+            "a span's first half is whole chunks and leaves a rest");
+    require(half_span(2048, 2048) == 0 && half_span(1, 256) == 0, "a chunk has no halves");
+}
+
 } // namespace
 
 int main() {
@@ -730,6 +761,7 @@ int main() {
         tier_matches_plain_search();
         tier_settle();
         miss_costs();
+        prompt_spans();
         split();
         pool();
         rows();

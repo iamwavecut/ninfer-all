@@ -760,18 +760,22 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   block's bank arrives. Each chunk computes the bits it would alone, so the outputs equal
   chunk-by-chunk and resident execution. The span keeps its chunks' residual streams (FP32) and
   normalized inputs (BF16) between blocks, 264 MiB for 16,384 tokens of the 26B. Beside the
-  automatic cache it borrows them from the cache while it runs and takes at most an eighth of the
-  cache and the banks together (a span the cache cannot lend to at that moment runs chunk by
-  chunk); beside a fixed `--expert-cache-mib` they stay in the workspace, at most half the memory
-  left. Where the cache would hold every expert a chunk copies nothing, so prompts run chunk by
-  chunk; so they do where a span's other chunks would copy less than its rows displace from the
-  automatic cache. The startup log names the span (`prompt chunks of 2048 tokens block by block in
-  spans of 16384 tokens`). A span is one prompt step: other requests decode before and after it,
-  not between its chunks, and a request is cancelled and reports its progress at its end. A step
-  that reaches an image or a video frame takes one chunk, a span runs alone (not in a [shared
-  prompt pass](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)), and a message checkpoint moves to a span's end
-  ([prefix reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Measured: [prompt spans with
-  host and disk experts](https://iamwavecut.github.io/ninfer-all/docs/performance-gemma-flint.html#prompt-spans-with-host-and-disk-experts).
+  automatic cache it borrows them from the cache while it runs, up to all the memory the cache can
+  lend. The growing KV takes that memory first: where a long context leaves the cache less than a
+  span needs, the span runs as two halves of whole chunks, down to chunk by chunk. Beside a fixed
+  `--expert-cache-mib` the rows stay in the workspace, at most half the memory left. Where the cache
+  would hold every expert a chunk copies nothing, so prompts run chunk by chunk; so they do where a
+  span's other chunks would copy less than twice what its rows displace from the automatic cache,
+  which the span and then decode copy again. The startup log names the span (`prompt chunks of 2048
+  tokens block by block in spans of 16384 tokens`). A span is one prompt step: other requests decode
+  before and after it, not between its chunks, and a request is cancelled and reports its progress
+  at its end. A step that reaches an image or a video frame takes one chunk, a span runs alone (not
+  in a [shared prompt
+  pass](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)), and a
+  message checkpoint moves to a span's end ([prefix
+  reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)).
+  Measured: [prompt spans with host and disk
+  experts](https://iamwavecut.github.io/ninfer-all/docs/performance-gemma-flint.html#prompt-spans-with-host-and-disk-experts).
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode and
   verification route most, by the expert tier every MoE family with host or disk experts shares
   ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). Its slots form a pool for each size
