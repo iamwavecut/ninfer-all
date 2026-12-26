@@ -1928,10 +1928,9 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
     // bridge, drafter work or exact tap ahead of the cursor. A grammar's first mask is already in
     // the lane's sampling record (install_sampling), which the pass samples its row with.
     if (staged.batched || request.prompt_logprobs || staged.pending_capture_offer != 0 ||
-        staged.vision ||
-        staged.prompt.has_media() || sequence.rope_delta != 0 || remaining > prefill_chunk ||
-        (remaining == 0 && !branched) || (captures_left != 0 && !frontier_capture_only) ||
-        staged.initial_mtp_extent != 0) {
+        staged.vision || staged.prompt.has_media() || sequence.rope_delta != 0 ||
+        remaining > shared_pass_columns || (remaining == 0 && !branched) ||
+        (captures_left != 0 && !frontier_capture_only) || staged.initial_mtp_extent != 0) {
         return std::nullopt;
     }
     if (remaining != 0) {
@@ -1971,7 +1970,7 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
         for (std::size_t branch = staged.next_branch; branch < request.branches->size(); ++branch) {
             const auto length =
                 static_cast<std::uint32_t>((*request.branches)[branch].tokens.size());
-            if (length > prefill_chunk - unit.tokens ||
+            if (length > shared_pass_columns - unit.tokens ||
                 unit.segments == execution::kMaximumPrefillSegments) {
                 break;
             }
@@ -2005,8 +2004,8 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         columns += unit->tokens;
         segments += unit->segments;
     }
-    if (columns > prefill_chunk || segments > execution::kMaximumPrefillSegments) {
-        throw std::logic_error("batched prefill exceeds one prefill chunk");
+    if (columns > shared_pass_columns || segments > execution::kMaximumPrefillSegments) {
+        throw std::logic_error("batched prefill exceeds one shared pass");
     }
     const auto started = Clock::now();
     try {

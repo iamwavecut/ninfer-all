@@ -502,7 +502,9 @@ std::uint32_t Program::prefill_overlap() const noexcept {
     return static_cast<std::uint32_t>(detail::prefill_overlap(impl_->parameters));
 }
 
-std::uint32_t Program::prefill_batch_capacity() const noexcept { return impl_->prefill_chunk; }
+std::uint32_t Program::prefill_batch_capacity() const noexcept {
+    return impl_->shared_pass_columns;
+}
 
 std::uint32_t Program::prefill_batch_segments() const noexcept {
     return static_cast<std::uint32_t>(execution::kMaximumPrefillSegments);

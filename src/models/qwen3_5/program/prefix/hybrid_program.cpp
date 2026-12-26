@@ -432,7 +432,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     if (quote->summary.effective_output_tokens != 0) {
         units += quote->summary.effective_output_tokens - 1ULL;
     }
-    units += branch_service_work(plan.branches.get(), prefill_chunk);
+    units += branch_service_work(plan.branches.get(), shared_pass_columns);
     quote->summary.service_work_quanta = units;
 
     out.readiness = runtime::Readiness::Ready;

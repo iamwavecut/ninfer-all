@@ -534,8 +534,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("sequence workspace dimensions are invalid");
     }
-    const auto chunk  = static_cast<std::int32_t>(chunk_u32);
-    const auto drafts = static_cast<std::int32_t>(plan.draft_window);
+    const auto chunk = static_cast<std::int32_t>(chunk_u32);
+    // What a layer takes of the chunk in one call.
+    const std::int32_t piece = parameters.text.prompt_piece() != 0
+                                   ? std::min(chunk, parameters.text.prompt_piece())
+                                   : chunk;
+    const auto drafts        = static_cast<std::int32_t>(plan.draft_window);
     // The masked drafter's widest proposal (a copy round of several rows runs it at its width).
     const auto proposal_drafts = static_cast<std::int32_t>(
         masked_proposal_window(plan.draft_window, plan.ngram_draft_window, plan.max_concurrency));
@@ -593,6 +597,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.vision ? 3 : 0,
                                             plan.features.vision ? tokens : 0,
                                             plan.features.host_staged_vision());
+        // The pieces' own media positions (TextContext::prompt_pieces).
+        if (plan.features.vision && piece < tokens) { matrix(layout, DType::I32, tokens, 3); }
     };
     const auto linear_scratch = [&](WorkspaceLayoutBuilder& layout,
                                     const execution::LinearParameters& p, int first, int last) {
@@ -1078,8 +1084,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                dimension(config.gdn->linear_value_head_dim),
                                                dimension(config.gdn->linear_num_value_heads)});
     }
-    target_body(text_prefill, 1, chunk, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
-                1, chunk, prefill_envelope);
+    target_body(text_prefill, 1, piece, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
+                1, piece, prefill_envelope);
     if (!plan.causal_scoring) {
         // A shared pass reads up to kMaximumPrefillSegments rows: their hidden, logits, sampling
         // records, logprob gather and readout, and samples up to one row per lane.
@@ -1145,14 +1151,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     if (plan.features.mtp()) {
         WorkspaceLayoutBuilder mtp_prefill;
         text_common_root(mtp_prefill, chunk);
-        target_body(mtp_prefill, 1, chunk, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill,
-                    1, 1, chunk, prefill_envelope);
+        target_body(mtp_prefill, 1, piece, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill,
+                    1, 1, piece, prefill_envelope);
         matrix(mtp_prefill, DType::I32, 1, chunk);
         if (plan.features.vision) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), chunk);
             (void)workspace::visual_scatter_indices(mtp_prefill, chunk);
         }
-        mtp_prefill_chunk(mtp_prefill, 1, chunk, plan.features.vision);
+        mtp_prefill_chunk(mtp_prefill, 1, piece, plan.features.vision);
         for (std::int32_t i = 1; i < drafts; ++i) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), 1);
             mtp_full_call(mtp_prefill, 1, text_envelope, true);

@@ -2697,6 +2697,60 @@ GdnReplayRecordLayer TextContext::replay_layer(std::uint32_t layer, std::int32_t
                                                         batch, width);
 }
 
+std::vector<TextContext::PromptPiece>
+TextContext::prompt_pieces(std::int32_t columns, const Tensor& positions,
+                           const Tensor& rope_positions,
+                           ops::CausalAttentionExecutionEnvelope envelope) {
+    const std::int32_t width = parameters_.text.prompt_piece();
+    std::vector<PromptPiece> pieces;
+    if (width == 0 || columns <= width) { return pieces; }
+    // Media positions hold three axes of `columns` each: a piece reads its own three together.
+    Tensor axes;
+    if (rope_positions.ne[1] == 3) { axes = work_.alloc(DType::I32, {columns, 3}); }
+    std::size_t tap     = 0;
+    std::int32_t source = linear_state_source_slot_;
+    for (std::int32_t column = 0; column < columns;) {
+        PromptPiece piece;
+        piece.column  = column;
+        piece.columns = std::min(width, columns - column);
+        // A tap lies inside a piece, never at its end.
+        const std::span taps(gdn_tap_columns_.data(), gdn_live_taps_);
+        while (std::ranges::find(taps, column + piece.columns) != taps.end()) {
+            piece.columns -= 64;
+        }
+        const std::int32_t end = column + piece.columns;
+        piece.envelope         = envelope;
+        const auto behind      = static_cast<std::uint32_t>(columns - end);
+        piece.envelope.min_visible_keys -= behind;
+        piece.envelope.max_visible_keys -= behind;
+        piece.positions = positions.slice(0, column, piece.columns);
+        if (axes.data == nullptr) {
+            piece.rope_positions = rope_positions.slice(0, column, piece.columns);
+        } else {
+            piece.rope_positions = Tensor(static_cast<std::int32_t*>(axes.data) + 3 * column,
+                                          DType::I32, {piece.columns, 3});
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto* from = static_cast<const std::int32_t*>(rope_positions.data) +
+                                   static_cast<std::size_t>(axis) * columns + column;
+                auto* to         = static_cast<std::int32_t*>(piece.rope_positions.data) +
+                                   static_cast<std::size_t>(axis) * piece.columns;
+                CUDA_CHECK(cudaMemcpyAsync(to, from, piece.columns * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToDevice, ctx_.stream));
+            }
+        }
+        // Later pieces continue the Gated DeltaNet state the earlier ones wrote.
+        piece.state_source_slot = source;
+        source                  = linear_state_destination_slot_;
+        for (; tap < gdn_live_taps_ && gdn_tap_columns_[tap] < end; ++tap) {
+            piece.taps[piece.tap_count]          = gdn_taps_[tap];
+            piece.tap_columns[piece.tap_count++] = gdn_tap_columns_[tap] - column;
+        }
+        pieces.push_back(piece);
+        column = end;
+    }
+    return pieces;
+}
+
 // The layers of one stage, in order. On one device this is the whole model.
 template <class Tap>
 void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& tap) {
@@ -2743,6 +2797,41 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
         CUDA_CHECK(cudaMemcpyAsync(destination.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice,
                                    ctx_.stream));
     };
+    // A prompt chunk wider than its layers' calls (TextParameters::prompt_piece): each layer's
+    // mixer, then its FFN, takes the chunk piece by piece.
+    auto piece_scope = work_.scope();
+    std::vector<PromptPiece> pieces;
+    if (prefill && parameters_.text.prompt_piece() != 0 &&
+        x.ne[1] > parameters_.text.prompt_piece()) {
+        if (!active_segments_.empty() || active_cache_positions_ == nullptr ||
+            active_rope_positions_ == nullptr || active_causal_attention_envelope_ == nullptr) {
+            throw std::logic_error("a pass of several prompts is wider than its layers' calls");
+        }
+        pieces = prompt_pieces(x.ne[1], *active_cache_positions_, *active_rope_positions_,
+                               *active_causal_attention_envelope_);
+    }
+    const auto in_pieces = [&](const auto& step) {
+        if (pieces.empty()) {
+            auto scope = work_.scope();
+            step(x, true);
+            return;
+        }
+        for (const PromptPiece& piece : pieces) {
+            ScopedValue<const Tensor*> cache_guard(active_cache_positions_, &piece.positions);
+            ScopedValue<const Tensor*> rope_guard(active_rope_positions_, &piece.rope_positions);
+            ScopedValue<const ops::CausalAttentionExecutionEnvelope*> envelope_guard(
+                active_causal_attention_envelope_, &piece.envelope);
+            ScopedValue<std::int32_t> source_guard(linear_state_source_slot_,
+                                                   piece.state_source_slot);
+            ScopedValue<std::array<GdnTap, kMaximumGdnTaps>> taps_guard(gdn_taps_, piece.taps);
+            ScopedValue<std::array<std::int32_t, kMaximumGdnTaps>> columns_guard(gdn_tap_columns_,
+                                                                                 piece.tap_columns);
+            ScopedValue<std::size_t> count_guard(gdn_live_taps_, piece.tap_count);
+            Tensor part = x.slice(1, piece.column, piece.columns);
+            auto scope  = work_.scope();
+            step(part, piece.column + piece.columns == x.ne[1]);
+        }
+    };
     for (std::uint32_t layer = parameters_.text.stage_begin[stage]; layer < end; ++layer) {
         const auto& block  = parameters_.text.layers[layer];
         if (weight_ahead != nullptr) { weight_ahead->launch(block.read_ahead, ctx_.stream); }
@@ -2780,12 +2869,13 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                     full ? (prefill ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
                          : (prefill ? nvtx::Name::PrefillGdn : nvtx::Name::VerifyGdn),
                     full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
-                auto scope = work_.scope();
-                if (full) {
-                    attn_mix(block, x, compact, ph, kv_only);
-                } else {
-                    gdn_mix(block, x, compact, ph);
-                }
+                in_pieces([&](Tensor& part, bool) {
+                    if (full) {
+                        attn_mix(block, part, compact, ph, kv_only);
+                    } else {
+                        gdn_mix(block, part, compact, ph);
+                    }
+                });
             }
             if (kv_only) { continue; }
             steer(ops::SteerResidualStep::Write, mixer_steering_site(layer), -1, x);
@@ -2793,13 +2883,15 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 nvtx::ScopedRange range(prefill ? nvtx::Name::PrefillPostMixer
                                                 : nvtx::Name::VerifyPostMixer,
                                         nvtx::Category::PostMixer, layer);
-                auto scope = work_.scope();
                 // The prefetch hint names pointers into the *next* layer's projection weights. It
                 // only helps when that layer runs next on this device, so it is dropped at the last
                 // layer of a stage exactly as it is at the last layer of the model.
-                mlp_tail(block, x, ph,
-                         layer + 1 < end ? next_projection_hints(static_cast<int>(layer))
-                                         : ops::SparseMoeHints{});
+                in_pieces([&](Tensor& part, bool last) {
+                    mlp_tail(block, part, ph,
+                             last && layer + 1 < end
+                                 ? next_projection_hints(static_cast<int>(layer))
+                                 : ops::SparseMoeHints{});
+                });
             }
             steer(ops::SteerResidualStep::Write, ffn_steering_site(layer),
                   static_cast<std::int32_t>(layer), x);
@@ -3914,6 +4006,32 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 }
                 mtp_input_embeddings_ptr = &mtp_input_embeddings;
             }
+            // The draft block's rows of the chunk, in the pieces the layers took it in.
+            const auto feed_drafter = [&](bool final, Tensor* logits, Tensor* draft) {
+                Tensor* const hidden = final ? &io_.mtp->ar_hidden : nullptr;
+                auto scope           = work_.scope();
+                const std::vector<PromptPiece> pieces =
+                    prompt_pieces(len, pass.positions, pass.rope_positions, pass.envelope);
+                if (pieces.empty()) {
+                    mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, pass.positions,
+                                      pass.rope_positions, pass.envelope, final, hidden, logits,
+                                      draft);
+                    return;
+                }
+                for (const PromptPiece& piece : pieces) {
+                    const bool last = piece.column + piece.columns == len;
+                    Tensor embeddings;
+                    if (mtp_input_embeddings_ptr != nullptr) {
+                        embeddings = mtp_input_embeddings.slice(1, piece.column, piece.columns);
+                    }
+                    mtp_prefill_chunk(mtp_ids.slice(0, piece.column, piece.columns),
+                                      xf.slice(1, piece.column, piece.columns),
+                                      mtp_input_embeddings_ptr != nullptr ? &embeddings : nullptr,
+                                      piece.positions, piece.rope_positions, piece.envelope,
+                                      final && last, last ? hidden : nullptr,
+                                      last ? logits : nullptr, last ? draft : nullptr);
+                }
+            };
             if (pass.is_last && mtp_proposal_extent_ != 0) {
                 Tensor logits = matrix_window(io_.logits, 1);
                 Tensor draft0 = io_.mtp->draft_tokens.slice(0, 0, 1);
@@ -3922,9 +4040,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 Tensor ar_position = io_.mtp->position.slice(0, 0, 1);
                 ops::set_i32_scalar(ar_position, base_i + T, s);
                 set_proposal_key(ar_position, 1);
-                mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, pass.positions,
-                                  pass.rope_positions, pass.envelope, true, &io_.mtp->ar_hidden,
-                                  &logits, &draft0);
+                feed_drafter(true, &logits, &draft0);
 
                 // The step that proposes draft i runs at ar_position base_i + T + i - 1.
                 set_proposal_key(ar_position, 2);
@@ -3943,9 +4059,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     ops::increment_i32_scalar(ar_position, s);
                 }
             } else {
-                mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, pass.positions,
-                                  pass.rope_positions, pass.envelope, false, nullptr, nullptr,
-                                  nullptr);
+                feed_drafter(false, nullptr, nullptr);
             }
         }
 
@@ -4130,6 +4244,9 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
     std::vector<std::int32_t> readout_ids_host;
     bool any_readout     = false;
     std::int32_t columns = 0;
+    // Every layer takes the pass in one call.
+    const auto piece        = static_cast<std::uint32_t>(parameters_.text.prompt_piece());
+    const auto pass_columns = piece != 0 ? std::min(prefill_chunk_, piece) : prefill_chunk_;
     for (std::int32_t i = 0; i < count; ++i) {
         const PrefillSegment& segment = segments[static_cast<std::size_t>(i)];
         const std::uint64_t frontier  = std::uint64_t(segment.begin) + segment.ids.size();
@@ -4139,7 +4256,7 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
             (segment.output == SegmentOutput::None && !segment.readout.empty()) ||
             (segment.state_destination_slot < 0 && segment.output == SegmentOutput::Sample) ||
             frontier > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
-            std::uint64_t(columns) + segment.ids.size() > prefill_chunk_) {
+            std::uint64_t(columns) + segment.ids.size() > pass_columns) {
             throw std::invalid_argument("batched prefill segment is outside the pass");
         }
         const auto length = static_cast<std::int32_t>(segment.ids.size());

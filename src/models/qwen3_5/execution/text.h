@@ -575,7 +575,28 @@ private:
     // from.
     const Tensor* active_column_rows_                                              = nullptr;
     // A later pipeline stage's or tensor-parallel rank's copy of RoundState::loop_lane_omega.
-    const Tensor* active_loop_lane_omega_                                          = nullptr;
+    const Tensor* active_loop_lane_omega_ = nullptr;
+
+    // Columns of a prompt chunk that a layer takes in one call (prompt_pieces): their positions,
+    // the keys they see, the state they continue and the in-pass taps among them.
+    struct PromptPiece {
+        std::int32_t column  = 0;
+        std::int32_t columns = 0;
+        Tensor positions;
+        Tensor rope_positions;
+        ops::CausalAttentionExecutionEnvelope envelope{};
+        std::int32_t state_source_slot = 0;
+        std::array<GdnTap, kMaximumGdnTaps> taps{};
+        std::array<std::int32_t, kMaximumGdnTaps> tap_columns{};
+        std::size_t tap_count = 0;
+    };
+
+    // The pieces of a chunk of `columns` columns, none where the layers take it whole; media
+    // positions are copied into the workspace's current scope.
+    [[nodiscard]] std::vector<PromptPiece>
+    prompt_pieces(std::int32_t columns, const Tensor& positions, const Tensor& rope_positions,
+                  ops::CausalAttentionExecutionEnvelope envelope);
+
     std::int32_t linear_state_source_slot_                                         = 0;
     std::int32_t linear_state_destination_slot_                                    = 0;
     GdnStateAction gdn_state_action_          = GdnStateAction::UpdateInPlace;
