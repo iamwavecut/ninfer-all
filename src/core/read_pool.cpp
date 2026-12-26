@@ -6,7 +6,8 @@
 
 namespace ninfer {
 
-ReadPool::ReadPool(std::size_t threads, const char* name) : name_(name) {
+ReadPool::ReadPool(std::size_t threads, const char* name, std::size_t batches)
+    : name_(name), most_(batches) {
     for (std::size_t i = 0; i < threads; ++i) {
         workers_.emplace_back([this] { work(); });
     }
@@ -24,17 +25,13 @@ ReadPool::~ReadPool() {
 void ReadPool::start(std::size_t count, std::function<void(std::size_t)> read) {
     {
         std::lock_guard lock(mutex_);
-        if (remaining_ != 0 || job_) {
+        if (batches_.size() >= most_) {
             throw std::logic_error(std::string("ReadPool: the previous batch has not finished (") +
-                                   name_ + ", " + std::to_string(remaining_) + " of " +
-                                   std::to_string(count_) + " left)");
+                                   name_ + ", " + std::to_string(batches_.front().remaining) +
+                                   " of " + std::to_string(batches_.front().count) + " left)");
         }
         if (count == 0) { return; }
-        job_       = std::move(read);
-        count_     = count;
-        next_      = 0;
-        remaining_ = count;
-        ++batch_;
+        batches_.push_back({std::move(read), count, 0, count, nullptr});
     }
     // As many workers as the batch has indices: the rest would wake only to find none left.
     if (count >= workers_.size()) {
@@ -45,11 +42,14 @@ void ReadPool::start(std::size_t count, std::function<void(std::size_t)> read) {
 }
 
 void ReadPool::finish() {
-    drain();
     std::unique_lock lock(mutex_);
-    done_.wait(lock, [&] { return remaining_ == 0; });
-    job_ = nullptr;
-    if (failure_) { std::rethrow_exception(std::exchange(failure_, nullptr)); }
+    if (batches_.empty()) { return; }
+    Batch& batch = batches_.front();
+    while (batch.next < batch.count) { take(batch, lock); }
+    done_.wait(lock, [&] { return batch.remaining == 0; });
+    const std::exception_ptr failure = batch.failure;
+    batches_.pop_front();
+    if (failure) { std::rethrow_exception(failure); }
 }
 
 void ReadPool::run(std::size_t count, std::function<void(std::size_t)> read) {
@@ -57,36 +57,32 @@ void ReadPool::run(std::size_t count, std::function<void(std::size_t)> read) {
     finish();
 }
 
-// Takes the batch's next index until none is left. The job stays in place until finish() has
-// seen every index done.
-void ReadPool::drain() {
-    for (;;) {
-        std::size_t index = 0;
-        {
-            std::lock_guard lock(mutex_);
-            if (!job_ || next_ >= count_) { return; }
-            index = next_++;
-        }
-        std::exception_ptr failure;
-        try {
-            job_(index);
-        } catch (...) { failure = std::current_exception(); }
-        std::lock_guard lock(mutex_);
-        if (failure && !failure_) { failure_ = failure; }
-        if (--remaining_ == 0) { done_.notify_all(); }
+ReadPool::Batch* ReadPool::open() {
+    for (Batch& batch : batches_) {
+        if (batch.next < batch.count) { return &batch; }
     }
+    return nullptr;
+}
+
+void ReadPool::take(Batch& batch, std::unique_lock<std::mutex>& lock) {
+    const std::size_t index = batch.next++;
+    lock.unlock();
+    std::exception_ptr failure;
+    try {
+        batch.read(index);
+    } catch (...) { failure = std::current_exception(); }
+    lock.lock();
+    if (failure && !batch.failure) { batch.failure = failure; }
+    if (--batch.remaining == 0) { done_.notify_all(); }
 }
 
 void ReadPool::work() {
-    std::uint64_t seen = 0;
+    std::unique_lock lock(mutex_);
     for (;;) {
-        {
-            std::unique_lock lock(mutex_);
-            ready_.wait(lock, [&] { return stop_ || (batch_ != seen && job_ && next_ < count_); });
-            if (stop_) { return; }
-            seen = batch_;
-        }
-        drain();
+        Batch* batch = nullptr;
+        ready_.wait(lock, [&] { return stop_ || (batch = open()) != nullptr; });
+        if (stop_) { return; }
+        take(*batch, lock);
     }
 }
 

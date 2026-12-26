@@ -7,6 +7,7 @@
 
 #include "core/read_pool.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -34,11 +35,22 @@ public:
     FileReadPool(const FileReadPool&)            = delete;
     FileReadPool& operator=(const FileReadPool&) = delete;
 
-    // One batch at a time. Output ranges must not overlap. `landed` runs on the calling thread for
-    // every read in turn once its bytes have arrived, while later reads are under way. A failed
-    // read or what `landed` throws ends the batch; no thread writes to an output afterwards.
+    // The batches that may be under way at once.
+    static constexpr std::size_t kBatches = 4;
+
+    // One batch, with none under way: begin() and land().
     void read(std::span<const FileRead> reads,
               const std::function<void(std::size_t)>& landed = {});
+    // Hands a batch to the threads, which read it after the batches before, and returns. Output
+    // ranges under way must not overlap.
+    void begin(std::span<const FileRead> reads);
+    // Ends the oldest batch. `landed` runs on the calling thread for each of its reads in turn once
+    // the bytes have arrived, while later reads are under way. A failed read or what `landed`
+    // throws ends the batch, and no thread writes to its outputs afterwards; the batches behind it
+    // stay under way until land() or drop().
+    void land(const std::function<void(std::size_t)>& landed = {});
+    // Ends every batch under way; reads not begun are left out.
+    void drop() noexcept;
 
 private:
     struct File;
@@ -46,10 +58,19 @@ private:
         std::size_t read = 0, begin = 0, bytes = 0;
     };
 
+    struct Batch {
+        std::vector<FileRead> reads;
+        std::vector<Part> parts;
+        std::unique_ptr<std::atomic<std::uint32_t>[]> left; // of each read, the parts under way
+        std::size_t capacity = 0;
+        std::atomic<bool> failed{false}; // the parts not yet begun read nothing
+    };
+
+    void run(Batch& batch, std::size_t part);
+
     std::vector<std::unique_ptr<File>> files_;
-    std::vector<Part> parts_;
-    std::unique_ptr<std::atomic<std::uint32_t>[]> left_; // of each read, the parts under way
-    std::size_t capacity_ = 0;
+    std::array<Batch, kBatches> batches_;
+    std::size_t oldest_ = 0, under_way_ = 0;
     ReadPool pool_;
 };
 

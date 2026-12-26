@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -133,6 +134,58 @@ void run() {
                                 return !r.destination.empty();
                             })),
                 "reads from host memory did not land once each");
+    }
+    // Batches overlap: as many as the pool takes are read in turn, each lands its own reads in
+    // order, and new ones begin behind those under way.
+    {
+        constexpr std::size_t batches = ninfer::FileReadPool::kBatches;
+        constexpr std::size_t each    = 8;
+        clear();
+        const auto batch = [&](std::size_t b) {
+            return std::span<const ninfer::FileRead>(reads).subspan(b * each, each);
+        };
+        std::size_t begun = 0, next = 0;
+        while (begun < batches) { pool.begin(batch(begun++)); }
+        refused<std::logic_error>([&] { pool.begin(batch(begun)); });
+        refused<std::logic_error>([&] { pool.read(batch(begun)); });
+        for (std::size_t b = 0; b < 3 * batches; ++b) {
+            pool.land([&](std::size_t i) {
+                const std::size_t read = b * each + i;
+                require(read >= next, "a batch's reads landed out of turn");
+                next = read + 1;
+                require(same(read), "an overlapping batch landed before its bytes");
+            });
+            require(next > b * each, "a batch landed no read");
+            if (begun < 3 * batches) { pool.begin(batch(begun++)); }
+        }
+        refused<std::logic_error>([&] { pool.land(); });
+        for (std::size_t i = 0; i < 3 * batches * each; ++i) {
+            require(same(i), "overlapping batches read other bytes");
+        }
+        // A failed batch leaves the next one alone, and drop() ends those under way.
+        clear();
+        pool.begin(past);
+        pool.begin(batch(5));
+        refused<std::runtime_error>([&] { pool.land(); });
+        pool.land();
+        for (std::size_t i = 5 * each; i < 6 * each; ++i) {
+            require(same(i), "a failed batch spoiled the one behind it");
+        }
+        pool.begin(reads);
+        pool.begin(past);
+        pool.begin({});
+        pool.drop();
+        pool.drop();
+        for (auto& output : outputs) { std::fill(output.begin(), output.end(), 0xa5); }
+        for (const auto& output : outputs) {
+            require(std::all_of(output.begin(), output.end(), [](auto v) { return v == 0xa5; }),
+                    "a dropped batch wrote to its outputs");
+        }
+        clear();
+        pool.read(reads);
+        for (std::size_t i = 0; i < count; ++i) {
+            require(same(i), "a drop spoiled the next batch");
+        }
     }
     std::cout << "file read pool PASS\n";
 }

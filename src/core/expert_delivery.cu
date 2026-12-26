@@ -72,6 +72,8 @@ constexpr std::uint64_t kRoundBytes = 4ULL << 20;
 constexpr std::size_t kCallSegments  = 4096;
 constexpr std::size_t kRoundSegments = 256;
 constexpr std::uint64_t kRoundFileBytes = 8ULL << 20;
+// The parts of the pinned memory that file reads pass through (ExpertDeliveryOptions::staging_bytes).
+constexpr std::size_t kStagingParts = 4;
 // A batch of the copies that bring in the next layer's bank, of which two are in flight at most.
 constexpr std::uint64_t kAheadBytes = 32ULL << 20;
 
@@ -445,13 +447,22 @@ struct ExpertDelivery::Impl {
     bool copy_kernel = false;
     std::unique_ptr<SegmentCopies> call_queue, round_queue, ahead_queue;
     std::unique_ptr<PinnedHostBuffer> unrouted;
-    cudaEvent_t copied[2]{};
-    std::uint64_t half_bytes = 0;
-    int half = 0;
+    // The staging memory's parts take turns: one is filled, up to two are read, the copies of the
+    // others run (submit_reads). The direct path's window has two, read where they are submitted.
+    struct StagedCopy { std::byte* target; const std::uint8_t* source; std::size_t bytes; };
+    struct StagingPart {
+        cudaEvent_t copied = nullptr;   // its last copies left
+        std::vector<StagedCopy> copies; // copy i takes the bytes of read i
+        double staged = 0, share = 0;   // bytes read for the copies and for the CPU share
+    };
+    std::vector<StagingPart> parts;
+    std::uint64_t part_bytes = 0;
+    std::size_t filling = 0; // the part being filled
+    std::size_t reading = 0; // the parts before it that the file threads read
     std::uint64_t staging_cursor = 0;
     std::vector<FileRead> batch_reads;
-    struct StagedCopy { std::byte* target; const std::uint8_t* source; std::size_t bytes; };
     std::vector<StagedCopy> batch_copies;
+    std::chrono::steady_clock::time_point oldest_since; // the oldest part's reads run alone from here
     // A decode call's CPU share: its experts' file reads, which the call's last staged reads take
     // along (compute_cpu), and their part of that submission's time once read.
     std::vector<FileRead>* share_reads = nullptr;
@@ -459,7 +470,7 @@ struct ExpertDelivery::Impl {
     std::unique_ptr<FileReadPool> files; // the artifact's, then a drive mirror's
     std::size_t artifact_files = 0; // with a drive mirror, the artifact's file count
     std::vector<FileRead> striped_reads;
-    // Direct reads (core/expert_direct.h): the window holds the two staging halves, then the round
+    // Direct reads (core/expert_direct.h): the window holds the two staging parts, then the round
     // area of round_window bytes; a batch's reads go to direct_reads instead of batch_reads.
     std::unique_ptr<DirectExpertWindow> direct;
     std::vector<DirectRead> direct_reads;
@@ -668,15 +679,15 @@ struct ExpertDelivery::Impl {
             allocation.metadata_bytes += layer.tables.backing_bytes();
         }
         if (disk) {
-            half_bytes = aligned(std::max<std::uint64_t>(options.staging_bytes / 2, 256));
+            part_bytes = aligned(std::max<std::uint64_t>(options.staging_bytes / kStagingParts, 256));
             const auto mirror = expert_mirror_files(paths, options.disk.mirror);
             artifact_files    = mirror.empty() ? 0 : paths.size();
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
             files = std::make_unique<FileReadPool>(all);
-            // Direct reads fill halves of whole blocks and a round area that holds the largest
+            // Direct reads fill two parts of whole blocks and a round area that holds the largest
             // expert's covers; host staging is then unused.
-            const std::uint64_t direct_half =
+            const std::uint64_t direct_part =
                 checked_add(aligned(std::max<std::uint64_t>(options.direct_bytes / 2, 256)),
                             kDirectBlock - 1) /
                 kDirectBlock * kDirectBlock;
@@ -685,15 +696,16 @@ struct ExpertDelivery::Impl {
             // Extents in host memory pass through host staging, so they open no direct window.
             direct = held ? nullptr
                           : open_direct_window(options.disk, rank.device, all,
-                                               checked_add(2 * direct_half, round_window),
+                                               checked_add(2 * direct_part, round_window),
                                                "expert delivery");
             if (direct) {
-                half_bytes = direct_half;
+                part_bytes = direct_part;
                 allocation.metadata_bytes += direct->bytes();
             } else {
-                staging = std::make_unique<PinnedHostBuffer>(2 * half_bytes);
+                staging = std::make_unique<PinnedHostBuffer>(kStagingParts * part_bytes);
                 allocation.pinned_bytes += staging->size();
             }
+            parts.resize(direct ? 2 : kStagingParts);
         }
         const std::uint64_t granule = options.suspendable ? vmm::granularity(rank.device) : 1;
         if (!granule) {
@@ -894,7 +906,9 @@ struct ExpertDelivery::Impl {
                                            round_queue->pinned_bytes() +
                                            ahead_queue->pinned_bytes() + unrouted->size();
             }
-            for (auto& event : copied) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+            for (auto& part : parts) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&part.copied, cudaEventDisableTiming));
+            }
             for (auto& event : ahead.landed) {
                 CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
             }
@@ -903,7 +917,7 @@ struct ExpertDelivery::Impl {
             CUDA_CHECK(cudaEventCreate(&copies_done));
             service = std::thread([this] { run(); });
         } catch (...) {
-            for (auto event : copied) { if (event) { cudaEventDestroy(event); } }
+            for (auto& part : parts) { if (part.copied) { cudaEventDestroy(part.copied); } }
             for (auto event :
                  {round_staged, copies_begun, copies_done, ahead.landed[0], ahead.landed[1]}) {
                 if (event) { cudaEventDestroy(event); }
@@ -922,7 +936,7 @@ struct ExpertDelivery::Impl {
         stopping.store(true, std::memory_order_release);
         if (service.joinable()) { service.join(); }
         for (auto stream : {copies, rounds, ahead_copies}) { ninfer::wait_for_stream(stream); }
-        for (auto event : copied) { cudaEventDestroy(event); }
+        for (auto& part : parts) { cudaEventDestroy(part.copied); }
         for (auto& layer : layers) {
             for (auto event : layer.uploaded) { if (event) { cudaEventDestroy(event); } }
         }
@@ -1355,22 +1369,18 @@ struct ExpertDelivery::Impl {
         pieces.push_back(std::move(piece));
     }
 
-    // Several reads share one bounded half. `landed` runs for each in turn once its bytes are there.
     // With a drive mirror, a read whose offset lies in an odd stripe goes to the mirror's copy.
-    void read_now(std::span<const FileRead> reads,
-                  const std::function<void(std::size_t)>& landed = {}) {
-        if (artifact_files != 0) {
-            striped_reads.assign(reads.begin(), reads.end());
-            for (auto& read : striped_reads) {
-                if (expert_mirror_copy(read.offset) == 1) { read.file += artifact_files; }
-            }
-            reads = striped_reads;
+    [[nodiscard]] std::span<const FileRead> on_drives(std::span<const FileRead> reads) {
+        if (artifact_files == 0) { return reads; }
+        striped_reads.assign(reads.begin(), reads.end());
+        for (auto& read : striped_reads) {
+            if (expert_mirror_copy(read.offset) == 1) { read.file += artifact_files; }
         }
-        files->read(reads, landed);
+        return striped_reads;
     }
 
     // The window file a direct read of `file` at `offset` goes to: with a drive mirror, the
-    // mirror's copy for an odd stripe, as read_now() picks.
+    // mirror's copy for an odd stripe, as on_drives() picks.
     [[nodiscard]] std::size_t window_file(std::size_t file, std::uint64_t offset) const noexcept {
         return artifact_files != 0 && expert_mirror_copy(offset) == 1 ? file + artifact_files
                                                                       : file;
@@ -1382,63 +1392,82 @@ struct ExpertDelivery::Impl {
 
     // `stream` takes the copies of the functions that flush pieces and reads: `copies`, or
     // `ahead_copies` for the next layer's bank.
+    // Submits the part being filled. The file threads read it while the next one fills, so they do
+    // not wait for the last reads of each part, and its copies leave when it lands (land_reads).
     // With `share`, the CPU share's reads join this submission after the staged ones: they overlap
     // the copies' reads instead of starting when the last copy is queued, and share_read_us takes
     // their part of its time by bytes.
-    void flush_reads(cudaStream_t stream, std::vector<FileRead>* share = nullptr) {
+    void submit_reads(cudaStream_t stream, std::vector<FileRead>* share = nullptr) {
         if (batch_reads.empty() && direct_reads.empty()) { return; }
-        CUDA_CHECK(ninfer::wait_for_event(copied[half]));
+        auto& part = parts[filling];
+        CUDA_CHECK(ninfer::wait_for_event(part.copied));
         if (direct) {
             direct->read(direct_reads);
             for (const auto& copy : batch_copies) {
                 transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyDefault);
             }
+            record(part.copied, stream);
         } else {
-            // Copy i takes the bytes of read i, and leaves while the later reads are under way.
-            const std::size_t staged = batch_reads.size();
-            double staged_bytes = 0, share_bytes = 0;
+            part.staged = part.share = 0;
+            for (const auto& read : batch_reads) { part.staged += double(read.destination.size()); }
             if (share != nullptr) {
-                for (const auto& read : batch_reads) { staged_bytes += double(read.destination.size()); }
-                for (const auto& read : *share) { share_bytes += double(read.destination.size()); }
+                for (const auto& read : *share) { part.share += double(read.destination.size()); }
                 batch_reads.insert(batch_reads.end(), share->begin(), share->end());
             }
-            const auto reading = std::chrono::steady_clock::now();
-            try {
-                read_now(batch_reads, [&](std::size_t i) {
-                    if (i >= staged) { return; } // the CPU share's bytes
-                    const auto& copy = batch_copies[i];
-                    transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyHostToDevice);
-                });
-            } catch (...) {
-                record(copied[half], stream); // the copies that left still read this half
-                throw;
-            }
-            if (share != nullptr) {
-                share_read_us = std::chrono::duration<double, std::micro>(
-                                    std::chrono::steady_clock::now() - reading).count() *
-                                share_bytes / (staged_bytes + share_bytes);
-            }
+            part.copies.swap(batch_copies);
+            if (reading == 0) { oldest_since = std::chrono::steady_clock::now(); }
+            files->begin(on_drives(batch_reads));
+            ++reading;
         }
-        record(copied[half], stream);
         batch_reads.clear();
         direct_reads.clear();
         batch_copies.clear();
         staging_cursor = 0;
-        half = 1 - half;
+        filling        = (filling + 1) % parts.size();
+        while (reading > parts.size() - 2) { land_reads(stream); }
     }
 
-    // Direct reads: each extent's cover in the half being filled (whole blocks, so the cursor
-    // stays on a block and a half's room always exceeds a lead), its copy out of the window.
+    // The oldest part under way: a copy leaves once its bytes are there, while later reads run.
+    void land_reads(cudaStream_t stream) {
+        auto& part = parts[(filling + parts.size() - reading) % parts.size()];
+        --reading;
+        try {
+            files->land([&](std::size_t i) {
+                if (i >= part.copies.size()) { return; } // the CPU share's bytes
+                const auto& copy = part.copies[i];
+                transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyHostToDevice);
+            });
+        } catch (...) {
+            record(part.copied, stream); // the copies that left still read this part
+            throw;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (part.share > 0) {
+            share_read_us = std::chrono::duration<double, std::micro>(now - oldest_since).count() *
+                            part.share / (part.staged + part.share);
+        }
+        oldest_since = now;
+        record(part.copied, stream);
+    }
+
+    // The last part, filled or not, and every read under way.
+    void flush_reads(cudaStream_t stream, std::vector<FileRead>* share = nullptr) {
+        submit_reads(stream, share);
+        while (reading != 0) { land_reads(stream); }
+    }
+
+    // Direct reads: each extent's cover in the part being filled (whole blocks, so the cursor
+    // stays on a block and a part's room always exceeds a lead), its copy out of the window.
     void stage_direct(const Piece& piece, ExpertDeliveryStats& delta, cudaStream_t stream) {
         std::uint64_t destination = 0;
         for (const auto& extent : piece.extents) {
             std::uint64_t within = 0;
             while (within < extent.bytes) {
-                if (staging_cursor == half_bytes) { flush_reads(stream); }
+                if (staging_cursor == part_bytes) { submit_reads(stream); }
                 const std::uint64_t offset = extent.offset + within;
-                const std::uint64_t at     = half * half_bytes + staging_cursor;
+                const std::uint64_t at     = filling * part_bytes + staging_cursor;
                 const auto bytes = std::min(extent.bytes - within,
-                                            half_bytes - staging_cursor - direct_lead(offset));
+                                            part_bytes - staging_cursor - direct_lead(offset));
                 direct_reads.push_back({window_file(extent.file, offset), offset, bytes, at});
                 batch_copies.push_back({piece.target + destination,
                                         in_window(at + direct_lead(offset)), std::size_t(bytes)});
@@ -1459,10 +1488,10 @@ struct ExpertDelivery::Impl {
         for (const auto& extent : piece.extents) {
             std::uint64_t within = 0;
             while (within < extent.bytes) {
-                if (staging_cursor == half_bytes) { flush_reads(stream); }
+                if (staging_cursor == part_bytes) { submit_reads(stream); }
                 auto* buffer = static_cast<std::uint8_t*>(staging->data()) +
-                               half * half_bytes + staging_cursor;
-                const auto bytes = std::min(extent.bytes - within, half_bytes - staging_cursor);
+                               filling * part_bytes + staging_cursor;
+                const auto bytes = std::min(extent.bytes - within, part_bytes - staging_cursor);
                 batch_reads.push_back(
                     {extent.file, extent.offset + within, {buffer, std::size_t(bytes)},
                      extent.memory ? reinterpret_cast<const std::uint8_t*>(extent.memory + within)
@@ -1642,8 +1671,8 @@ struct ExpertDelivery::Impl {
         std::vector<DirectRead> window_reads;
         std::vector<StagedCopy> staged_copies;
         auto* staging = round_staging ? static_cast<std::uint8_t*>(round_staging->data()) : nullptr;
-        // Direct reads: the round area follows the window's two halves; `staged` counts covers.
-        const std::uint64_t round_base = 2 * half_bytes;
+        // Direct reads: the round area follows the window's two parts; `staged` counts covers.
+        const std::uint64_t round_base = parts.size() * part_bytes;
         const std::uint64_t room = direct ? round_window : (staging ? round_staging->size() : 0);
         std::uint64_t round_bytes = 0;
         for (; issued < queued.size(); ++issued) {
@@ -1712,7 +1741,7 @@ struct ExpertDelivery::Impl {
             if (direct) {
                 direct->read(window_reads);
             } else {
-                read_now(reads);
+                files->read(on_drives(reads));
             }
             for (const auto& copy : staged_copies) {
                 transfer(rounds, copy.target, copy.source, copy.bytes,
@@ -1892,7 +1921,7 @@ struct ExpertDelivery::Impl {
         double read_us = share_read_us < 0 ? 0 : share_read_us;
         if (!reads.empty() && share_read_us < 0) { // no staged reads took them along
             const auto reading = std::chrono::steady_clock::now();
-            read_now(reads);
+            files->read(on_drives(reads));
             read_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
                                                                 reading).count();
         }
@@ -2272,6 +2301,8 @@ struct ExpertDelivery::Impl {
     }
 
     void discard_transfers() {
+        if (files) { files->drop(); }
+        reading = 0;
         batch_reads.clear();
         direct_reads.clear();
         batch_copies.clear();
