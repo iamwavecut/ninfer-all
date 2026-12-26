@@ -592,8 +592,9 @@ Python function and a summary of a 2,000-token text decoded within 0.3% of the a
 same bytes. At two drafts a round the copy decoded at 358.0, and `--lookup-ngram 4` cost 7% on the
 Python function (287.0 against 308.5).
 
-26B-A4B drafts with its assistant by default with host or disk experts, and with device experts on
-one GPU at up to `--max-concurrency 8`: up to six tokens a round, which ends at the first draft at or
+26B-A4B drafts with its assistant by default with host or disk experts, and with device experts at
+up to `--max-concurrency 8`, on [several GPUs](#drafts-with-several-slots) too: up to six tokens a
+round, which ends at the first draft at or
 below probability 0.9 (`--draft-min-p`). Over ten requests of up to 512 tokens (code, summaries,
 reasoning, stories in Russian, JSON; greedy or sampled; INT8 KV, a context of 32,768, no context
 lookup, two runs each with the same texts, 2026-12-15) an RTX PRO 4500 Blackwell (200 W) decoded, by
@@ -946,6 +947,14 @@ against 224-231, two 431-669 against 349-361, three 521-666 against 423-454, fou
 
 With the experts in host memory (`--expert-residency host`) two clients decoded chat at 407 tok/s and
 code at 490 against 311 and 324 without drafts, and three 498 and 582 against 390 and 414.
+
+The experts divided over several GPUs (`--devices 0,1 --tensor-parallel`) draft the same way. On two
+RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access), the 2026-12-26.3 package, December
+26, 2026, four greedy requests of up to 256 tokens in turn decoded a chat at 313.8 tok/s, code at
+393.4, a file edit at 713.4 and a table at 533.3, against 196.3, 195.7, 188.5 and 196.4 without
+drafts, with the same answers. With eight slots and `--kv-dtype int8`, one, two, four and eight
+clients that each send three prompts got 391.4, 510.8, 586.8 and 731.4 tokens a second together,
+prompts included, against 190.8, 309.0, 469.1 and 737.4.
 
 ### Drafting by default
 

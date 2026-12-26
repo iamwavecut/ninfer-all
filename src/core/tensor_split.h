@@ -49,6 +49,10 @@ namespace ninfer {
 [[nodiscard]] std::vector<double>
 fill_shares(std::span<const double> speed, std::span<const double> capacity, bool shrinks = false);
 
+// `fractions` for work that leaves no rank out (split_shares): a rank without room keeps a share of
+// almost nothing, whose smallest unit the caller's memory planning then finds room for or not.
+[[nodiscard]] std::vector<double> nonempty_shares(std::vector<double> fractions);
+
 // The fractions of the routed experts (`bytes` of weights in all) each rank takes when it serves its
 // share from host memory or the files through a device cache of its own: rank r's cache holds
 // room[r] bytes of its share and its bus copies the rest at bus[r] bytes per second, so the

@@ -892,7 +892,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                           "sequences fit: lower --max-concurrency or --max-context",
                           static_cast<unsigned long long>(all_ranks >> 20U),
                           static_cast<unsigned long long>(fit));
-            throw std::runtime_error(what);
+            throw DeviceMemoryExhausted(what);
         }
         (instance->executor->options().host_snapshots ? host_snapshot_bytes : snapshot_bytes) =
             all_ranks;

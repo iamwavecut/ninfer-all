@@ -160,7 +160,7 @@ With the experts in pinned host memory, against llama.cpp's own placement for th
 | RTX 3060 12 GB | 759 | 387 | 48.8 | 24.8 |
 | RTX 5060 8 GB | 1,074 | 293 | 33.1 | 14.7 |
 
-The release's DSpark drafter, which drafts by default while one request runs, decodes a 384-token
+The release's DSpark drafter, which drafts by default, decodes a 384-token
 greedy essay 1.06 to 1.33 times as fast as plain decoding on the cards with the experts on the GPU
 and 0.97 to 1.11 times with them in host memory; on the RTX 3090 greedy answers decode 1.14 to 1.41
 times as fast and sampled ones 0.99 to 1.24 times. With the experts in pinned host memory the 3090's

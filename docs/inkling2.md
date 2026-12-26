@@ -229,9 +229,10 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   taken over the candidates. The Markov embedding, of which a step reads its predecessor's row,
   stays in pinned host memory that the GPU reads (98 MiB less device memory); the output table,
   which a step reads for every candidate, stays on the GPU. Without `--spec`, an artifact
-  that carries the drafter drafts with it while the Engine serves one request at a time: 3 drafts a
-  round, the round's width adapting from 1 to 3 by how far the drafts survive and how long the
-  rounds take (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
+  that carries the drafter drafts with it while the Engine serves one request at a time or, with
+  device experts, up to [eight slots](#drafts-with-several-slots): 3 drafts a round, the round's
+  width adapting from 1 to 3 by how far the drafts survive and how long the rounds take
+  (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
   ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). With host or disk experts it starts without the
@@ -431,6 +432,12 @@ tokens, the mean of two runs (one for four clients and more), December 25, 2026:
 At temperature 1 one client decoded 136-203 tok/s against 128-134, two 197-272 against 196-203 and
 three 229-297 against 241-259 (one run). Chat of three clients is 5-6% slower with drafts, their code
 and edits 4-25% faster.
+
+The experts divided over two RTX PRO 4000 Blackwell (`--devices 0,1 --tensor-parallel`; 24 GB, 145 W,
+PCIe 4.0 x16, peer access), the 2026-12-26.3 package, December 26, 2026: one, two, three, four and
+eight clients that each send a chat, a coding and an editing prompt got 155.7, 228.4, 265.9, 282.0 and
+408.9 tokens a second together, prompts included, against 108.7, 177.9, 239.4, 275.8 and 415.6 without
+drafts.
 
 ### Expert workspace
 

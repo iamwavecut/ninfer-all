@@ -348,10 +348,41 @@ With device experts six drafts at 0.9 gained most on code and JSON (333.1 to 416
 220.8; 277.1 and 274.7 to 277.4 and 270.6). Past seven drafts a verification has more than eight
 columns, which take other kernels, and a round costs more than its extra drafts bring.
 
+#### The same drafts over several GPUs
+
+With `--devices`, with or without `--tensor-parallel`, the drafts above and the context lookup run by
+default too. Two RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access), UD-IQ4_XS without
+its n-gram table, every expert on the cards, the 2026-12-26.3 package, four greedy requests of up to
+256 tokens in turn, decode tok/s, December 26, 2026. Each division gave the same four texts with and
+without drafts:
+
+| Division | Drafts | chat | code | file edit | table |
+|---|---|---:|---:|---:|---:|
+| `--tensor-parallel` | none | 232.6 | 232.3 | 232.1 | 232.4 |
+| | **6, floor 0.9, with lookup** | 358.0 | 259.8 | 412.9 | 356.4 |
+| | 6, floor 0.9 | 329.9 | 260.2 | 409.1 | 370.7 |
+| | 3, floor 0.9 | 326.9 | 260.1 | 391.2 | 381.9 |
+| | 3, floor 0.7, with lookup | 360.6 | 257.7 | 413.7 | 367.2 |
+| | 3, floor 0.5, with lookup | 351.2 | 252.8 | 411.1 | 355.3 |
+| | 3, no floor | 293.8 | 226.6 | 397.9 | 355.5 |
+| | 6, no floor | 216.2 | 190.2 | 370.5 | 271.5 |
+| layers | none | 191.2 | 191.5 | 190.8 | 191.8 |
+| | **6, floor 0.9, with lookup** | 238.4 | 241.5 | 335.8 | 277.8 |
+| one card, experts in RAM, all cached | none | 187.9 | 187.7 | 186.4 | 187.0 |
+| | **6, floor 0.9, with lookup** | 222.1 | 255.1 | 305.1 | 270.0 |
+
+With `--tensor-parallel --max-concurrency 8 --kv-dtype int8`, one, two, four and eight clients that
+each send three prompts got 258.5, 373.6, 492.8 and 602.6 tokens a second together, prompts included,
+against 217.6, 283.3, 456.7 and 598.6 without drafts, and over layers 219.1, 265.8, 345.2 and 404.2
+against 179.6, 193.8, 292.8 and 401.9. More than four running requests take plain steps
+there: a wider round would not keep a decode step's bits over several devices. With a numeric
+`--kv-resident`, which streams the KV from the host over `--tensor-parallel`, the drafts run without
+the lookup.
+
 ### Context lookup
 
-Without `--spec`, a request on one device drafts with the MTP block and a context lookup
-(`--lookup-ngram 8`), with device experts up to `--max-concurrency 32` and with host experts at
+Without `--spec`, a request drafts with the MTP block and a context lookup (`--lookup-ngram 8`), with
+device experts up to `--max-concurrency 32` and with host experts on one device at
 `--max-concurrency 1`: where its last eight tokens appeared earlier in the sequence, the round
 verifies up to 31 tokens of what followed them with device-resident GGUF experts and up to seven
 elsewhere (`--lookup-draft-tokens`, which sets the width explicitly) in place of the MTP block's
@@ -486,8 +517,8 @@ with the lookup at 452.7-453.3 (1.85x); the other prompts stayed within the spre
 which the CPU share widens to 3.3% (prose 170.3-176.0 against 171.2-171.7 with the lookup, the six
 prompts 220.6-222.5 against 224.7-224.9). Without drafts the prompts decode at 136.6-146.5. Every
 text equals decoding without drafts; the lookup's verify graphs take 56 MiB more. A lookup for
-several requests with host experts, over several devices or with disk experts (which run without drafts by
-default) is not measured, so the default adds none there.
+several requests with host experts, for host experts over several devices or with disk experts (which
+run without drafts by default) is not measured, so the default adds none there.
 
 ### Prompt length
 

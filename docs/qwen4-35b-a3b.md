@@ -267,7 +267,8 @@ hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all \
 The smaller tables are for machines short of disk space, and IQ4_NL is not for the GSQ-RCO builds
 ([the n-gram tables](#the-n-gram-tables)).
 
-Serving one to 32 requests at once on one GPU with every expert, the engine drafts with the MTP
+Serving one to 32 requests at once with every expert on one GPU or
+[several](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#the-same-drafts-over-several-gpus), the engine drafts with the MTP
 block, up to six tokens a round, each round ending at the first draft at or below probability 0.9
 ([MTP with a confidence floor on one GPU](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#mtp-with-a-confidence-floor-on-one-gpu)); a step of
 several requests runs plain while plain steps of that many requests decode faster, which the engine

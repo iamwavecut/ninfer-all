@@ -18,7 +18,7 @@ block). With device experts it drafts the same way when the engine serves one re
 drafts ([below](#mtp-with-several-requests)), and `--spec none` decodes without drafts. An
 [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#drafting) artifact drafts for one request also with device experts and, on a card with
 at least 40 GiB of memory, with disk experts, and a [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#running) artifact drafts up to six tokens a
-round with host experts and, on one device, with device experts. Decoding
+round with host experts and with device experts, over several devices too. Decoding
 requests then run rounds: the MTP block (one more sparse-attention layer with its own 512-expert
 MoE, its own final mixer and the model's head, or the artifact's proposal head) drafts N tokens
 from the stack the model left at the request's last position (the head's argmax at each step; with `--gumbel-sampling` a sampled
@@ -223,7 +223,7 @@ published yet.
 
 Without `--spec`, an artifact with the drafter drafts four tokens a round with `--draft-min-p 0.7`:
 with host experts, and with device experts when the engine serves one request at a time, on one device
-or under tensor parallelism. Over pipeline stages with host experts its MTP block drafts instead.
+or under tensor parallelism. Over pipeline stages its MTP block drafts instead.
 Beside either drafter, serving one request at a time on one device, a context lookup proposes the next
 [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) and no
 copies. On an RTX 3090
@@ -270,3 +270,17 @@ three rows of a card.
 
 The default is in bold. The first two rows of the RTX PRO 6000 and of the Quadro RTX 8000 are the mean
 of two runs, the others one run.
+
+The same artifact over two RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access), four
+greedy requests of up to 256 tokens in turn, release 2026-12-26.3, December 26, 2026:
+
+| `--devices 0,1`, tok/s | Chat | Code | File edit | Table |
+|---|---:|---:|---:|---:|
+| Pipeline stages, without drafts | 111.5 | 120.9 | 111.5 | 121.2 |
+| **MTP, 3 drafts, floor 0.5** | 153.3 | 171.3 | 189.2 | 214.8 |
+| `--tensor-parallel`, without drafts | 158.4 | 158.6 | 145.4 | 157.7 |
+| **DFlash2, 4 drafts, floor 0.7** | 218.2 | 225.6 | 258.2 | 274.9 |
+| MTP, 3 drafts, floor 0.5 | 214.4 | 209.7 | 253.3 | 276.4 |
+
+Each default gives the answers of its division without drafts. The MTP block over `--tensor-parallel`
+gives other answers, so it runs there only with `--spec mtp`.
