@@ -15,6 +15,7 @@
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
 #include "models/qwen3_5/state/decoder_state.h"
+#include "models/qwen3_5/state/kv_prompt_pages.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
 #include <array>
@@ -121,6 +122,9 @@ struct PrefillContext {
     // How far the rotary positions of a text chunk's tokens lie past their indices: the request's
     // offset after its images and videos, which a chunk behind reused ones follows.
     std::int32_t rope_delta = 0;
+    // What the chunk reads and writes of host memory through device memory
+    // (TextContext::set_prompt_pages).
+    const qwen3_5::KvPromptPages* prompt_pages = nullptr;
     // The position a wide chunk's pieces are counted from (TextContext::set_piece_origin): the
     // first of the prompt step that this call continues behind a split. Unset for the call's own.
     std::optional<std::uint32_t> piece_origin;

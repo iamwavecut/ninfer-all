@@ -495,6 +495,65 @@ int main() {
             failures += expect(unordered_refused, "unordered host granules were accepted");
         }
 
+        // A shadow over a tier: host granules 3 and 4 share device granule 1 there, 5 stays its own
+        // host memory, and every device granule lies there again.
+        {
+            using Pool = ninfer::EvictableKVPool;
+            Pool tiered(device, Pool::Config{.arena_bytes           = 7 * granule + 4096,
+                                             .lendable_prefix_bytes = 7 * granule,
+                                             .window_capacity_bytes = granule,
+                                             .host_granules         = {3, 4, 5},
+                                             .shadow_granules       = {1, 1, Pool::kInPlace}});
+            const ninfer::DeviceSpan home = tiered.arena();
+            const std::ptrdiff_t shadow   = tiered.shadow_offset();
+            failures += expect(shadow != 0, "a pool with shadow granules has a shadow");
+            const auto check = [&](const std::string& when) {
+                for (std::size_t index = 0; index < 7; ++index) {
+                    fill(at(home, index * granule), std::byte(0x10 + index), granule);
+                }
+                fill(at(home, 7 * granule), std::byte{0x17}, 4096);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                const unsigned expected[] = {0x10, 0x11, 0x12, 0x11, 0x11, 0x15, 0x16, 0x17};
+                bool same                 = true;
+                for (std::size_t index = 0; index < 8; ++index) {
+                    same = same && read_one(at(home, index * granule + 77) + shadow) ==
+                                       std::byte(expected[index]);
+                }
+                failures += expect(same, ("the shadow shows the wrong granules" + when).c_str());
+                fill(at(home, 4 * granule) + shadow, std::byte{0x55}, granule);
+                fill(at(home, 5 * granule) + shadow, std::byte{0x66}, granule);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                failures +=
+                    expect(read_one(at(home, granule + 9)) == std::byte{0x55} &&
+                               read_one(at(home, 3 * granule) + shadow) == std::byte{0x55} &&
+                               read_one(at(home, 3 * granule)) == std::byte{0x13} &&
+                               read_one(at(home, 4 * granule)) == std::byte{0x14} &&
+                               read_one(at(home, 5 * granule)) == std::byte{0x66},
+                           ("a shadow write went to the wrong granule" + when).c_str());
+            };
+            check("");
+            tiered.release_backing();
+            tiered.restore_backing();
+            check(" after a suspend");
+            bool release_refused = false;
+            try {
+                const std::size_t one[] = {0};
+                tiered.release_granules(one);
+            } catch (const std::logic_error&) { release_refused = true; }
+            failures += expect(release_refused, "a granule with a shadow was released");
+            for (const std::vector<std::size_t>& bad :
+                 {std::vector<std::size_t>{1, 1}, std::vector<std::size_t>{1, 1, 4}}) {
+                bool refused = false;
+                try {
+                    Pool wrong(device, Pool::Config{.arena_bytes           = 7 * granule,
+                                                    .lendable_prefix_bytes = 7 * granule,
+                                                    .host_granules         = {3, 4, 5},
+                                                    .shadow_granules       = bad});
+                } catch (const std::invalid_argument&) { refused = true; }
+                failures += expect(refused, "a shadow without its device granules was accepted");
+            }
+        }
+
         if (failures != 0) {
             std::cerr << failures << " expectation(s) failed\n";
             return 1;

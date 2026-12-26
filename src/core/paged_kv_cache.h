@@ -279,6 +279,9 @@ public:
     // device page.
     void set_host_tier(std::uint32_t first_host_page);
     [[nodiscard]] std::uint32_t device_page_limit() const noexcept;
+    // Free pages among [begin, end); lent and loaned pages are not free.
+    [[nodiscard]] std::uint32_t free_pages_in(std::uint32_t begin,
+                                              std::uint32_t end) const noexcept;
     void set_recall(std::function<void(std::uint32_t pages)> recall);
     [[nodiscard]] std::uint32_t loaned_pages() const noexcept;
     // Free pages beyond what the reservations will materialize: what a loan of either kind may take.
@@ -319,6 +322,9 @@ public:
     // content; the caller republishes the tables that map it. False, and nothing moves, while none
     // is free.
     [[nodiscard]] bool raise_page(DeviceKVPageLease& raised, RankStreams streams = {});
+    // Moves `lowered`, a device page, into the lowest free page of the host tier. False, and
+    // nothing moves, while the tier has none.
+    [[nodiscard]] bool lower_page(DeviceKVPageLease& lowered, RankStreams streams = {});
     // Moves `raised`, a page of the host tier, into the device page of `lowered`, whose content
     // goes to a free page (of the tier where it has one). Both leases follow their content; the
     // caller republishes the tables that map them. False, and nothing moves, while no page is free.

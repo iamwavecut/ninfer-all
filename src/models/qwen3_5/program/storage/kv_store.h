@@ -461,6 +461,19 @@ public:
         return physical_->raise_page(*require(raised).device_replica, streams);
     }
 
+    // Descriptor `index` where a device-pool page holds its content; else none.
+    [[nodiscard]] LogicalKVPageHandle resident_page(std::uint32_t index) const {
+        const Page& page = pages_.at(index);
+        return page.occupied && page.device_replica
+                   ? LogicalKVPageHandle(this, index, page.generation)
+                   : LogicalKVPageHandle{};
+    }
+
+    // DeviceKVPagePool::lower_page of a movable page.
+    [[nodiscard]] bool lower_page(LogicalKVPageHandle lowered, RankStreams streams) {
+        return physical_->lower_page(*require(lowered).device_replica, streams);
+    }
+
     // DeviceKVPagePool::exchange_tiers of two movable pages.
     [[nodiscard]] bool exchange_tiers(LogicalKVPageHandle raised, LogicalKVPageHandle lowered,
                                       RankStreams streams) {
@@ -1728,6 +1741,50 @@ public:
             republish(raised, index, streams);
             if (own) { republish(lowered, oldest, streams); }
         }
+    }
+
+    // Leaves device pages [first, end) free: their contents move to the pool's host tier, whichever
+    // address spaces hold them. False, and nothing moves, where one of them may not move, is lent,
+    // or the tier lacks the room.
+    [[nodiscard]] bool lower_pages(std::uint32_t first, std::uint32_t end,
+                                   RankStreams streams = {}) {
+        const DeviceKVPagePool& pool = pages_->physical_pool();
+        std::vector<LogicalKVPageHandle> lowered;
+        std::vector<bool> moves(pages_->capacity());
+        for (std::uint32_t index = 0; index < pages_->capacity(); ++index) {
+            const LogicalKVPageHandle page = pages_->resident_page(index);
+            if (!page.valid()) { continue; }
+            const auto physical =
+                static_cast<std::uint32_t>(pool.physical_index(pages_->physical(page)));
+            if (physical < first || physical >= end) { continue; }
+            if (!pages_->movable(page)) { return false; }
+            lowered.push_back(page);
+            moves[index] = true;
+        }
+        if (pool.free_pages_in(first, end) + lowered.size() != end - first ||
+            pool.free_pages_in(pool.device_page_limit(), pool.capacity_pages()) < lowered.size()) {
+            return false;
+        }
+        for (const LogicalKVPageHandle page : lowered) {
+            if (!pages_->lower_page(page, streams)) { std::terminate(); }
+        }
+        // Every bound row that maps a moved page follows it, run by run.
+        for (const Address& address : addresses_) {
+            if (!address.row) { continue; }
+            for (std::uint32_t index = 0; index < address.page_count; ++index) {
+                publish_scratch_.clear();
+                const std::uint32_t begin = index;
+                for (; index < address.page_count &&
+                       moves[pages_->descriptor_index(membership(address, index))];
+                     ++index) {
+                    publish_scratch_.push_back(pages_->physical(membership(address, index)));
+                }
+                if (!publish_scratch_.empty()) {
+                    tables_->publish(address.row->handle(), begin, publish_scratch_, streams);
+                }
+            }
+        }
+        return true;
     }
 
     void commit_frontier(KVAddressSpaceHandle handle, std::uint32_t frontier) {

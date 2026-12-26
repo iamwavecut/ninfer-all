@@ -519,6 +519,17 @@ std::uint32_t DeviceKVPagePool::device_page_limit() const noexcept {
     return std::min(host_tier_begin_, capacity_pages());
 }
 
+std::uint32_t DeviceKVPagePool::free_pages_in(std::uint32_t begin,
+                                              std::uint32_t end) const noexcept {
+    std::uint32_t pages = 0;
+    for (const KVPageRun& run : free_page_runs_) {
+        const std::uint32_t first = std::max(static_cast<std::uint32_t>(run.begin), begin);
+        const std::uint32_t last = std::min(static_cast<std::uint32_t>(run.begin) + run.count, end);
+        if (first < last) { pages += last - first; }
+    }
+    return pages;
+}
+
 std::optional<DeviceKVPageReservation> DeviceKVPagePool::reserve(std::uint32_t pages) noexcept {
     if (pages == 0 || pages > available_pages() || !cover(pages)) { return std::nullopt; }
     reserved_pages_ += pages;
@@ -895,6 +906,22 @@ bool DeviceKVPagePool::raise_page(DeviceKVPageLease& raised, RankStreams streams
     copy_page(raised.handle(), moved.handle(), streams);
     raised = std::move(moved);
     return true;
+}
+
+bool DeviceKVPagePool::lower_page(DeviceKVPageLease& lowered, RankStreams streams) {
+    const auto limit = static_cast<std::int32_t>(device_page_limit());
+    if (physical_index(lowered.handle()) >= limit) {
+        throw std::invalid_argument("Paged KV tier move names a page of the wrong tier");
+    }
+    for (std::size_t index = 0; index < free_page_runs_.size(); ++index) {
+        const KVPageRun& run = free_page_runs_[index];
+        if (static_cast<std::int64_t>(run.begin) + run.count <= limit) { continue; }
+        DeviceKVPageLease moved = take_free_page(index, std::max(run.begin, limit));
+        copy_page(lowered.handle(), moved.handle(), streams);
+        lowered = std::move(moved);
+        return true;
+    }
+    return false;
 }
 
 bool DeviceKVPagePool::exchange_tiers(DeviceKVPageLease& raised, DeviceKVPageLease& lowered,

@@ -113,6 +113,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                                                    : -1);
     card.set_gdn_taps(state.gdn_taps);
     card.set_last_layer_kv_only(state.last_layer_kv_only);
+    card.set_prompt_pages(state.prompt_pages);
     if (state.piece_origin) { card.set_piece_origin(*state.piece_origin); }
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
     if (state.proceed) { card.set_prompt_proceed(state.proceed); }
@@ -151,6 +152,7 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
     card.set_last_layer_kv_only(state.last_layer_kv_only);
+    card.set_prompt_pages(state.prompt_pages);
     if (state.piece_origin) { card.set_piece_origin(*state.piece_origin); }
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
     if (state.proceed) { card.set_prompt_proceed(state.proceed); }
@@ -1646,6 +1648,12 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // A branched read never samples its prompt: its branches run in shared passes.
                 const bool final_candidate = staged.cursor + remaining == staged.prompt_tokens &&
                                              request.branches == nullptr;
+                schedule_state.prompt_pages =
+                    kv_prompt_window && !overlapped
+                        ? kv_prompt_window->chunk(sequence.kv->text, staged.cursor,
+                                                  staged.cursor + remaining,
+                                                  kv_tiers_may_exchange(), device.stream)
+                        : nullptr;
                 execution::PrefillChunkResult result;
                 timing.pause();
                 try {

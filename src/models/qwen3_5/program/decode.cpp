@@ -648,14 +648,23 @@ void ProgramImpl::raise_read_pages(const SequenceState& sequence, std::uint32_t 
 void ProgramImpl::prepare_kv_reads(std::span<const std::uint32_t> lanes) {
     constexpr auto page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
     constexpr auto all_pages = std::numeric_limits<std::uint32_t>::max();
-    // A conversation that ended since the last look leaves its device pages to those that run.
-    if (kv_host_pages != 0 && kv_tier_rounds++ % page_size == 0) {
+    // Once no prompt runs, the pages that carried its host pages serve the replies.
+    if (kv_prompt_window && kv_prompt_window->is_open() &&
+        std::ranges::none_of(requests, [](const RequestControl& request) {
+            return request.lifecycle == Lifecycle::Prefilling;
+        })) {
+        kv_prompt_window->close();
+        kv_tier_rounds = 0;
+    }
+    // A conversation that ended since the last look leaves its device pages to those that run. A
+    // look that falls while no page may move waits for the next round.
+    const bool exchange = kv_tiers_may_exchange();
+    if (exchange && kv_tier_rounds++ % page_size == 0) {
         for (const std::uint32_t lane : lanes) {
             const SequenceState& sequence = active_sequence(lane);
             raise_read_pages(sequence, sequence.execution_frontier);
         }
     }
-    const bool exchange = kv_tiers_may_exchange();
     // A windowed MTP draft reads page 0 and the newest keys: over a host tier those keep the
     // device.
     if (exchange && speculative_backend == SpeculativeBackend::Mtp &&

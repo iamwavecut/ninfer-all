@@ -27,6 +27,7 @@
 #include "models/qwen3_5/program/storage/draft_context.h"
 #include "models/dspine/drafter.h"
 #include "models/qwen3_5/program/storage/host_kv_store.h"
+#include "models/qwen3_5/program/storage/kv_prompt_window.h"
 #include "models/qwen3_5/program/storage/kv_recall.h"
 #include "models/qwen3_5/program/storage/kv_store.h"
 #include "models/qwen3_5/program/storage/state_store.h"
@@ -1058,6 +1059,9 @@ public:
     std::unique_ptr<HostKVArena> host_kv_arena;
     std::unique_ptr<LogicalKVPageStore> text_kv_pages;
     std::unique_ptr<KVAddressSpaceStore> text_kv_addresses;
+    // With a KV host tier: device memory that prompt chunks read the text cache's host pages
+    // through; null where the pool is too small for one.
+    std::unique_ptr<KvPromptWindow> kv_prompt_window;
     std::unique_ptr<LogicalKVPageStore> backend_kv_pages;
     std::unique_ptr<KVAddressSpaceStore> backend_kv_addresses;
     std::unique_ptr<HostKVExtentStore> host_kv_extents;

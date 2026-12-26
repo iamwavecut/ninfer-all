@@ -126,6 +126,15 @@ page past page 0 or for a page that no running sequence maps. The displaced page
 first, so the exchange needs one. Both leases follow their content, and every bound row is published
 again. MTP's windowed cache uses it, and the text cache under `--kv-recall`.
 
+A prompt chunk reads each host page about once for every band of its queries, so it brings them to the
+device once a layer instead (`KvPromptWindow`). The window is the end of the pool's device part. While
+a chunk needs it, the contents of its pages move to the tier (`lower_pages`) and the pool lends the
+pages out, still counted as available: a reservation that needs them closes the window. The arena maps
+a second address range over itself, where the host granules of every attention layer share the window's
+device granules. Before a full-attention layer the chunk's host pages are copied there, the layer's
+views name the second range, and the pages with new rows are copied back after it. Once no prompt
+runs, the pages return to the pool and take the host pages of the sequences that decode.
+
 This tier requires one GPU, device experts, native Linux and no full-attention DFlash pool.
 Windows and WSL2 use WDDM accounting. Longer host-backed prefixes increase traffic on every decode.
 Check [context settings](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory) before enabling it.
