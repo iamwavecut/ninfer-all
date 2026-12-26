@@ -49,6 +49,19 @@ struct KvHostTier {
     [[nodiscard]] constexpr bool enabled() const noexcept { return automatic || bytes != 0; }
 };
 
+// Qwen3.5 family, one device (`--kv-recall`): a decode or verification step's full attention reads
+// the newest kKvRecallRecentTokens tokens of its cache and, of the older ones, the pages of 64 that
+// an index of the stored keys finds nearest to the step's queries, instead of the whole cache.
+// Prompts read everything. Lossy; off by default.
+inline constexpr std::uint32_t kKvRecallRecentTokens = 4096;
+
+struct KvRecallOptions {
+    // Older tokens each layer reads in a step, rounded up to pages of 64; zero reads them all.
+    std::uint32_t tokens = 0;
+
+    [[nodiscard]] constexpr bool enabled() const noexcept { return tokens != 0; }
+};
+
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP, DFlash and DFlash2 1..15 (query width K+1).
@@ -813,6 +826,7 @@ struct EngineOptions {
     ModelSuspendOptions suspend;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
     KvHostTier kv_host_tier;
+    KvRecallOptions kv_recall;
     std::uint32_t max_concurrency      = 1;
     // --max-concurrency auto (Qwen3.5-core generation): max_concurrency is the most requests, and
     // startup lowers it to the most whose recurrent states and one --max-context KV window each

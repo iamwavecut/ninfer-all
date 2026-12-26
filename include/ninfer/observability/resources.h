@@ -97,6 +97,8 @@ struct MemorySummary {
     // Main pool's pages (and of the MTP pool's) lie there; zero without a tier.
     std::size_t kv_host_tier_bytes   = 0;
     std::uint32_t kv_host_tier_pages = 0;
+    // --kv-recall: the device memory of the page index, one record a page and attention layer.
+    std::size_t kv_recall_index_bytes = 0;
     std::uint32_t host_state_capacity_slots       = 0;
     std::uint32_t host_state_occupied_slots       = 0;
     std::size_t host_kv_capacity_bytes            = 0;

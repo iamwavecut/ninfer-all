@@ -241,6 +241,8 @@ public:
     [[nodiscard]] KVPlaneByteRange plane_page_range(std::size_t plane, std::int32_t first_page,
                                                     std::uint32_t count) const;
 
+    // The place of a leased page in every plane; refuses a stale handle.
+    [[nodiscard]] std::int32_t physical_index(DeviceKVPageHandle handle) const;
     // A single leased page. Resolve its current generation before exposing the plane.
     [[nodiscard]] KVPlaneByteRange plane_page_range(std::size_t plane,
                                                     DeviceKVPageHandle page) const {
@@ -313,6 +315,15 @@ public:
     void zero_pages(std::span<const DeviceKVPageHandle> pages, RankStreams streams = {}) const;
     void copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                    RankStreams streams = {}) const;
+    // Moves `raised`, a page of the host tier, into a free device page. The lease follows its
+    // content; the caller republishes the tables that map it. False, and nothing moves, while none
+    // is free.
+    [[nodiscard]] bool raise_page(DeviceKVPageLease& raised, RankStreams streams = {});
+    // Moves `raised`, a page of the host tier, into the device page of `lowered`, whose content
+    // goes to a free page (of the tier where it has one). Both leases follow their content; the
+    // caller republishes the tables that map them. False, and nothing moves, while no page is free.
+    [[nodiscard]] bool exchange_tiers(DeviceKVPageLease& raised, DeviceKVPageLease& lowered,
+                                      RankStreams streams = {});
 
     void copy_to_host(std::span<const DeviceKVPageHandle> source, HostKVAllocationView destination,
                       RankStreams streams = {}) const;
@@ -354,7 +365,6 @@ private:
     friend class KVExecutionTablePool;
 
     [[nodiscard]] bool valid_handle(DeviceKVPageHandle handle) const noexcept;
-    [[nodiscard]] std::int32_t physical_index(DeviceKVPageHandle handle) const;
     // One page from the residue sibling holding `source` to the one holding `destination`.
     void copy_residue_page(std::size_t first_sibling, std::int32_t source,
                            std::int32_t destination, RankStreams streams) const;
@@ -370,6 +380,7 @@ private:
                                                          std::size_t& pitch) noexcept;
     void validate_distinct_pages(std::span<const DeviceKVPageHandle> pages,
                                  const char* duplicate_message) const;
+    [[nodiscard]] DeviceKVPageLease take_free_page(std::size_t run_index, std::int32_t page);
     void consume_free_run(std::size_t run_index, std::int32_t begin, std::uint32_t count) noexcept;
     void release_free_page(std::int32_t index) noexcept;
     void release_page(std::int32_t index, std::uint32_t generation) noexcept;

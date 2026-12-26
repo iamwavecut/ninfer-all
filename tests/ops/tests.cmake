@@ -45,6 +45,7 @@ set(ninfer_op_tests
   target_logprobs
   readout_logprobs
   paged_kv_window
+  kv_recall
   logprob_topk
   position)
 foreach(op IN LISTS ninfer_op_tests)

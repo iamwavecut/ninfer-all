@@ -18,6 +18,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/transactions/materialization.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/storage/context.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/storage/disk_tier.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/storage/kv_recall.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/storage/session_snapshot.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/transactions/commit.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/transactions/capture.cpp"

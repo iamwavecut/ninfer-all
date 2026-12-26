@@ -243,6 +243,8 @@ public:
     struct HostTierShape {
         std::size_t page_bytes = 0;
         std::size_t planes     = 0;
+        // What a page takes on the device wherever its planes lie: its --kv-recall records.
+        std::size_t device_page_bytes = 0;
     };
     [[nodiscard]] HostTierShape host_tier_shape() const;
 

@@ -27,6 +27,7 @@
 #include "models/qwen3_5/program/storage/draft_context.h"
 #include "models/dspine/drafter.h"
 #include "models/qwen3_5/program/storage/host_kv_store.h"
+#include "models/qwen3_5/program/storage/kv_recall.h"
 #include "models/qwen3_5/program/storage/kv_store.h"
 #include "models/qwen3_5/program/storage/state_store.h"
 #include "models/qwen3_5/program/prefix/hybrid_cache.h"
@@ -997,6 +998,8 @@ public:
     const ProposalHead proposal_head;
     const ops::RopeYarn rope_yarn;
     const MtpAttentionWindow mtp_attention_window;
+    // --kv-recall; null without it.
+    std::unique_ptr<KvRecallStore> kv_recall;
 
     // A checkpoint captured under one execution profile (backend, proposal head, KV coding) must
     // never be replayed under another. Capture and reuse-lookup derive the tag from this one place:
@@ -1015,6 +1018,7 @@ public:
     const bool gumbel_sampling;
     const std::size_t kv_payload_bytes;
     const std::uint32_t kv_host_pages;
+    std::uint32_t kv_tier_rounds = 0; // decode rounds over a pool with a host part
     const std::size_t graph_allowance_bytes;
     // Free device memory CUDA Graph preparation consumed at startup (instantiate, upload and one
     // launch of every executable), for comparison with graph_allowance_bytes; empty when no free
@@ -2050,6 +2054,19 @@ private:
                                         std::uint32_t backend_pages);
     void bind_sequence_kv(SequenceState& sequence);
     void unbind_sequence_kv(SequenceState& sequence) noexcept;
+    // What the round's text attention reads of the cache (null: all of it), and the round's
+    // sequences made ready for it: the pages it reads most moved to the device's part of the pool
+    // where that has a host part, and the index of --kv-recall brought up to date.
+    [[nodiscard]] const KvRecallView* kv_recall_view() const noexcept {
+        return kv_recall != nullptr ? &kv_recall->view() : nullptr;
+    }
+    void prepare_kv_reads(std::span<const std::uint32_t> lanes);
+    // Whether pages may change places between the device and the host part of the KV pool now.
+    [[nodiscard]] bool kv_tiers_may_exchange();
+    // Moves the pages of the sequence's first `tokens` tokens from the pool's host part into device
+    // pages that no running sequence maps: a prompt step and an exact decode step read all of them.
+    void raise_read_pages(const SequenceState& sequence, std::uint32_t tokens);
+
     void ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32_t main_tokens,
                                    std::uint32_t backend_tokens = 0);
 

@@ -85,6 +85,10 @@ struct PersistentLayout {
     std::optional<TensorLayout> grammar_masks;
     // One per rank with LoRA adapters or control vectors; empty without.
     std::vector<SteeringRankLayout> steering;
+    // --kv-recall: a page record of the index for every attention layer and physical page, U8
+    // [page bytes, pages, layers], and the page numbers a build reads, I32.
+    std::optional<TensorLayout> kv_recall_index;
+    std::optional<TensorLayout> kv_recall_pages;
     // Pinned Host cost of one complete Main Text KV page group, taken from the same planned
     // geometry the Device pool binds. The Host RAM budget compares one StateImage against the Main
     // pages a re-prefill of the gap it covers would pin, and that comparison is denominated in
@@ -157,6 +161,7 @@ struct SequencePlanningInputs {
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
     MtpAttentionWindow mtp_attention_window;
+    KvRecall kv_recall;
     models::LoadOptions features;
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;
@@ -210,6 +215,7 @@ struct SequencePlanImpl {
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
     MtpAttentionWindow mtp_attention_window;
+    KvRecall kv_recall;
     models::LoadOptions features;
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;

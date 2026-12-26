@@ -663,6 +663,13 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                                 memory.kv_capacity_page_groups,
                       product::format_pretty_bytes(memory.kv_host_tier_bytes));
     }
+    if (engine.kv_recall.enabled()) {
+        logger_->info("KV recall | a decode step reads the last {} tokens and the {} older ones "
+                      "its queries weigh most, by an index of {}",
+                      product::format_pretty_count(ninfer::kKvRecallRecentTokens),
+                      product::format_pretty_count(engine.kv_recall.tokens),
+                      product::format_pretty_bytes(memory.kv_recall_index_bytes));
+    }
 
     const std::string& architecture = service.load_summary().architecture;
     const bool own_cache = architecture == "Gemma4ForCausalLM" ||

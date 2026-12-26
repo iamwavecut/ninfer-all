@@ -435,6 +435,39 @@ public:
         return page.device_replica->handle();
     }
 
+    // Whether the page lies in the pool's host tier (DeviceKVPagePool::set_host_tier).
+    [[nodiscard]] bool in_host_tier(LogicalKVPageHandle handle) const {
+        return physical_->physical_index(physical(handle)) >=
+               static_cast<std::int32_t>(physical_->device_page_limit());
+    }
+
+    // Whether the page may move to another physical page: no transfer reads or writes it.
+    [[nodiscard]] bool movable(LogicalKVPageHandle handle) const {
+        const Page& page = require(handle);
+        return page.device_replica && !page.pending_device_replica && page.source_pins == 0 &&
+               !page.destination_pinned;
+    }
+
+    // Descriptor `index` where it names a page that no running address space maps; else none.
+    [[nodiscard]] LogicalKVPageHandle idle_page(std::uint32_t index) const {
+        const Page& page = pages_.at(index);
+        return page.occupied && page.active_references == 0
+                   ? LogicalKVPageHandle(this, index, page.generation)
+                   : LogicalKVPageHandle{};
+    }
+
+    // DeviceKVPagePool::raise_page of a movable page.
+    [[nodiscard]] bool raise_page(LogicalKVPageHandle raised, RankStreams streams) {
+        return physical_->raise_page(*require(raised).device_replica, streams);
+    }
+
+    // DeviceKVPagePool::exchange_tiers of two movable pages.
+    [[nodiscard]] bool exchange_tiers(LogicalKVPageHandle raised, LogicalKVPageHandle lowered,
+                                      RankStreams streams) {
+        return physical_->exchange_tiers(*require(raised).device_replica,
+                                         *require(lowered).device_replica, streams);
+    }
+
     [[nodiscard]] bool device_resident(LogicalKVPageHandle handle) const {
         return require(handle).device_replica.has_value();
     }
@@ -1665,6 +1698,38 @@ public:
         address.page_count = target;
     }
 
+    // Brings pages [first_page, end_page) back from the pool's host tier: into a free device page,
+    // else in exchange for one that no running address space maps, else for the oldest one of this
+    // address space before `first_page`. A page stays on the host while none exists. Page 0 keeps
+    // its place: a windowed read takes it too, and most queries weigh it.
+    void raise_pages(KVAddressSpaceHandle handle, std::uint32_t first_page, std::uint32_t end_page,
+                     RankStreams streams = {}) {
+        Address& address     = require_active(handle);
+        std::uint32_t oldest = 1;
+        std::uint32_t idle   = 0;
+        const auto lowers    = [&](LogicalKVPageHandle page) {
+            return page.valid() && pages_->movable(page) && !pages_->in_host_tier(page);
+        };
+        end_page = std::min(end_page, address.page_count);
+        for (std::uint32_t index = first_page; index < end_page; ++index) {
+            const LogicalKVPageHandle raised = membership(address, index);
+            if (!pages_->in_host_tier(raised) || !pages_->movable(raised)) { continue; }
+            if (pages_->raise_page(raised, streams)) {
+                republish(raised, index, streams);
+                continue;
+            }
+            while (idle < pages_->capacity() && !lowers(pages_->idle_page(idle))) { ++idle; }
+            const bool own = idle == pages_->capacity();
+            while (own && oldest < first_page && !lowers(membership(address, oldest))) { ++oldest; }
+            if (own && oldest >= first_page) { return; }
+            const LogicalKVPageHandle lowered =
+                own ? membership(address, oldest) : pages_->idle_page(idle);
+            if (!pages_->exchange_tiers(raised, lowered, streams)) { return; }
+            republish(raised, index, streams);
+            if (own) { republish(lowered, oldest, streams); }
+        }
+    }
+
     void commit_frontier(KVAddressSpaceHandle handle, std::uint32_t frontier) {
         Address& address = require_active(handle);
         if (frontier < address.committed_frontier ||
@@ -1961,6 +2026,16 @@ private:
         bool occupied = false;
         bool active   = false;
     };
+
+    // Writes a moved page into every bound row that maps it: shared pages keep their index.
+    void republish(LogicalKVPageHandle page, std::uint32_t index, RankStreams streams) {
+        const DeviceKVPageHandle physical = pages_->physical(page);
+        for (const Address& address : addresses_) {
+            if (address.row && index < address.page_count && membership(address, index) == page) {
+                tables_->publish(address.row->handle(), index, {&physical, 1}, streams);
+            }
+        }
+    }
 
     [[nodiscard]] static std::size_t checked_membership_cells(std::uint32_t addresses,
                                                               std::uint32_t pages) {

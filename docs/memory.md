@@ -396,6 +396,60 @@ or WSL2), and refuses a DFlash drafter with full-attention layers (Qwen3.6-35B-A
 head-major pool has no page tail to place in host memory; MTP and DFlash2 run with it. Vision windows
 and the expert cache borrow device pages only.
 
+MTP with its attention window reads the first page and the newest 4,096 keys of its own cache. Over a
+tier those keys keep the device: before a round the newest pages trade places with the oldest ones.
+
+### KV recall
+
+`--kv-recall N` bounds what a decode step reads of a long KV cache, in the Qwen3.5 family on one
+device. Every full-attention layer reads the newest 4,096 tokens, the page it writes and the `N` older
+tokens that the step's queries weigh most. Off by default, because it is lossy: the answer can change.
+Prompts read all of the cache. Text generated with the option keeps the keys and states of its bounded
+steps, also where the prefix cache reuses it for a later prompt, so a saved cache or session is not read
+by a server without the option or with another `N`.
+
+The choice follows [HorizonKV](https://github.com/ashhart/HKV): a small index of the keys stays on the
+device, and each step's queries pick from it. NInfer keeps one record for each page of 64 tokens, layer
+and KV head: the means of its four blocks of 16 keys and one variance, in INT8. A page's share of a
+query's attention is estimated from the record. A layer takes the pages with the largest share for any
+of its heads, and chooses again at every step. The pages it chose are read at their full precision,
+with exact attention over them and the newest tokens.
+
+The index takes about 2% of a BF16 cache: 21 bytes for each token, attention layer and KV head
+(168 MiB for 262,144 tokens of Qwen3.5 9B).
+
+With [`--kv-host-mib`](#kv-host-tier) the option is most useful. The pool's host part then costs only
+the pages a step chose, and the newest pages keep the device: before a round they trade places with the
+sequence's oldest pages, or with those of a conversation that does not run.
+
+Measured on an RTX 5070 12 GB (250 W, driver 595.112.07), greedy, `--spec none`, BF16 keys and values.
+Ternary Bonsai 2 9B read a novel of 130,874 tokens with 12 access codes hidden in it, then listed the
+codes and wrote a summary (400 tokens). Of the 262,144 tokens of `--max-context`, 157,504 to 162,880 had
+their place in host memory (`--kv-headroom-mib 6144 --kv-host-mib auto`):
+
+| `--kv-recall` | Codes found | Decode | Prompt |
+|---|---:|---:|---:|
+| off | 12 of 12 | 22.4 tok/s | 62.6 s |
+| 4096 | 12 of 12 | 160.7 tok/s | 78.9 s |
+| 2048 | 12 of 12 | 181.5 tok/s | 79.3 s |
+
+The prompt took longer with the index: it needs device memory, so more of the cache lies on the host.
+
+With the whole cache on the device and the experts of Qwen3.6-35B-A3B in host memory, the same kind of
+text at 31,900 and 105,487 tokens. The last two columns compare the next 64 tokens with those of the
+exact run; the second row is exact too and shows what another rounding alone changes:
+
+| Run | Codes found | Decode | Same next token | Mean KL divergence |
+|---|---:|---:|---:|---:|
+| off | 12 and 12 of 12 | 122.7 and 86.0 tok/s | | |
+| off, `--prefill-chunk 1024` | 12 and 12 | | 61 of 62, 63 of 64 | 0.005, 0.005 |
+| 4096 | 12 and 12 | 133.1 and 118.2 tok/s | 62 of 64, 62 of 63 | 0.014, 0.023 |
+| 2048 | 12 and 12 | 137.0 and 117.7 tok/s | 62 of 64, 61 of 63 | 0.030, 0.042 |
+| 1024 | 12 and 12 | 137.7 and 120.1 tok/s | 61 of 63, 58 of 63 | 0.042, 0.065 |
+
+It needs attention heads of 256 values, one device and any `--kv-dtype` but the sealed ones. It works
+with MTP, DFlash2 and lookup drafts, and with up to 64 requests. Scoring ignores it.
+
 At Engine startup NInfer reserves model weights, persistent sequence state, one phase-reused
 Program workspace, and a separate CUDA Graph driver allowance. With Vision enabled, that one
 workspace contains a general execution prefix and a fixed item-output handoff region. Vision encode

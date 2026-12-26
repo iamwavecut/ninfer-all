@@ -96,6 +96,10 @@ SequencePlanner::HostTierShape SequencePlanner::host_tier_shape() const {
     };
     add(plan.persistent.decoder.text_kv);
     if (plan.persistent.decoder.mtp_kv) { add(*plan.persistent.decoder.mtp_kv); }
+    if (const auto& index = plan.persistent.kv_recall_index) {
+        out.device_page_bytes = static_cast<std::size_t>(index->shape[0]) *
+                                static_cast<std::size_t>(index->shape[2]);
+    }
     return out;
 }
 

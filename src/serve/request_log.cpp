@@ -955,6 +955,7 @@ std::string format_server_start_json(
              {"kv_payload_bytes", memory.kv_payload_bytes},
              {"kv_host_tier_bytes", memory.kv_host_tier_bytes},
              {"kv_host_tier_pages", memory.kv_host_tier_pages},
+             {"kv_recall_index_bytes", memory.kv_recall_index_bytes},
              {"host_state_capacity_slots", memory.host_state_capacity_slots},
              {"host_state_occupied_slots", memory.host_state_occupied_slots},
              {"host_state_image_bytes", memory.host_state_image_bytes},

@@ -33,6 +33,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/kv_recall.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_pair.h"
@@ -1835,13 +1836,34 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         // either way, and the same bytes the standalone multiply produced. A rotated output
         // projection takes the ungated attention, gated and rotated in one pass below.
         Tensor partial = positions ? partial_of(0, T) : Tensor{};
+        const auto scale =
+            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim)));
+        PagedKVBatchLayerView view = cache_view(active_linear_state_destination_slots_, 0);
+        Tensor table_rows          = kv_table_rows;
+        ops::CausalAttentionExecutionEnvelope reach = envelope;
+        if (recall_ != nullptr) {
+            // The rows the call appends land in their own pages through the compacted table.
+            const auto select = static_cast<std::int32_t>(recall_->pages.select_pages);
+            const auto recent = static_cast<std::int32_t>(recall_->pages.recent_pages);
+            auto chosen       = workspace::paged_kv_window(work_, view.block_tables.ne[0], width,
+                                                           active_sequence_batch_);
+            ops::kv_recall_select(q_batch, position_batch, valid, table_rows, view,
+                                  recall_->layer(static_cast<std::uint32_t>(fidx)), scale, recent,
+                                  select, work_, chosen.tables, chosen.rows, chosen.positions, s);
+            view.block_tables = chosen.tables;
+            table_rows        = chosen.rows;
+            position_batch    = chosen.positions;
+            const std::uint32_t kept = recall_->pages.select_pages + recall_->pages.recent_pages;
+            reach.min_visible_keys   = std::min(reach.min_visible_keys, kept * 64U + 1U);
+            reach.max_visible_keys   = std::min(
+                reach.max_visible_keys, ops::kv_recall_visible_keys(select, recent, width));
+        }
         ops::causal_softmax_attention(
-            q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
+            q_batch, k_batch, v_batch, position_batch, valid, table_rows,
             {dimension(config.attention->head_dim),
              dimension(config.attention->num_attention_heads),
              dimension(config.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim))),
-            cache_view(active_linear_state_destination_slots_, 0), envelope, work_, a_batch, s,
+            scale, view, reach, work_, a_batch, s,
             rotated_output || positions ? nullptr : &gate_batch, positions ? &partial : nullptr);
     } else if (!active_segments_.empty()) {
         // Each segment attends over its own sequence exactly as its prefill alone would.

@@ -1226,6 +1226,8 @@ bool ProgramImpl::rebuild_context_stores() noexcept {
         }
     }
 
+    if (kv_recall) { kv_recall->reset(); }
+
     // Addresses hold reservations against the page pools, so they go before the pages.
     backend_kv_addresses = std::move(backend_addresses);
     text_kv_addresses    = std::move(text_addresses);

@@ -50,6 +50,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
+        card.set_kv_recall(state.execution.recall);
         if (state.mtp_cache != nullptr) {
             card.set_mtp_attention_window(state.execution.mtp_attention_window);
         }
@@ -625,6 +626,78 @@ void ProgramImpl::observe_masks(std::span<const std::uint32_t> lanes) {
     }
 }
 
+bool ProgramImpl::kv_tiers_may_exchange() {
+    if (kv_host_pages == 0) { return false; }
+    // The hybrid cache copies pages to and from Host memory on streams of its own and holds them
+    // through its index alone, so no page changes its place while such a copy is under way.
+    if (!hybrid_) { return true; }
+    hybrid_->poll();
+    return !hybrid_->transfers_pending() && !hybrid_->restore_open();
+}
+
+void ProgramImpl::raise_read_pages(const SequenceState& sequence, std::uint32_t tokens) {
+    if (!kv_tiers_may_exchange()) { return; }
+    constexpr auto page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
+    const std::uint32_t end  = (tokens + page_size - 1U) / page_size;
+    text_kv_addresses->raise_pages(sequence.kv->text, 0, end, device.stream);
+    if (sequence.kv->backend) {
+        backend_kv_addresses->raise_pages(*sequence.kv->backend, 0, end, device.stream);
+    }
+}
+
+void ProgramImpl::prepare_kv_reads(std::span<const std::uint32_t> lanes) {
+    constexpr auto page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
+    constexpr auto all_pages = std::numeric_limits<std::uint32_t>::max();
+    // A conversation that ended since the last look leaves its device pages to those that run.
+    if (kv_host_pages != 0 && kv_tier_rounds++ % page_size == 0) {
+        for (const std::uint32_t lane : lanes) {
+            const SequenceState& sequence = active_sequence(lane);
+            raise_read_pages(sequence, sequence.execution_frontier);
+        }
+    }
+    const bool exchange = kv_tiers_may_exchange();
+    // A windowed MTP draft reads page 0 and the newest keys: over a host tier those keep the
+    // device.
+    if (exchange && speculative_backend == SpeculativeBackend::Mtp &&
+        mtp_attention_window.keys != 0) {
+        for (const std::uint32_t lane : lanes) {
+            const SequenceState& sequence = active_sequence(lane);
+            const std::uint32_t frontier  = sequence.execution_frontier;
+            if (sequence.kv->backend && frontier >= mtp_attention_window.from &&
+                frontier > mtp_attention_window.keys) {
+                backend_kv_addresses->raise_pages(
+                    *sequence.kv->backend,
+                    std::max(1U, (frontier - mtp_attention_window.keys) / page_size), all_pages,
+                    device.stream);
+            }
+        }
+    }
+    if (kv_recall == nullptr) { return; }
+    const KvRecall& pages = kv_recall->view().pages;
+    // The complete pages of each row that chooses among them; a shorter row reads its whole cache.
+    const auto choosing_rows = [&](auto&& visit) {
+        for (const std::uint32_t lane : lanes) {
+            const SequenceState& sequence = active_sequence(lane);
+            const std::uint32_t complete  = sequence.execution_frontier / page_size;
+            if (complete > pages.recent_pages + pages.select_pages) {
+                visit(sequence.kv->text, complete);
+            }
+        }
+    };
+    // A step reads every recent page and few of the older ones: over a host tier the recent ones
+    // keep the device. Every page has its place before the first is named for the index.
+    if (exchange) {
+        choosing_rows([&](KVAddressSpaceHandle address, std::uint32_t complete) {
+            text_kv_addresses->raise_pages(address, complete - pages.recent_pages, all_pages,
+                                           device.stream);
+        });
+    }
+    choosing_rows([&](KVAddressSpaceHandle address, std::uint32_t complete) {
+        kv_recall->require(*text_kv_addresses, address, decoder->text_kv.page_pool(), complete);
+    });
+    kv_recall->build(decoder->text_kv, device.stream);
+}
+
 bool ProgramImpl::license_tokens(std::span<TokenId> tokens) const noexcept {
     const auto limit = dimension(parameters.model.resources().public_token_count);
     bool inside      = true;
@@ -734,13 +807,14 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         }
         if (structured_round) { structured_round->publish(); }
         arm_logprobs(logprobs);
+        prepare_kv_reads(lanes);
 
         execution::OrdinaryBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
              mtp_attention_window, experts.get(), steering.get(), read_ahead.get(),
-             weight_ahead.get()},
+             weight_ahead.get(), kv_recall_view()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -979,12 +1053,14 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         if (structured_round) { structured_round->publish(); }
 
         arm_logprobs(logprobs);
+        prepare_kv_reads(lanes);
         qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(verify_window);
         execution::MtpBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get(),
+             kv_recall_view()},
             decoder->text_kv,
             *decoder->mtp_cache(),
             frame,
@@ -1263,6 +1339,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                                       backend_kv_cache() ? frontier : 0U);
         }
         arm_logprobs(logprobs);
+        prepare_kv_reads(lanes);
 
         if (structured_round) {
             structured_round->begin();
@@ -1284,7 +1361,8 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get(),
+             kv_recall_view()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,

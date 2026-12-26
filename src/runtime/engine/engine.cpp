@@ -154,6 +154,10 @@ EngineOptions with_family_kv_host_tier(EngineOptions options) {
         throw std::invalid_argument(
             "--kv-host-mib applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM artifacts");
     }
+    if (options.kv_recall.enabled() && own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--kv-recall applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM artifacts");
+    }
     return options;
 }
 
@@ -1155,6 +1159,9 @@ std::string slot_model_binding(const EngineOptions& options, const LoadSummary& 
     binding += size_error ? std::string("?") : std::to_string(size);
     if (!load.control_vectors_digest.empty()) {
         binding += "\ncontrol=" + load.control_vectors_digest;
+    }
+    if (options.kv_recall.enabled()) {
+        binding += "\nrecall=" + std::to_string(options.kv_recall.tokens);
     }
     return binding;
 }
