@@ -532,14 +532,22 @@ into rows, which every release reads. Flash's experts stay in rows.
 
 ### AVX2 host experts
 
-For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
-codes. F16C widens the exact half values to FP32 before the scale multiplication. Two to
+For a single input to a CPU expert, the AVX2 kernel decodes MXFP4 codes with byte shuffles and
+F16C. A block's scale is a power of two: where all its products are normal halves (scale bytes 114
+to 140) the shuffled values already hold it, and a block of any other scale multiplies in FP32. Two to
 four inputs of a matrix in rows share a scaled lookup table; column tiles are read once for each
 input. All paths use the same FP32 sums, activation and BF16 rounding as the GPU. The AVX2 backend
 already requires F16C.
 
-Reduction in median time for one matrix on one CPU core. Each of twelve alternating pairs
-uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
+One thread, 64 rows of an up product with its activation (768 columns, synthetic weights, 2.4% of the
+blocks outside that range), median of 41 series against the kernel that multiplies every block's
+scale: 9.80 → 8.72 µs on a Xeon E5-2673 v4 and 4.38 → 3.49 µs on a Threadripper PRO 3945WX, with the
+same bits. A whole model gains less, as the GPU computes most experts: the author of [issue
+1433](https://github.com/iamwavecut/ninfer-all/issues/1433), who proposed it, measured 89.7 → 90.4
+tok/s over 30 prompts with a similar kernel on a Xeon E5-2680 v4 beside an RTX 2080 Ti.
+
+Byte shuffles against a table of FP32 values, both multiplying the scale in FP32: reduction in median
+time for one matrix on one CPU core. Each of twelve alternating pairs uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
 matrices from the Nano artifact. The remaining weights are synthetic, including all Flash
 weights.
 
@@ -548,7 +556,7 @@ weights.
 | EPYC 7V13 | 10.8% | 9.7% | 10.1% | 10.6% |
 | Ryzen 9 5900 | 11.3% | 12.1% | 11.6% | 11.9% |
 
-The new path took less time in 95 of 96 pairs. One Flash up pair on the EPYC took 1.16%
+The shuffles took less time in 95 of 96 pairs. One Flash up pair on the EPYC took 1.16%
 longer.
 
 For the CLI comparison, Nano used host experts on the EPYC and an RTX 4090 at 450 W

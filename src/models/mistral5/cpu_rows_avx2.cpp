@@ -8,31 +8,59 @@
 namespace ninfer::models::mistral5 {
 namespace {
 
-// For one input, decode both signs with a byte shuffle before widening. Each E2M1 value
-// fits in the high byte of an IEEE half. F16C converts the codes only: the E8M0 scale
-// still multiplies in FP32, even when the weight is outside the half range.
+// The high bytes of the IEEE halves of a block's 16 codes, times the power of two of its E8M0
+// scale; the low bytes are zero. Every product of the scales kExactFirst .. kExactLast is a normal
+// half. Outside them the codes stay unscaled.
+constexpr int kExactFirst = 114, kExactLast = 140;
+
+struct ScaledCodes {
+    alignas(16) std::uint8_t bytes[256][16] = {};
+
+    constexpr ScaledCodes() {
+        constexpr std::uint8_t magnitudes[8] = {0, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44, 0x46};
+        for (int scale = 0; scale < 256; ++scale) {
+            const bool exact = scale >= kExactFirst && scale <= kExactLast;
+            for (int code = 0; code < 8; ++code) {
+                const int value        = magnitudes[code] + (exact && code ? 4 * (scale - 127) : 0);
+                bytes[scale][code]     = static_cast<std::uint8_t>(value);
+                bytes[scale][code + 8] = static_cast<std::uint8_t>(value | 0x80);
+            }
+        }
+    }
+};
+
+constexpr ScaledCodes kScaledCodes;
+
+// For one input, decode both signs with a byte shuffle before widening. F16C widens the scaled
+// codes; a scale outside the exact range multiplies them in FP32.
 void single(const CpuRowsCall& call) {
-    const __m128i values = _mm_setr_epi8(0, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44, 0x46, -128, -72,
-                                         -68, -66, -64, -62, -60, -58);
-    const __m128i mask   = _mm_set1_epi8(15);
+    const __m128i mask = _mm_set1_epi8(15);
     rows<1>(call, [&](const std::uint8_t* w, float* sums) {
         __m256 acc[4] = {};
         for (int at = 0; at < call.k; at += 32, w += kMxfp4Block) {
-            const __m256 scale  = _mm256_set1_ps(block_scale(w[0]));
+            const __m128i values =
+                _mm_load_si128(reinterpret_cast<const __m128i*>(kScaledCodes.bytes[w[0]]));
             const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 1));
             const __m128i lo    = _mm_shuffle_epi8(values, _mm_and_si128(codes, mask));
             const __m128i hi =
                 _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(codes, 4), mask));
-            for (int h = 0; h < 2; ++h) {
-                const auto expand = [&](const __m128i bytes) {
-                    const __m128i zero = _mm_setzero_si128();
-                    const __m128i halves =
-                        h ? _mm_unpackhi_epi8(zero, bytes) : _mm_unpacklo_epi8(zero, bytes);
-                    return _mm256_mul_ps(_mm256_cvtph_ps(halves), scale);
-                };
-                const float* x = call.x[0] + at + 8 * h;
-                acc[h]         = _mm256_fmadd_ps(expand(lo), _mm256_loadu_ps(x), acc[h]);
-                acc[2 + h]     = _mm256_fmadd_ps(expand(hi), _mm256_loadu_ps(x + 16), acc[2 + h]);
+            const auto add = [&](const auto& scaled) {
+                for (int h = 0; h < 2; ++h) {
+                    const auto expand = [&](const __m128i bytes) {
+                        const __m128i zero = _mm_setzero_si128();
+                        return scaled(_mm256_cvtph_ps(h ? _mm_unpackhi_epi8(zero, bytes)
+                                                        : _mm_unpacklo_epi8(zero, bytes)));
+                    };
+                    const float* x = call.x[0] + at + 8 * h;
+                    acc[h]         = _mm256_fmadd_ps(expand(lo), _mm256_loadu_ps(x), acc[h]);
+                    acc[2 + h] = _mm256_fmadd_ps(expand(hi), _mm256_loadu_ps(x + 16), acc[2 + h]);
+                }
+            };
+            if (w[0] >= kExactFirst && w[0] <= kExactLast) [[likely]] {
+                add([](__m256 value) { return value; });
+            } else {
+                const __m256 scale = _mm256_set1_ps(block_scale(w[0]));
+                add([&](__m256 value) { return _mm256_mul_ps(value, scale); });
             }
         }
         sums[0] = tree(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
