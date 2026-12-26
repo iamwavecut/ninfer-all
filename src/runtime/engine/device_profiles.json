@@ -727,7 +727,7 @@
         "gguf_vector/q4_1": [[8, ""]],
         "gguf_vector/q5_1": [[6, ""], [7, "w1"], [8, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15; paired Muse INT8 rows, 2026-12-20; fractional_q4 keys at 575 W, 2026-12-22; gguf_matrix, gguf_moe_matrix, gguf_vector keys at 575 W, 2026-12-23; 2048 Q6 head rows of 1 to 32 columns at 575 W, 2026-12-23; nvfp4_cublas keys at 600 W, 2026-12-24; four full calibrations with CUDA 13.4 at 600 W, 2026-12-24; gguf_moe_columns keys at 600 W, December 26, 2026; moe_stq_rows keys at 575 W, 2026-12-26",
+    {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15; paired Muse INT8 rows, 2026-12-20; fractional_q4 keys at 575 W, 2026-12-22; gguf_matrix, gguf_moe_matrix, gguf_vector keys at 575 W, 2026-12-23; 2048 Q6 head rows of 1 to 32 columns at 575 W, 2026-12-23; nvfp4_cublas keys at 600 W, 2026-12-24; four full calibrations with CUDA 13.4 at 600 W, 2026-12-24; gguf_moe_columns keys at 600 W, December 26, 2026; moe_stq_rows keys at 575 W, 2026-12-26; moe_tcq_rows keys at 600 W, 2026-12-26",
      "routes": {
         "gguf_projection/q5_k/12288x2048": [[3, ""], [4, "static_k"], [5, ""], [6, "static_k"], [8, ""]],
         "gguf_projection/q8_0/1024x2048": [[4, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
@@ -1086,7 +1086,8 @@
         "gguf_moe_columns/t3_2/whole/down": [[4, "one"], [8, ""]],
         "gguf_moe_columns/t3_2/whole/fused": [[8, "one"]],
         "gguf_moe_columns/t3_2/whole/up": [[8, "one"]],
-        "moe_stq_rows": [[32768, ""]]
+        "moe_stq_rows": [[32768, ""]],
+        "moe_tcq_rows": [[16384, ""]]
      }},
     {"hardware_class": "nvidia-rtx-pro-6000-blackwell-max-q-workstation-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Max-Q Workstation Edition at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; ternary small-T 33-64 columns at 300 W, 2026-11-28",
      "routes": {
@@ -18914,7 +18915,7 @@
         "w4_cublas/q4_q5_gdn_input": [[511, "on"], [1500, ""]],
         "w4_cublas/q4_q5_gdn_input/a8": [[384, "on"], [2048, ""]]
      }},
-    {"hardware_class": "nvidia-tesla-v100-pcie-16gb-sm70", "multiprocessors": 80, "origin": "built in: Tesla V100-PCIE-16GB at 250 W, 2026-12-23; gguf_moe_columns, gguf_moe_vector, gguf_vector keys at 250 W, 2026-12-25",
+    {"hardware_class": "nvidia-tesla-v100-pcie-16gb-sm70", "multiprocessors": 80, "origin": "built in: Tesla V100-PCIE-16GB at 250 W, 2026-12-23; gguf_moe_columns, gguf_moe_vector, gguf_vector keys at 250 W, 2026-12-25; gguf_moe_columns, gguf_vector, moe_stq_rows keys at 250 W, 2026-12-26",
      "routes": {
         "gdn_two_stage/h32": [[48, ""], [2147483647, "on"]],
         "gdn_two_stage/h48": [[48, ""], [2147483647, "on"]],
@@ -19112,6 +19113,15 @@
         "gguf_moe_vector/q6_k/down": [[1, "cooperative"], [8, ""]],
         "gguf_vector/q4_0": [[1, "w1"], [7, ""], [8, "w1"]],
         "gguf_vector/q5_0": [[1, "w1"], [8, ""]],
-        "gguf_vector/q5_k": [[2, ""], [7, "cooperative"], [8, ""]]
+        "gguf_vector/q5_k": [[2, ""], [7, "cooperative"], [8, ""]],
+        "gguf_moe_columns/t3_2/spread/down": [[8, ""]],
+        "gguf_moe_columns/t3_2/spread/fused": [[8, "one"]],
+        "gguf_moe_columns/t3_2/spread/up": [[4, "one"], [8, ""]],
+        "gguf_moe_columns/t3_2/whole/down": [[8, ""]],
+        "gguf_moe_columns/t3_2/whole/fused": [[8, "one"]],
+        "gguf_moe_columns/t3_2/whole/up": [[8, "one"]],
+        "gguf_vector/q4_1": [[7, ""], [8, "w1"]],
+        "gguf_vector/q5_1": [[6, ""], [8, "w1"]],
+        "moe_stq_rows": [[32768, ""]]
      }}
 ]}
