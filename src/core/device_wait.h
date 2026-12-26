@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/bounded_wait.h"
+
 #include <cuda_runtime_api.h>
 
 #include <chrono>
@@ -54,6 +56,17 @@ void trace_cuda_stage(const char* stage, const char* file, int line) noexcept;
 cudaError_t wait_for_stream(cudaStream_t stream) noexcept;    // cudaStreamSynchronize
 cudaError_t wait_for_event(cudaEvent_t event) noexcept;       // cudaEventSynchronize
 cudaError_t wait_for_device() noexcept;                       // cudaDeviceSynchronize
+
+// Nonblocking-query variants used where a pipeline call must observe cancellation or a hard
+// deadline. They throw BoundedWaitTimeout/BoundedWaitCancelled and otherwise return the CUDA
+// query error. They do not abandon queued device work.
+cudaError_t wait_for_stream_bounded(cudaStream_t stream, const BoundedWaitControl& control);
+cudaError_t wait_for_event_bounded(cudaEvent_t event, const BoundedWaitControl& control);
+
+// A stream event wait is asynchronous in the normal case, but a driver can still block its
+// caller. Register eager waits with the device stall watch rather than leaving them unobserved;
+// capture-time waits remain raw graph operations.
+cudaError_t wait_for_stream_event(cudaStream_t stream, cudaEvent_t event) noexcept;
 // cudaMemcpy, cudaMemcpyPeer and cudaMemset return before a copy out of pageable memory, a copy
 // between devices or a fill of device memory lands, and that work runs on the legacy stream, which
 // DeviceContext's non-blocking streams do not wait for. These three also wait for the legacy

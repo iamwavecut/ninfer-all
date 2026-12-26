@@ -190,7 +190,7 @@ void StageLink::wait_drained(std::size_t slot, cudaStream_t from_stream) {
     const unsigned long long capture = capture_id(from_stream);
     for (std::size_t piece = 0; piece < ring_[slot].pieces; ++piece) {
         if (ring_[slot].drained_capture[piece] != capture) { continue; }
-        check(cudaStreamWaitEvent(from_stream, ring_[slot].drained[piece], 0), "wait_drained");
+        check(wait_for_stream_event(from_stream, ring_[slot].drained[piece]), "wait_drained");
     }
 }
 
@@ -205,7 +205,7 @@ void StageLink::wait_filled(std::size_t slot, cudaStream_t to_stream) {
     check_slot(slot, 0);
     DeviceBinding bind(to_device_);
     for (std::size_t piece = 0; piece < ring_[slot].pieces; ++piece) {
-        check(cudaStreamWaitEvent(to_stream, ring_[slot].filled[piece], 0), "wait_filled");
+        check(wait_for_stream_event(to_stream, ring_[slot].filled[piece]), "wait_filled");
     }
 }
 
@@ -260,7 +260,7 @@ void StageLink::recv(void* destination, std::size_t bytes, std::size_t slot,
     for (std::size_t piece = 0; piece < pieces; ++piece) {
         const std::size_t offset = std::min(piece * piece_bytes, bytes);
         const std::size_t length = std::min(piece_bytes, bytes - offset);
-        check(cudaStreamWaitEvent(to_stream, source.filled[piece], 0), "recv wait");
+        check(wait_for_stream_event(to_stream, source.filled[piece]), "recv wait");
         // Read after the wait: only then is `to_stream` part of the capture the send was in.
         const unsigned long long capture = capture_id(to_stream);
         if (length != 0) {

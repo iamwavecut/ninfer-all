@@ -57,6 +57,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -739,6 +740,38 @@ struct SequenceCore<Instance>::Impl {
                            [](const Slot& slot) { return slot.request != nullptr; });
     }
 
+    [[nodiscard]] bool any_cancelled() const {
+        return std::any_of(slots.begin(), slots.end(), [](const Slot& slot) {
+            return slot.request && slot.request->cancelled.load(std::memory_order_acquire);
+        });
+    }
+
+    // A pipeline call can already have queued work on both ranks when a client cancels. The
+    // bounded wait observes that flag, but the call must then fail the Engine rather than release
+    // a sequence and reuse rank state that may still be running. Other SequenceCore families have
+    // no binding hook and retain their existing step-boundary cancellation behavior.
+    struct CancellationScope {
+        explicit CancellationScope(Impl& owner) : self(owner) {
+            if constexpr (requires(Instance& i) {
+                              i.executor->bind_cancellation(std::function<bool()>{});
+                              i.executor->clear_cancellation();
+                          }) {
+                Impl* owner = &self;
+                self.instance.executor->bind_cancellation(
+                    [owner] { return owner->any_cancelled(); });
+            }
+        }
+        ~CancellationScope() noexcept {
+            if constexpr (requires(Instance& i) {
+                              i.executor->bind_cancellation(std::function<bool()>{});
+                              i.executor->clear_cancellation();
+                          }) {
+                self.instance.executor->clear_cancellation();
+            }
+        }
+        Impl& self;
+    };
+
     // Not a request's own error: the Engine stops serving, and the cause is logged here, where it
     // is the operator's only lead.
     void fail_engine(std::exception_ptr error) {
@@ -748,14 +781,20 @@ struct SequenceCore<Instance>::Impl {
                            "worker failure: %s - failing %td running request(s), the Engine "
                            "stops serving",
                            exception_text(error).c_str(), running);
+        std::deque<std::shared_ptr<Request>> waiting;
         {
             std::lock_guard lock(queue_mutex);
             failed   = true;
             stopping = true;
+            waiting  = std::move(pending);
+            pending.clear();
         }
         for (auto& slot : slots) {
             if (slot.request) { complete(std::exchange(slot.request, {}), error); }
         }
+        // Do not leave queued requests waiting for a worker that has already failed. This is what
+        // releases the waiting queue after a PP2 pipeline watchdog fires.
+        for (auto& request : waiting) { complete(request, error); }
         queue_cv.notify_all();
     }
 
@@ -785,6 +824,7 @@ struct SequenceCore<Instance>::Impl {
             }
             bool worked = true;
             try {
+                CancellationScope cancellation(*this);
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) { publish_stats(); }

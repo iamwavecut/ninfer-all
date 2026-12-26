@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -24,6 +25,9 @@ struct Options {
     std::uint32_t ngram_tokens{}, ngram_min_match = 12;
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
     bool checkpoints{}, cuda_graphs{};
+    // Hard backstop for a PP2 call that cannot complete. The ordinary device stall watch normally
+    // fires first when no host service is answering; this bound also covers a stalled service.
+    std::uint32_t pipeline_wait_timeout_ms = 300000;
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
     std::uint32_t experts_per_token{};
     // Banned words (--structured-output): each sequence keeps its recurrent state where a banned
@@ -171,6 +175,11 @@ public:
     void set_lora(std::uint32_t sequence, std::span<const float> scales,
                   const std::array<std::uint64_t, 2>& key);
     std::array<std::uint64_t, 2> lora_key(std::uint32_t sequence) const;
+    // Worker-thread scope only. The callback observes every active request in a round; clearing
+    // it before the borrowed request flags can die is mandatory.
+    void bind_cancellation(std::function<bool()> cancelled);
+    void clear_cancellation() noexcept;
+
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
                  std::uint32_t state_at = 0);
     void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,

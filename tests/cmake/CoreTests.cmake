@@ -95,6 +95,10 @@ ninfer_add_test(ninfer_disk_kv_bridge_test
 ninfer_add_test(ninfer_device_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device.cu"
   LIBRARIES ninfer_ops)
 
+ninfer_add_test(ninfer_bounded_wait_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_bounded_wait.cpp"
+  LIBRARIES ninfer_core)
+
 # Forks a child per case; a child the watch fails to end hangs until the timeout.
 ninfer_add_test(ninfer_device_wait_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_wait.cu"

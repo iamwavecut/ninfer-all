@@ -524,6 +524,43 @@ cudaError_t wait_for_event(cudaEvent_t event) noexcept {
     return cudaEventSynchronize(event);
 }
 
+cudaError_t wait_for_stream_bounded(cudaStream_t stream, const BoundedWaitControl& control) {
+    const DeviceWaitScope scope("a bounded stream");
+    cudaError_t status = cudaSuccess;
+    wait_bounded(
+        [&] {
+            status = cudaStreamQuery(stream);
+            return status != cudaErrorNotReady;
+        },
+        control);
+    return status;
+}
+
+cudaError_t wait_for_event_bounded(cudaEvent_t event, const BoundedWaitControl& control) {
+    const DeviceWaitScope scope("a bounded event");
+    cudaError_t status = cudaSuccess;
+    wait_bounded(
+        [&] {
+            status = cudaEventQuery(event);
+            return status != cudaErrorNotReady;
+        },
+        control);
+    return status;
+}
+
+cudaError_t wait_for_stream_event(cudaStream_t stream, cudaEvent_t event) noexcept {
+    // A capture-time wait is part of the graph, not a host stall to watch. Starting a host watch
+    // there could outlive the capture and change its semantics; eager waits get the watch below.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    unsigned long long id          = 0;
+    if (cudaStreamGetCaptureInfo(stream, &capture, &id) == cudaSuccess &&
+        capture != cudaStreamCaptureStatusNone) {
+        return cudaStreamWaitEvent(stream, event, 0);
+    }
+    const DeviceWaitScope scope("a stream event");
+    return cudaStreamWaitEvent(stream, event, 0);
+}
+
 bool cuda_stage_sync_from_environment() noexcept {
     const char* value = std::getenv("NINFER_CUDA_STAGE_SYNC");
     return value != nullptr && std::strcmp(value, "1") == 0;

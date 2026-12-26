@@ -38,6 +38,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
@@ -206,6 +207,10 @@ struct Core {
     std::shared_ptr<const Lora> lora_edits;
     std::size_t rank = 0, stage_begin = 0, stage_end = 0;
     bool pipeline = false;
+    // Shared by both PP2 ranks. The pointer keeps cancellation binding and clearing noexcept; the
+    // callback itself is borrowed only for the worker scope that installed it.
+    std::shared_ptr<std::function<bool()>> cancellation;
+    bool pipeline_call_active = false;
     // Pipeline ranks borrow a rank-local model view, so sequence and workspace allocations contain
     // only the layers and state owned by that rank.
     std::unique_ptr<Core> next;
@@ -568,6 +573,29 @@ struct Core {
                                     model.recurrent * state_stride);
     }
 
+    BoundedWaitControl pipeline_wait_control() const {
+        BoundedWaitControl control;
+        control.timeout = std::chrono::milliseconds(options.pipeline_wait_timeout_ms);
+        if (cancellation) { control.cancelled = *cancellation; }
+        return control;
+    }
+
+    cudaError_t wait_stream(cudaStream_t target) {
+        if (!pipeline || !pipeline_call_active) { return ninfer::wait_for_stream(target); }
+        return ninfer::wait_for_stream_bounded(target, pipeline_wait_control());
+    }
+
+    void bind_cancellation(std::function<bool()> cancelled) {
+        auto state = std::make_shared<std::function<bool()>>(std::move(cancelled));
+        cancellation = state;
+        if (next) { next->cancellation = std::move(state); }
+    }
+
+    void clear_cancellation() noexcept {
+        cancellation.reset();
+        if (next) { next->clear_cancellation(); }
+    }
+
     Core(const Model& m, DeviceContext& context, Options opt, std::size_t rank = 0,
          bool pipeline = false)
         : local_model(pipeline ? std::make_unique<Model>(m.stage_view(rank)) : nullptr),
@@ -582,6 +610,9 @@ struct Core {
                   vmm::granularity(context.rank(rank).device) != 0),
           sequences(options.sequences) {
         RankBinding bind(context, rank);
+        if (pipeline && options.pipeline_wait_timeout_ms == 0) {
+            throw std::invalid_argument("Mistral 5 PP2 needs a positive pipeline wait timeout");
+        }
         if (pipeline && options.lora) {
             lora_edits = std::make_shared<const Lora>(
                 pipeline_view(*options.lora, global_model, rank));
@@ -1171,7 +1202,7 @@ struct Core {
             return;
         }
         if (!growing || !s.kv.backed) { return; }
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        CUDA_CHECK(wait_stream(stream));
         s.kv.region.unmap(0, s.kv.bytes);
         s.kv.backed = 0;
         count_backed();
@@ -1225,7 +1256,7 @@ struct Core {
     // the stream has finished with them.
     void trim_pages(std::uint32_t slot, std::uint32_t tokens) {
         if (!pages) { return; }
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        CUDA_CHECK(wait_stream(stream));
         pages->trim(slot, std::max(tokens, sequences.at(slot).position));
     }
 
@@ -1426,7 +1457,7 @@ struct Core {
     void give_back(DeviceBuffer& borrowed) {
         give_back_peers();
         if (!borrowed.p) { return; }
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        CUDA_CHECK(wait_stream(stream));
         borrowed = DeviceBuffer();
         delivery->grow_cache();
     }
@@ -1458,7 +1489,7 @@ struct Core {
             Peer& peer = peers[r];
             if (!peer.elastic || !peer.delivery || peer.lent.p) { continue; }
             RankBinding bind(device, r);
-            CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            CUDA_CHECK(wait_stream(peer.stream));
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             while (free < need && peer.delivery->shrink_cache(
@@ -1494,7 +1525,7 @@ struct Core {
             Peer& peer = peers[r];
             if (!peer.lent.p) { continue; }
             RankBinding bind(device, r);
-            CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            CUDA_CHECK(wait_stream(peer.stream));
             peer.lent              = DeviceBuffer();
             peer.lent_local        = nullptr;
             peer.lent_intermediate = nullptr;
@@ -1704,7 +1735,7 @@ struct Core {
     // Copies block i to slot `s` once the slot's last block has run; the slot's next user waits
     // for `copied`.
     void upload(int i, int s) {
-        CUDA_CHECK(cudaStreamWaitEvent(window->copy, window->used[s].event, 0));
+        CUDA_CHECK(ninfer::wait_for_stream_event(window->copy, window->used[s].event));
         auto* cursor = static_cast<std::byte*>(window->slot[s].p);
         for (const Matrix* w : block_matrices(model.vision->blocks[i])) {
             CUDA_CHECK(cudaMemcpyAsync(
@@ -1729,7 +1760,7 @@ struct Core {
                 CUDA_CHECK(cudaMemcpyAsync(seq.image.p, hit.span().data(), hit.span().size_bytes(),
                                            cudaMemcpyHostToDevice, stream));
                 // The lease keeps the cached rows until the copy has read them.
-                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                CUDA_CHECK(wait_stream(stream));
                 return;
             }
         }
@@ -1738,7 +1769,7 @@ struct Core {
             (void)cache.cache->capture(key, [&](std::span<std::uint16_t> output) {
                 CUDA_CHECK(cudaMemcpyAsync(output.data(), seq.image.p, output.size_bytes(),
                                            cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                CUDA_CHECK(wait_stream(stream));
             });
         }
     }
@@ -1768,7 +1799,7 @@ struct Core {
             if (streamed) {
                 // The next block goes to the other slot while this one computes.
                 if (i + 1 < count) { upload(i + 1, 1 - i % 2); }
-                CUDA_CHECK(cudaStreamWaitEvent(stream, window->copied[i % 2].event, 0));
+                CUDA_CHECK(ninfer::wait_for_stream_event(stream, window->copied[i % 2].event));
             }
             const Block block = streamed ? staged(i, i % 2) : tower.blocks[i];
             kernels::vision_norm(residual, update, block.attention_norm, x, n, stream);
@@ -1817,7 +1848,7 @@ struct Core {
                 // another chunk with a new image needs to use the same pair.
                 if (!started) {
                     if (seq.timed) {
-                        CUDA_CHECK(ninfer::wait_for_stream(stream));
+                        CUDA_CHECK(wait_stream(stream));
                         seq.prior_vision_ms += seq.vision_timer->elapsed_ms();
                     }
                     seq.vision_timer->start();
@@ -2107,7 +2138,7 @@ struct Core {
         B* sum  = tmp - n * latent;
         B* down = sum - n * latent;
         CUDA_CHECK(cudaEventRecord(forked.event, stream));
-        CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
+        CUDA_CHECK(ninfer::wait_for_stream_event(side.stream, forked.event));
         std::swap(stream, side.stream);
         route(l, routed, down, n);
         routed_experts(l, down, sum, routed, tmp, n);
@@ -2116,7 +2147,7 @@ struct Core {
 
     void join_experts() {
         CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
-        CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
+        CUDA_CHECK(ninfer::wait_for_stream_event(stream, joined.event));
     }
 
     // Their projections must not take cuBLAS, whose handle runs on one stream.
@@ -2234,7 +2265,7 @@ struct Core {
             cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
                                    cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        CUDA_CHECK(wait_stream(stream));
         std::copy_n(token, steps, result);
         std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
     }
@@ -2475,10 +2506,10 @@ struct Core {
     }
 
     void finish_pipeline_call(const PipelineCall& call, Parts parts) {
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        CUDA_CHECK(wait_stream(stream));
         {
             RankBinding child(device, next->rank);
-            CUDA_CHECK(ninfer::wait_for_stream(next->stream));
+            CUDA_CHECK(next->wait_stream(next->stream));
             for (const Part& part : call.child) {
                 // Rank one executes the same wide calls as rank zero. Advance its sealed-page
                 // frontier as well, or a later narrow call would reseal pages from a stale ring.
@@ -2492,11 +2523,34 @@ struct Core {
         }
     }
 
+    // Only the actual PP2 call arms cancellation-aware waits. Other Mistral waits keep their
+    // original behavior, and a cancellation at a later sampling boundary does not fail the Engine.
+    struct PipelineCallScope {
+        explicit PipelineCallScope(Core& owner) : owner(owner) {
+            owner_previous             = owner.pipeline_call_active;
+            owner.pipeline_call_active = owner.pipeline;
+            if (owner.next) {
+                child_previous                   = owner.next->pipeline_call_active;
+                owner.next->pipeline_call_active = owner.next->pipeline;
+            }
+        }
+        ~PipelineCallScope() {
+            owner.pipeline_call_active = owner_previous;
+            if (owner.next) { owner.next->pipeline_call_active = child_previous; }
+        }
+        PipelineCallScope(const PipelineCallScope&)            = delete;
+        PipelineCallScope& operator=(const PipelineCallScope&) = delete;
+
+        Core& owner;
+        bool owner_previous = false, child_previous = false;
+    };
+
     // Run the two rank-local layer ranges and return the residual to rank zero for the head.
     // The caller has already backed and uploaded the rank-zero parts. Rank one gets the same
     // positions, but no token ids: only rank zero owns Vision and MTP, so its input is the residual.
     void run_pipeline(Parts parts, int n, int limit, int rows, int first) {
         if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
+        PipelineCallScope pipeline_scope(*this);
         // The child selects its own dense and expert kernels from the same prompt mode.
         ScopedPipelinePrompt child_prompt(next->prompting, prompting);
         auto call = make_pipeline_call(parts);
@@ -2524,6 +2578,7 @@ struct Core {
     // launcher between graph launches.
     PipelineGraph capture_pipeline(Parts parts, int n, int limit, int rows, int first) {
         if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
+        PipelineCallScope pipeline_scope(*this);
         PipelineGraph out;
         out.device      = &device;
         out.owner_rank  = rank;
@@ -2531,10 +2586,10 @@ struct Core {
         RankBinding bind(device, rank);
         auto call = make_pipeline_call(parts);
         prepare_pipeline_call(call);
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        CUDA_CHECK(wait_stream(stream));
         {
             RankBinding child(device, next->rank);
-            CUDA_CHECK(ninfer::wait_for_stream(next->stream));
+            CUDA_CHECK(next->wait_stream(next->stream));
         }
         const std::size_t bytes = std::size_t(n) * span_row;
 
@@ -2573,6 +2628,7 @@ struct Core {
         if (!next || !graph.ready()) {
             throw std::logic_error("Mistral 5 pipeline graph is not prepared");
         }
+        PipelineCallScope pipeline_scope(*this);
         RankBinding bind(device, rank);
         auto call = make_pipeline_call(parts);
         prepare_pipeline_call(call);
@@ -3095,10 +3151,10 @@ void copy_image(Core<G>& first, std::uint32_t slot, std::uint32_t position, bool
         if (!first.next) { return; }
         {
             RankBinding bind(first.next->device, first.next->rank);
-            CUDA_CHECK(ninfer::wait_for_stream(first.next->stream));
+            CUDA_CHECK(first.next->wait_stream(first.next->stream));
         }
         RankBinding bind(first.device, first.rank);
-        CUDA_CHECK(ninfer::wait_for_stream(first.stream));
+        CUDA_CHECK(first.wait_stream(first.stream));
     };
     try {
         for_each_pipeline_image_part(
@@ -3158,6 +3214,15 @@ Executor::Executor(const Model& m, DeviceContext& device, Options options)
 }
 
 Executor::~Executor() = default;
+
+void Executor::bind_cancellation(std::function<bool()> cancelled) {
+    std::visit(
+        [&](const auto& p) { p->bind_cancellation(std::move(cancelled)); }, impl_->core);
+}
+
+void Executor::clear_cancellation() noexcept {
+    std::visit([](const auto& p) { p->clear_cancellation(); }, impl_->core);
+}
 
 const Options& Executor::options() const {
     return (*impl_)([](auto& p) -> const Options& { return p.options; });
@@ -3397,10 +3462,10 @@ void Executor::warm_up() {
         p.load_prompt_kernels();
         for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
         if (options().cuda_graphs) {
-            CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            CUDA_CHECK(p.wait_stream(p.stream));
             if (p.next) {
                 RankBinding child(p.device, p.next->rank);
-                CUDA_CHECK(ninfer::wait_for_stream(p.next->stream));
+                CUDA_CHECK(p.next->wait_stream(p.next->stream));
             }
             const auto record = [&](auto&& body) {
                 DecodeGraphDefinition definition;
@@ -3461,10 +3526,10 @@ void Executor::warm_up() {
                     }
                 }
             }
-            CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            CUDA_CHECK(p.wait_stream(p.stream));
             if (p.next) {
                 RankBinding child(p.device, p.next->rank);
-                CUDA_CHECK(ninfer::wait_for_stream(p.next->stream));
+                CUDA_CHECK(p.next->wait_stream(p.next->stream));
             }
         }
         if (p.next) {
