@@ -2699,12 +2699,16 @@ GdnReplayRecordLayer TextContext::replay_layer(std::uint32_t layer, std::int32_t
                                                         batch, width);
 }
 
+runtime::prefix_cache::PieceGrid TextContext::piece_grid() const noexcept {
+    return {.origin = piece_origin_,
+            .width =
+                static_cast<std::uint32_t>(experts_ != nullptr ? experts_->prompt_piece() : 0)};
+}
+
 std::int32_t TextContext::piece_columns(std::int32_t column, std::int32_t columns) const {
-    const auto width =
-        static_cast<std::uint32_t>(experts_ != nullptr ? experts_->prompt_piece() : 0);
-    if (width == 0) { return columns - column; }
+    const runtime::prefix_cache::PieceGrid grid = piece_grid();
+    if (grid.width == 0) { return columns - column; }
     const std::uint32_t begin = chunk_begin_ + static_cast<std::uint32_t>(column);
-    const runtime::prefix_cache::PieceGrid grid{.origin = piece_origin_, .width = width};
     return std::min(static_cast<std::int32_t>(grid.end_after(begin) - begin), columns - column);
 }
 
@@ -2743,7 +2747,9 @@ TextContext::prompt_pieces(std::int32_t columns, const Tensor& positions,
                                            cudaMemcpyDeviceToDevice, ctx_.stream));
             }
         }
+        piece.kv_only = kv_only_pieces_ && (behind != 0 || !pass_end_read_);
         for (; tap < gdn_live_taps_ && gdn_tap_columns_[tap] <= end; ++tap) {
+            piece.kv_only = piece.kv_only && gdn_taps_[tap].hidden == nullptr;
             piece.taps[piece.tap_count]          = gdn_taps_[tap];
             piece.tap_columns[piece.tap_count++] = gdn_tap_columns_[tap] - column;
         }
@@ -2822,7 +2828,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     const auto in_pieces = [&](bool recurrent, const auto& step) {
         if (pieces.empty()) {
             auto scope = work_.scope();
-            step(x, true);
+            step(x, true, false);
             return;
         }
         for (const PromptPiece& piece : pieces) {
@@ -2844,7 +2850,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                                                  recurrent ? piece.inner_taps : piece.tap_count);
             Tensor part = x.slice(1, piece.column, piece.columns);
             auto scope  = work_.scope();
-            step(part, piece.column + piece.columns == x.ne[1]);
+            step(part, piece.column + piece.columns == x.ne[1], piece.kv_only);
         }
     };
     for (std::uint32_t layer = parameters_.text.stage_begin[stage]; layer < end; ++layer) {
@@ -2862,7 +2868,8 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream, layer_ready_[layer], 0));
             }
             // A K/V-only pass ends at the model's last layer once its rows are in the cache.
-            const bool kv_only = kv_only_pass_ && layer + 1 == parameters_.text.layers.size();
+            const bool last_layer = layer + 1 == parameters_.text.layers.size();
+            const bool kv_only    = kv_only_pass_ && last_layer;
             if (visit != nullptr) {
                 if (visit->anchor) { copy_residual(loop_anchor); }
                 if (visit->entry) {
@@ -2884,9 +2891,9 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                     full ? (prefill ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
                          : (prefill ? nvtx::Name::PrefillGdn : nvtx::Name::VerifyGdn),
                     full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
-                in_pieces(!full, [&](Tensor& part, bool) {
+                in_pieces(!full, [&](Tensor& part, bool, bool rows_only) {
                     if (full) {
-                        attn_mix(block, part, compact, ph, kv_only);
+                        attn_mix(block, part, compact, ph, kv_only || (last_layer && rows_only));
                     } else {
                         gdn_mix(block, part, compact, ph);
                     }
@@ -2901,7 +2908,8 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 // The prefetch hint names pointers into the *next* layer's projection weights. It
                 // only helps when that layer runs next on this device, so it is dropped at the last
                 // layer of a stage exactly as it is at the last layer of the model.
-                in_pieces(false, [&](Tensor& part, bool last) {
+                in_pieces(false, [&](Tensor& part, bool last, bool rows_only) {
+                    if (last_layer && rows_only) { return; }
                     mlp_tail(block, part, ph,
                              last && layer + 1 < end
                                  ? next_projection_hints(static_cast<int>(layer))
@@ -3793,6 +3801,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         int len      = 0;
         bool is_last = false;
         bool kv_only = false;
+        // TextContext::kv_only_pieces_ and pass_end_read_.
+        bool kv_only_pieces = false;
+        bool end_read       = true;
         bool parted  = false;
         VisionChunk vision;
         std::int32_t visual_begin = 0;
@@ -3853,6 +3864,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         ScopedPositions scoped_rope(active_rope_positions_, pass.rope_positions);
         ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, pass.envelope);
         ScopedValue<bool> kv_only_guard(kv_only_pass_, pass.kv_only);
+        ScopedValue<bool> kv_only_pieces_guard(kv_only_pieces_, pass.kv_only_pieces);
+        ScopedValue<bool> end_read_guard(pass_end_read_, pass.end_read);
         chunk_begin_ = base + static_cast<std::uint32_t>(pass.t0);
 
         Tensor x = pass.roots.residual;
@@ -4149,8 +4162,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         pass.t0    = t0;
         work_.reset();
         if (multimodal != nullptr) {
-            pass.vision =
-                multimodal->vision->prepare_chunk(prompt_t0, static_cast<std::uint32_t>(next_len));
+            pass.vision = multimodal->vision->prepare_chunk(
+                prompt_t0, static_cast<std::uint32_t>(next_len), piece_grid());
             next_len = pass.vision.length;
         }
         len          = next_len;
@@ -4174,20 +4187,23 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         }
         tapped = gdn_live_taps_ != 0;
         // The last layer as K/V only (set_last_layer_kv_only): nothing reads the chunk's final
-        // hidden state.
-        pass.kv_only =
-            last_layer_kv_only_allowed_ && !pass.is_last && !prepare_mtp_prompt &&
-            static_cast<std::size_t>(prompt_t0) + static_cast<std::size_t>(len) < prompt_tokens &&
-            config_.layer_types.back() == MixerKind::FullAttention &&
-            !(split_rel > 0 && t0 + len == split_rel &&
-              rewrite_checkpoint_hidden_output_ != nullptr);
-        for (std::size_t index = 0; index < gdn_live_taps_; ++index) {
-            pass.kv_only = pass.kv_only && gdn_taps_[index].hidden == nullptr;
-        }
+        // hidden state, or, in a wide chunk, that of a piece.
+        pass.end_read =
+            pass.is_last ||
+            static_cast<std::size_t>(prompt_t0) + static_cast<std::size_t>(len) >= prompt_tokens ||
+            (split_rel > 0 && t0 + len == split_rel &&
+             rewrite_checkpoint_hidden_output_ != nullptr);
+        pass.kv_only_pieces = last_layer_kv_only_allowed_ && !prepare_mtp_prompt &&
+                              config_.layer_types.back() == MixerKind::FullAttention;
         if constexpr (Tap::enabled) {
             const auto last = static_cast<std::uint32_t>(parameters_.text.layers.size() - 1);
-            pass.kv_only = pass.kv_only && std::find(tap.layers.begin(), tap.layers.end(), last) ==
-                                               tap.layers.end();
+            pass.kv_only_pieces =
+                pass.kv_only_pieces &&
+                std::find(tap.layers.begin(), tap.layers.end(), last) == tap.layers.end();
+        }
+        pass.kv_only = pass.kv_only_pieces && !pass.end_read;
+        for (std::size_t index = 0; index < gdn_live_taps_; ++index) {
+            pass.kv_only = pass.kv_only && gdn_taps_[index].hidden == nullptr;
         }
         const auto visible = static_cast<std::uint32_t>(base_i + t0 + len);
         pass.envelope =

@@ -215,7 +215,8 @@ void settle_flexible_taps(std::vector<PlannedTap>& taps, std::size_t next, Piece
         }
         if (flexible && !exact && end >= last_capture + kMinimumTapSeparation &&
             !inside_exclusion(end, exclusions)) {
-            settled.push_back(PlannedTap{.position = end, .placement = TapPlacement::Exact});
+            settled.push_back(
+                PlannedTap{.position = end, .placement = TapPlacement::Exact, .settled = true});
             last_capture = end;
         }
     }

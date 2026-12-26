@@ -560,7 +560,8 @@ void VisionPrefillSession::validate_plan() const {
     }
 }
 
-VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length) {
+VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length,
+                                                runtime::prefix_cache::PieceGrid pieces) {
     if (nominal_length == 0 || begin >= prompt_.token_ids.size()) {
         throw std::invalid_argument("Vision chunk range is empty or outside the prompt");
     }
@@ -573,8 +574,12 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     const VisionUseSpan* active = nullptr;
     if (next_use_ < plan_.uses.size() && plan_.uses[next_use_].begin < end) {
         active = &plan_.uses[next_use_];
-        if (next_use_ + 1U < plan_.uses.size()) {
-            end = std::min(end, plan_.uses[next_use_ + 1U].begin);
+        if (next_use_ + 1U < plan_.uses.size() && plan_.uses[next_use_ + 1U].begin < end) {
+            end = plan_.uses[next_use_ + 1U].begin;
+            if (pieces.width != 0 && pieces.end_before(end) > begin) {
+                end = pieces.end_before(end);
+                if (active->begin >= end) { active = nullptr; }
+            }
         }
     }
     if (end <= begin) { throw std::logic_error("Vision chunk cap made no forward progress"); }

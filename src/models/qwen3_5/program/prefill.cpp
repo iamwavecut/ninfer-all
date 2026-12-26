@@ -1566,15 +1566,33 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         if (!reserved) { break; }
                         const std::int32_t slot = state_store->physical_slot(reserved->image);
                         tap_hidden[in_pass_count] = state_images->continuation_hidden_slot(slot);
-                        gdn_taps[in_pass_count]   = execution::GdnTap{
-                              .frontier   = reserved->frontier,
-                              .state_slot = slot,
-                              .hidden     = &tap_hidden[in_pass_count]};
+                        // A settled tap takes the hidden state where the pass computes it anyway:
+                        // else its whole piece would run the last layer for it.
+                        const bool hidden       = !tap->settled || staged.prepare_mtp;
+                        gdn_taps[in_pass_count] = execution::GdnTap{
+                            .frontier   = reserved->frontier,
+                            .state_slot = slot,
+                            .hidden     = hidden ? &tap_hidden[in_pass_count] : nullptr};
                         in_pass[in_pass_count++] = *reserved;
                         tap = next_hybrid_split(tap->position);
                     }
                     if (tap && (!split_frontier || tap->position < *split_frontier)) {
                         split_frontier = tap->position;
+                    }
+                    if (pieces && in_pass_taps && tap && tap->position < chunk_end) {
+                        // A step of several pieces may hold more taps than slots. Steps of one
+                        // piece would have taken this one in its pass: end with the piece before,
+                        // and take it from there once the earlier ones are in Host memory.
+                        const runtime::prefix_cache::PieceGrid grid{
+                            .origin = *schedule_state.piece_origin, .width = shared_pass_columns};
+                        const std::uint32_t whole = grid.end_before(tap->position);
+                        if (whole > staged.cursor) {
+                            split_frontier = whole;
+                            while (in_pass_count != 0 &&
+                                   in_pass[in_pass_count - 1].frontier >= whole) {
+                                hybrid_in_pass_release(in_pass[--in_pass_count], false);
+                            }
+                        }
                     }
                 }
                 schedule_state.gdn_taps =

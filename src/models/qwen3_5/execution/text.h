@@ -601,8 +601,12 @@ private:
         // Those before the piece's end. The state at one that ends the piece is the piece's own,
         // written to the tap's slot, from which the next piece continues.
         std::size_t inner_taps = 0;
+        // Nothing reads the piece's final hidden states: the last layer appends its K/V rows only.
+        bool kv_only = false;
     };
 
+    // The piece ends of a wide prompt chunk; of width 0 where the layers take a chunk whole.
+    [[nodiscard]] runtime::prefix_cache::PieceGrid piece_grid() const noexcept;
     // The columns a layer takes of a prompt chunk in one call from its column `column` on.
     [[nodiscard]] std::int32_t piece_columns(std::int32_t column, std::int32_t columns) const;
     // The pieces of a chunk of `columns` columns, none where the layers take it whole; media
@@ -620,6 +624,10 @@ private:
     bool last_layer_kv_only_allowed_          = false;
     // The running prefill pass runs the model's last layer as K/V only.
     bool kv_only_pass_ = false;
+    // The pieces of a wide chunk decide alone (PromptPiece::kv_only): whether they may at all, and
+    // whether something reads the pass's last column.
+    bool kv_only_pieces_ = false;
+    bool pass_end_read_  = true;
     std::array<GdnTap, kMaximumGdnTaps> gdn_taps_{};
     std::size_t gdn_tap_count_ = 0;
     // The running chunk's tap columns; gdn_live_taps_ == 0 runs none.

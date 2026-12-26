@@ -1416,7 +1416,7 @@ void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t fron
     }
     hybrid_supersede_resume(lane, frontier, pc::Supersession::Resumed);
     hybrid_supersede_tap(lane, frontier);
-    const std::optional<std::uint32_t> slot = index.acquire_device_slot(index.estimate_priority(
+    const std::optional<std::uint32_t> slot = hybrid_tap_slot(index.estimate_priority(
         lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_hits));
     if (!slot) {
         ++counters.taps_skipped;
@@ -1657,6 +1657,15 @@ void ProgramImpl::hybrid_after_prefill_chunk(SequenceState& sequence, std::uint3
     hybrid_capture_tap(sequence, cursor, boundary);
 }
 
+std::optional<std::uint32_t> ProgramImpl::hybrid_tap_slot(double claim) {
+    // The snapshots of the step before may hold every slot while they go to Host memory: a few
+    // milliseconds, where a tap that finds none is lost or splits its chunk into two passes.
+    pc::PrefixCacheIndex& index       = hybrid_->index();
+    std::optional<std::uint32_t> slot = index.acquire_device_slot(claim);
+    while (!slot && hybrid_->await_snapshot_write()) { slot = index.acquire_device_slot(claim); }
+    return slot;
+}
+
 std::optional<HybridPendingTap> ProgramImpl::hybrid_in_pass_reserve(SequenceState& sequence,
                                                                    std::uint32_t frontier,
                                                                    bool boundary) {
@@ -1668,12 +1677,8 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_in_pass_reserve(SequenceStat
         pc::inside_exclusion(frontier, lane.exclusions) || frontier <= lane.last_capture) {
         return std::nullopt;
     }
-    const double claim = index.estimate_priority(lane.last_capture, frontier,
-                                                 frontier % kBlock != 0, lane.lineage_hits);
-    std::optional<std::uint32_t> slot = index.acquire_device_slot(claim);
-    // The snapshots of the step before may hold every slot while they go to Host memory: a few
-    // milliseconds, where a tap that finds none splits its chunk into two passes.
-    while (!slot && hybrid_->await_snapshot_write()) { slot = index.acquire_device_slot(claim); }
+    const std::optional<std::uint32_t> slot = hybrid_tap_slot(index.estimate_priority(
+        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_hits));
     if (!slot) { return std::nullopt; }
     const std::optional<StateImageHandle> image = state_store->reserve_destination();
     if (!image) {
@@ -1694,10 +1699,10 @@ void ProgramImpl::hybrid_in_pass_keep(SequenceState& sequence, const HybridPendi
     hybrid_publish_pending(sequence, false);
 }
 
-void ProgramImpl::hybrid_in_pass_release(const HybridPendingTap& tap) noexcept {
+void ProgramImpl::hybrid_in_pass_release(const HybridPendingTap& tap, bool skipped) noexcept {
     (void)state_store->release(tap.image);
     hybrid_->index().release_device_slot(tap.slot);
-    ++hybrid_->counters().taps_skipped;
+    if (skipped) { ++hybrid_->counters().taps_skipped; }
 }
 
 void ProgramImpl::hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t frontier,

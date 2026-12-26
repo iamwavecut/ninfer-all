@@ -1552,12 +1552,16 @@ private:
     // Snapshots the lane's committed state at the prefill frontier `frontier`; a boundary tap is
     // published as SnapshotKind::Boundary.
     void hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier, bool boundary);
+    // A Device slot for a tap of this priority. Waits for snapshots on their way to Host memory
+    // where they hold every slot.
+    [[nodiscard]] std::optional<std::uint32_t> hybrid_tap_slot(double claim);
     // An exact tap taken inside a prefill pass: the image and staging slot the pass writes, kept
-    // as a pending tap once the chunk ran (keep) or given back (release).
+    // as a pending tap once the chunk ran (keep) or given back (release), where the tap may still
+    // be taken later in the step unless it is `skipped`.
     [[nodiscard]] std::optional<HybridPendingTap>
     hybrid_in_pass_reserve(SequenceState& sequence, std::uint32_t frontier, bool boundary);
     void hybrid_in_pass_keep(SequenceState& sequence, const HybridPendingTap& tap);
-    void hybrid_in_pass_release(const HybridPendingTap& tap) noexcept;
+    void hybrid_in_pass_release(const HybridPendingTap& tap, bool skipped = true) noexcept;
     // Before a step of up to `tokens` tokens from `cursor` that may hold several pieces: settles
     // the flexible taps a prompt of one piece a step realizes inside it (settle_flexible_taps).
     void hybrid_settle_taps(const SequenceState& sequence, std::uint32_t cursor,

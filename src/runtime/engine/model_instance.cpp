@@ -1086,6 +1086,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // context asked for off the device, or a bank of a whole layer's experts, the chunk stays one
     // piece.
     std::optional<std::uint32_t> one_piece;
+    std::int64_t banks_held = 0;
     if (requested.prefill_chunk == 0 && options.expert_residency != ExpertResidency::Device &&
         options.max_concurrency == 1 && free_by_rank.size() == 1 &&
         instance->parameters.text.prompt_piece() != 0) {
@@ -1108,10 +1109,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             return spare < 0 ? 0
                              : std::min<std::int64_t>(2, spare / static_cast<std::int64_t>(bank));
         };
-        const std::int64_t held    = banks();
+        banks_held                 = banks();
         const std::uint32_t narrow = std::exchange(options.prefill_chunk, 16384U);
         plan_sequences();
-        if (held != 0 && banks() == held) {
+        if (banks_held != 0 && banks() == banks_held) {
             one_piece = narrow;
         } else {
             options.prefill_chunk = narrow;
@@ -1391,6 +1392,9 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             experts = deliver();
         } catch (const DeviceMemoryExhausted&) {
             if (!one_piece) { throw; }
+        }
+        if (one_piece && experts && std::int64_t(experts->memory(0).banks) < banks_held) {
+            experts.reset();
         }
         if (!experts) {
             // The rows of the wider chunk took what a bank needed after all.

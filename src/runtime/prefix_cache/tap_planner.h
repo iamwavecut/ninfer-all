@@ -72,6 +72,9 @@ struct PlannedTap {
     // structural boundary): its snapshot is published as SnapshotKind::Boundary, superseded only
     // while no other conversation has continued from it.
     bool boundary = false;
+    // An Exact tap that settle_flexible_taps made of flexible ones: no request asks for the hidden
+    // state there.
+    bool settled = false;
 
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
@@ -109,6 +112,11 @@ struct PieceGrid {
     // The first piece end past `position`.
     [[nodiscard]] constexpr std::uint32_t end_after(std::uint32_t position) const noexcept {
         return origin + ((position - origin) / width + 1U) * width;
+    }
+
+    // The last piece end, or the origin, at or before `position`.
+    [[nodiscard]] constexpr std::uint32_t end_before(std::uint32_t position) const noexcept {
+        return origin + (position - origin) / width * width;
     }
 };
 

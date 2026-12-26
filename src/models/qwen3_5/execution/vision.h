@@ -12,6 +12,7 @@
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/vision_prefill.h"
+#include "runtime/prefix_cache/tap_planner.h"
 
 #include <array>
 #include <cstddef>
@@ -103,7 +104,10 @@ public:
     // encodes. Before the first item is submitted or prepared.
     void reuse_embeddings(const VisionEmbeddings& embeddings) { embeddings_ = embeddings; }
 
-    [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
+    // Encodes the item of the chunk's columns. The chunk ends where the next item begins, or with
+    // the last whole piece before it: steps of one piece end there too.
+    [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length,
+                                            runtime::prefix_cache::PieceGrid pieces = {});
     // Whether prepare_chunk of these tokens holds a media item's columns, and so its encode.
     [[nodiscard]] bool touches_item(std::uint32_t begin,
                                     std::uint32_t nominal_length) const noexcept;
