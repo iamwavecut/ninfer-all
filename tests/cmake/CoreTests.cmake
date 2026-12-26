@@ -34,6 +34,14 @@ ninfer_add_test(ninfer_host_kv_clamp_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../host/test_host_kv_clamp.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_mistral5_host_kv_layout_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../host/test_mistral5_host_kv_layout.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_vmm_host_numa_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../host/test_vmm_host_numa.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_device_buffer_visibility_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_buffer_visibility.cu"
   LIBRARIES ninfer_core)

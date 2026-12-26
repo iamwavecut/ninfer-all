@@ -731,6 +731,21 @@ largest score is below its bound. The checkpoint specifies up to
 1,048,576 positions. Beside an elastic expert cache a sequence's rows grow with its position
 ([Run](#run)); otherwise each sequence reserves its configured capacity at startup.
 
+Mistral 5 does not currently expose host-NUMA KV residency. The split layout in
+`src/models/mistral5/host_kv_layout.h` keeps the indexer keys and their scale in a separate
+16-byte-aligned device row while the larger K/V row can be backed by pinned host memory on the
+NUMA node nearest each GPU. This is a storage foundation, not a PP2 runtime mode: append,
+attention, graphs, snapshots, and paged or sealed paths still use the existing combined rows.
+
+When that mode is connected, direct K/V reads cross PCIe on every attention pass, so decode and
+prompt latency can rise even when VRAM is freed. NUMA-local allocation avoids the inter-socket
+penalty but does not remove PCIe traffic; a same-socket pinned allocation can still be slower than
+VRAM. Keeping the indexer in VRAM avoids putting its selection reads on the bus too. Separate
+16-byte-aligned rows can add padding, so the VRAM saving must be measured rather than inferred
+from the indexer byte count. A cutover must measure both PP2 ranks, prompt and decode, with and
+without NUMA locality, and report host RAM, VRAM, transfer volume, and latency. No performance or
+full-parity claim is made here.
+
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
 result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on
 two CUDA streams. The router scores 512 experts with a sigmoid,

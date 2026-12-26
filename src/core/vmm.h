@@ -5,6 +5,7 @@
 #include <cuda.h>
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -39,6 +40,30 @@ void ensure_driver_initialized();
 // (no virtual memory management, or a driver before CUDA 12.2).
 [[nodiscard]] std::size_t host_granularity(int device);
 [[nodiscard]] CUmemGenericAllocationHandle create_host(std::size_t bytes);
+
+// The host NUMA node nearest a CUDA device and the minimum granularity of pinned host
+// allocations on that node. nullopt means that VMM, HOST_NUMA, a known node, or a granularity
+// query is unavailable. The node is a driver NUMA id, not a CUDA device ordinal.
+struct HostNumaAllocation {
+    int node                = -1;
+    std::size_t granularity = 0;
+
+    [[nodiscard]] bool valid() const noexcept { return node >= 0 && granularity != 0; }
+    [[nodiscard]] bool accepts(std::size_t bytes) const noexcept {
+        return valid() && bytes != 0 && bytes % granularity == 0;
+    }
+};
+
+[[nodiscard]] std::optional<HostNumaAllocation> host_numa(int device);
+
+// A nonzero multiple of host.granularity bytes of pinned memory on host.node. Map the result
+// with map_host_numa so both the CPU node and every device that reads it have access.
+[[nodiscard]] CUmemGenericAllocationHandle create_host_numa(std::size_t bytes,
+                                                            const HostNumaAllocation& host);
+
+// Maps a nonzero granule multiple and grants read/write access to the host node and `devices`.
+void map_host_numa(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
+                   std::span<const int> devices, const HostNumaAllocation& host);
 
 // Grants read/write access to `[va, va + bytes)` for each device in `devices`. The first device is
 // the one that owns the physical memory; the rest are peers that address it directly.

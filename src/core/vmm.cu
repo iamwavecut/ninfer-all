@@ -58,6 +58,16 @@ std::size_t align_up(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
+// These attribute numbers are part of the driver ABI. Using them directly keeps CUDA 12.x
+// headers that predate the named attributes buildable; newer headers check the values below.
+constexpr CUdevice_attribute kHostNumaIdAttribute = static_cast<CUdevice_attribute>(134);
+constexpr CUdevice_attribute kHostNumaVmmAttribute = static_cast<CUdevice_attribute>(141);
+#if CUDA_VERSION >= 13000
+static_assert(kHostNumaIdAttribute == CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID);
+static_assert(kHostNumaVmmAttribute ==
+              CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED);
+#endif
+
 } // namespace
 
 std::size_t granularity(int device) {
@@ -88,6 +98,30 @@ CUmemAllocationProp host_allocation_properties() {
     return prop;
 }
 
+CUmemAllocationProp host_numa_allocation_properties(const HostNumaAllocation& host) {
+    CUmemAllocationProp prop{};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    prop.location.id   = host.node;
+    return prop;
+}
+
+void set_access_impl(CUdeviceptr va, std::size_t bytes, std::span<const int> devices,
+                     const HostNumaAllocation* host) {
+    std::vector<CUmemAccessDesc> access;
+    access.reserve(devices.size() + (host != nullptr ? 1U : 0U));
+    if (host != nullptr) {
+        access.push_back({.location = {.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, .id = host->node},
+                          .flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
+    }
+    for (const int device : devices) {
+        access.push_back({.location = {.type = CU_MEM_LOCATION_TYPE_DEVICE, .id = device},
+                          .flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
+    }
+    const DeviceWaitScope waiting("a change of memory access");
+    NINFER_CU_CHECK(cuMemSetAccess(va, bytes, access.data(), access.size()));
+}
+
 } // namespace
 
 std::size_t host_granularity(int device) {
@@ -108,15 +142,46 @@ CUmemGenericAllocationHandle create_host(std::size_t bytes) {
     return handle;
 }
 
-void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices) {
-    std::vector<CUmemAccessDesc> access(devices.size());
-    for (std::size_t index = 0; index < devices.size(); ++index) {
-        access[index].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        access[index].location.id   = devices[index];
-        access[index].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+std::optional<HostNumaAllocation> host_numa(int device) {
+    if (!supported(device)) { return std::nullopt; }
+    CUdevice handle = 0;
+    if (cuDeviceGet(&handle, device) != CUDA_SUCCESS) { return std::nullopt; }
+    int numa_supported = 0, node = -1;
+    if (cuDeviceGetAttribute(&numa_supported, kHostNumaVmmAttribute, handle) != CUDA_SUCCESS ||
+        !numa_supported) {
+        return std::nullopt;
     }
-    const DeviceWaitScope waiting("a change of memory access");
-    NINFER_CU_CHECK(cuMemSetAccess(va, bytes, access.data(), access.size()));
+    if (cuDeviceGetAttribute(&node, kHostNumaIdAttribute, handle) != CUDA_SUCCESS || node < 0) {
+        return std::nullopt;
+    }
+    HostNumaAllocation result{node, 0};
+    const CUmemAllocationProp prop = host_numa_allocation_properties(result);
+    std::size_t value = 0;
+    if (cuMemGetAllocationGranularity(&value, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+            CUDA_SUCCESS ||
+        value == 0) {
+        return std::nullopt;
+    }
+    result.granularity = value;
+    return result;
+}
+
+CUmemGenericAllocationHandle create_host_numa(std::size_t bytes,
+                                              const HostNumaAllocation& host) {
+    if (!host.valid()) {
+        throw std::invalid_argument("a host NUMA allocation needs a known node and granularity");
+    }
+    if (!host.accepts(bytes)) {
+        throw std::invalid_argument("a host NUMA allocation must be a nonzero granule multiple");
+    }
+    const CUmemAllocationProp prop = host_numa_allocation_properties(host);
+    CUmemGenericAllocationHandle handle{};
+    NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
+    return handle;
+}
+
+void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices) {
+    set_access_impl(va, bytes, devices, nullptr);
 }
 
 CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
@@ -129,6 +194,23 @@ void map(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
     NINFER_CU_CHECK(cuMemMap(va, bytes, 0, handle, 0));
     try {
         set_access(va, bytes, devices);
+    } catch (...) {
+        (void)vmm::unmap(va, bytes);
+        throw;
+    }
+}
+
+void map_host_numa(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
+                   std::span<const int> devices, const HostNumaAllocation& host) {
+    if (!host.valid()) {
+        throw std::invalid_argument("a host NUMA mapping needs a known node and granularity");
+    }
+    if (!host.accepts(bytes)) {
+        throw std::invalid_argument("a host NUMA mapping must be a nonzero granule multiple");
+    }
+    NINFER_CU_CHECK(cuMemMap(va, bytes, 0, handle, 0));
+    try {
+        set_access_impl(va, bytes, devices, &host);
     } catch (...) {
         (void)vmm::unmap(va, bytes);
         throw;
