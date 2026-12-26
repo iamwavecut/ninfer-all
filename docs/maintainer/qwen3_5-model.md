@@ -351,7 +351,10 @@ releases the physical granules that lie entirely inside loaned pages and the cac
 reservation the free runs cannot cover recalls the lowest loaned pages, the cache first giving back
 the bytes of the granules they need, and a model suspend recalls every loan before it copies the
 live pages. Host and disk prompts default to 4096-token chunks: each chunk needs nearly every expert
-of every layer, so a wider chunk moves the expert bank across the bus fewer times.
+of every layer, so a wider chunk moves the expert bank across the bus fewer times. One request takes
+8192 tokens a chunk where what the planned KV leaves, or `--expert-cache-mib`, holds less than two
+fifths of the experts and the wider workspace leaves room for the context asked for
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#prompt-chunks-with-host-and-disk-experts)).
 
 MTP has its own MoE source and gets every selected expert through the same full delivery path.
 `--mtp-experts-q4` is an explicit exception: its existing load-time Q4/Q6 transcode keeps the MTP
