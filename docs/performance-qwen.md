@@ -542,9 +542,10 @@ GGUFs these nats a token: 1.9471 and 1.9533 (9B), 2.1305 and 2.1261 (4B), 2.2895
 2.6015 and 2.6042 (0.8B). The largest difference of one window is 0.030, 0.010, 0.006 and 0.007.
 Each size named the shape and the colors of a test picture.
 
-Unsloth's IQ4_NL and IQ4_XS files of the 9B (5.24 and 5.08 GiB converted) on the same card with an
-8,192-token context, tok/s. One request reads 4,066 tokens first; four and eight requests answer short
-questions, and their columns count all of them together:
+Unsloth's IQ4_NL and IQ4_XS files of the 9B (5.24 and 5.08 GiB converted) on the RTX 3060 of 8 GB,
+whose memory bus is a third narrower (128 bits, 170 W), with an 8,192-token context, tok/s, December
+26, 2026. One request reads 4,066 tokens first; four and eight requests answer short questions, and
+their columns count all of them together:
 
 | File | No drafts | Three MTP drafts | Four requests, no drafts | Eight requests, no drafts |
 |---|---:|---:|---:|---:|

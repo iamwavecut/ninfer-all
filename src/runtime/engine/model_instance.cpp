@@ -672,7 +672,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     if (!calibrate) {
         try {
             profile = find_device_route_profile(
-                hardware_class, multiprocessors, path, route_catalog, [&](const std::string& line) {
+                hardware_class, multiprocessors, props.memoryBusWidth, path, route_catalog,
+                [&](const std::string& line) {
                     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s",
                                        line.c_str());
                 });
@@ -704,7 +705,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
         }
         // Keys calibration does not measure (the unified/* switches of the other formats) keep
         // the compiled table's routes.
-        const auto compiled = compiled_device_route_profile(hardware_class, multiprocessors);
+        const auto compiled =
+            compiled_device_route_profile(hardware_class, multiprocessors, props.memoryBusWidth);
         profile = compiled ? layer_device_route_profiles(entry.profile, *compiled) : entry.profile;
     }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

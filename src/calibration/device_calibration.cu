@@ -3031,6 +3031,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     cudaDeviceProp properties{};
     CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
     profile.multiprocessors = properties.multiProcessorCount;
+    profile.memory_bus_bits = properties.memoryBusWidth;
     profile.origin          = "calibration";
     Timer timer(options);
     // The families outside a pre-Turing card's catalog (calibration/route_catalog.cpp) steer

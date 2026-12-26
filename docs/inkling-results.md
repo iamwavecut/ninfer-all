@@ -714,6 +714,38 @@ llama.cpp on the CPU (`-ot exps=CPU`); so it prefilled 10,000 tokens at 346 tok/
 18.1 on the RTX 5070, against 724 and 35.6 with its fit, and at 338 and 7.7 on the first RTX 4080
 Super host, against 1,379 and 59.2 with the fit on the second.
 
+#### Drafts with a small expert cache
+
+The drafter takes about 380 MiB that the expert cache holds without it. The fewer experts the cache
+holds, the more those 380 MiB count. Tess 4.5 NVFP4 (3,072 experts, 14.7 GiB), experts in host memory, one
+greedy request of 256 tokens each, the same text with and without drafts, 2026-12-26; the plain run
+has the drafter's 380 MiB in its cache:
+
+| Card | Experts in the cache with drafts | Chat, tok/s | Code | An edit | A table |
+|---|---:|---:|---:|---:|---:|
+| RTX 3060 12 GB | 1,010 (33%) | 23.4 → 29.0 | 21.5 → 26.1 | 20.2 → 29.2 | 23.7 → 32.2 |
+| RTX 3060 12 GB, cache limited | 533 (17%) | 17.0 → 18.2 | 16.4 → 17.5 | 15.7 → 19.7 | 16.9 → 20.0 |
+| RTX 3060 12 GB, cache limited | 329 (11%) | 15.2 → 14.4 | 14.6 → 14.3 | 13.6 → 15.8 | 14.6 → 15.6 |
+| RTX 3060 12 GB, cache limited | 178 (6%) | 13.4 → 12.2 | 12.9 → 11.5 | 12.1 → 13.3 | 12.7 → 12.9 |
+| RTX 3060 8 GB, first run | 179 (6%) | 18.2 → 16.6 | 17.7 → 15.5 | 16.6 → 15.7 | 18.0 → 14.7 |
+| RTX 3060 8 GB, second run | 179 (6%) | 18.3 → 16.2 | 17.7 → 15.6 | 16.6 → 16.0 | 17.6 → 14.7 |
+
+At 178 slots without the drafter as well, the 12 GB card decoded 12.4, 11.9, 11.1 and 11.6 tok/s: with one
+size of cache the drafts gain on edits and tables (13.3 and 12.9) and lose 1.6% and 3.4% on the others.
+So where the Engine sizes the cache and it would hold less than a tenth of the experts beside the
+drafter (the banks it borrows between prompts not counted), a start without `--spec` loads once more
+without the drafter. `--spec dspark` or a cache size of your own (`--expert-cache-mib`) keeps it.
+
+Only Inkling 2 has this rule. On the 12 GB card other families' MTP drafts still gained on average with
+5% of the experts in the cache (the plain run again has the drafter's memory in its cache):
+
+| Model | Experts in the cache with drafts | Chat, tok/s | Code | An edit | A table |
+|---|---:|---:|---:|---:|---:|
+| Gemma 4 26B-A4B Q4_0 | 384 of 3,840 | 35.6 → 33.2 | 35.1 → 36.2 | 32.7 → 42.2 | 30.2 → 35.5 |
+| Gemma 4 26B-A4B Q4_0 | 192 | 30.1 → 27.0 | 29.5 → 29.9 | 26.7 → 35.0 | 25.1 → 30.0 |
+| Qwen4-35B-A3B IQ3_XXS | 1,155 of 11,548 MiB | 31.3 → 42.3 | 30.5 → 39.7 | 23.9 → 49.5 | 29.8 → 46.6 |
+| Qwen4-35B-A3B IQ3_XXS | 577 MiB | 27.4 → 35.1 | 26.1 → 32.8 | 21.1 → 41.8 | 26.2 → 38.5 |
+
 The RTX 5060 also ran with the experts on disk (`--expert-residency disk`, the host's NVMe, the
 artifact evicted from the page cache before each start, which the runs then refill: 5.1 of its 15.6
 GiB were cached during the second essay): it prefilled 2,048 and 10,000 tokens at 617 and 591 tok/s

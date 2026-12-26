@@ -185,7 +185,9 @@ struct SpeculativeOptions {
     // kAutomaticGgufAdaptiveDFlash2Tokens and on an older card with kAutomaticGgufDFlash2Tokens, in
     // other cases with up to kAutomaticDFlash2Tokens. A lookup of kAutomaticLookupNgram tokens runs
     // beside the drafter unless lookup_ngram is set, or alone without the drafter. Others run
-    // without drafts. options() report the backend.
+    // without drafts, and so does Inkling 2 with host or disk experts when the cache beside the
+    // drafter would hold less than one in kAutomaticDraftCacheShare of them (expert_cache_bytes
+    // unset). options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
@@ -199,6 +201,7 @@ struct SpeculativeOptions {
     static constexpr std::size_t kAutomaticDiskDraftMemory     = std::size_t{30} << 30;
     static constexpr std::size_t kAutomaticLatentDiskDraftMemory   = std::size_t{40} << 30;
     static constexpr std::uint32_t kAutomaticHostDraftConcurrency     = 2;
+    static constexpr std::uint32_t kAutomaticDraftCacheShare           = 10;
     static constexpr std::uint32_t kAutomaticNanoDraftConcurrency      = 8;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;

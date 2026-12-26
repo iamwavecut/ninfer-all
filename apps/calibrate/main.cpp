@@ -130,10 +130,13 @@ int main(int argc, char** argv) {
             out.empty() ? ninfer::runtime::default_device_profile_path() : out;
         const ninfer::runtime::DeviceProfileEntry stored =
             ninfer::runtime::upsert_device_route_profile_atomic(path, entry);
-        std::fprintf(stderr, "stored %zu measured keys for %s (%d SMs, route catalog %s) in %s\n",
-                     stored.profile.routes.size(), stored.profile.hardware_class.c_str(),
-                     stored.profile.multiprocessors, stored.calibration->route_catalog.c_str(),
-                     path.string().c_str());
+        std::fprintf(
+            stderr,
+            "stored %zu measured keys for %s (%d SMs, %d-bit memory bus, route catalog %s) in "
+            "%s\n",
+            stored.profile.routes.size(), stored.profile.hardware_class.c_str(),
+            stored.profile.multiprocessors, stored.profile.memory_bus_bits,
+            stored.calibration->route_catalog.c_str(), path.string().c_str());
         if (print) {
             std::fputs(ninfer::runtime::serialize_device_route_profiles({stored}).c_str(), stdout);
         }
