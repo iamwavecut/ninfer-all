@@ -1262,14 +1262,12 @@ public:
     // kAutomaticDraftCacheShare of the experts: without the drafter its memory holds more of them
     // (docs/inkling-results.md#drafts-with-a-small-expert-cache). The banks lent to the cache
     // between prompts are not counted.
-    template <typename Instance>
-    void require_draft_cache(const Instance& instance) const {
+    void require_draft_cache(const ExpertDeliveryMemory& experts) const {
         if (!options.speculative.automatic ||
             options.speculative.backend == SpeculativeBackend::None ||
             options.expert_residency == ExpertResidency::Device || options.expert_cache_bytes) {
             return;
         }
-        const ExpertDeliveryMemory experts = instance.executor->memory().experts;
         if (std::uint64_t{experts.cache_slots} * SpeculativeOptions::kAutomaticDraftCacheShare >=
             experts.experts) {
             return;
@@ -1525,7 +1523,6 @@ public:
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
             require_whole_chunks(*constructed.instance);
-            require_draft_cache(*constructed.instance);
             gemma               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
@@ -1600,7 +1597,7 @@ public:
             require_own_core_concurrency(options, "Inkling 2", kMaximumConcurrency);
             auto constructed    = runtime::construct_inkling2(options, device);
             require_whole_chunks(*constructed.instance);
-            require_draft_cache(*constructed.instance);
+            require_draft_cache(constructed.instance->executor->memory().experts);
             inkling             = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();

@@ -736,6 +736,16 @@ So where the Engine sizes the cache and it would hold less than a tenth of the e
 drafter (the banks it borrows between prompts not counted), a start without `--spec` loads once more
 without the drafter. `--spec dspark` or a cache size of your own (`--expert-cache-mib`) keeps it.
 
+Only Inkling 2 has this rule. On the 12 GB card other families' MTP drafts still gained on average with
+5% of the experts in the cache (the plain run again has the drafter's memory in its cache):
+
+| Model | Experts in the cache with drafts | Chat, tok/s | Code | An edit | A table |
+|---|---:|---:|---:|---:|---:|
+| Gemma 4 26B-A4B Q4_0 | 384 of 3,840 | 35.6 → 33.2 | 35.1 → 36.2 | 32.7 → 42.2 | 30.2 → 35.5 |
+| Gemma 4 26B-A4B Q4_0 | 192 | 30.1 → 27.0 | 29.5 → 29.9 | 26.7 → 35.0 | 25.1 → 30.0 |
+| Qwen4-35B-A3B IQ3_XXS | 1,155 of 11,548 MiB | 31.3 → 42.3 | 30.5 → 39.7 | 23.9 → 49.5 | 29.8 → 46.6 |
+| Qwen4-35B-A3B IQ3_XXS | 577 MiB | 27.4 → 35.1 | 26.1 → 32.8 | 21.1 → 41.8 | 26.2 → 38.5 |
+
 The RTX 5060 also ran with the experts on disk (`--expert-residency disk`, the host's NVMe, the
 artifact evicted from the page cache before each start, which the runs then refill: 5.1 of its 15.6
 GiB were cached during the second essay): it prefilled 2,048 and 10,000 tokens at 617 and 591 tok/s
