@@ -521,7 +521,8 @@ struct ExpertDelivery::Impl {
         if (options.banks < 1 || options.banks > 2) {
             throw std::invalid_argument("expert delivery: one or two layer banks");
         }
-        bool disk = false, held = false; // `held`: some extent lies in host memory
+        // `held`: some extent lies in host memory; `in_memory`: some expert or extent does.
+        bool disk = false, held = false, in_memory = false;
         std::vector<std::uint64_t> largest, largest_tail;
         for (const auto& layer : specs) {
             expert_count += layer.experts.size();
@@ -562,6 +563,7 @@ struct ExpertDelivery::Impl {
                     largest_tail[b] = std::max(largest_tail[b], blob.zero_tail);
                     disk |= !blob.extents.empty();
                     for (const auto& extent : blob.extents) { held |= extent.memory != nullptr; }
+                    in_memory |= held || blob.pinned != nullptr;
                 }
                 for (const auto& alias : layer.aliases) {
                     if (alias.blob >= expert.size() || alias.offset >= expert[alias.blob].bytes) {
@@ -686,8 +688,9 @@ struct ExpertDelivery::Impl {
             artifact_files    = mirror.empty() ? 0 : paths.size();
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
-            // The CPU share computes from the staging that these threads fill.
-            if (options.cpu.products) {
+            // The CPU share computes from the bytes these threads read. Experts in host memory want
+            // every core.
+            if (options.cpu.products && !in_memory) {
                 place = file_pool_place(options.cpu.threads, options.cpu.first_core);
             }
             files = std::make_unique<FileReadPool>(all, place.readers);

@@ -103,7 +103,12 @@ share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-s
 again. With disk experts both therefore stay under one L3 cache where six or more cores share it: the
 default takes at most one thread for each of those cores, and the file threads run on the same cores
 and their second hardware threads. A given `--expert-cpu-threads` keeps its count, and the file
-threads stay beside it when it fits under one cache.
+threads stay beside it when it fits under one cache. Without second hardware threads they may run on
+any core.
+
+The limit does not apply to host experts that partly stay in the files, to several GPUs that have a
+CPU pool each (Mistral 5 Nano, DeepSeek-V4.1), or to a processor whose system does not number the
+cores of a cache side by side. Those keep the default for host experts.
 
 Decode tok/s after about 4,500 and 17,500 tokens, one greedy request without drafts,
 `--expert-cache-mib 2048`, the file in the page cache, 2026-12-26:
@@ -116,13 +121,13 @@ Decode tok/s after about 4,500 and 17,500 tokens, one greedy request without dra
 | | | 4 on each die | 65.2 to 68.2 | 65.4 |
 | | Gemma 4 26B-A4B QAT Q4_0 | 16, the earlier default | 77.8 to 78.4 | 61.0 |
 | | | 8 on one die (default) | 83.5 to 84.6 | 64.0 |
-| EPYC 7443P (4 groups of 6 cores, a quota of 11.5 CPUs), RTX PRO 4000 | Qwen4-35B-A3B UD-IQ4_XS | 10, the earlier default | 48.4 to 49.8 | 46.1 to 46.3 |
+| EPYC 7443P (4 groups of 6 cores, a quota of 11.5 CPUs), RTX PRO 4000 | Qwen4-35B-A3B UD-IQ4_XS | 9, the earlier default | 48.4 to 49.8 | 46.1 to 46.3 |
 | | | 6 in one group (default) | 53.2 to 54.7 | 50.5 |
 | | | 5 in one group | 52.3 to 53.9 | 49.4 |
 | | | 8 | 49.3 to 50.5 | 47.0 |
-| | Gemma 4 26B-A4B QAT Q4_0 | 10, the earlier default | 39.8 to 45.6 | 39.5 |
+| | Gemma 4 26B-A4B QAT Q4_0 | 9, the earlier default | 39.8 to 45.6 | 39.5 |
 | | | 6 in one group (default) | 47.4 to 55.2 | 46.4 |
-| EPYC 7502 (8 groups of 4 cores), Tesla V100 | Qwen4-35B-A3B UD-IQ4_XS | 4 in one group | 32.0 to 32.3 | 31.8 |
+| EPYC 7502 (8 groups of 4 cores, a quota of 30.7 CPUs), Tesla V100 | Qwen4-35B-A3B UD-IQ4_XS | 4 in one group | 32.0 to 32.3 | 31.8 |
 | | | 12 | 37.7 to 38.4 | 37.6 |
 | | | 24 (default) | 38.4 to 38.6 | 38.6 |
 | | Gemma 4 26B-A4B QAT Q4_0 | 4 in one group | 39.9 to 40.9 | 31.3 |

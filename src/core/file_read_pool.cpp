@@ -184,18 +184,10 @@ void FileReadPool::land(const std::function<void(std::size_t)>& landed) {
         --under_way_;
         if (batch.parts.empty()) { return; } // the pool holds no batch without parts
         pool_.finish();
-        // Batches begun at the other width, of a few parts or cut short say nothing. As many
-        // threads read as the batch has parts, at most all of them.
-        if (batch.wide != wide_ || batch.file_parts < kThreads ||
-            batch.failed.load(std::memory_order_relaxed)) {
-            return;
+        // Batches begun at the other width or cut short say nothing.
+        if (batch.wide == wide_ && !batch.failed.load(std::memory_order_relaxed)) {
+            note(batch.bytes, batch.file_parts, batch.busy_ns.load(std::memory_order_relaxed));
         }
-        const std::size_t threads =
-            std::min(batch.file_parts, wide_ ? kThreads + kExtra : kThreads);
-        const double seconds = double(batch.busy_ns.load(std::memory_order_relaxed)) * 1e-9;
-        const bool wide =
-            double(batch.bytes) * double(threads) < (wide_ ? kCached : kDrive) * seconds;
-        if (wide != wide_) { pool_.widen(wide_ = wide); }
     };
     try {
         for (std::size_t i = 0; landed && i < batch.reads.size(); ++i) {
@@ -214,6 +206,15 @@ void FileReadPool::land(const std::function<void(std::size_t)>& landed) {
         throw;
     }
     leave();
+}
+
+void FileReadPool::note(std::size_t bytes, std::size_t reads, std::uint64_t busy_ns) {
+    if (reads < kThreads) { return; } // a few say nothing
+    // As many threads read as there are reads, at most all of them.
+    const std::size_t threads = std::min(reads, wide_ ? kThreads + kExtra : kThreads);
+    const bool wide =
+        double(bytes) * double(threads) < (wide_ ? kCached : kDrive) * double(busy_ns) * 1e-9;
+    if (wide != wide_) { pool_.widen(wide_ = wide); }
 }
 
 void FileReadPool::drop() noexcept {

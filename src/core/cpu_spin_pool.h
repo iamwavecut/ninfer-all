@@ -125,7 +125,7 @@ inline constexpr std::uint32_t kQuotaPoolThreads = 24;
 // another only through the link between them. With the experts in the page cache Qwen4-35B-A3B
 // decoded 67-70 tokens per second with 16 threads on a Ryzen 9 9950X (two dies of 8 cores, an RTX
 // 5080), 87-90 with 8 on one die and 65-68 with 4 on each; on an EPYC 7443P (groups of 6 cores, a
-// quota of 11.5 CPUs, an RTX PRO 4000) 46-49 with 10 threads and 50-55 with 6 in one group. On an
+// quota of 11.5 CPUs, an RTX PRO 4000) 46-49 with 9 threads and 50-55 with 6 in one group. On an
 // EPYC 7502 (groups of 4, a Tesla V100) 4 threads were too few: 32 against 38 with 12 to 24. The
 // sockets of two Xeon E5-2673 v4 made no difference, but for the one farther from the GPU and the
 // file's pages, which decoded 36 instead of 45.
@@ -137,11 +137,12 @@ struct FilePoolPlace {
 // The place of `threads` workers on the physical cores from `first` on. 0: by default
 // pool_cpu_count(devices), and where the processor has several caches alike, at most the cores
 // under one, if those are kCacheCores or more. The readers keep to the cache whose cores hold every
-// worker.
+// worker, if it has as many CPUs for them.
 inline constexpr std::uint32_t kCacheCores = 6;
 [[nodiscard]] FilePoolPlace file_pool_place(std::uint32_t threads, std::uint32_t first = 0,
                                             std::uint32_t devices = 1);
-// The same for the `caches` of physical_core_cpus() and a default of `most` threads.
+// The same for the `caches` of physical_core_cpus(), with the CPUs the process may use, and a
+// default of `most` threads.
 [[nodiscard]] FilePoolPlace file_pool_place(std::span<const CoreCache> caches, std::uint32_t most,
                                             std::uint32_t threads, std::uint32_t first);
 

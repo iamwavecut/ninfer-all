@@ -264,21 +264,23 @@ std::vector<int> physical_core_cpus() {
 }
 
 FilePoolPlace file_pool_place(std::uint32_t threads, std::uint32_t first, std::uint32_t devices) {
-    const auto cores = physical_core_cpus();
-    std::vector<CoreCache> caches;
-    for (const int cpu : cores) { caches.push_back(core_cache(cpu)); }
-    FilePoolPlace place = file_pool_place(caches, pool_cpu_count(devices), threads, first);
 #ifdef __linux__
     const std::vector<int> allowed = allowed_cpus();
-    std::erase_if(place.readers,
-                  [&](int cpu) { return !std::ranges::binary_search(allowed, cpu); });
+    const auto forbidden = [&](int cpu) { return !std::ranges::binary_search(allowed, cpu); };
 #elif defined(_WIN32)
     const GROUP_AFFINITY allowed = allowed_group();
-    std::erase_if(place.readers, [&](int cpu) {
+    const auto forbidden         = [&](int cpu) {
         return allowed.Group != WORD(cpu / 64) || (allowed.Mask >> (cpu % 64) & 1) == 0;
-    });
+    };
+#else
+    const auto forbidden = [](int) { return false; };
 #endif
-    return place;
+    std::vector<CoreCache> caches;
+    for (const int cpu : physical_core_cpus()) {
+        caches.push_back(core_cache(cpu));
+        std::erase_if(caches.back().cpus, forbidden);
+    }
+    return file_pool_place(caches, pool_cpu_count(devices), threads, first);
 }
 
 FilePoolPlace file_pool_place(std::span<const CoreCache> caches, std::uint32_t most,
@@ -299,7 +301,10 @@ FilePoolPlace file_pool_place(std::span<const CoreCache> caches, std::uint32_t m
     if (threads == 0 && under >= kCacheCores) {
         place.threads = std::min(most, std::uint32_t(under));
     }
-    if (place.threads <= under) { place.readers = own.cpus; }
+    // The workers spin, so the readers need as many CPUs besides theirs.
+    if (place.threads <= under && 2 * std::size_t(place.threads) <= own.cpus.size()) {
+        place.readers = own.cpus;
+    }
     return place;
 }
 

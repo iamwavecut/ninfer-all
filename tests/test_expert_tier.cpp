@@ -677,6 +677,11 @@ void pool() {
         require(place(fours, 0, 0) == Place{14, {}} && place(dies, 0, 3) == Place{14, {}} &&
                     place(fours, 4, 0) == Place{4, die(0, 4).cpus},
                 "fewer cores than kCacheCores do not bound the default");
+        // Without second hardware threads the spinning workers leave the readers no CPU there.
+        const std::vector<int> low{0, 1, 2, 3, 4, 5, 6, 7}, high{8, 9, 10, 11, 12, 13, 14, 15};
+        const auto single = of({CoreCache{0, low}, CoreCache{0, high}}, 8);
+        require(place(single, 0, 0) == Place{8, {}} && place(single, 4, 0) == Place{4, low},
+                "readers beside spinning workers");
         // One cache for each of two sockets, for all, unlike caches and none known.
         for (const auto& caches :
              {of({cache(0, 0, 8), cache(1, 8, 8)}, 8), of({die(0, 16)}, 16),

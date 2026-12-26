@@ -11,9 +11,9 @@
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
 #include "core/expert_split.h"
+#include "core/file_read_pool.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
-#include "core/read_pool.h"
 #include "models/qwen4_exp/expert_files.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
@@ -45,8 +45,6 @@ constexpr std::uint64_t kTail = 256;
 constexpr std::uint64_t kAlign = 256;
 // Disk experts with direct reads: each rank's window, at least its largest projection's covers.
 constexpr std::uint64_t kMissWindowBytes = 64ULL << 20;
-// Reads in flight at once on the read pool.
-constexpr std::size_t kReadThreads = 8;
 constexpr int kRanges          = int(std::tuple_size_v<ExpertCache::Ranges>);
 
 constexpr std::int64_t kKeepAliveNs = std::chrono::nanoseconds(kMissKeepAlive).count();
@@ -327,7 +325,8 @@ struct ExpertMisses::Impl {
 
     std::unique_ptr<ExpertReader> own_reader;
     const ExpertReader* reader = nullptr;
-    std::unique_ptr<ReadPool> read_pool; // wide calls' reads, and all without CPU workers
+    // Reads of wide calls, of a drive's experts, and all without CPU workers.
+    std::unique_ptr<FileReadPool> read_pool;
     std::vector<FileRead> file_reads;
     std::vector<FileCopy> file_copies;
     // The layer's experts the request put into cache slots whose bytes are still to be read; with
@@ -585,21 +584,25 @@ struct ExpertMisses::Impl {
         if (!direct) {
             for (auto& rank : ranks) { rank.window.reset(); }
         }
+        FilePoolPlace place;
         if (cpu) {
             // By default one thread per physical core, this service's included; pinned, since the
             // products read the experts at memory speed and a core's two threads share its loads.
-            // With disk experts the pool also reads the files.
+            // With every expert on disk they compute from bytes just read.
             const auto devices = std::uint32_t(ranks.size());
-            const std::uint32_t threads =
-                disk ? file_pool_place(options.cpu_threads, 0, devices).threads
-                : options.cpu_threads != 0 ? options.cpu_threads
-                                           : pool_cpu_count(devices);
-            pool        = std::make_unique<CpuSpinPool>(threads, true);
+            if (disk && !partly_pinned) {
+                place = file_pool_place(options.cpu_threads, 0, devices);
+            } else {
+                place.threads =
+                    options.cpu_threads != 0 ? options.cpu_threads : pool_cpu_count(devices);
+            }
+            pool        = std::make_unique<CpuSpinPool>(place.threads, true);
             backend     = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
             cpu_threads = pool->threads();
         }
-        if (disk && (!cpu || max_rounds > 0)) {
-            read_pool = std::make_unique<ReadPool>(kReadThreads, "expert misses");
+        if (disk) {
+            read_pool = std::make_unique<FileReadPool>(
+                expert_read_files(paths, options.disk.mirror), std::move(place.readers));
         }
         service = std::thread([this] { serve(); });
     }
@@ -710,20 +713,31 @@ struct ExpertMisses::Impl {
         }
     }
 
-    // Runs the planned reads, several at once: a narrow call's on the CPU workers, which spin while
-    // requests come; a wide call's, which overlap the workers' products, on the read pool. A failed
-    // read leaves the request's admissions out of the cache.
+    // Runs the planned reads, several at once. The CPU workers, which spin while requests come,
+    // copy a narrow call's from the page cache. The read pool takes those of a drive, which wants
+    // more requests than there may be workers, and a wide call's, which overlap the workers'
+    // products. A failed read leaves the request's admissions out of the cache.
     void read_files(std::uint32_t layer, Rank& rank, bool wide = false) {
         if (file_reads.empty()) { return; }
         const auto started = now_ns();
-        if (pool && !wide) { cut_evenly(file_reads, pool->threads()); }
-        auto read = [this](std::size_t i) { reader->run(file_reads[i]); };
         try {
-            if (pool && !wide) {
+            if (pool && !wide && !read_pool->from_drive()) {
+                cut_evenly(file_reads, pool->threads());
+                std::atomic<std::uint64_t> busy{0};
+                std::atomic<std::size_t> bytes{0}, reads{0}; // of the files
                 cpu_until.store(now_ns() + kCpuSpinNs, std::memory_order_relaxed);
-                pool->run(file_reads.size(), read);
+                pool->run(file_reads.size(), [&](std::size_t i) {
+                    const FileRead& read = file_reads[i];
+                    const auto begun     = now_ns();
+                    reader->run(read);
+                    if (read.source != nullptr) { return; }
+                    busy.fetch_add(std::uint64_t(now_ns() - begun), std::memory_order_relaxed);
+                    bytes.fetch_add(read.destination.size(), std::memory_order_relaxed);
+                    reads.fetch_add(1, std::memory_order_relaxed);
+                });
+                read_pool->note(bytes.load(), reads.load(), busy.load());
             } else {
-                read_pool->run(file_reads.size(), read);
+                read_pool->read(file_reads);
             }
         } catch (...) {
             if (!file_admissions.empty()) {

@@ -53,6 +53,13 @@ public:
     // Ends every batch under way; reads not begun are left out.
     void drop() noexcept;
 
+    // Whether the last batches came from a drive rather than the page cache.
+    [[nodiscard]] bool from_drive() const noexcept { return wide_; }
+
+    // Learns that from `reads` reads of `bytes` in all by other threads, which took `busy_ns` of
+    // their time.
+    void note(std::size_t bytes, std::size_t reads, std::uint64_t busy_ns);
+
 private:
     struct File;
     struct Part {
