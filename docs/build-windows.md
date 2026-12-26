@@ -39,7 +39,8 @@ CUDA 13.4 on an RTX 5070 Ti, and `89` builds with CUDA 13.4 on RTX 4090s
   [HTTPS media URLs](https://iamwavecut.github.io/ninfer-all/docs/media.html#trusted-certificates), from the release archive that
   `scripts\build-native.bat configure` and `scripts\build.ps1` fetch into
   `third_party\media-sources`;
-- the Microsoft Visual C++ runtime to run the executables, and a `.ninfer` artifact.
+- a `.ninfer` artifact. A PC other than the build machine also needs the Microsoft Visual C++
+  runtime, which release packages include.
 
 Configure stops on an MSVC older than 19.44: cl 19.38 (Visual Studio 17.8) computes the overflow
 flag of `core::wide_add` wrongly at `/O2` when its inputs are constants, so `ninfer_wide_math_test`
