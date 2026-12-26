@@ -152,8 +152,10 @@ private:
 // Program whose layers take a chunk in pieces (Program::prefill_batch_capacity below its chunk)
 // computes the same bits however many pieces a step holds: a wide step brings the experts of host
 // memory or files in once for all of them, a short one returns sooner to the boundary where a
-// cancellation or a new request is seen. A step grows while the last one's rate keeps it within
-// kStepTimeNs, so a card whose arithmetic takes longer than the experts' copies keeps short steps.
+// cancellation or a new request is seen. A step's time is that of the experts, F, and of its n
+// pieces, n P; the last two steps of different widths give both. The next step holds as many pieces
+// as fit kStepTimeNs, or, where the experts alone take most of that, as many as at most double the
+// time of the experts: fewer would bring them in again for little.
 class PromptStepPacing {
 public:
     static constexpr double kStepTimeNs = 6e9;
@@ -161,26 +163,46 @@ public:
     PromptStepPacing() = default;
 
     PromptStepPacing(std::uint32_t piece, std::uint32_t chunk) noexcept
-        : piece_(piece != 0 && piece < chunk ? piece : 0), pieces_(2) {}
+        : piece_(piece != 0 && piece < chunk ? piece : 0) {}
 
     // The tokens the next step may take, or 0 for the planned step.
     [[nodiscard]] std::uint32_t step_cap(std::uint32_t planned) const noexcept {
-        return piece_ != 0 && planned / piece_ >= pieces_ && planned != pieces_ * piece_
-                   ? pieces_ * piece_
-                   : 0;
+        return piece_ != 0 && planned > pieces_ * piece_ ? pieces_ * piece_ : 0;
     }
 
-    // Folds in one finished step of `tokens`. A step short of a piece says little of a whole one.
+    // `cap` tokens at most, cut to whole pieces where it holds one: the pieces of the steps behind
+    // it then end where they would have.
+    [[nodiscard]] std::uint32_t whole_pieces(std::uint32_t cap) const noexcept {
+        return piece_ != 0 && cap > piece_ ? cap - cap % piece_ : cap;
+    }
+
+    // Folds in one finished step of `tokens`; one that is not whole pieces says little of them.
     void step_done(std::uint64_t tokens, std::uint64_t elapsed_ns) noexcept {
-        if (piece_ == 0 || tokens < piece_ || elapsed_ns == 0) { return; }
-        const double fits = kStepTimeNs * static_cast<double>(tokens) /
-                            static_cast<double>(elapsed_ns) / static_cast<double>(piece_);
-        pieces_           = static_cast<std::uint32_t>(std::clamp(fits, 1.0, 1024.0));
+        if (piece_ == 0 || tokens == 0 || tokens % piece_ != 0 || elapsed_ns == 0) { return; }
+        const Step step{static_cast<double>(tokens / piece_), static_cast<double>(elapsed_ns)};
+        if (step.pieces != last_.pieces) { before_ = last_; }
+        last_ = step;
+        // F is not negative, so a piece takes the step's share of it at most.
+        double piece_ns = step.ns / step.pieces;
+        if (before_.pieces != 0.0) {
+            piece_ns = std::clamp((step.ns - before_.ns) / (step.pieces - before_.pieces),
+                                  piece_ns / 1024.0, piece_ns);
+        }
+        const double experts_ns = step.ns - step.pieces * piece_ns;
+        const double room_ns    = std::max(kStepTimeNs - experts_ns, experts_ns);
+        pieces_ = static_cast<std::uint32_t>(std::clamp(room_ns / piece_ns, 1.0, 1024.0));
     }
 
 private:
+    struct Step {
+        double pieces = 0.0;
+        double ns     = 0.0;
+    };
+
     std::uint32_t piece_  = 0;
-    std::uint32_t pieces_ = 0;
+    std::uint32_t pieces_ = 2;
+    Step last_;   // the latest step
+    Step before_; // the latest of another width
 };
 
 } // namespace ninfer::runtime

@@ -107,8 +107,7 @@ public:
           structured_output_(options.structured_output), max_concurrency_(options.max_concurrency),
           thorough_admission_search_(options.context_cache.thorough_admission_search),
           branch_anchors_(options.context_cache.enabled && options.context_cache.branch_anchors),
-          endpoint_anchors_(options.context_cache.enabled &&
-                            options.context_cache.endpoint_anchors),
+          endpoint_anchors_(options.context_cache.enabled && options.context_cache.endpoint_anchors),
           recover_invariant_failures_(options.recover_invariant_failures),
           kv_lease_growth_(options.context_cache.kv_lease_growth.value_or(false)),
           parking_(kv_lease_growth_),
@@ -119,8 +118,8 @@ public:
           // The Program's step, which may differ from the requested chunk: pacing and the
           // charges of cut steps use the unit the service projection counts.
           prefill_chunk_(std::max<std::uint32_t>(instance.program->prefill_chunk(), 1)),
-          pacing_(options.prefill_stall_budget_ms,
-                  options.prefill_stall_round_budget.value_or(false), context_cost),
+          pacing_(options.prefill_stall_budget_ms, options.prefill_stall_round_budget.value_or(false),
+                  context_cost),
           step_pacing_(instance.program->prefill_batch_capacity(), prefill_chunk_),
           resources_(make_resource_manager(options, std::move(context_cost))),
           suspend_options_(options.suspend) {
@@ -2732,7 +2731,7 @@ private:
         const std::uint64_t step_prefix = prompt_position(lane);
         const std::uint32_t planned     = std::min(prefill_chunk_, remaining_prompt(lane));
         const std::uint32_t overlap     = instance_.program->prefill_overlap();
-        const std::uint32_t stall_cap   = paced_prefill_cap(lane);
+        const std::uint32_t stall_cap   = step_pacing_.whole_pieces(paced_prefill_cap(lane));
         const std::uint32_t step_cap =
             stall_cap == 0 && overlap <= 1 ? step_pacing_.step_cap(planned) : stall_cap;
         PrefillProceed proceed;

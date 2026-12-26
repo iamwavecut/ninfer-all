@@ -536,10 +536,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
     const auto chunk = static_cast<std::int32_t>(chunk_u32);
     // What a layer takes of the chunk in one call.
-    const std::int32_t piece = parameters.text.prompt_piece() != 0
-                                   ? std::min(chunk, parameters.text.prompt_piece())
-                                   : chunk;
-    const auto drafts        = static_cast<std::int32_t>(plan.draft_window);
+    const auto piece  = plan.prompt_piece != 0 ? dimension(plan.prompt_piece) : chunk;
+    const auto drafts = static_cast<std::int32_t>(plan.draft_window);
     // The masked drafter's widest proposal (a copy round of several rows runs it at its width).
     const auto proposal_drafts = static_cast<std::int32_t>(
         masked_proposal_window(plan.draft_window, plan.ngram_draft_window, plan.max_concurrency));
@@ -1816,6 +1814,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         "resolved Paged KV capacity exceeds int32"));
     impl->max_concurrency     = inputs.max_concurrency;
     impl->prefill_chunk       = inputs.prefill_chunk;
+    impl->prompt_piece         = inputs.prompt_piece;
     impl->fast_prefill_kernel = inputs.fast_prefill_kernel;
     impl->invariant_attention = inputs.invariant_attention;
     impl->draft_window        = inputs.draft_window;
@@ -2206,22 +2205,38 @@ std::optional<GraphPrice> graph_price(const DeviceContext& device) {
 
 // Every chunk but a prompt's last one has the effective width, so it is chosen near the request
 // where the prompt-attention grid of this device leaves the least of a last wave idle.
-// NINFER_PREFILL_ALIGN=0 keeps the requested chunk.
-std::uint32_t effective_prefill_chunk(const execution::Parameters& parameters,
-                                      const EngineOptions& options) {
-    const std::uint32_t requested = std::min(options.prefill_chunk, options.max_context);
+// NINFER_PREFILL_ALIGN=0 keeps the requested chunk. Where a layer takes a wider chunk piece by
+// piece (TextParameters::prompt_piece), the piece has that width and the chunk is the nearest whole
+// number of pieces, so steps of any number of them make the same calls.
+struct PromptChunk {
+    std::uint32_t columns = 0;
+    std::uint32_t piece   = 0; // SequencePlanImpl::prompt_piece
+};
+
+PromptChunk effective_prefill_chunk(const execution::Parameters& parameters,
+                                    const EngineOptions& options) {
     static const bool align = [] {
         const char* value = std::getenv("NINFER_PREFILL_ALIGN");
         return value == nullptr || value[0] != '0';
     }();
-    if (!align) { return requested; }
-    const auto& attention         = *parameters.model.config().text.attention;
-    const auto aligned            = static_cast<std::uint32_t>(ops::causal_softmax_attention_prompt_aligned_chunk(
-        {static_cast<std::int32_t>(attention.head_dim),
-         static_cast<std::int32_t>(attention.num_attention_heads),
-         static_cast<std::int32_t>(attention.num_key_value_heads)},
-        options.kv_cache, options.fast_prefill_kernel, static_cast<std::int32_t>(requested)));
-    return std::min(aligned, options.max_context);
+    const auto aligned = [&](std::uint32_t columns) {
+        if (!align) { return columns; }
+        const auto& attention = *parameters.model.config().text.attention;
+        return std::min(
+            static_cast<std::uint32_t>(ops::causal_softmax_attention_prompt_aligned_chunk(
+                {static_cast<std::int32_t>(attention.head_dim),
+                 static_cast<std::int32_t>(attention.num_attention_heads),
+                 static_cast<std::int32_t>(attention.num_key_value_heads)},
+                options.kv_cache, options.fast_prefill_kernel, static_cast<std::int32_t>(columns))),
+            options.max_context);
+    };
+    const std::uint32_t requested = std::min(options.prefill_chunk, options.max_context);
+    const auto nominal            = static_cast<std::uint32_t>(parameters.text.prompt_piece());
+    if (nominal == 0 || requested <= nominal) { return {aligned(requested)}; }
+    const std::uint32_t piece = aligned(nominal);
+    const std::uint32_t pieces =
+        std::min((requested + piece / 2U) / piece, options.max_context / piece);
+    return pieces > 1 ? PromptChunk{pieces * piece, piece} : PromptChunk{piece};
 }
 
 std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
@@ -2231,11 +2246,13 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     validate_target_options(parameters, device, requested);
     EngineOptions options = requested;
     if (without_drafts) { options.speculative = {}; }
+    const PromptChunk chunk = effective_prefill_chunk(parameters, options);
     SequencePlanningInputs inputs{
         .parameters                 = &parameters,
         .capacity                   = options.max_context,
         .max_concurrency            = options.max_concurrency,
-        .prefill_chunk              = effective_prefill_chunk(parameters, options),
+        .prefill_chunk              = chunk.columns,
+        .prompt_piece               = chunk.piece,
         .fast_prefill_kernel        = options.fast_prefill_kernel,
         .invariant_attention        = options.invariant_attention,
         .draft_window               = options.speculative.draft_tokens,

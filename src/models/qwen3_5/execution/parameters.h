@@ -218,10 +218,11 @@ struct TextParameters {
     [[nodiscard]] bool split_execution() const noexcept { return rank_count > 1; }
     [[nodiscard]] bool tensor_parallel() const noexcept { return !rank_layers.empty(); }
 
-    // The most columns a layer of a prompt chunk takes in one call where its routed experts come
-    // from host memory or files, 0 where it takes the chunk whole. A wider chunk then brings each
-    // layer's experts in once for all its pieces (TextContext::run_stage_layers), while a layer's
-    // scratch and results stay those of a chunk of this width.
+    // About how many columns a layer of a prompt chunk takes in one call where its routed experts
+    // come from host memory or files (SequencePlanImpl::prompt_piece aligns them), 0 where it takes
+    // the chunk whole. A wider chunk then brings each layer's experts in once for all its pieces
+    // (TextContext::run_stage_layers), while a layer's scratch and results stay those of a chunk of
+    // one piece.
     [[nodiscard]] std::int32_t prompt_piece() const noexcept {
         const bool delivered =
             std::any_of(layers.begin(), layers.end(), [](const BlockParameters& block) {

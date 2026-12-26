@@ -354,11 +354,14 @@ live pages. Host and disk prompts default to 4096-token chunks: each chunk needs
 of every layer, so a wider chunk moves the expert bank across the bus fewer times. A chunk above
 4096 tokens runs each layer in pieces of 4096 while that layer's experts are on the device
 (`TextParameters::prompt_piece`, `TextContext::prompt_pieces`): the first piece brings them in for
-the whole chunk, the workspace of the layers' calls stays that of one piece, and the text is that of
-4096-token chunks. So one request on one device takes chunks of 16384 where the context asked for
-still fits, and the Engine cuts its steps to the pieces that run in about six seconds
-(`PromptStepPacing`), which bounds how long a cancellation waits. A pass that several prompts or
-branches share stays within one piece
+the whole chunk and the workspace of the layers' calls stays that of one piece. Pieces end every
+4096 tokens from the prompt's first step on, whatever cuts a step, and the history snapshots of
+4096-token chunks are taken at those ends inside the pass (`settle_flexible_taps`), so neither the
+text nor what a later turn resumes from depends on the width of the steps. One request on one device
+takes chunks of 16384 where the context asked for and the banks of whole layers still fit. Its steps
+hold the pieces that run in about six seconds, or, where the experts' copies or reads alone take
+most of that, as many as at most double their time (`PromptStepPacing`): a cancellation waits for one
+step. A pass that several prompts or branches share stays within one piece
 ([measurements](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#prompt-chunks-with-host-and-disk-experts)).
 
 MTP has its own MoE source and gets every selected expert through the same full delivery path.

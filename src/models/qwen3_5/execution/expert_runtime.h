@@ -85,6 +85,16 @@ public:
         return verify || route_bias_prompts_ ? route_bias_ : 0.0F;
     }
 
+    // The most columns a layer takes of a prompt chunk in one call, 0 for the whole chunk
+    // (SequencePlanImpl::prompt_piece): the pieces of a wider chunk share the experts one delivery
+    // brought in.
+    void set_prompt_piece(std::int32_t columns) noexcept { prompt_piece_ = columns; }
+
+    [[nodiscard]] std::int32_t prompt_piece() const noexcept { return prompt_piece_; }
+
+    // The bytes of the widest layer's experts, which a bank of a whole layer holds.
+    [[nodiscard]] static std::uint64_t layer_bytes(const Model& model);
+
 private:
     struct Handle { std::size_t rank, local; };
     std::vector<Handle> handles_;
@@ -95,6 +105,7 @@ private:
     bool elastic_ = false;
     float route_bias_        = 0.0F;
     bool route_bias_prompts_ = false;
+    std::int32_t prompt_piece_ = 0;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

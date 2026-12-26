@@ -326,10 +326,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       continuation_capacity(normalized_private_capacity(plan.context_cache)),
       shared_prefix_capacity(plan.context_cache.max_shared_prefixes.value_or(0)),
       prefill_chunk(plan.prefill_chunk),
-      shared_pass_columns(parameters.text.prompt_piece() == 0
-                              ? plan.prefill_chunk
-                              : std::min(plan.prefill_chunk, static_cast<std::uint32_t>(
-                                                                 parameters.text.prompt_piece()))),
+      shared_pass_columns(plan.prompt_piece != 0 ? plan.prompt_piece : plan.prefill_chunk),
       fast_prefill_kernel(plan.fast_prefill_kernel), draft_window(plan.draft_window),
       lookup_ngram(plan.lookup_ngram), mtp_policy(plan.mtp_policy),
       ngram_draft_window(plan.ngram_draft_window), ngram_min_match(plan.ngram_min_match),
@@ -496,7 +493,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
                 page_bytes += static_cast<std::size_t>(pool.plane(plane).nb[3]);
             }
-            const std::uint32_t tokens = std::max<std::uint32_t>(8192, 2 * prefill_chunk);
+            const std::uint32_t tokens = std::max<std::uint32_t>(8192, 2 * shared_pass_columns);
             std::uint64_t pages = (tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
             if (page_bytes != 0) { pages += (kv_arena->window_capacity_bytes() + page_bytes - 1) / page_bytes; }
             return static_cast<std::uint32_t>(std::min<std::uint64_t>(pages, pool.capacity_pages()));

@@ -182,7 +182,7 @@ A broken internal invariant in the Engine worker fails the active and materializ
 
 `--prefill-chunk N` · **Default** `1024`; `4096` for native MoE experts in host memory or files, `16384` for one request of them on one GPU ([measurements](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#prompt-chunks-with-host-and-disk-experts)); up to `4096` for one sequence of Qwen4 or Qwen3.8-Flash-Next with every expert and the KV on one GPU and room for it ([prompt steps](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-steps-of-one-sequence)); `2048` for Qwen3.8-Flash-Next with `--tensor-parallel` when every device has room ([prompt pieces](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)); `2048` for DeepSeek-V4.1, which takes at most `4096` and a narrower chunk where the card lacks room ([its prompt chunks](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)); `2048` for Gemma 4, Flint, Inkling 2 and Hy4-Flash, whatever the option says, and for Muse Glimmer, which takes 512 to 4096, each narrower where the card lacks room; `8192` for Mistral 5 Nano with device, host or disk experts, at most the context and halved down to `256` where the card lacks room ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution))
 
-Text-prefill chunk; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+Text-prefill chunk; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). With native MoE experts in host memory or files on one GPU, a chunk above 4096 is a whole number of pieces of that width.
 
 #### `--prefill-tail`
 
@@ -1149,9 +1149,7 @@ Hybrid: new prefill state snapshots per request (`0..64`).
 
 `--cache-tap-ladder N` · **Default** `max(4096, 2 * prefill-chunk)`
 
-Hybrid: history-snapshot ladder base G; flexible taps at `prompt − G·2^k`. With an automatic
-prompt chunk the default is 4096, and G is never below the chunk the engine chose: snapshots land on
-chunk boundaries.
+Hybrid: history-snapshot ladder base G; flexible taps at `prompt − G·2^k`.
 
 #### `--cache-tap-min-gap`
 

@@ -970,8 +970,9 @@ public:
     const std::uint32_t continuation_capacity;
     const std::uint32_t shared_prefix_capacity;
     const std::uint32_t prefill_chunk;
-    // The most columns of a pass that several prompts or branches share: their blocks run in one
-    // call of each layer.
+    // What a layer takes of a prompt chunk in one call, the chunk or one of its pieces
+    // (SequencePlanImpl::prompt_piece): the most columns of a pass that several prompts or branches
+    // share, and the spacing of the frontiers that flexible taps settle on.
     const std::uint32_t shared_pass_columns;
     const bool fast_prefill_kernel;
     const std::uint32_t draft_window;
@@ -1558,6 +1559,10 @@ private:
     void hybrid_in_pass_keep(SequenceState& sequence, const HybridPendingTap& tap);
     void hybrid_in_pass_release(const HybridPendingTap& tap) noexcept;
     // Realizes the planned taps a completed prefill chunk reached.
+    // Before a step of up to `tokens` tokens from `cursor` that may hold several pieces: settles
+    // the flexible taps a prompt of one piece a step realizes inside it (settle_flexible_taps).
+    void hybrid_settle_taps(const SequenceState& sequence, std::uint32_t cursor,
+                            std::uint32_t tokens, std::uint32_t prompt_tokens);
     void hybrid_after_prefill_chunk(SequenceState& sequence, std::uint32_t cursor,
                                     std::uint32_t prompt_tokens);
     // Publishes pending taps whose blocks are committed; a finishing lane hands its own last

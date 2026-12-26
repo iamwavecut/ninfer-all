@@ -90,6 +90,18 @@ std::vector<std::size_t> NativeExpertRuntime::widths(const Model& model) {
     return out;
 }
 
+std::uint64_t NativeExpertRuntime::layer_bytes(const Model& model) {
+    std::uint64_t widest = 0;
+    for (const auto& layer : model.expert_sources().layers) {
+        std::uint64_t bytes = 0;
+        for (const auto& expert : layer.delivery.experts) {
+            for (const auto& blob : expert) { bytes = expert_add(bytes, blob.bytes); }
+        }
+        widest = std::max(widest, bytes);
+    }
+    return widest;
+}
+
 void NativeExpertRuntime::prime() {
     std::vector<ExpertRouteCounts> by_rank(ranks_.size());
     if (profile_.counts) {

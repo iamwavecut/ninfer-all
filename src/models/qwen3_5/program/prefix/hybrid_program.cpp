@@ -147,10 +147,9 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     config.host_blocks           = slabs != 0;
     config.cost                  = hybrid_cost_;
     config.cost.chunk_tokens     = prefill_chunk;
-    // The options were settled before the chunk was: a rung finer than a chunk shares its boundary.
     const pc::TapPlannerConfig taps{
         .max_new_taps   = *options.max_new_taps,
-        .ladder_tokens  = std::max(*options.tap_ladder_tokens, prefill_chunk),
+        .ladder_tokens  = *options.tap_ladder_tokens,
         .min_gap_tokens = *options.tap_min_gap_tokens,
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
@@ -1615,13 +1614,24 @@ void ProgramImpl::hybrid_hold_drop(HybridLaneState& lane) noexcept {
     lane.hold.reset();
 }
 
+void ProgramImpl::hybrid_settle_taps(const SequenceState& sequence, std::uint32_t cursor,
+                                     std::uint32_t tokens, std::uint32_t prompt_tokens) {
+    if (!hybrid_ || sequence.lane >= max_concurrency) { return; }
+    HybridLaneState& lane = hybrid_lanes_[sequence.lane];
+    if (!lane.active || !lane.publish) { return; }
+    pc::settle_flexible_taps(lane.taps, lane.next_tap,
+                             {.origin = cursor, .width = shared_pass_columns}, cursor,
+                             cursor + tokens, prompt_tokens, lane.last_capture, lane.exclusions);
+}
+
 void ProgramImpl::hybrid_after_prefill_chunk(SequenceState& sequence, std::uint32_t cursor,
                                              std::uint32_t prompt_tokens) {
     if (!hybrid_ || sequence.lane >= max_concurrency) { return; }
     HybridLaneState& lane = hybrid_lanes_[sequence.lane];
     if (!lane.active || !lane.publish || cursor >= prompt_tokens) { return; }
-    // The next chunk reaches the prompt end, so a flexible tap inside it is realized here.
-    const bool final_chunk_next = prompt_tokens - cursor <= prefill_chunk;
+    // The next chunk, or a wide chunk's next piece (settle_flexible_taps), reaches the prompt end,
+    // so a flexible tap inside it is realized here.
+    const bool final_chunk_next = prompt_tokens - cursor <= shared_pass_columns;
     bool exact                  = false;
     bool flexible               = false;
     bool boundary               = false;

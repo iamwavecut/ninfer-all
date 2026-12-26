@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/expert_read_ahead.h"
+#include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/linear.h"
@@ -12,6 +13,7 @@
 #include "core/graph_branch.h"
 #include "core/nvtx.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "runtime/prefix_cache/tap_planner.h"
 #include "models/qwen3_5/execution/visual_scatter.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_control.h"
@@ -279,7 +281,7 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
     : ctx_(ctx), parameters_(weights), config_(weights.model.config().text), work_(work), kv_(kv),
       mtp_kv_(mtp_kv), state_(state), io_(io), prefill_hidden_(prefill_hidden),
       prefill_chunk_(prefill_chunk), text_kv_base_(text_kv_base), batch_text_kv_(batch_text_kv),
-      batch_mtp_kv_(batch_mtp_kv) {
+      batch_mtp_kv_(batch_mtp_kv), chunk_begin_(text_kv_base), piece_origin_(text_kv_base) {
     if (prefill_chunk_ == 0 ||
         prefill_chunk_ > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("TextContext effective prefill chunk must fit positive int32");
@@ -2697,13 +2699,21 @@ GdnReplayRecordLayer TextContext::replay_layer(std::uint32_t layer, std::int32_t
                                                         batch, width);
 }
 
+std::int32_t TextContext::piece_columns(std::int32_t column, std::int32_t columns) const {
+    const auto width =
+        static_cast<std::uint32_t>(experts_ != nullptr ? experts_->prompt_piece() : 0);
+    if (width == 0) { return columns - column; }
+    const std::uint32_t begin = chunk_begin_ + static_cast<std::uint32_t>(column);
+    const runtime::prefix_cache::PieceGrid grid{.origin = piece_origin_, .width = width};
+    return std::min(static_cast<std::int32_t>(grid.end_after(begin) - begin), columns - column);
+}
+
 std::vector<TextContext::PromptPiece>
 TextContext::prompt_pieces(std::int32_t columns, const Tensor& positions,
                            const Tensor& rope_positions,
                            ops::CausalAttentionExecutionEnvelope envelope) {
-    const std::int32_t width = parameters_.text.prompt_piece();
     std::vector<PromptPiece> pieces;
-    if (width == 0 || columns <= width) { return pieces; }
+    if (piece_columns(0, columns) == columns) { return pieces; }
     // Media positions hold three axes of `columns` each: a piece reads its own three together.
     Tensor axes;
     if (rope_positions.ne[1] == 3) { axes = work_.alloc(DType::I32, {columns, 3}); }
@@ -2711,13 +2721,8 @@ TextContext::prompt_pieces(std::int32_t columns, const Tensor& positions,
     std::int32_t source = linear_state_source_slot_;
     for (std::int32_t column = 0; column < columns;) {
         PromptPiece piece;
-        piece.column  = column;
-        piece.columns = std::min(width, columns - column);
-        // A tap lies inside a piece, never at its end.
-        const std::span taps(gdn_tap_columns_.data(), gdn_live_taps_);
-        while (std::ranges::find(taps, column + piece.columns) != taps.end()) {
-            piece.columns -= 64;
-        }
+        piece.column           = column;
+        piece.columns          = piece_columns(column, columns);
         const std::int32_t end = column + piece.columns;
         piece.envelope         = envelope;
         const auto behind      = static_cast<std::uint32_t>(columns - end);
@@ -2738,13 +2743,18 @@ TextContext::prompt_pieces(std::int32_t columns, const Tensor& positions,
                                            cudaMemcpyDeviceToDevice, ctx_.stream));
             }
         }
-        // Later pieces continue the Gated DeltaNet state the earlier ones wrote.
-        piece.state_source_slot = source;
-        source                  = linear_state_destination_slot_;
-        for (; tap < gdn_live_taps_ && gdn_tap_columns_[tap] < end; ++tap) {
+        for (; tap < gdn_live_taps_ && gdn_tap_columns_[tap] <= end; ++tap) {
             piece.taps[piece.tap_count]          = gdn_taps_[tap];
             piece.tap_columns[piece.tap_count++] = gdn_tap_columns_[tap] - column;
         }
+        piece.inner_taps             = piece.tap_count;
+        piece.state_destination_slot = linear_state_destination_slot_;
+        if (piece.tap_count != 0 && piece.tap_columns[piece.tap_count - 1] == piece.columns) {
+            piece.state_destination_slot = piece.taps[--piece.inner_taps].state_slot;
+        }
+        // Later pieces continue the Gated DeltaNet state the earlier ones wrote.
+        piece.state_source_slot = source;
+        source                  = piece.state_destination_slot;
         pieces.push_back(piece);
         column = end;
     }
@@ -2797,12 +2807,11 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
         CUDA_CHECK(cudaMemcpyAsync(destination.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice,
                                    ctx_.stream));
     };
-    // A prompt chunk wider than its layers' calls (TextParameters::prompt_piece): each layer's
-    // mixer, then its FFN, takes the chunk piece by piece.
+    // A prompt chunk of several pieces (piece_columns): each layer's mixer, then its FFN, takes the
+    // chunk piece by piece.
     auto piece_scope = work_.scope();
     std::vector<PromptPiece> pieces;
-    if (prefill && parameters_.text.prompt_piece() != 0 &&
-        x.ne[1] > parameters_.text.prompt_piece()) {
+    if (prefill && piece_columns(0, x.ne[1]) != x.ne[1]) {
         if (!active_segments_.empty() || active_cache_positions_ == nullptr ||
             active_rope_positions_ == nullptr || active_causal_attention_envelope_ == nullptr) {
             throw std::logic_error("a pass of several prompts is wider than its layers' calls");
@@ -2810,7 +2819,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
         pieces = prompt_pieces(x.ne[1], *active_cache_positions_, *active_rope_positions_,
                                *active_causal_attention_envelope_);
     }
-    const auto in_pieces = [&](const auto& step) {
+    const auto in_pieces = [&](bool recurrent, const auto& step) {
         if (pieces.empty()) {
             auto scope = work_.scope();
             step(x, true);
@@ -2823,10 +2832,16 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 active_causal_attention_envelope_, &piece.envelope);
             ScopedValue<std::int32_t> source_guard(linear_state_source_slot_,
                                                    piece.state_source_slot);
+            // A sealed cache's edge rows stay in the chunk's slot, and a tap at the piece's end
+            // keeps its own like one before it.
+            ScopedValue<std::int32_t> destination_guard(linear_state_destination_slot_,
+                                                        recurrent ? piece.state_destination_slot
+                                                                  : linear_state_destination_slot_);
             ScopedValue<std::array<GdnTap, kMaximumGdnTaps>> taps_guard(gdn_taps_, piece.taps);
             ScopedValue<std::array<std::int32_t, kMaximumGdnTaps>> columns_guard(gdn_tap_columns_,
                                                                                  piece.tap_columns);
-            ScopedValue<std::size_t> count_guard(gdn_live_taps_, piece.tap_count);
+            ScopedValue<std::size_t> count_guard(gdn_live_taps_,
+                                                 recurrent ? piece.inner_taps : piece.tap_count);
             Tensor part = x.slice(1, piece.column, piece.columns);
             auto scope  = work_.scope();
             step(part, piece.column + piece.columns == x.ne[1]);
@@ -2869,7 +2884,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                     full ? (prefill ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
                          : (prefill ? nvtx::Name::PrefillGdn : nvtx::Name::VerifyGdn),
                     full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
-                in_pieces([&](Tensor& part, bool) {
+                in_pieces(!full, [&](Tensor& part, bool) {
                     if (full) {
                         attn_mix(block, part, compact, ph, kv_only);
                     } else {
@@ -2886,7 +2901,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 // The prefetch hint names pointers into the *next* layer's projection weights. It
                 // only helps when that layer runs next on this device, so it is dropped at the last
                 // layer of a stage exactly as it is at the last layer of the model.
-                in_pieces([&](Tensor& part, bool last) {
+                in_pieces(false, [&](Tensor& part, bool last) {
                     mlp_tail(block, part, ph,
                              last && layer + 1 < end
                                  ? next_projection_hints(static_cast<int>(layer))
@@ -3838,6 +3853,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         ScopedPositions scoped_rope(active_rope_positions_, pass.rope_positions);
         ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, pass.envelope);
         ScopedValue<bool> kv_only_guard(kv_only_pass_, pass.kv_only);
+        chunk_begin_ = base + static_cast<std::uint32_t>(pass.t0);
 
         Tensor x = pass.roots.residual;
         embed_input(ids_device, x, s);
@@ -3893,6 +3909,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         ScopedPositions scoped_cache(active_cache_positions_, pass.positions);
         ScopedPositions scoped_rope(active_rope_positions_, pass.rope_positions);
         ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, pass.envelope);
+        chunk_begin_   = base + static_cast<std::uint32_t>(pass.t0);
         Tap& chunk_tap = *pass.tap;
         Tensor x       = pass.roots.residual;
         if (pass.parted) { collect_stages(x, chunk_tap, pass.link_slot, !pass.kv_only); }
@@ -4245,7 +4262,8 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
     bool any_readout     = false;
     std::int32_t columns = 0;
     // Every layer takes the pass in one call.
-    const auto piece        = static_cast<std::uint32_t>(parameters_.text.prompt_piece());
+    const auto piece =
+        static_cast<std::uint32_t>(experts_ != nullptr ? experts_->prompt_piece() : 0);
     const auto pass_columns = piece != 0 ? std::min(prefill_chunk_, piece) : prefill_chunk_;
     for (std::int32_t i = 0; i < count; ++i) {
         const PrefillSegment& segment = segments[static_cast<std::size_t>(i)];
