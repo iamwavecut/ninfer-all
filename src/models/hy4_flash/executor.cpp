@@ -21,6 +21,8 @@
 #include "ninfer/ops/ngram_rows.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/stq/orbit_linear.h"
+#include "ops/linear/stq/orbit_rows.h"
 #include "ops/moe_experts/dense_rows.h"
 #include "ops/moe_experts/stq_rows.h"
 
@@ -64,6 +66,7 @@ const float* fp32_ptr(const Model& model, WeightId id, std::int64_t count) {
 
 struct LinearMatrix {
     bool is_bf16 = false;
+    bool is_stq  = false;
     Weight w;
     const __nv_bfloat16* bf16 = nullptr;
     int rows = 0, k = 0;
@@ -85,11 +88,86 @@ LinearMatrix bind_linear(const Model& model, WeightId id, bool has_use = true) {
         m.ggml      = ops::detail::gguf_type(m.w.qtype);
         const auto b = gguf_block_shape(m.w.qtype);
         m.row_bytes = std::int64_t(m.k / b.elements) * b.bytes;
+    } else if (is_stq(m.w.qtype)) {
+        m.is_stq = true;
     } else {
-        throw std::invalid_argument(bw.name + ": Hy4-Flash supports GGUF block or BF16 matrices");
+        throw std::invalid_argument(bw.name +
+                                    ": Hy4-Flash supports GGUF block, STQ or BF16 matrices");
     }
     return m;
 }
+
+// A matrix that is read by rows, whose STQ rows lie in `basis`.
+LinearMatrix bind_rows(const Model& model, WeightId id,
+                       const std::optional<qwen3_5::RpbhUse>& basis) {
+    LinearMatrix m = bind_linear(model, id, false);
+    if (m.is_stq != basis.has_value()) {
+        throw std::invalid_argument(
+            model.weight(id).name +
+            ": STQ rows, and no others, need the RPBH tables of their basis");
+    }
+    if (basis) { m.w.rpbh = model.input_basis(*basis, 0); }
+    return m;
+}
+
+// A buffer, or a part of one that holds it.
+struct Region {
+    void* p           = nullptr;
+    std::size_t bytes = 0;
+
+    Region() = default;
+
+    Region(const DeviceBuffer& whole) : p(whole.p), bytes(whole.bytes) {}
+};
+
+// Regions of one allocation. Each lives from step `first` to step `last` of a block, and those
+// whose steps meet share no bytes.
+class RegionPlan {
+public:
+    void add(Region& region, std::size_t bytes, int first, int last) {
+        region.bytes = round_up(std::max<std::size_t>(bytes, 256), kAlign);
+        items_.push_back({&region, first, last, 0});
+    }
+
+    // Gives every region its offset, the largest first, and returns the bytes they need.
+    [[nodiscard]] std::size_t pack() {
+        std::ranges::stable_sort(items_, std::ranges::greater{},
+                                 [](const Item& item) { return item.region->bytes; });
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < items_.size(); ++i) {
+            Item& item = items_[i];
+            for (bool moved = true; moved;) {
+                moved = false;
+                for (std::size_t j = 0; j < i; ++j) {
+                    const Item& other = items_[j];
+                    if (other.first <= item.last && item.first <= other.last &&
+                        other.offset < item.offset + item.region->bytes &&
+                        item.offset < other.offset + other.region->bytes) {
+                        item.offset = other.offset + other.region->bytes;
+                        moved       = true;
+                    }
+                }
+            }
+            total = std::max(total, item.offset + item.region->bytes);
+        }
+        return total;
+    }
+
+    void bind(void* base) const {
+        for (const Item& item : items_) {
+            item.region->p = static_cast<std::byte*>(base) + item.offset;
+        }
+    }
+
+private:
+    struct Item {
+        Region* region;
+        int first, last;
+        std::size_t offset;
+    };
+
+    std::vector<Item> items_;
+};
 
 std::vector<float> rope_freq(int dim, float base) {
     std::vector<float> f(std::size_t(dim) / 2);
@@ -127,7 +205,9 @@ struct PreparedLayer {
     const float* ffn_norm            = nullptr;
     const float* post_ffw_norm       = nullptr;
 
-    LinearMatrix q_a, q_b, kv_a_mqa, k_b, v_b, gate, output;
+    LinearMatrix q_a, q_b, kv_a_mqa, gate, output;
+    LinearMatrix k_b, v_b; // or, in STQ rows, a head's keys and values in kv_b
+    LinearMatrix kv_b;
     const float* q_a_norm  = nullptr;
     const float* kv_a_norm = nullptr;
     const float* sinks     = nullptr;
@@ -241,6 +321,7 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> h_engram_raw;
     std::unique_ptr<PinnedHostBuffer> h_engram_valid;
     DeviceBuffer d_engram_raw;
+    DeviceBuffer d_engram_tables; // ops::ngram_step_table of each Engram block, for unequal rows
     DeviceBuffer d_engram_valid;
     std::vector<std::uint64_t> h_engram_ids;
 
@@ -269,51 +350,55 @@ struct Executor::Impl {
     DeviceBuffer d_mat_act;     // GGUF vector/matrix activation scratch
     DeviceBuffer d_mat_fixup;   // GGUF MMQ stream-k fixup
     DeviceBuffer d_dequant;     // BF16 dequant scratch (also used for k_b / v_b)
+    // The regions below lie in d_regions, where those that a block never needs at once overlap. A
+    // block leaves nothing in them.
+    DeviceBuffer d_regions;
     // Attention buffers
     DeviceBuffer d_q_a;         // [max_t][q_lora] F32
     DeviceBuffer d_q_a_bf16;    // [max_t][q_lora] BF16
-    DeviceBuffer d_q_b;         // [max_t][max_nh * qk_dim] F32
-    DeviceBuffer d_q_nope_bf16; // [max_t][max_nh * qk_nope] BF16
-    DeviceBuffer d_q_pe;        // [max_t][max_nh * qk_rope] F32
-    DeviceBuffer d_q_abs;       // [max_t][max_nh * kv_lora] F32
-    DeviceBuffer d_q_packed;    // [max_t][max_nh * lat_dim] F16
+    Region d_q_b;               // [max_t][max_nh * qk_dim] F32
+    Region d_q_nope_bf16;       // [max_t][max_nh * qk_nope] BF16
+    Region d_q_pe;              // [max_t][max_nh * qk_rope] F32
+    Region d_q_abs;             // [max_t][max_nh * kv_lora] F32
+    Region d_q_packed;          // [max_t][max_nh * lat_dim] F16
     DeviceBuffer d_kv_pe;       // [max_t][lat_dim] F32
-    DeviceBuffer d_attn_lat;    // [max_t][max_nh * kv_lora] BF16
+    Region d_attn_lat;          // [max_t][max_nh * kv_lora] BF16
     DeviceBuffer d_attn_partial;
-    DeviceBuffer d_attn_v;      // [max_t][max_nh * v_dim] F32
-    DeviceBuffer d_attn_gate;   // [max_t][max_nh * v_dim] F32
-    DeviceBuffer d_attn_gated;  // [max_t][max_nh * v_dim] BF16
+    Region d_attn_v;            // [max_t][max_nh * v_dim] F32
+    Region d_attn_gate;         // [max_t][max_nh * v_dim] F32
+    Region d_attn_gated;        // [max_t][max_nh * v_dim] BF16
     DeviceBuffer d_sub_out;     // [max_t][H] F32
     // Indexer buffers
-    DeviceBuffer d_idx_q;       // [max_t][idx_heads * idx_dim] F32
+    Region d_idx_q;             // [max_t][idx_heads * idx_dim] F32
     DeviceBuffer d_idx_k;       // [max_t][idx_dim] F32
     DeviceBuffer d_idx_iv;      // [max_t][idx_dim] F32
     DeviceBuffer d_idx_ig;      // [max_t][idx_dim] F32
     DeviceBuffer d_idx_w;       // [max_t][idx_heads] F32
-    DeviceBuffer d_idx_scores;  // [max_t][max_pools] F32
-    DeviceBuffer d_vis_pos;     // [max_t][top_k] I32
+    Region d_idx_scores;        // [max_t][max_pools] F32
+    Region d_vis_pos;           // [max_t][top_k] I32
     DeviceBuffer d_vis_count;   // [max_t] I32
     // Engram buffers
-    DeviceBuffer d_eng_rows;    // [max_t][n_cols * head_dim] BF16
-    DeviceBuffer d_eng_kv;      // [max_t][(hc+1) * H] F32
+    Region d_eng_rows; // [max_t][n_cols * head_dim] BF16
+    Region d_eng_kv;   // [max_t][(hc+1) * H] F32
     // FFN / MoE buffers
-    DeviceBuffer d_mlp_gate;    // [max_t][max(intermediate, shared)] F32
-    DeviceBuffer d_mlp_up;      // [max_t][max(intermediate, shared)] F32
-    DeviceBuffer d_mlp_mid;     // [max_t][max(intermediate, shared)] BF16
+    Region d_dense_gate, d_dense_up;   // [max_t][intermediate] F32
+    Region d_dense_mid;                // [max_t][intermediate] BF16
+    Region d_shared_gate, d_shared_up; // [max_t][shared] F32
+    Region d_shared_mid;               // [max_t][shared] BF16
     DeviceBuffer d_router_lg;   // [max_t][num_experts] F32
     DeviceBuffer d_exp_ids;     // [max_t][top_k] I32
     DeviceBuffer d_exp_wt;      // [max_t][top_k] F32
     DeviceBuffer d_routed_in;   // [max_t][exp_lat] F32
     DeviceBuffer d_routed_bf16; // [max_t][exp_lat] BF16
     DeviceBuffer d_moe_route;   // moe_sort_routes workspace
-    DeviceBuffer d_moe_gu_out;  // [max_t * top_k][2 * moe_inter] F32
-    DeviceBuffer d_moe_mid_bf16;// [max_t * top_k][moe_inter] BF16
-    DeviceBuffer d_moe_dn_out;  // [max_t * top_k][exp_lat] F32
-    DeviceBuffer d_moe_fixed;   // [max_t][exp_lat] U64
+    Region d_moe_gu_out;        // [max_t * top_k][2 * moe_inter] F32
+    Region d_moe_mid_bf16;      // [max_t * top_k][moe_inter] BF16
+    Region d_moe_dn_out;        // [max_t * top_k][exp_lat] F32
+    Region d_moe_fixed;         // [max_t][exp_lat] U64
     DeviceBuffer d_moe_lat_f32; // [max_t][exp_lat] F32
     DeviceBuffer d_moe_lat_bf16;// [max_t][exp_lat] BF16
-    DeviceBuffer d_moe_up_f32;  // [max_t][H] F32
-    DeviceBuffer d_shared_f32;  // [max_t][H] F32
+    Region d_moe_up_f32;        // [max_t][H] F32
+    Region d_shared_f32;        // [max_t][H] F32
     // Expert parallelism: the exchange, rank 0's packed input of a call and its filtered ids, and
     // every other rank's scratch.
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
@@ -388,7 +473,9 @@ struct Executor::Impl {
         max_pools = static_cast<int>((options.max_context + cfg.index_kpool - 1) / cfg.index_kpool);
 
         // Bind global weights
-        token_embedding = bind_linear(model, model.weights().token_embedding, false);
+        token_embedding =
+            bind_rows(model, model.weights().token_embedding, model.weights().token_basis);
+        if (token_embedding.is_stq) { ops::detail::require_orbit_table(token_embedding.w); }
         output_head     = bind_linear(model, model.weights().output_head, true);
         final_norm      = fp32_ptr(model, model.weights().final_norm, cfg.hidden_size);
         hc_head_fn      = fp32_ptr(model, model.weights().hc_head_fn,
@@ -436,8 +523,12 @@ struct Executor::Impl {
             pl.q_b       = bind_linear(model, lw.attention.q_b);
             pl.kv_a_mqa  = bind_linear(model, lw.attention.kv_a_mqa);
             pl.kv_a_norm = fp32_ptr(model, lw.attention.kv_a_norm, cfg.kv_lora_rank);
-            pl.k_b       = bind_linear(model, lw.attention.k_b, false);
-            pl.v_b       = bind_linear(model, lw.attention.v_b, false);
+            if (lw.attention.kv_b) {
+                pl.kv_b = bind_rows(model, *lw.attention.kv_b, lw.attention.kv_basis);
+            } else {
+                pl.k_b = bind_linear(model, *lw.attention.k_b, false);
+                pl.v_b = bind_linear(model, *lw.attention.v_b, false);
+            }
             pl.gate      = bind_linear(model, lw.attention.gate);
             pl.output    = bind_linear(model, lw.attention.output);
             pl.sinks     = fp32_ptr(model, lw.attention.sinks, pl.heads);
@@ -632,6 +723,16 @@ struct Executor::Impl {
             h_engram_valid = std::make_unique<PinnedHostBuffer>(std::size_t(staging_tokens()));
             d_engram_raw   = DeviceBuffer(max_rows * engram_row_bytes);
             d_engram_valid = DeviceBuffer(std::size_t(max_t));
+            const auto& tables = options.engram_step_tables;
+            if (options.engram_table->index.has_value() == tables.empty()) {
+                throw std::invalid_argument(
+                    "Hy4-Flash Engram rows of unequal length need the code tables of their blocks");
+            }
+            if (!tables.empty()) {
+                d_engram_tables = DeviceBuffer(tables.size() * sizeof(std::uint32_t));
+                d_engram_tables.copy_from_host(tables.data(),
+                                               tables.size() * sizeof(std::uint32_t));
+            }
         }
 
         // Workspace allocation
@@ -672,10 +773,11 @@ struct Executor::Impl {
         d_guard_bf16 = alloc(std::size_t(max_t) * max_k * 2);
         const std::size_t act_b = std::max({
             gguf::matrix_activation_bytes(gguf::matrix_padded_k(max_k), max_t),
-            gguf::moe_matrix_activation_bytes(int(std::max(cfg.expert_latent_size, cfg.moe_intermediate)),
-                                              max_pairs),
+            gguf::moe_matrix_activation_bytes(
+                int(std::max(cfg.expert_latent_size, cfg.moe_intermediate)), max_pairs),
             gguf::vector_activation_bytes(max_k, max_t),
             stq_activation_bytes(),
+            orbit_bytes(),
         });
         d_mat_act = alloc(act_b);
         d_mat_fixup = alloc(gguf::matrix_fixup_capacity_bytes());
@@ -685,13 +787,18 @@ struct Executor::Impl {
 
         d_q_a          = alloc(std::size_t(max_t) * cfg.q_lora_rank * 4);
         d_q_a_bf16     = alloc(std::size_t(max_t) * cfg.q_lora_rank * 2);
-        d_q_b          = alloc(std::size_t(max_t) * max_nh * qk_dim * 4);
-        d_q_nope_bf16  = alloc(std::size_t(max_t) * max_nh * qk_n * 2);
-        d_q_pe         = alloc(std::size_t(max_t) * max_nh * qk_r * 4);
-        d_q_abs        = alloc(std::size_t(max_t) * max_nh * kv_l * 4);
-        d_q_packed     = alloc(std::size_t(max_t) * max_nh * lat_dim * 2);
+        // Steps of a block: 0-1 its Engram rows, 10-19 the attention, 20-22 a dense MLP, 30-38 the
+        // routed and shared experts.
+        RegionPlan regions;
+
+        // Attention
+        regions.add(d_q_b, std::size_t(max_t) * max_nh * qk_dim * 4, 11, 12);
+        regions.add(d_q_nope_bf16, std::size_t(max_t) * max_nh * qk_n * 2, 12, 13);
+        regions.add(d_q_pe, std::size_t(max_t) * max_nh * qk_r * 4, 12, 14);
+        regions.add(d_q_abs, std::size_t(max_t) * max_nh * kv_l * 4, 13, 14);
+        regions.add(d_q_packed, std::size_t(max_t) * max_nh * lat_dim * 2, 14, 16);
         d_kv_pe        = alloc(std::size_t(max_t) * lat_dim * 4);
-        d_attn_lat     = alloc(std::size_t(max_t) * max_nh * kv_l * 2);
+        regions.add(d_attn_lat, std::size_t(max_t) * max_nh * kv_l * 2, 16, 17);
         d_attn_partial = alloc(4 * std::max(kernels::mla_attention_workspace_floats(
                                                 kSplitTokens, int(cfg.swa_num_attention_heads),
                                                 kv_l, attention_splits(true)),
@@ -700,55 +807,68 @@ struct Executor::Impl {
                                                 attention_splits(false))));
         // A prompt's indexer scores and attention run in the memory of the values the attention is
         // projected to afterwards.
-        d_attn_v       = alloc(std::max(
-            {std::size_t(max_t) * max_nh * v_dim * 4,
-             kernels::mla_prompt_attention_bytes(int(cfg.swa_num_attention_heads), kv_l, qk_r,
-                                                 int(cfg.sliding_window)),
-             kernels::mla_prompt_attention_bytes(int(cfg.num_attention_heads), kv_l, qk_r,
-                                                 std::max(int(cfg.index_topk), dense_below())),
-             kernels::indexer_prompt_scores_bytes(int(cfg.index_heads), int(cfg.index_dim))}));
-        d_attn_gate    = alloc(std::size_t(max_t) * max_nh * v_dim * 4);
-        d_attn_gated   = alloc(std::size_t(max_t) * max_nh * v_dim * 2);
+        regions.add(
+            d_attn_v,
+            std::max(
+                {std::size_t(max_t) * max_nh * v_dim * 4,
+                 kernels::mla_prompt_attention_bytes(int(cfg.swa_num_attention_heads), kv_l, qk_r,
+                                                     int(cfg.sliding_window)),
+                 kernels::mla_prompt_attention_bytes(int(cfg.num_attention_heads), kv_l, qk_r,
+                                                     std::max(int(cfg.index_topk), dense_below())),
+                 kernels::indexer_prompt_scores_bytes(int(cfg.index_heads), int(cfg.index_dim))}),
+            15, 18);
+        regions.add(d_attn_gate, std::size_t(max_t) * max_nh * v_dim * 4, 10, 18);
+        regions.add(d_attn_gated, std::size_t(max_t) * max_nh * v_dim * 2, 18, 19);
         d_sub_out      = alloc(std::size_t(max_t) * H * 4);
 
-        d_idx_q      = alloc(std::size_t(max_t) * cfg.index_heads * cfg.index_dim * 4);
+        regions.add(d_idx_q, std::size_t(max_t) * cfg.index_heads * cfg.index_dim * 4, 15, 15);
         d_idx_k      = alloc(std::size_t(max_t) * cfg.index_dim * 4);
         d_idx_iv     = alloc(std::size_t(max_t) * cfg.index_dim * 4);
         d_idx_ig     = alloc(std::size_t(max_t) * cfg.index_dim * 4);
         d_idx_w      = alloc(std::size_t(max_t) * cfg.index_heads * 4);
-        d_idx_scores = alloc(std::size_t(max_t) * std::max(max_pools, 1) * 4);
-        d_vis_pos    = alloc(std::size_t(max_t) * cfg.index_topk * 4);
+        regions.add(d_idx_scores, std::size_t(max_t) * std::max(max_pools, 1) * 4, 15, 15);
+        regions.add(d_vis_pos, std::size_t(max_t) * cfg.index_topk * 4, 15, 16);
         d_vis_count  = alloc(std::size_t(max_t) * 4);
 
         if (cfg.engram.enabled()) {
-            d_eng_rows = alloc(std::size_t(max_t) * cfg.engram.columns() * cfg.engram.head_dim * 2);
-            d_eng_kv   = alloc(std::size_t(max_t) *
-                             std::max(std::size_t(cfg.hc_mult + 1) * H,
-                                        std::size_t(cfg.engram.columns()) * cfg.engram.head_dim) *
-                             4);
+            regions.add(d_eng_rows,
+                        std::size_t(max_t) * cfg.engram.columns() * cfg.engram.head_dim * 2, 0, 1);
+            regions.add(d_eng_kv,
+                        std::size_t(max_t) *
+                            std::max(std::size_t(cfg.hc_mult + 1) * H,
+                                     std::size_t(cfg.engram.columns()) * cfg.engram.head_dim) *
+                            4,
+                        0, 1);
         }
 
-        d_mlp_gate     = alloc(std::size_t(max_t) * max_ff * 4);
-        d_mlp_up       = alloc(std::size_t(max_t) * max_ff * 4);
-        d_mlp_mid      = alloc(std::size_t(max_t) * max_ff * 2);
+        const std::size_t dense = cfg.intermediate_size, shared = cfg.shared_intermediate();
+        regions.add(d_dense_gate, max_t * dense * 4, 20, 21);
+        regions.add(d_dense_up, max_t * dense * 4, 20, 21);
+        regions.add(d_dense_mid, max_t * dense * 2, 21, 22);
+        regions.add(d_shared_gate, max_t * shared * 4, 30, 36);
+        regions.add(d_shared_up, max_t * shared * 4, 30, 36);
+        regions.add(d_shared_mid, max_t * shared * 2, 36, 37);
         d_router_lg    = alloc(std::size_t(max_t) * cfg.num_experts * 4);
         d_exp_ids      = alloc(std::size_t(max_pairs) * 4);
         d_exp_wt       = alloc(std::size_t(max_pairs) * 4);
         d_routed_in    = alloc(std::size_t(max_t) * cfg.expert_latent_size * 4);
         d_routed_bf16  = alloc(std::size_t(max_t) * cfg.expert_latent_size * 2);
         d_moe_route    = alloc(gguf::moe_routing_bytes(int(cfg.num_experts), max_pairs));
-        d_moe_gu_out   = alloc(std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4);
-        d_moe_mid_bf16 = alloc(std::size_t(max_pairs) * cfg.moe_intermediate * 2);
-        d_moe_dn_out   = alloc(std::size_t(max_pairs) * cfg.expert_latent_size * 4);
-        d_moe_fixed    = alloc(std::size_t(max_t) * cfg.expert_latent_size * 8);
+        regions.add(d_moe_gu_out, std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4, 31, 34);
+        regions.add(d_moe_mid_bf16, std::size_t(max_pairs) * cfg.moe_intermediate * 2, 31, 34);
+        regions.add(d_moe_dn_out, std::size_t(max_pairs) * cfg.expert_latent_size * 4, 31, 34);
+        regions.add(d_moe_fixed, std::size_t(max_t) * cfg.expert_latent_size * 8, 31, 34);
         d_moe_lat_f32  = alloc(std::size_t(max_t) * cfg.expert_latent_size * 4);
         d_moe_lat_bf16 = alloc(std::size_t(max_t) * cfg.expert_latent_size * 2);
-        d_moe_up_f32   = alloc(std::size_t(max_t) * H * 4);
-        d_shared_f32   = alloc(std::size_t(max_t) * H * 4);
+        regions.add(d_moe_up_f32, std::size_t(max_t) * H * 4, 35, 38);
+        regions.add(d_shared_f32, std::size_t(max_t) * H * 4, 37, 38);
+
+        d_regions = alloc(regions.pack());
+        regions.bind(d_regions.p);
 
         d_head_in     = alloc(std::size_t(kMaxLogitRows) * H * 2);
         d_logits_bf16 = alloc(std::size_t(kMaxLogitRows) * cfg.vocab_size * 2);
-        if (!output_head.is_bf16) {
+        if (!output_head.is_bf16 && !output_head.is_stq) {
             d_logits_tmp = alloc(std::size_t(kLogitTmpChunk) * cfg.vocab_size * 4);
         }
         h_meta = std::make_unique<PinnedHostBuffer>(std::size_t(staging_tokens()) * 3 *
@@ -926,8 +1046,66 @@ struct Executor::Impl {
             "--max-context");
     }
 
+    // Every matrix that a call multiplies whole.
+    template <class Visit>
+    void for_products(Visit&& visit) const {
+        visit(output_head);
+        for (const PreparedLayer& pl : layers) {
+            for (const LinearMatrix* m :
+                 {&pl.q_a, &pl.q_b, &pl.kv_a_mqa, &pl.gate, &pl.output, &pl.idx_q_b, &pl.idx_k,
+                  &pl.eng_kv, &pl.mlp_gate, &pl.mlp_up, &pl.mlp_down, &pl.routed_down,
+                  &pl.routed_up, &pl.shared_gate, &pl.shared_up, &pl.shared_down}) {
+                if (m->rows > 0) { visit(*m); }
+            }
+        }
+    }
+
+    // The workspace of the STQ products of max_t tokens, which d_mat_act holds; 0 without them.
+    std::size_t orbit_bytes() const {
+        std::size_t bytes = 0;
+        for_products([&](const LinearMatrix& m) {
+            if (!m.is_stq) { return; }
+            bytes = std::max(bytes, ops::detail::orbit_workspace_bytes(0, m.k, max_t));
+        });
+        return bytes;
+    }
+
+    struct Projection {
+        const LinearMatrix* matrix;
+        float* out;
+    };
+
+    // The products of several matrices with one input. STQ matrices, whose basis and INT8 codes of
+    // the input are the same, turn and quantize it once.
+    void project_shared(std::initializer_list<Projection> products, const __nv_bfloat16* x, int T) {
+        std::vector<ops::detail::OrbitProduct> stq;
+        for (const Projection& p : products) {
+            if (!p.matrix->is_stq) {
+                project_f32(*p.matrix, x, T, p.out);
+                continue;
+            }
+            stq.push_back({&p.matrix->w, {}});
+            stq.back().out.f32           = p.out;
+            stq.back().out.column_stride = p.matrix->rows;
+        }
+        if (stq.empty()) { return; }
+        orbit_project(stq, x, T);
+    }
+
+    void orbit_project(std::span<const ops::detail::OrbitProduct> products, const __nv_bfloat16* x,
+                       int T) {
+        WorkspaceArena workspace(DeviceSpan{d_mat_act.p, d_mat_act.bytes});
+        const Tensor input(const_cast<__nv_bfloat16*>(x), DType::BF16,
+                           {products.front().weight->k, T});
+        ops::detail::orbit_project(input, products, workspace, stream);
+    }
+
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T
     void project_f32(const LinearMatrix& m, const __nv_bfloat16* x, int T, float* out) {
+        if (m.is_stq) {
+            project_shared({{&m, out}}, x, T);
+            return;
+        }
         if (m.is_bf16) {
             kernels::gemm_bf16_f32(m.rows, T, m.k, m.bf16, x, out, stream);
             return;
@@ -993,6 +1171,13 @@ struct Executor::Impl {
             kernels::gemm_bf16_bf16(m.rows, T, m.k, m.bf16, x, out, stream);
             return;
         }
+        if (m.is_stq) {
+            ops::detail::OrbitProduct product{&m.w, {}};
+            product.out.bf16          = out;
+            product.out.column_stride = m.rows;
+            orbit_project({&product, 1}, x, T);
+            return;
+        }
         if (T <= gguf::vector_columns(m.ggml)) {
             const bool trans = gguf::vector_activation_transposed(m.ggml, T);
             gguf::quantize_vector_activation(x, m.k, T, nullptr, d_mat_act.p, stream, trans);
@@ -1010,6 +1195,16 @@ struct Executor::Impl {
             kernels::f32_to_bf16(static_cast<const float*>(d_logits_tmp.p),
                                  out + std::int64_t(off) * m.rows, std::int64_t(n) * m.rows, stream);
         }
+    }
+
+    // The keys (or the values) of every head from the STQ rows of kv_b, [heads][rows][kv_lora] BF16
+    // in the basis of the cached latent.
+    const __nv_bfloat16* fused_head_weights(const PreparedLayer& pl, bool values) {
+        const int keys = int(cfg.qk_nope_head_dim), rows = int(cfg.v_head_dim);
+        auto* out = static_cast<__nv_bfloat16*>(d_dequant.p);
+        ops::detail::orbit_decode_rows(pl.kv_b.w, keys + rows, values ? keys : 0,
+                                       values ? rows : keys, out, stream);
+        return out;
     }
 
     // Dequantize head matrix [heads * rows_per_head, k] to BF16 (or direct pointer if BF16).
@@ -1038,7 +1233,7 @@ struct Executor::Impl {
     // the start of `act_buf`.
     static ops::StqExpertInput stq_input(const PreparedLayer& pl, std::size_t rank,
                                          const __nv_bfloat16* x_bf16, int T, int lat,
-                                         DeviceBuffer& act_buf, cudaStream_t st) {
+                                         const Region& act_buf, cudaStream_t st) {
         return ops::stq_expert_input(x_bf16, T, lat, pl.gate_up_basis[rank], act_buf.p, st);
     }
 
@@ -1048,8 +1243,8 @@ struct Executor::Impl {
     void run_stq_experts(const PreparedLayer& pl, std::size_t rank, const void* const* tables,
                          const std::int32_t* ids, const float* weights,
                          const ops::StqExpertInput& input, int T, bool is_wide,
-                         DeviceBuffer& route_buf, DeviceBuffer& act_buf, DeviceBuffer& gu_buf,
-                         DeviceBuffer& mid_buf, DeviceBuffer& dn_buf,
+                         const Region& route_buf, const Region& act_buf, const Region& gu_buf,
+                         const Region& mid_buf, const Region& dn_buf,
                          unsigned long long* fixed_sums, cudaStream_t st,
                          const ExpertDelivery::Call* split) {
         const int E = int(cfg.num_experts), K = int(cfg.top_k_experts);
@@ -1112,9 +1307,9 @@ struct Executor::Impl {
     // accumulating weighted latent outputs into `fixed_sums` [T][exp_lat] (2^-32 fixed-point).
     void run_experts_gpu(const PreparedLayer& pl, const void* const* tables,
                          const std::int32_t* ids, const float* weights, const __nv_bfloat16* x_bf16,
-                         const float* x_guard, int T, bool is_wide, DeviceBuffer& route_buf,
-                         DeviceBuffer& act_buf, DeviceBuffer& gu_buf, DeviceBuffer& mid_buf,
-                         DeviceBuffer& dn_buf, unsigned long long* fixed_sums, cudaStream_t st,
+                         const float* x_guard, int T, bool is_wide, const Region& route_buf,
+                         const Region& act_buf, const Region& gu_buf, const Region& mid_buf,
+                         const Region& dn_buf, unsigned long long* fixed_sums, cudaStream_t st,
                          const ExpertDelivery::Call* split = nullptr, std::size_t rank = 0) {
         if (pl.exp.stq_experts()) {
             const auto input = stq_input(pl, rank, x_bf16, T, int(cfg.expert_latent_size), act_buf, st);
@@ -1265,7 +1460,12 @@ struct Executor::Impl {
     // Token embeddings -> stream 0, then replicated across the streams.
     void embed(const std::int32_t* tokens, int T, float* h) {
         const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
-        ops::detail::table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H, stream);
+        if (token_embedding.is_stq) {
+            ops::detail::orbit_table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H,
+                                          stream);
+        } else {
+            ops::detail::table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H, stream);
+        }
         kernels::expand_streams(h, T, S, H, stream);
     }
 
@@ -1314,9 +1514,16 @@ struct Executor::Impl {
                                                               engram_row_bytes;
             // d_eng_kv holds the decoded rows until the projection writes it.
             Tensor decoded(d_eng_kv.p, DType::FP32, {n_cols * hd, T});
-            ops::ngram_embed_rows(Tensor(const_cast<std::uint8_t*>(raw_layer), DType::U8,
-                                         {int(engram_row_bytes), n_cols * T}),
-                                  options.engram_format, n_cols, decoded, stream);
+            const Tensor stored(const_cast<std::uint8_t*>(raw_layer), DType::U8,
+                                {int(engram_row_bytes), n_cols * T});
+            if (d_engram_tables.p != nullptr) {
+                const Tensor table(static_cast<std::int32_t*>(d_engram_tables.p) +
+                                       std::int64_t(pl.engram_idx) * ops::kNgramStepTableWords,
+                                   DType::I32, {ops::kNgramStepTableWords});
+                ops::ngram_embed_step_rows(stored, table, n_cols, decoded, stream);
+            } else {
+                ops::ngram_embed_rows(stored, options.engram_format, n_cols, decoded, stream);
+            }
             kernels::engram_norm(static_cast<const float*>(d_eng_kv.p), T, n_cols, hd,
                                  pl.eng_lookup_norm, rows.engram_valid,
                                  static_cast<__nv_bfloat16*>(d_eng_rows.p), stream);
@@ -1343,7 +1550,9 @@ struct Executor::Impl {
         const auto* cur_f32  = static_cast<const float*>(d_norm_f32.p);
         const float* freq    = static_cast<const float*>(pl.is_swa ? freq_swa.p : freq_sparse.p);
 
-        project_f32(pl.q_a, cur_bf16, T, static_cast<float*>(d_q_a.p));
+        project_shared({{&pl.q_a, static_cast<float*>(d_q_a.p)},
+                        {&pl.gate, static_cast<float*>(d_attn_gate.p)}},
+                       cur_bf16, T);
         kernels::rms_rows(static_cast<const float*>(d_q_a.p), cfg.q_lora_rank, int(cfg.q_lora_rank),
                           T, pl.q_a_norm, cfg.rms_norm_eps,
                           static_cast<__nv_bfloat16*>(d_q_a_bf16.p), nullptr, stream);
@@ -1354,11 +1563,13 @@ struct Executor::Impl {
                                 static_cast<float*>(d_q_pe.p), stream);
 
         // Absorbed q_nope: [T][heads][qk_n] @ k_b[heads][kv_l][qk_n].T -> [T][heads][kv_l]
-        const __nv_bfloat16* kb_bf16 = head_weights_bf16(pl.k_b);
+        const bool fused = pl.kv_b.is_stq;
+        const __nv_bfloat16* kb_bf16 =
+            fused ? fused_head_weights(pl, false) : head_weights_bf16(pl.k_b);
         kernels::batched_head_gemm_bf16_f32(
             T, pl.heads, kv_l, qk_n, static_cast<const __nv_bfloat16*>(d_q_nope_bf16.p), qk_n,
-            pl.heads * qk_n, kb_bf16, static_cast<float*>(d_q_abs.p), kv_l, pl.heads * kv_l,
-            stream);
+            pl.heads * qk_n, kb_bf16, static_cast<float*>(d_q_abs.p), kv_l, pl.heads * kv_l, stream,
+            fused);
         kernels::pack_absorbed_q(static_cast<const float*>(d_q_abs.p),
                                  static_cast<const float*>(d_q_pe.p), T, pl.heads, kv_l, qk_r,
                                  static_cast<__half*>(d_q_packed.p), stream);
@@ -1371,7 +1582,7 @@ struct Executor::Impl {
             std::int64_t(pl.is_swa ? swa_ring : int(options.max_context)) * lat_dim;
         kernels::mla_kv_post({static_cast<const float*>(d_kv_pe.p), T, kv_l, qk_r, pl.kv_a_norm,
                               cfg.rms_norm_eps, d_pos, rows.slots, freq, kv_cache, kv_seq_stride,
-                              d_seq, single_seq, pl.is_swa ? swa_ring : 0},
+                              d_seq, single_seq, pl.is_swa ? swa_ring : 0, pl.kv_b.w.rpbh},
                              stream);
 
         // Sparse indexer
@@ -1474,14 +1685,14 @@ struct Executor::Impl {
 
         // Project latent value output: [T][heads][kv_l] @ v_b[heads][v_dim][kv_l].T ->
         // [T][heads][v_dim]
-        const __nv_bfloat16* vb_bf16 = head_weights_bf16(pl.v_b);
+        const __nv_bfloat16* vb_bf16 =
+            fused ? fused_head_weights(pl, true) : head_weights_bf16(pl.v_b);
         kernels::batched_head_gemm_bf16_f32(
             T, pl.heads, v_dim, kv_l, static_cast<const __nv_bfloat16*>(d_attn_lat.p), kv_l,
             pl.heads * kv_l, vb_bf16, static_cast<float*>(d_attn_v.p), v_dim, pl.heads * v_dim,
             stream);
 
         // Output gate + projection + sandwich post_attention_norm + iHC post
-        project_f32(pl.gate, cur_bf16, T, static_cast<float*>(d_attn_gate.p));
         kernels::mla_gate_mul(static_cast<const float*>(d_attn_v.p),
                               static_cast<const float*>(d_attn_gate.p), T, pl.heads * v_dim,
                               static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
@@ -1504,12 +1715,13 @@ struct Executor::Impl {
 
         // 2e. Dense MLP (layer 0) or Latent MoE (layers 1..N-1)
         if (pl.is_dense) {
-            project_f32(pl.mlp_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p));
-            project_f32(pl.mlp_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p));
-            kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
-                            static_cast<const float*>(d_mlp_up.p), T, int(cfg.intermediate_size),
-                            static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
-            project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
+            project_shared({{&pl.mlp_gate, static_cast<float*>(d_dense_gate.p)},
+                            {&pl.mlp_up, static_cast<float*>(d_dense_up.p)}},
+                           cur_bf16, T);
+            kernels::swiglu(static_cast<const float*>(d_dense_gate.p),
+                            static_cast<const float*>(d_dense_up.p), T, int(cfg.intermediate_size),
+                            static_cast<__nv_bfloat16*>(d_dense_mid.p), stream);
+            project_f32(pl.mlp_down, static_cast<const __nv_bfloat16*>(d_dense_mid.p), T,
                         static_cast<float*>(d_sub_out.p));
         } else {
             // Router (FP32) + sigmoid + bias + top-16
@@ -1527,7 +1739,16 @@ struct Executor::Impl {
                                         static_cast<float*>(d_exp_wt.p), stream, held_bias);
 
             // Latent down projection: [T][H] -> [T][exp_lat] BF16 (guarded if needed)
-            project_f32(pl.routed_down, cur_bf16, T, static_cast<float*>(d_routed_in.p));
+            // The shared expert's STQ rows take the same codes; blocks run after the experts.
+            const bool shared_first = pl.shared_gate.is_stq && pl.shared_up.is_stq;
+            const Projection routed{&pl.routed_down, static_cast<float*>(d_routed_in.p)};
+            const Projection gate{&pl.shared_gate, static_cast<float*>(d_shared_gate.p)};
+            const Projection up{&pl.shared_up, static_cast<float*>(d_shared_up.p)};
+            if (shared_first) {
+                project_shared({routed, gate, up}, cur_bf16, T);
+            } else {
+                project_shared({routed}, cur_bf16, T);
+            }
             kernels::f32_to_bf16(static_cast<const float*>(d_routed_in.p),
                                  static_cast<__nv_bfloat16*>(d_routed_bf16.p),
                                  std::int64_t(T) * lat, stream);
@@ -1663,12 +1884,12 @@ struct Executor::Impl {
                         static_cast<float*>(d_moe_up_f32.p));
 
             // Shared expert (unclamped SwiGLU)
-            project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p));
-            project_f32(pl.shared_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p));
-            kernels::swiglu(
-                static_cast<const float*>(d_mlp_gate.p), static_cast<const float*>(d_mlp_up.p), T,
-                int(cfg.shared_intermediate()), static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
-            project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
+            if (!shared_first) { project_shared({gate, up}, cur_bf16, T); }
+            kernels::swiglu(static_cast<const float*>(d_shared_gate.p),
+                            static_cast<const float*>(d_shared_up.p), T,
+                            int(cfg.shared_intermediate()),
+                            static_cast<__nv_bfloat16*>(d_shared_mid.p), stream);
+            project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_shared_mid.p), T,
                         static_cast<float*>(d_shared_f32.p));
 
             kernels::add_f32(static_cast<float*>(d_moe_up_f32.p),

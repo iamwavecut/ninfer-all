@@ -43,7 +43,11 @@ struct IhcSiteWeights {
 struct AttentionWeights {
     WeightId q_a, q_a_norm, q_b;
     WeightId kv_a_mqa, kv_a_norm;
-    WeightId k_b, v_b;
+    // Each head's keys as [kv_lora][qk_nope] and its values as [v_dim][kv_lora], a matrix each, or
+    // in `kv_b`, with STQ rows, the checkpoint's own: a head's [qk_nope][kv_lora] key rows and then
+    // its value rows, whose input is the latent in the basis `kv_basis`.
+    std::optional<WeightId> k_b, v_b, kv_b;
+    std::optional<qwen3_5::RpbhUse> kv_basis;
     WeightId gate, output, sinks;
 };
 
@@ -81,6 +85,7 @@ struct LayerWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    std::optional<qwen3_5::RpbhUse> token_basis; // of STQ rows
     WeightId hc_head_fn, hc_head_base, hc_head_scale;
     std::vector<LayerWeights> layers;
 };
@@ -99,6 +104,7 @@ struct LoadOptions {
     std::vector<std::vector<std::uint64_t>> expert_counts;
     bool load_engram = true;
     std::filesystem::path engram_table;
+    bool host_embedding = false; // the token table in mapped host memory, read over the bus
 };
 
 class Model {
@@ -171,6 +177,7 @@ private:
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
                                                        std::span<const std::uint64_t> free_bytes,
                                                        std::span<const double> speed,
-                                                       std::optional<std::uint64_t> reserve = {});
+                                                       std::optional<std::uint64_t> reserve = {},
+                                                       bool host_embedding = false);
 
 } // namespace ninfer::models::hy4_flash

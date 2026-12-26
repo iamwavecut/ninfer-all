@@ -162,6 +162,10 @@ void capacity_cases() {
     check(near(rest[0], 6.0 / 50) && rest[0] + rest[1] + rest[2] > 1.0, "the peers' remainder");
     const auto least = expert_capacities(free, 8 * gib, 40 * gib, all);
     check(least[0] > 0.0 && near(least[0], 0.0), "a first rank with next to nothing");
+    // 2 GiB beside the weights of two devices for margins of 4: half of each, and all experts fit.
+    const auto tight =
+        expert_capacities(std::vector<std::uint64_t>{23 * gib, 23 * gib}, 4 * gib, 40 * gib, {});
+    check(near(tight[0], 17.5 / 40) && near(tight[1], 22.5 / 40), "margins cut to what is left");
     const auto full =
         expert_capacities(std::vector<std::uint64_t>{gib, 2 * gib}, 8 * gib, 4 * gib, {});
     check(full[0] > 0.0 && near(full[0], 0.0) && near(full[1], 0.25), "no room on the first rank");

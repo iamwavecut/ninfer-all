@@ -89,15 +89,21 @@ ops::WeightInput Model::input(WeightId id) const {
         throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
     }
     const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    ops::WeightInput input{parameter.view, use.policy, use.activation_input_divisor};
+    if (use.rpbh) { input.basis = input_basis(*use.rpbh, 0); }
+    return input;
 }
 
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed,
-                                         std::optional<std::uint64_t> reserve) {
+                                         std::optional<std::uint64_t> reserve,
+                                         bool host_embedding) {
     return models::default_expert_split(
-        reader, [](std::string_view name) { return name.starts_with("text/"); },
+        reader,
+        [host_embedding](std::string_view name) {
+            return name.starts_with("text/") && !(host_embedding && name == "text/token_embedding");
+        },
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/gate") ||
                    name.ends_with("/moe/up") || name.ends_with("/moe/down");
@@ -181,7 +187,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const std::uint64_t v_dim   = config.v_head_dim;
 
     TextWeights weights;
-    weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+    weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h}, {}, {},
+                                          options.host_embedding ? artifact::Residency::Mapped
+                                                                 : artifact::Residency::Device);
+    if (reader.directory().uses.contains({"text/token_embedding", "text/token_row"})) {
+        weights.token_basis = b.input_basis("text/token_embedding", "text/token_row", h);
+    }
     weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
                                           {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
@@ -212,16 +223,22 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         layer.attention.q_b       = b.parameter(a + "q_b", {nh * qk_dim, q_lora}, {a + "q_a_out"});
         layer.attention.kv_a_mqa  = b.parameter(a + "kv_a_mqa", {kv_lora + qk_rope, h}, {p + "attn_input"});
         layer.attention.kv_a_norm = b.direct(a + "kv_a_norm", {kv_lora}, QType::FP32);
-        layer.attention.k_b       = b.parameter(a + "k_b", {nh * kv_lora, qk_nope});
-        layer.attention.v_b       = b.parameter(a + "v_b", {nh * v_dim, kv_lora});
+        if (reader.directory().bindings.contains(a + "kv_b")) {
+            layer.attention.kv_b     = b.parameter(a + "kv_b", {nh * (qk_nope + v_dim), kv_lora});
+            layer.attention.kv_basis = b.input_basis(a + "kv_b", a + "kv_latent", kv_lora);
+            tail(b, *layer.attention.kv_b);
+        } else {
+            layer.attention.k_b = b.parameter(a + "k_b", {nh * kv_lora, qk_nope});
+            layer.attention.v_b = b.parameter(a + "v_b", {nh * v_dim, kv_lora});
+            tail(b, *layer.attention.k_b);
+            tail(b, *layer.attention.v_b);
+        }
         layer.attention.gate      = b.parameter(a + "gate", {nh * v_dim, h}, {p + "attn_input"});
         layer.attention.output    = b.parameter(a + "output", {h, nh * v_dim}, {a + "gated_out"});
         layer.attention.sinks     = b.direct(a + "sinks", {nh}, QType::FP32);
         tail(b, layer.attention.q_a);
         tail(b, layer.attention.q_b);
         tail(b, layer.attention.kv_a_mqa);
-        tail(b, layer.attention.k_b);
-        tail(b, layer.attention.v_b);
         tail(b, layer.attention.gate);
         tail(b, layer.attention.output);
 

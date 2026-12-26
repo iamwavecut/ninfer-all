@@ -593,6 +593,30 @@ to 15 bits, and the sum with the INT8 codes is exact. The product over centroid 
 only layout is [`code_rows_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#53-code_rows_v1). The converter copies
 codes and scales and does not encode them.
 
+### 3.11 Engram rows of unequal length
+
+`engram_steps_1` is the row format of Hy4-Flash's Engram table in OrbitQuant's conversion. It is no
+tensor format: the `engram` component names it, and five contiguous objects hold the table, the blocks
+of all Engram layers one after another in each.
+
+| Object | Type | Contents of one Engram layer |
+|---|---|---|
+| `engram/table` | INT8 `[bytes]` | the rows, each at a whole byte, then eight zero bytes |
+| `engram/index` | INT8 `[groups,69]` | for every 64 rows the offset of the first one, 5 bytes from the least significant on, then a byte a row |
+| `engram/code_lengths` | INT8 `[8,256]` | the length of each symbol's code, at most 12 bits; 0 where the symbol does not occur |
+| `engram/values` | FP32 `[8,256]` | the value of each symbol |
+| `engram/base` | INT8 `[8]` | the fewest bytes of a row |
+
+A row has one of four levels, bits 6 and 7 of its index byte. The table of codes is
+`4 (n - 2) + level` for a head of `n`-grams, `n` 2 or 3. Bits 0 to 5 are the bytes of the row above
+`base`; 63 marks a row of 96 raw FP8 E4M3 codes. A row begins after the rows before it in its group,
+which may belong to heads of both orders. Its 96 symbols are canonical Huffman codes, ordered by length
+and then by symbol, from the highest bit of the first byte on.
+
+The values already contain the FP8 rounding that the model applies to a row, and the scale of a row has
+no meaning: the model divides the row by its root mean square. An Engram layer begins at a whole group,
+so its rows may start up to 63 row numbers after the last one's.
+
 ## 4. Grouped signed-integer tensor model
 
 ### 4.1 Shape and group axis

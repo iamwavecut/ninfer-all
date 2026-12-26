@@ -6,6 +6,8 @@
 #include <cuda_runtime.h> // cudaStream_t
 
 #include <cstdint>
+#include <span>
+#include <vector>
 
 namespace ninfer::ops {
 
@@ -37,5 +39,34 @@ namespace ninfer::ops {
  */
 void ngram_embed_rows(const Tensor& rows, QType format, std::int32_t heads, Tensor& embedding,
                       cudaStream_t stream);
+
+// Rows of unequal length of Hy4-Flash's engram_steps_1 table (docs/hy4-flash.md): kNgramStepWidth
+// values, each a symbol of a canonical Huffman code of at most kNgramStepCodeBits bits, the first
+// code from the most significant bit of the first byte on. A staged row takes kNgramStepRowBytes:
+// the row's bytes at 0, its code table (below kNgramStepTables) at kNgramStepWidth, with
+// kNgramStepRaw added where the bytes are instead kNgramStepWidth E4M3 codes. The bytes between
+// the row and its table number may hold anything.
+inline constexpr std::int32_t kNgramStepWidth = 96, kNgramStepRowBytes = 100;
+inline constexpr std::int32_t kNgramStepTables = 8, kNgramStepSymbols = 256;
+inline constexpr std::int32_t kNgramStepCodeBits = 12;
+inline constexpr std::uint8_t kNgramStepRaw      = 0x80;
+
+// The words of one layer's code tables in the form the decoder reads.
+inline constexpr std::int32_t kNgramStepTableWords =
+    kNgramStepTables * (2 * kNgramStepCodeBits + kNgramStepSymbols);
+
+// That form of the code lengths (0: a symbol that does not occur) and values of [table][symbol].
+// Throws std::invalid_argument for lengths past kNgramStepCodeBits or of no prefix code.
+[[nodiscard]] std::vector<std::uint32_t>
+ngram_step_table(std::span<const std::uint8_t> code_lengths, std::span<const float> values);
+
+/**
+ * Decodes staged rows of unequal length. `rows` is U8 [kNgramStepRowBytes, heads * tokens] in the
+ * order of ngram_embed_rows, `table` INT32 [kNgramStepTableWords] of ngram_step_table, `embedding`
+ * FP32 [heads * kNgramStepWidth, tokens], 16-byte aligned. Every value is exact: its symbol's, or
+ * the raw code's. No workspace or state.
+ */
+void ngram_embed_step_rows(const Tensor& rows, const Tensor& table, std::int32_t heads,
+                           Tensor& embedding, cudaStream_t stream);
 
 } // namespace ninfer::ops

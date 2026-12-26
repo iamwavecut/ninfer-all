@@ -10,6 +10,7 @@ set(ninfer_op_tests
   hyper_connection
   ple_inject
   ngram_rows
+  ngram_step_rows
   qsa_indexer
   sparse_attention
   kv_stream

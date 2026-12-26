@@ -203,6 +203,8 @@ with `outlier_channels`. Several GPUs can take whole layers of such a model (`--
 
 `hy4_flash_gguf` takes the routed experts of an OrbitQuant calibration as the source `experts`
 ([STQ experts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#stq-experts)).
+`hy4_flash_orbitquant` converts a calibration of the whole text model and its Engram table without a GGUF
+([source `orbitquant`](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#a-whole-model-from-orbitquant)).
 
 `qwen3_8_27b_q6` differs from `qwen3_8_27b` in one place: the MLP gate and up projections carry Q6
 instead of Q4. Those two parameters are 43% of the text weights, and at 4.25 bits per weight Q4

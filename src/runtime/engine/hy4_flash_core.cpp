@@ -204,20 +204,22 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     inspect.complete();
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    models::hy4_flash::LoadOptions load{.artifact          = options.artifact_path,
-                                        .experts_per_token = hybrid.experts_per_token,
-                                        .experts           = options.expert_residency,
-                                        .expert_host_bytes = options.hybrid_experts.host_bytes,
+    models::hy4_flash::LoadOptions load{.artifact            = options.artifact_path,
+                                        .experts_per_token   = hybrid.experts_per_token,
+                                        .experts             = options.expert_residency,
+                                        .expert_host_bytes   = options.hybrid_experts.host_bytes,
                                         .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-                                        .expert_pinning = models::expert_pinning(options),
-                                        .load_engram       = !table.disabled,
-                                        .engram_table      = table.path};
+                                        .expert_pinning      = models::expert_pinning(options),
+                                        .load_engram         = !table.disabled,
+                                        .engram_table        = table.path,
+                                        .host_embedding      = options.embedding_residency ==
+                                                               EmbeddingResidency::Host};
     if (options.tensor_parallel) {
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
                 reader, rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes);
+                options.first_device_reserve_bytes, load.host_embedding);
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
@@ -267,6 +269,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     if (engram_src) {
         executor.engram_table  = engram_src->layout;
         executor.engram_format = engram_src->row_format;
+        executor.engram_step_tables = engram_src->step_tables;
         executor.engram_read   = {
               .residency    = table.residency,
               .io           = table.io,
@@ -325,11 +328,12 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     publish_diagnostic(
         options.diagnostic_observer, DiagnosticLevel::Info,
         "Hy4-Flash: %u sequence(s), prompt chunks of %u tokens%s, F16 MLA+indexer KV "
-        "%.0f MiB, workspace %.0f MiB, Engram %s",
+        "%.0f MiB, workspace %.0f MiB, Engram %s%s",
         executor.sequences, executor.prefill_chunk, spans.c_str(),
         double(instance->executor->memory().kv_bytes) / 1048576.0,
         double(instance->executor->memory().workspace_bytes) / 1048576.0,
-        instance->executor->engram_description().c_str());
+        instance->executor->engram_description().c_str(),
+        load.host_embedding ? ", token table in mapped host memory" : "");
     if (model->expert_parallel()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,

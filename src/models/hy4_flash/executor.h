@@ -59,6 +59,7 @@ struct ExecutorOptions {
     ExpertDiskReads expert_disk{};
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
     QType engram_format = QType::GGUF_Q4_0;
+    std::vector<std::uint32_t> engram_step_tables; // EngramTableSource::step_tables
     qwen4_exp::NgramReadOptions engram_read;
 };
 

@@ -13,7 +13,11 @@ namespace {
 using artifact::ArtifactError;
 using artifact::Json;
 
-constexpr const char* kTableBinding = "engram/table";
+constexpr const char* kTableBinding   = "engram/table";
+constexpr const char* kIndexBinding   = "engram/index";
+constexpr const char* kLengthsBinding = "engram/code_lengths";
+constexpr const char* kValuesBinding  = "engram/values";
+constexpr const char* kBaseBinding    = "engram/base";
 
 QType parse_row_format(const std::string& format, std::uint64_t width,
                        const std::filesystem::path& artifact) {
@@ -28,10 +32,11 @@ QType parse_row_format(const std::string& format, std::uint64_t width,
 
 struct Descriptor {
     std::string format;
-    QType qtype = QType::GGUF_Q4_0;
+    QType qtype = QType::GGUF_Q4_0; // of rows of one length
     std::string digest;
     std::uint64_t rows  = 0;
     std::uint32_t width = 0;
+    std::vector<std::uint64_t> layer_bytes; // kEngramSteps: the bytes of each block's rows
 };
 
 Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::path& artifact,
@@ -55,11 +60,112 @@ Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::pat
     out.rows   = rows;
     out.width  = static_cast<std::uint32_t>(width);
     out.format = artifact::require_id(c.at("format"), "format");
-    out.qtype  = parse_row_format(out.format, width, artifact);
+    if (out.format == kEngramSteps) {
+        for (const auto& bytes : c.at("layer_bytes")) {
+            out.layer_bytes.push_back(artifact::require_u64(bytes, "layer_bytes"));
+        }
+        if (width != ops::kNgramStepWidth || hash.ngram_size != 3 ||
+            out.layer_bytes.size() != hash.layers.size()) {
+            throw ArtifactError(artifact.string() +
+                                ": an engram_steps_1 table holds rows of 96 values of 2- and "
+                                "3-grams and names the bytes of every Engram block");
+        }
+    } else {
+        out.qtype = parse_row_format(out.format, width, artifact);
+    }
     out.digest = c.at("table_sha256").get<std::string>();
     if (out.digest.size() != 64 ||
         out.digest.find_first_not_of("0123456789abcdef") != std::string::npos) {
         throw ArtifactError(artifact.string() + ": invalid table_sha256");
+    }
+    return out;
+}
+
+// The one stored object of a binding of the table.
+artifact::ObjectHandle stored_object(const artifact::Reader& reader,
+                                     const std::filesystem::path& artifact, const char* binding) {
+    const auto& bindings = reader.directory().bindings;
+    const auto found     = bindings.find(binding);
+    if (found == bindings.end() || found->second.parts.size() != 1 ||
+        found->second.parts.front().begin != 0) {
+        throw ArtifactError(artifact.string() + ": " + binding + " must be one stored object");
+    }
+    return found->second.parts.front().object;
+}
+
+qwen4_exp::NgramTableSegment table_segment(const artifact::Reader& reader,
+                                           const std::filesystem::path& artifact,
+                                           const artifact::ReadSegment& segment) {
+    const auto& record = reader.directory().files.at(segment.file_index);
+    return {segment.file_index == 0 ? artifact : artifact.parent_path() / record.path.value(),
+            segment.file_offset, segment.bytes};
+}
+
+// A tensor of the table in contiguous words of `format`.
+const artifact::TensorObject& words(const artifact::Reader& reader,
+                                    const std::filesystem::path& artifact, const char* binding,
+                                    const char* format, const artifact::Shape& shape) {
+    const auto object  = stored_object(reader, artifact, binding);
+    const auto& tensor = reader.directory().tensor(object);
+    if (tensor.format != format || tensor.shape != shape) {
+        throw ArtifactError(artifact.string() + ": " + binding + " is not the table's " + format +
+                            " tensor");
+    }
+    (void)reader.geometry(object);
+    return tensor;
+}
+
+// The rows of unequal length, their index and their code tables. Every Engram block's rows begin a
+// group of the index, where the model's hash places its first head.
+EngramTableSource stored_steps(const artifact::Reader& reader,
+                               const std::filesystem::path& artifact, const Descriptor& d,
+                               const EngramHash& hash) {
+    using Index            = qwen4_exp::NgramRowIndex;
+    const std::size_t n    = hash.layers.size();
+    constexpr auto tables  = std::uint64_t(ops::kNgramStepTables);
+    constexpr auto symbols = std::uint64_t(ops::kNgramStepSymbols);
+    const auto bytes_of    = [&](const char* binding) {
+        return reader.read_object(stored_object(reader, artifact, binding));
+    };
+    std::uint64_t row_bytes = 0;
+    for (const auto bytes : d.layer_bytes) { row_bytes += bytes; }
+    const std::uint64_t groups = (d.rows + Index::kGroup - 1) / Index::kGroup;
+    const auto& rows           = words(reader, artifact, kTableBinding, "int8", {row_bytes});
+    const auto& index =
+        words(reader, artifact, kIndexBinding, "int8", {groups, Index::kEntryBytes});
+    (void)words(reader, artifact, kLengthsBinding, "int8", {n * tables, symbols});
+    (void)words(reader, artifact, kValuesBinding, "fp32", {n * tables, symbols});
+    (void)words(reader, artifact, kBaseBinding, "int8", {n * tables});
+
+    EngramTableSource out;
+    out.layout.row_bytes = Index::kStagedBytes;
+    out.layout.rows      = d.rows;
+    for (const auto& segment : reader.segments(rows.offset, rows.bytes)) {
+        out.layout.segments.push_back(table_segment(reader, artifact, segment));
+    }
+    Index& places = out.layout.index.emplace();
+    for (const auto& segment : reader.segments(index.offset, index.bytes)) {
+        places.segments.push_back(table_segment(reader, artifact, segment));
+    }
+    const auto lengths = bytes_of(kLengthsBinding), values = bytes_of(kValuesBinding),
+               base = bytes_of(kBaseBinding);
+    std::vector<float> numbers(values.size() / sizeof(float));
+    std::memcpy(numbers.data(), values.data(), values.size());
+    std::uint64_t first_byte = 0;
+    for (std::size_t e = 0; e < n; ++e) {
+        Index::Layer layer{.first_row    = hash.offsets[e].front(),
+                           .rows         = hash.layer_rows[e],
+                           .second_order = hash.offsets[e][hash.heads],
+                           .first_byte   = first_byte,
+                           .bytes        = d.layer_bytes[e]};
+        std::memcpy(layer.base.data(), base.data() + e * tables, tables);
+        first_byte += layer.bytes;
+        places.layers.push_back(layer);
+        const auto table = ops::ngram_step_table(
+            {reinterpret_cast<const std::uint8_t*>(lengths.data()) + e * tables * symbols,
+             std::size_t(tables * symbols)},
+            {numbers.data() + e * tables * symbols, std::size_t(tables * symbols)});
+        out.step_tables.insert(out.step_tables.end(), table.begin(), table.end());
     }
     return out;
 }
@@ -89,11 +195,18 @@ qwen4_exp::NgramTableLayout stored_rows(const artifact::Reader& reader,
     (void)reader.geometry(part.object);
     for (const auto& segment :
          reader.row_segments(tensor.offset, table_bytes, out.row_bytes, out.page_bytes)) {
-        const auto& record = directory.files.at(segment.file_index);
-        const std::filesystem::path file =
-            segment.file_index == 0 ? artifact : artifact.parent_path() / record.path.value();
-        out.segments.push_back({file, segment.file_offset, segment.bytes});
+        out.segments.push_back(table_segment(reader, artifact, segment));
     }
+    return out;
+}
+
+EngramTableSource stored_table(const artifact::Reader& reader,
+                               const std::filesystem::path& artifact, const Descriptor& d,
+                               const EngramHash& hash) {
+    if (d.format == kEngramSteps) { return stored_steps(reader, artifact, d, hash); }
+    EngramTableSource out;
+    out.layout     = stored_rows(reader, artifact, d);
+    out.row_format = d.qtype;
     return out;
 }
 
@@ -117,9 +230,7 @@ EngramTableSource engram_table_source(const artifact::Reader& reader,
                                 ": Hy4-Flash Engram table is stored separately; pass "
                                 "--ngram-table PATH or --no-ngram-table");
         }
-        return {.layout      = stored_rows(reader, artifact, model),
-                .row_format  = model.qtype,
-                .hot_profile = std::nullopt};
+        return stored_table(reader, artifact, model, config.engram);
     }
     const artifact::Reader other(table);
     if (!other.directory().bindings.contains(kTableBinding)) {
@@ -129,9 +240,7 @@ EngramTableSource engram_table_source(const artifact::Reader& reader,
     if (theirs.digest != model.digest || theirs.format != model.format) {
         throw ArtifactError(table.string() + " holds a different Hy4-Flash Engram table");
     }
-    return {.layout      = stored_rows(other, table, theirs),
-            .row_format  = theirs.qtype,
-            .hot_profile = std::nullopt};
+    return stored_table(other, table, theirs, config.engram);
 }
 
 std::vector<std::int32_t> engram_token_map(const artifact::Reader& reader,

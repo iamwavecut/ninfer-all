@@ -32,7 +32,8 @@ its first prefill step a request can reuse a longer prefix that another request 
   expert (`[3072, 1536]`).
 - **Engram:** 4 blocks at 0-based layers `[1, 11, 21, 31]` (`ngram_size = 3`, `heads_per_ngram = 8`,
   `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in the GGUF's
-  own rows (`Q4_0`, `IQ4_NL`, `Q8_0` and other blocks that fill a row, FP8 or BF16), read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
+  own rows (`Q4_0`, `IQ4_NL`, `Q8_0` and other blocks that fill a row, FP8 or BF16) or in OrbitQuant's
+  [rows of unequal length](#a-whole-model-from-orbitquant), read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
   The rows stay in the file by default, so prefer a `Q8_0` Engram shard where one is available; the
   4-bit ones are for machines short of disk space
   ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
@@ -187,6 +188,39 @@ STQ experts gain where the bus carries most misses and lose where the CPU comput
 (PCIe 3.0 x4) with a six-core Ryzen 5 5600G, a decode step of a random three-layer model at 2 bits took
 21.2 ms against 29.3 with every miss copied, 7.7 against 4.4 with every miss on the CPU, and 8.4 to 8.9
 against 5.0 to 5.3 with the default share.
+
+### A whole model from OrbitQuant
+
+A calibration of the whole text model needs no GGUF. The recipe `hy4_flash_orbitquant` takes one folder:
+
+| Files | Contents |
+|---|---|
+| `experts-layer-NN.safetensors` | the routed experts, as [above](#stq-experts) |
+| `trunk-*.safetensors`, `embed.safetensors` | the other matrices, the output head and the token table: STQ tiles `NAME.codes_nR` of `R` bits per 16 weights (24, 28, 32, 40, 48, 64 or 80) and the rows' BF16 norms `NAME.norms` |
+| `engram-layer-N.safetensors` | the Engram table in [rows of unequal length](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#311-engram-rows-of-unequal-length) |
+| `rest.safetensors` | the other text tensors as the checkpoint has them |
+
+```bash
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_orbitquant \
+  --source orbitquant=/path/to/Hy4.1-flash-orbitquant \
+  --components text,engram --device cpu --out models/hy4.1-flash-stq.ninfer
+```
+
+`$hf` needs the checkpoint's `config.json`, tokenizer files, chat template and `generation_config.json`,
+no weights. `--components text` and `--components engram` write the model and its table as two
+artifacts. Tiles, norms, table rows and BF16 tensors are copied as they are.
+
+The multipliers of the n-gram hash are drawn from the seed in `config.json`, as the checkpoint's own
+code draws them, and the token map is the checkpoint's `lookup_table`. As there, a token past the map
+counts as the padding token, and the padding token owns no n-gram. The GGUFs map those tokens
+to themselves.
+
+The checkpoint's image encoder and draft layers stay out of the artifact: the engine has no code for
+either on this family.
+
+The attention keeps its latent keys and values in the rotated basis of `kv_b_proj`, so queries and sums
+are multiplied by its decoded rows without another rotation. The latents are not quantized, while a
+PyTorch model of the same files rounds them to INT8.
 
 ## Serving and Placements
 
