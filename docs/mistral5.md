@@ -622,6 +622,12 @@ answers (128 new tokens, one run each):
 
 ## Prefix reuse
 
+On Mistral 5 PP2, admission also uses a scheduling-only trie of chained 64-token block hashes
+from idle text sequences, partitioned by LoRA identity. When queued requests share a system or
+tool prefix with an idle sequence, the longest block-hash match goes first; equal or absent
+matches stay FIFO. This does not split or share KV blocks between active sequences: an actual
+reuse still passes exact token, media and state-identity checks and restores a whole state image.
+
 Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
 splits. Where the returned text is unchanged, the server gives the prompt
 [the tokens the model sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies).

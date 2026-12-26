@@ -23,6 +23,10 @@ ninfer_add_test(ninfer_mistral5_cpu_expert_cache_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_expert_cache.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_mistral5_prefix_scheduling_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_scheduling.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_mistral5_pipeline_experts_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_experts.cpp"
   LIBRARIES ninfer_core)
