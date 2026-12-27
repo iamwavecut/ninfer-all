@@ -106,11 +106,35 @@ __device__ __forceinline__ int4 kv_cache_fp8_dequant_f16x8(const std::uint8_t* c
     const int2 raw         = load_vec<int2>(codes);
     const std::uint16_t* c = reinterpret_cast<const std::uint16_t*>(&raw);
     unsigned packed[4];
-#pragma unroll
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const __half2 scale2 = __halves2half2(scale, scale);
+#    pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const __half2 value2 = kv_cache_fp8_dequant_code2_to_half2(c[i], scale);
+        const __half2 value2 = __hmul2(kv_cache_fp8_code2_to_half2(c[i]), scale2);
         packed[i]            = *reinterpret_cast<const unsigned*>(&value2);
     }
+#else
+    // Scaling by 2^8 is exact (exponent-only) whenever |scale| <= 255 (255*256 = 65280 <= 65504),
+    // saving one HMUL2 per pair while preserving bit-exact FP16 rounding.
+    const float scale_f = __half2float(scale);
+    if (fabsf(scale_f) <= 255.0F) {
+        const __half2 s256 = __float2half2_rn(scale_f * 256.0F);
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2 value2 = __hmul2(kv_cache_fp8_code2_to_half2_x2m8(c[i]), s256);
+            packed[i]            = *reinterpret_cast<const unsigned*>(&value2);
+        }
+    } else {
+        const __half2 bias   = __float2half2_rn(256.0F);
+        const __half2 scale2 = __halves2half2(scale, scale);
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2 value2 =
+                __hmul2(__hmul2(kv_cache_fp8_code2_to_half2_x2m8(c[i]), bias), scale2);
+            packed[i] = *reinterpret_cast<const unsigned*>(&value2);
+        }
+    }
+#endif
     return make_int4(static_cast<int>(packed[0]), static_cast<int>(packed[1]),
                      static_cast<int>(packed[2]), static_cast<int>(packed[3]));
 }

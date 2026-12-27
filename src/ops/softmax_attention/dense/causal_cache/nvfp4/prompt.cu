@@ -18,9 +18,6 @@ void causal_attention_prompt_nvfp4_attention_launch_for(const Tensor& q, const T
                                                         float scale, const CacheView& cache,
                                                         Metadata metadata, Tensor& out,
                                                         cudaStream_t stream) {
-    raise_dynamic_shared_memory(causal_attention_prompt_nvfp4_kernel<Geometry, Metadata>,
-                                kCausalPromptNvfp4SmemBytes);
-
     constexpr auto kStorage = KvCacheStorage::Nvfp4Group16;
     const auto* cache_k_ptr = static_cast<const KvKeyCodeT<kStorage>*>(cache.k_pages.data);
     const auto* cache_v_ptr = static_cast<const KvValueCodeT<kStorage>*>(cache.v_pages.data);
@@ -29,13 +26,30 @@ void causal_attention_prompt_nvfp4_attention_launch_for(const Tensor& q, const T
     assert_kv_planes<kStorage, decltype(cache_k_ptr), decltype(cache_v_ptr), decltype(k_scale_ptr),
                      decltype(v_scale_ptr)>();
     const auto tokens = static_cast<std::int32_t>(q.ne[2]);
-    const dim3 grid(static_cast<unsigned>(div_up(tokens, kCausalPromptNvfp4Br)),
-                    static_cast<unsigned>(q.ne[1]), 1u);
-    causal_attention_prompt_nvfp4_kernel<Geometry, Metadata>
-        <<<grid, kCausalPromptNvfp4Threads, kCausalPromptNvfp4SmemBytes, stream>>>(
-            static_cast<const __nv_bfloat16*>(q.data), cache_k_ptr, cache_v_ptr, k_scale_ptr,
-            v_scale_ptr, metadata, static_cast<const std::int32_t*>(positions.data), scale,
-            static_cast<__nv_bfloat16*>(out.data), tokens);
+    with_shape_set([&]<bool TuringShapes>() {
+        if constexpr (!TuringShapes) {
+            const auto kernel = causal_attention_prompt_nvfp4_64_kernel<Geometry, Metadata>;
+            raise_dynamic_shared_memory(kernel, kCausalPromptNvfp4Quant64SmemBytes);
+            const dim3 grid(static_cast<unsigned>(div_up(tokens, kCausalPromptQuant64Br)),
+                            static_cast<unsigned>(q.ne[1]), 1u);
+            kernel<<<grid, kCausalPromptQuant64Threads, kCausalPromptNvfp4Quant64SmemBytes,
+                     stream>>>(static_cast<const __nv_bfloat16*>(q.data), cache_k_ptr, cache_v_ptr,
+                               k_scale_ptr, v_scale_ptr, metadata,
+                               static_cast<const std::int32_t*>(positions.data), scale,
+                               static_cast<__nv_bfloat16*>(out.data), tokens);
+        } else {
+            raise_dynamic_shared_memory(causal_attention_prompt_nvfp4_kernel<Geometry, Metadata>,
+                                        kCausalPromptNvfp4SmemBytes);
+            const dim3 grid(static_cast<unsigned>(div_up(tokens, kCausalPromptNvfp4Br)),
+                            static_cast<unsigned>(q.ne[1]), 1u);
+            causal_attention_prompt_nvfp4_kernel<Geometry, Metadata>
+                <<<grid, kCausalPromptNvfp4Threads, kCausalPromptNvfp4SmemBytes, stream>>>(
+                    static_cast<const __nv_bfloat16*>(q.data), cache_k_ptr, cache_v_ptr,
+                    k_scale_ptr, v_scale_ptr, metadata,
+                    static_cast<const std::int32_t*>(positions.data), scale,
+                    static_cast<__nv_bfloat16*>(out.data), tokens);
+        }
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
