@@ -16,7 +16,7 @@ VARIANTS = tuple(f'{os}-x64-{cuda}' for os in ('windows', 'linux')
                  for cuda in ('cuda12.9-sm60-61-70-75-80-86-89', 'cuda13.4-sm75-80-86-89-120a', 'cuda12.9-13.4'))
 
 GH = r'''#!/usr/bin/env python3.11
-import hashlib, json, os, pathlib, subprocess, sys
+import hashlib, json, os, pathlib, sys
 args = sys.argv[1:]
 with open(os.environ['GH_CALLS'], 'a') as log:
     log.write(json.dumps(args) + '\n')
@@ -33,14 +33,10 @@ if args[0] == 'api':
     route = next(a for a in args[1:] if a.startswith('repos/'))
     if mode == 'api-failure':
         sys.exit(1)
-    MASTER = {'docs': os.environ['DOCS_HEAD'], 'dropped': os.environ['BEFORE']}.get(
-        mode, os.environ['NEW_SOURCE'] if 'newer' in mode else os.environ['GITHUB_SHA'])
-    if '/compare/' in route:
-        # The status of GitHub's comparison, from the fixture's own history.
-        before, after = (MASTER if r == 'master' else r for r in route.split('/compare/')[1].split('...'))
-        inside = lambda a, b: subprocess.run(['git', 'merge-base', '--is-ancestor', a, b]).returncode == 0
-        print('identical' if before == after else 'ahead' if inside(before, after)
-              else 'behind' if inside(after, before) else 'diverged')
+    if route.endswith('/commits/master'):
+        calls = pathlib.Path(os.environ['GH_CALLS']).read_text()
+        stale = mode == 'superseded' or (mode == 'superseded-upload' and '"upload"' in calls)
+        print(os.environ['NEW_SOURCE'] if stale else os.environ['DOCS_HEAD'] if mode == 'docs' else os.environ['GITHUB_SHA'])
     elif route.endswith('/git/matching-refs/tags/'):
         print(json.dumps([[dict(ref='refs/tags/' + os.environ['NINFER_VERSION'])]] if mode == 'taken' else [[]]))
     elif route.endswith('/releases') and '--method' in args:
@@ -63,10 +59,7 @@ if args[0] == 'api':
         sys.exit(1)
     elif route.endswith('/releases/1') or route.endswith('/releases/latest'):
         if '--jq' in args:
-            uploaded = '"upload"' in pathlib.Path(os.environ['GH_CALLS']).read_text()
-            later = mode == 'newer-published' or (mode == 'newer-published-upload' and uploaded)
-            print(tag if args[-1] == '.tag_name' else os.environ['NEW_SOURCE'] if later
-                  else os.environ['GITHUB_SHA'] if published else os.environ['BEFORE'])
+            print(tag if args[-1] == '.tag_name' else os.environ['GITHUB_SHA'])
             sys.exit(0)
         assets = []
         for i, p in enumerate(files(), 1):
@@ -92,7 +85,7 @@ class NativePublicationTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        before, self.sha, docs, newer = publication_history(self.root)
+        self.sha, docs, newer = publication_history(self.root)
         self.dist = self.root / 'dist'
         self.dist.mkdir()
         bindir = self.root / 'bin'
@@ -103,7 +96,7 @@ class NativePublicationTest(unittest.TestCase):
         self.calls = self.root / 'calls.jsonl'
         self.notes = self.root / 'notes.md'
         self.env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}',
-                        GITHUB_SHA=self.sha, BEFORE=before, DOCS_HEAD=docs, NEW_SOURCE=newer, GITHUB_REPOSITORY='test/ninfer',
+                        GITHUB_SHA=self.sha, DOCS_HEAD=docs, NEW_SOURCE=newer, GITHUB_REPOSITORY='test/ninfer',
                         GITHUB_REF='refs/heads/master', GH_CALLS=str(self.calls), GH_NOTES=str(self.notes), GH_RELEASE=str(self.published),
                         NINFER_VERSION='2026-10-23.1')
         for variant in VARIANTS:
@@ -145,14 +138,9 @@ class NativePublicationTest(unittest.TestCase):
         (self.dist / 'ninfer-windows-extra.7z.002').write_bytes(b'extra')
         self.assertEqual(self.run_publish(success=False), [])
 
-    def test_later_or_dropped_source_cannot_publish(self):
-        for mode in ('newer-published', 'dropped'):
-            with self.subTest(mode=mode):
-                self.assertFalse(any(c[0] == 'release' for c in self.run_publish(mode)))
-
-    def test_newer_source_on_master_allows_publication_of_the_finished_build(self):
-        calls = self.run_publish('newer')
-        self.assertTrue(any(c[:2] == ['release', 'edit'] and '--latest' in c for c in calls))
+    def test_superseded_source_cannot_publish(self):
+        calls = self.run_publish('superseded')
+        self.assertFalse(any(c[0] == 'release' for c in calls))
 
     def test_later_guide_allows_publication_of_built_revision(self):
         calls = self.run_publish('docs')
@@ -162,8 +150,8 @@ class NativePublicationTest(unittest.TestCase):
         calls = self.run_publish('api-failure', success=False)
         self.assertFalse(any(c[0] == 'release' for c in calls))
 
-    def test_later_publication_during_upload_keeps_draft(self):
-        calls = self.run_publish('newer-published-upload')
+    def test_superseded_during_upload_keeps_draft(self):
+        calls = self.run_publish('superseded-upload')
         self.assertTrue(any(c[:2] == ['release', 'upload'] for c in calls))
         self.assertFalse(any(c[:2] == ['release', 'edit'] for c in calls))
 

@@ -22,9 +22,8 @@ complete architecture list. Each image keeps its device images in the shared bac
 `commit12` is the first 12 hexadecimal characters of the source SHA.
 
 The matrix publishes commit tags first. Only after both jobs succeed does promotion update the
-floating CUDA tags, checking before each update that master still contains the revision and that no
-later one was published. Registry tag updates are
-separate operations: cancellation, a later release or registry failure can leave them temporarily
+floating CUDA tags, checking for newer release inputs on master before each update. Registry tag updates are
+separate operations: cancellation, a newer commit or registry failure can leave them temporarily
 pointing to different revisions. Use both commit tags when the same revision is required.
 A failed matrix does not promote either tag. Each variant reuses its previous image's inline
 BuildKit cache. Native artifact jobs save the native compiler caches; CI reads them and saves only
@@ -100,8 +99,8 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    A retry finds its draft by the full source revision and keeps its original date/number. Numbers are
    reserved by both drafts and existing Git tags. Creation returns the draft ID directly, without a
    read-after-write lookup through the release list.
-7. Publish and mark latest only while `master` contains the built revision and no later revision of it
-   is published. The check runs again after the upload, which can then leave an unpublished draft.
+7. Publish and mark latest only while `master` contains the built revision and has the same release inputs.
+   The check runs again after the upload, which can then leave an unpublished draft.
 
 After an automatic run succeeds or is cancelled, Build cache retention removes the six temporary
 packages from that run once all consumers have stopped, including Docker. It also removes them
@@ -136,12 +135,11 @@ This includes the model catalog, chat presets and launchers, launch configs and 
 test or CI control change alone leaves the running release and publishers alone. Release assets and
 image labels identify the exact revision built.
 
-A running release is not cancelled. A push that comes meanwhile waits for its end, and a newer push
-takes the place of the waiting one, so the next release holds every change merged until it starts.
-On the evening of 26 December 2026 eight merges in a row had each cancelled the build of the one
-before, and no release came out for four hours. Of merges that follow each other within two
-minutes only the last starts a release. To drop a release that is known to be broken, cancel its run.
-A manual run that does not publish has a queue of its own.
+Such a push cancels the release that is running, at any point before its publication. This is
+deliberate: merges come often, and one release for a series of them is enough. While they keep coming
+faster than a build takes, no release comes out. The cancelled run's compiled objects are kept, and the
+next run starts from them ([Build caches](#build-caches)). A cancelled upload can leave an unpublished
+draft. A manual run that does not publish cancels no release of `master`.
 The release tools' own checks run beside the builds, and publication waits for them.
 
 In **Actions → Native release → Run workflow**, publication defaults to off. Enable `publish` on
@@ -173,8 +171,8 @@ Existing HF snapshots remain available. Windows keeps the original CUDA object c
 ## Build caches
 
 Each platform and Toolkit has a chain of jobs of its own (`native-toolkit.yml`) that waits for no
-other. The first job restores the compiler cache and asks it for every release
-object (`build-object-shard.py plan`). ccache runs with a compiler that always fails, so the cached
+other. The first job restores the compiler cache, with what a cancelled run's jobs saved after the last
+finished one, and asks it for every release object (`build-object-shard.py plan`). ccache runs with a compiler that always fails, so the cached
 objects arrive and the missing ones are known exactly. If the measured compile times of those come to
 less than a quarter of an hour on the runner, the job compiles them itself, links and packages. Of 84
 Windows and 156 Linux builds on 26 December 2026, 54 and 120 were that small. A larger rest goes to up
@@ -182,6 +180,11 @@ to eight object jobs, each 10 to 20 minutes of compiling (hosted runners take 1.
 measured times), and a package job starts again from what they compiled. On 12 November
 2026 one hosted job per Toolkit compiled 16-18 of 41 invalidated attention units in its five
 hours, while eight Windows shards per Toolkit finished the same change in 2 hours 41 minutes.
+
+A cancelled job stops its compilers and has three minutes to save the objects it finished; it also
+saves them every ten minutes while it compiles. The next run waits for the cancelled one to end, then
+reads those snapshots before it looks for missing objects. Only the units that were compiling at the
+cancellation start again.
 
 CI divides the CUDA builds of a pull request the same way (`ci-cuda.yml`), with the tests and tools:
 the first job compiles a rest of up to half an hour itself, and a larger one goes to at most four
@@ -226,8 +229,8 @@ different locale variables require one rebuild; the resulting entries can then b
 
 Manual runs can select `platforms: linux` or `windows` for a targeted build without publication.
 Publication requires `platforms: all`. GitHub's **Re-run failed jobs** repeats a failed object or
-package job alone. On a branch other than `master` a new native run cancels the running one,
-including its other platform.
+package job alone. A new native run on the same branch cancels the running one, including its other
+platform.
 
 Native Windows, Debian and CUDA CI use pinned ccache 4.14.2. Native release and its Linux artifact bootstrap write the native compiler
 snapshots. Only Native release writes Windows vcpkg snapshots to the private HF bucket `WaveCut/ninfer-cache`, under `github-actions/v2/`.

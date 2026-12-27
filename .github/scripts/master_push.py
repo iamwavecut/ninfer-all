@@ -62,37 +62,17 @@ def current_source(source):
     return not classify(paths_between(source, head))['native']
 
 
-def publishable(source):
-    """Whether a finished build may become the latest release: master contains its revision, and no
-    later revision of master was published meanwhile."""
-    repo = f"repos/{os.environ['GITHUB_REPOSITORY']}"
-
-    def answer(route, field):
-        return subprocess.check_output(['gh', 'api', f'{repo}/{route}', '--jq', field], text=True).strip()
-
-    def contains(revision, ancestor):
-        return ancestor == revision or answer(f'compare/{ancestor}...{revision}', '.status') in ('ahead', 'identical')
-
-    if not contains('master', source):
-        return False
-    published = answer('releases/latest', '.target_commitish')
-    return published == source or not (contains(published, source) and contains('master', published))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='operation', required=True)
     route = sub.add_parser('route')
     route.add_argument('before')
     route.add_argument('after')
-    for operation in ('current', 'publishable'):
-        sub.add_parser(operation).add_argument('revision')
+    check = sub.add_parser('current')
+    check.add_argument('revision')
     args = parser.parse_args()
     if args.operation == 'current':
         print('true' if current_source(args.revision) else 'false')
-        return
-    if args.operation == 'publishable':
-        print('true' if publishable(args.revision) else 'false')
         return
     before = args.before
     if before == '0' * 40:
