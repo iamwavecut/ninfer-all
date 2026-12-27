@@ -123,8 +123,8 @@ struct Int8Rows {
         return c;
     }
 
-    // Dimensions d0 + 8j..+7 of a chunk in FP16.
-    // The same Lloyd4 expansion with the +128 offset applied (the conversion's input form).
+    // Four Lloyd4 keys as codes + 128, the form u8x4_to_f16x2 takes: kv_cache_lloyd4_expand4 with
+    // the offset in its tables.
     __device__ __forceinline__ static unsigned lloyd4_offset4(unsigned nibbles) {
         constexpr unsigned PosLo = 0xAC9F9286u; // code + 128
         constexpr unsigned PosHi = 0xFFE0CBBAu;
@@ -137,6 +137,7 @@ struct Int8Rows {
         return (neg & mask) | (pos & ~mask);
     }
 
+    // Dimensions d0 + 8j..+7 of a chunk in FP16.
     __device__ __forceinline__ uint4 key8(const KeyRow& r, const KeyChunk& c, int d0, int j) const {
         uint2 w;
         if constexpr (Keys == KvKeyCoding::Int8) {
