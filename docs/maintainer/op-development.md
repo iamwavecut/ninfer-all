@@ -284,6 +284,14 @@ assumption has a matching wrapper or launcher predicate and is never inferred fr
 `src/ops/common/` and category-private common code contain narrow zero-cost arithmetic, memory,
 warp, and MMA facilities. They are not a second semantic catalog and are not included by models.
 
+Exponentials, gates and reciprocals in a hot loop have forms without special cases in `math.cuh`.
+`__expf` keeps denormal results with a comparison and two more products, and `1.0f / x` checks the
+range of `x` and carries a subroutine for the values outside it. In the hyper-connections' prompt mix
+these branches took 12-30% of the kernel's time. `exp_approx`, `reciprocal_from_one` and
+`sigmoid_approx` give the same bits without them in the ranges stated beside each function. Measure
+each kernel that takes them: ggml's attention for heads of 256 values became 8% slower at 16,384
+positions, and the Q4 and Q5 expert products 2% slower.
+
 A family may share private launch or computation bodies across related Ops. Each owning Op still
 defines its output mapping, observable fusion boundary, validation, and dispatch; sharing does not
 create a model-callable private backend.

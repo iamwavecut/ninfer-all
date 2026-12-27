@@ -317,10 +317,10 @@ __global__ void __launch_bounds__(kThreads, 2)
                     largest = fmaxf(largest, maxima[w * kColumns + head]);
                 }
                 largest           = fmaxf(largest, running_max[b][e]);
-                correction[b][e]  = __expf(running_max[b][e] - largest);
+                correction[b][e]  = exp_approx(running_max[b][e] - largest);
                 running_max[b][e] = largest;
-                const float p0    = in[0] ? __expf(score[b][e] - largest) : 0.0f;
-                const float p1    = in[1] ? __expf(score[b][2 + e] - largest) : 0.0f;
+                const float p0    = in[0] ? exp_approx(score[b][e] - largest) : 0.0f;
+                const float p1    = in[1] ? exp_approx(score[b][2 + e] - largest) : 0.0f;
                 probs[head * kTile + 16 * warp + g]     = p0;
                 probs[head * kTile + 16 * warp + g + 8] = p1;
                 float sum                               = p0 + p1;

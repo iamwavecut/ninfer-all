@@ -7,7 +7,7 @@
 
 #include "core/device_launch.h"
 #include "core/layout.h"
-#include "ops/common/math.h"
+#include "ops/common/math.cuh"
 
 #include <cuda_bf16.h>
 
@@ -24,8 +24,6 @@ constexpr std::int32_t kTaps     = 4;
 constexpr std::int32_t kDilation = 3;
 constexpr std::int32_t kHistory  = (kTaps - 1) * kDilation;
 constexpr int kThreads           = 512;
-
-__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 template <int Count>
 __device__ void block_sum(float (&values)[Count], float* shared) {
@@ -99,7 +97,7 @@ __global__ void __launch_bounds__(kThreads)
     block_sum(dot, shared);
     const float s           = dot[0] * rsqrtf(static_cast<float>(kHidden));
     const float signed_root = s == 0.0f ? 0.0f : copysignf(sqrtf(fmaxf(fabsf(s), 1e-6f)), s);
-    const float g           = sigmoid_f(signed_root);
+    const float g           = sigmoid_approx(signed_root);
     // G = gate * value, so mean G^2 = gate^2 * mean value^2.
     const float conv_scale = rsqrtf(g * g * value_mean_square + eps);
     if (threadIdx.x == 0) gate[t * kStreams + c] = g;
@@ -133,7 +131,7 @@ __global__ void __launch_bounds__(256)
                                  : history[static_cast<std::int64_t>(kHistory + position) * kWidth + channel];
         sum                = fmaf(conv[static_cast<std::int64_t>(channel) * kTaps + j], n, sum);
     }
-    const float convolved = sum * sigmoid_f(sum);
+    const float convolved = sum * sigmoid_approx(sum);
     const float g         = gate[t * kStreams + c] *
                     __bfloat162float(value[static_cast<std::int64_t>(t) * kHidden + channel - c * kHidden]);
     stack[i] += g + convolved;

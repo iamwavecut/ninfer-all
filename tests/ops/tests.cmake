@@ -244,6 +244,11 @@ ninfer_add_op_test(ninfer_e8_root_decode_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_e8_root_decode.cu"
   LIBRARIES ninfer_ops)
 
+# The exponential, reciprocal and gate without denormal branches, on every float.
+ninfer_add_op_test(ninfer_device_math_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_device_math.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_fixed_point_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fixed_point.cu"
   LIBRARIES ninfer_ops)

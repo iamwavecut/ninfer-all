@@ -164,7 +164,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
     float p[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) { p[i] = __expf(score[i] - row_max[i >> 1]); }
+    for (int i = 0; i < 4; ++i) { p[i] = exp_approx(score[i] - row_max[i >> 1]); }
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         float sum = p[2 * r] + p[2 * r + 1];
@@ -268,12 +268,12 @@ __global__ void __launch_bounds__(kHeadDim)
         const float before = maximum;
 #pragma unroll
         for (int s = 0; s < kTogether; ++s) { maximum = fmaxf(maximum, tops[s].x); }
-        const float rescale = __expf(before - maximum);
+        const float rescale = exp_approx(before - maximum);
         sum *= rescale;
         value *= rescale;
 #pragma unroll
         for (int s = 0; s < kTogether; ++s) {
-            const float weight = __expf(tops[s].x - maximum);
+            const float weight = exp_approx(tops[s].x - maximum);
             sum += tops[s].y * weight;
             value += values[s] * weight;
         }

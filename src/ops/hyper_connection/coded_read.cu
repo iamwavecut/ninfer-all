@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
+#include "ops/common/math.cuh"
 
 #include <cuda_fp16.h>
 
@@ -34,8 +35,6 @@ struct Geometry {
     static_assert(kWidth % kBlock == 0 && kLowrank % kBlock == 0 && kBlock % 64 == 0);
     static_assert(kDownThreads % 32 == 0 && kDownThreads <= 1024);
 };
-
-__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 __device__ __forceinline__ float bf16_float(unsigned bits) { return __uint_as_float(bits << 16); }
 
@@ -178,9 +177,9 @@ __global__ void __launch_bounds__(G::kDownThreads)
         for (int w = 0; w < kWarps; ++w) { v += sums[w][r][j]; }
         v /= kStreams;
         if (row < G::kLowrank) {
-            low[t * G::kLowrank + row] = v * sigmoid_f(v);
+            low[t * G::kLowrank + row] = v * sigmoid_approx(v);
         } else {
-            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_f(v);
+            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_approx(v);
         }
     }
 }
@@ -257,7 +256,7 @@ __global__ void __launch_bounds__(G::kUpThreads)
             float gate = 0.0f;
 #pragma unroll
             for (int q = 0; q < kParts; ++q) { gate += gates[s][d][j][q]; }
-            sum += sigmoid_f(gate) * normalized[t * G::kWidth + s * G::kHidden + d0 + d];
+            sum += sigmoid_approx(gate) * normalized[t * G::kWidth + s * G::kHidden + d0 + d];
         }
         mixed[t * G::kHidden + d0 + d] = __float2bfloat16_rn(sum / kStreams);
     }

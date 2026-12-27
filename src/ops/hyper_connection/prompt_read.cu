@@ -47,8 +47,6 @@ struct Shape {
     static_assert(kThreads % 32 == 0 && kThreads <= 1024);
 };
 
-__device__ __forceinline__ float sigmoid_of(float x) { return 1.0f / (1.0f + __expf(-x)); }
-
 __device__ __forceinline__ float over_warp(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -249,7 +247,7 @@ __global__ void __launch_bounds__(256)
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const float4 p = parts[i];
-    out[i]         = 2.0f * sigmoid_of((((p.x + p.y) + p.z) + p.w) / kStreams);
+    out[i]         = 2.0f * sigmoid_approx((((p.x + p.y) + p.z) + p.w) / kStreams);
 }
 
 // ------------------------------------------------------------------ the down product
@@ -360,7 +358,7 @@ __global__ void __launch_bounds__(256)
         sum += ((v[0] + v[1]) + v[2]) + v[3];
     }
     const float v = sum / kStreams;
-    low[i]        = __float2bfloat16_rn(v * sigmoid_of(v));
+    low[i]        = __float2bfloat16_rn(v * sigmoid_approx(v));
 }
 
 // ------------------------------------------------------------------ the up product and the mix
@@ -516,7 +514,7 @@ __global__ void __launch_bounds__(kMixThreads)
                     float sum = 0.0f;
 #pragma unroll
                     for (int c = 0; c < kStreams; ++c) {
-                        sum = fmaf(sigmoid_of(acc[c][n][2 * i + j]),
+                        sum = fmaf(sigmoid_approx(acc[c][n][2 * i + j]),
                                    x[c][n][2 * i + j] * of[c] * gain[c][i], sum);
                     }
                     if (t < t1) {
