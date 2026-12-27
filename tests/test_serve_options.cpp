@@ -1274,6 +1274,11 @@ int main() {
                           disk.context_cache.disk_kv_capacity_bytes == (3ULL << 30U) &&
                           disk.context_cache.disk_kv_restore,
                       "disk tier options did not reach serving options");
+    failures += check(disk.context_cache.disk_kv_write &&
+                          !parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
+                                  "--disk-kv-restore", "--no-disk-kv-write"})
+                               .context_cache.disk_kv_write,
+                      "--no-disk-kv-write did not reach serving options");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
                              "--disk-kv-directstorage"})
                           .context_cache.disk_kv_directstorage,
@@ -1300,6 +1305,8 @@ int main() {
              {"--release-diverged-checkpoints", "--no-prefix-reuse"},
              {"--chat-template", ""},
              {"--disk-kv-restore"},
+             {"--no-disk-kv-write"},
+             {"--disk-kv-path", "/tmp/l3", "--no-disk-kv-write"},
              {"--disk-kv-directstorage"},
              {"--disk-kv-gib", "8"},
              {"--disk-kv-path", "/tmp/l3", "--disk-kv-gib", "0"},

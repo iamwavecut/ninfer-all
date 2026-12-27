@@ -60,6 +60,10 @@ public:
         // Defer publishing new pages to the index until flush_index(). Evictions stay eager. The
         // owner must flush before shutdown; the destructor does not.
         bool defer_index_updates = false;
+        // Only reads the files, which other stores may read or write meanwhile: upsert_page()
+        // stores nothing, the LRU stamps stay in memory, and pages dropped here stay in the files.
+        // Without a data file the store is empty.
+        bool read_only = false;
     };
 
     // Opens or creates the data file and loads (or rebuilds) the index. Throws on I/O errors or a
@@ -162,6 +166,8 @@ private:
     [[nodiscard]] std::size_t payload_offset(std::uint32_t slot) const noexcept;
     [[nodiscard]] Header& header(std::uint32_t slot) const noexcept;
     [[nodiscard]] static bool matches(const Header& header, const DiskKVIdentity& id) noexcept;
+    // Makes a live slot the most recently used. Caller holds mutex_.
+    void stamp_locked(std::uint32_t slot);
 
     void map_file(bool create);
     void unmap_file() noexcept;

@@ -1332,6 +1332,14 @@ count and are never deleted.
 
 Seed a new request's matching prefix from the disk tier.
 
+#### `--disk-kv-write`
+
+`--disk-kv-write` or `--no-disk-kv-write` · **Default** on
+
+`--no-disk-kv-write` keeps the disk tier read-only: `--disk-kv-restore`, which it needs, reads the
+files that are there, no file is written or deleted, and what leaves host memory is dropped. Use it
+for a drive whose writes slow other work down, or to share prepared files.
+
 #### `--disk-kv-directstorage`
 
 **Default** mapped reads

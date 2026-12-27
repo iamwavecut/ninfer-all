@@ -95,6 +95,7 @@ void ProgramImpl::open_disk_tier(const SequencePlanImpl& plan) {
         .backend_page_stride = backend_stride,
         .state_page_stride   = state_bytes,
         .capacity_bytes      = static_cast<std::size_t>(capacity),
+        .read_only           = !plan.context_cache.disk_kv_write,
         .direct_storage      = plan.context_cache.disk_kv_directstorage,
     };
     try {
@@ -106,6 +107,7 @@ void ProgramImpl::open_disk_tier(const SequencePlanImpl& plan) {
         throw std::runtime_error("disk KV tier budget holds no StateImage; raise --disk-kv-gib");
     }
     disk_kv_restore = plan.context_cache.disk_kv_restore;
+    disk_kv_write   = plan.context_cache.disk_kv_write;
 }
 
 DiskKVIdentity ProgramImpl::disk_identity(const qwen3_5::detail::PrefixShortlistDigests& digests,
@@ -117,7 +119,7 @@ DiskKVIdentity ProgramImpl::disk_identity(const qwen3_5::detail::PrefixShortlist
 
 ProgramImpl::DiskOwnerSpill ProgramImpl::plan_owner_spill(const SequenceState& sequence) const {
     DiskOwnerSpill spill;
-    if (!disk_kv || !sequence.kv) { return spill; }
+    if (!disk_kv || !disk_kv_write || !sequence.kv) { return spill; }
     const auto digest_limit = static_cast<std::uint32_t>(sequence.prefix_digests.size());
     const std::uint32_t frontier =
         std::min({sequence.text_kv_valid, sequence.execution_frontier, digest_limit});

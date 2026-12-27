@@ -29,7 +29,7 @@ DiskKVBridge::DiskKVBridge(Options options) : options_(std::move(options)) {
         throw std::invalid_argument("disk KV tier needs a path, a budget, and a main page stride");
     }
     std::error_code error;
-    std::filesystem::create_directories(options_.base_path, error);
+    if (!options_.read_only) { std::filesystem::create_directories(options_.base_path, error); }
     if (error) {
         throw std::runtime_error(options_.base_path +
                                  ": cannot create the disk KV directory: " + error.message());
@@ -49,6 +49,7 @@ DiskKVBridge::DiskKVBridge(Options options) : options_(std::move(options)) {
         store.capacity_bytes      = budget;
         store.verify_crc          = options_.verify_crc;
         store.defer_index_updates = true;
+        store.read_only           = options_.read_only;
         target.store              = std::make_unique<DiskKVStore>(std::move(store));
     };
     open(DiskKVKind::MainKV, options_.main_page_stride, main_share);
