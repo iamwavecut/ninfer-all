@@ -1193,12 +1193,15 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
     expect(full.banks == 2 && delivery.make_room(bank) == bank && delivery.make_room(1) == 0 &&
                delivery.memory().banks == 1 && delivery.memory().bank_bytes == bank,
            "an empty cache makes room with its second bank");
+    expect(delivery.growable_bytes() == bank + full.cache_bytes,
+           "a cache that gave its slots and a bank can take both back");
     const auto one = replay(0, 5);
     expect(one.hits == 0 && one.misses == kLayers * 5, "one bank serves every miss");
     const auto grown = delivery.grow_cache();
     expect(grown == bank + full.cache_bytes &&
                delivery.memory().cache_slots == kLayers * kExperts && delivery.memory().banks == 2,
            "growing takes both back");
+    expect(delivery.growable_bytes() == 0, "a whole cache has nothing left to take memory for");
     {
         // What the bank frees beyond the request stays in slots, and the bank returns from free
         // memory that comes in pieces smaller than it is.

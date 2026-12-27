@@ -1138,9 +1138,10 @@ struct Executor::Impl {
             (void)apply();
             return;
         }
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        if (free < need + launch_reserve()) { delivery->make_room(need + launch_reserve() - free); }
+        const vmm::GranuleExchange exchange(device.rank(0).device);
+        if (const std::size_t lack = loan_lack(need, launch_reserve())) {
+            delivery->make_room(lack);
+        }
         while (!apply()) {
             if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                 count_backed();
@@ -1160,6 +1161,7 @@ struct Executor::Impl {
         }
         if (!growing || sequence_areas.empty() || sequence_areas.front()->backed[sequence] == 0) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const vmm::GranuleExchange exchange(device.rank(0).device);
         for (KvArea* area : sequence_areas) { trim(*area, sequence, 0); }
         std::uint32_t longest = 0;
         for (const std::uint32_t backed : sequence_areas.front()->backed) { longest = std::max(longest, backed); }
@@ -2593,10 +2595,11 @@ struct Executor::Impl {
             throw std::invalid_argument("gemma4 forward: context capacity exceeded");
         }
         back(sequence, start + std::uint32_t(n), true);
-        DeviceBuffer borrowed;
+        GrowableRegion borrowed;
+        const SpanGuard guard{delivery.get(), borrowed, stream};
         if (span_borrow) {
             borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
-            if (!borrowed.p) {
+            if (!borrowed) {
                 // The cache cannot lend the span's rows now: its halves (whole chunks) as spans
                 // whose rows it may lend, down to chunk by chunk, which compute the same bits.
                 const std::size_t half = half_span(std::size_t(n), std::size_t(c));
@@ -2624,8 +2627,8 @@ struct Executor::Impl {
         auto scope        = workspace->scope();
         std::size_t taken = 0;
         const auto span_alloc = [&](std::size_t bytes) -> void* {
-            if (!borrowed.p) { return workspace->alloc_bytes(bytes).data; }
-            void* at = static_cast<std::byte*>(borrowed.p) + taken;
+            if (!borrowed) { return workspace->alloc_bytes(bytes).data; }
+            void* at = static_cast<std::byte*>(borrowed.data()) + taken;
             taken += round_up(bytes, kAlign);
             return at;
         };

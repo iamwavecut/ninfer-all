@@ -227,17 +227,17 @@ struct Core : Products {
         // verification; a wider prompt call borrows them for its chunk from this device's own
         // cache (lend_peers(), give_back_peers()), `lent` while it runs.
         bool elastic = false; // its expert cache gives memory back (peer_elastic())
-        DeviceBuffer lent;
+        GrowableRegion lent;
         int* lent_local       = nullptr;
         B* lent_intermediate  = nullptr;
         void* lent_workspace  = nullptr;
-        [[nodiscard]] int* ids() const {
-            return lent.p ? lent_local : static_cast<int*>(local.p);
-        }
+
+        [[nodiscard]] int* ids() const { return lent ? lent_local : static_cast<int*>(local.p); }
         [[nodiscard]] B* products() const {
-            return lent.p ? lent_intermediate : static_cast<B*>(intermediate.p);
+            return lent ? lent_intermediate : static_cast<B*>(intermediate.p);
         }
-        [[nodiscard]] void* grouping() const { return lent.p ? lent_workspace : workspace.p; }
+
+        [[nodiscard]] void* grouping() const { return lent ? lent_workspace : workspace.p; }
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::vector<Peer> peers; // by rank; rank 0's is unused
@@ -1010,10 +1010,10 @@ struct Core : Products {
             return mapped;
         };
         if (need) {
-            const std::uint64_t keep = launch_reserve();
-            std::size_t free = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (free < need + keep) { delivery->make_room(need + keep - free); }
+            const vmm::GranuleExchange exchange(device.rank(0).device);
+            if (const std::size_t lack = loan_lack(need, launch_reserve())) {
+                delivery->make_room(lack);
+            }
             while (!apply()) {
                 if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                     count_backed();
@@ -1036,6 +1036,7 @@ struct Core : Products {
         }
         if (!growing || !s.kv.backed) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const vmm::GranuleExchange exchange(device.rank(0).device);
         s.kv.region.unmap(0, s.kv.bytes);
         s.kv.backed = 0;
         count_backed();
@@ -1216,7 +1217,7 @@ struct Core : Products {
     // an error there reaches it.
     struct Loan {
         Core& core;
-        DeviceBuffer& borrowed;
+        GrowableRegion& borrowed;
         ~Loan() {
             core.span_rows      = nullptr;
             core.prompt_scratch = nullptr;
@@ -1227,12 +1228,9 @@ struct Core : Products {
     };
 
     // After the call: its memory back to the expert cache, once the call's work is done.
-    void give_back(DeviceBuffer& borrowed) {
+    void give_back(GrowableRegion& borrowed) {
         give_back_peers();
-        if (!borrowed.p) { return; }
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        borrowed = DeviceBuffer();
-        delivery->grow_cache();
+        if (borrowed) { return_span(*delivery, borrowed, stream); }
     }
 
     // Whether device rank r's expert cache is elastic: beside rank 0's, where the rank's device
@@ -1257,31 +1255,22 @@ struct Core : Products {
     bool lend_peers(std::uint32_t n) {
         const int chunk = int(std::min(n, options.prefill_chunk));
         if (!growing || chunk <= int(kept_tokens)) { return true; }
-        const std::size_t bytes = peer_bytes(chunk), need = bytes + launch_reserve();
+        const std::size_t bytes = peer_bytes(chunk), reserve = launch_reserve();
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
-            if (!peer.elastic || !peer.delivery || peer.lent.p) { continue; }
+            if (!peer.elastic || !peer.delivery || peer.lent) { continue; }
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
-            std::size_t free = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            while (free < need && peer.delivery->make_room(need - free) != 0) {
-                CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            }
-            if (free >= need) {
-                try {
-                    peer.lent = DeviceBuffer(bytes);
-                } catch (const DeviceMemoryExhausted&) {
-                    (void)cudaGetLastError(); // the failed allocation's error
-                }
-            }
-            if (!peer.lent.p) {
+            const vmm::GranuleExchange exchange(device.rank(r).device);
+            make_loan_room(*peer.delivery, bytes, reserve);
+            if (loan_fits(bytes, reserve)) { peer.lent = loan_region(bytes); }
+            if (!peer.lent) {
                 peer.delivery->grow_cache();
                 give_back_peers();
                 return false;
             }
             const std::size_t pairs = std::size_t(chunk) * routes;
-            auto* at                = static_cast<std::byte*>(peer.lent.p);
+            auto* at                = static_cast<std::byte*>(peer.lent.data());
             peer.lent_local         = reinterpret_cast<int*>(at);
             at += aligned(pairs * sizeof(int));
             peer.lent_intermediate = reinterpret_cast<B*>(at);
@@ -1295,10 +1284,11 @@ struct Core : Products {
     void give_back_peers() {
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
-            if (!peer.lent.p) { continue; }
+            if (!peer.lent) { continue; }
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
-            peer.lent              = DeviceBuffer();
+            const vmm::GranuleExchange exchange(device.rank(r).device);
+            peer.lent              = GrowableRegion();
             peer.lent_local        = nullptr;
             peer.lent_intermediate = nullptr;
             peer.lent_workspace    = nullptr;
@@ -2692,18 +2682,18 @@ struct Core : Products {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
         back(seq, seq.position + std::uint32_t(input.size()));
-        DeviceBuffer borrowed;
+        GrowableRegion borrowed;
         Loan loan{*this, borrowed};
         if (borrows && input.size() > kept_tokens) {
             borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
                                    launch_reserve());
-            if (borrowed.p && !lend_peers(std::uint32_t(input.size()))) {
+            if (borrowed && !lend_peers(std::uint32_t(input.size()))) {
                 give_back(borrowed);
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left on another device "
                                             "for the experts of a prompt chunk; lower "
                                             "--prefill-chunk");
             }
-            if (!borrowed.p && input.size() > options.prefill_chunk) {
+            if (!borrowed && input.size() > options.prefill_chunk) {
                 // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
                 // rows it may lend, down to chunk by chunk, which compute the same bits.
                 const std::size_t half = half_span(input.size(), options.prefill_chunk);
@@ -2711,7 +2701,7 @@ struct Core : Products {
                 step(slot, input.subspan(half), rows, first, verifies);
                 return;
             }
-            if (!borrowed.p && kept_tokens < options.prefill_chunk) {
+            if (!borrowed && kept_tokens < options.prefill_chunk) {
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left for the workspace "
                                             "of a prompt chunk; lower --prefill-chunk");
             }
@@ -2732,9 +2722,9 @@ struct Core : Products {
             settle_experts();
             (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
         } else {
-            span_rows = static_cast<float*>(borrowed.p);
-            if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
-                prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
+            span_rows = static_cast<float*>(borrowed.data());
+            if (borrowed && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
+                prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.data()) +
                                                       std::size_t(n) * span_row);
             }
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,

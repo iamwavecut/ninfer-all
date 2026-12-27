@@ -209,7 +209,9 @@ The [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash
 uses this budget when it grows, and the other families' host and disk experts size their layer
 banks and automatic expert caches (and grow an elastic cache) in no more of it than the budget
 less the process's use leaves, on each GPU of expert parallelism. An overrun puts allocations at
-risk of eviction.
+risk of eviction. A request for device memory that follows GPU work can wait for seconds under
+WDDM, so an elastic expert cache, the KV cache, the prompt workspace and the buffers of long prompts
+pass memory to each other in pieces of 2 MiB inside the process, without the driver.
 Set process affinity before startup. The CPU expert pool selects an allowed logical CPU
 per physical core in the caller's processor group, with faster cores first.
 

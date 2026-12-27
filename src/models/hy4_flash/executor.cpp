@@ -2275,10 +2275,11 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
         }
         const SpanLayout layout = span_layout(std::size_t(n));
-        DeviceBuffer borrowed;
+        GrowableRegion borrowed;
+        const SpanGuard guard{delivery.get(), borrowed, stream};
         if (span_borrow) {
             borrowed = borrow_span(*delivery, layout.bytes, kKernelReserve);
-            if (!borrowed.p) {
+            if (!borrowed) {
                 // The cache cannot lend the span's rows now: its halves (whole chunks) as spans
                 // whose rows it may lend, down to chunk by chunk, which compute the same bits.
                 const std::size_t half = half_span(std::size_t(n), std::size_t(c));
@@ -2297,7 +2298,7 @@ struct Executor::Impl {
             }
         }
         back(sequence, pos0 + std::uint32_t(n));
-        auto* base   = static_cast<std::byte*>(span_borrow ? borrowed.p : span_rows.p);
+        auto* base   = static_cast<std::byte*>(span_borrow ? borrowed.data() : span_rows.p);
         auto* h      = reinterpret_cast<float*>(base);
         auto* engram = reinterpret_cast<std::uint8_t*>(base + layout.engram);
         auto* valid  = reinterpret_cast<std::uint8_t*>(base + layout.valid);

@@ -34,6 +34,12 @@ int main() {
     const ExpertMemoryRoom over{4096 * mib, LocalVideoMemory{11300 * mib, 11200 * mib}};
     check(automatic.growth(over, 384 * mib) == 0 && over.deficit(384 * mib) == 484 * mib,
           "return both the overage and the margin");
+    // Granules that an exchange holds are free for the next owner, though both figures count them;
+    // what the process uses past its budget comes off them.
+    const ExpertMemoryRoom exchanging{4096 * mib, LocalVideoMemory{11300 * mib, 11200 * mib},
+                                      600 * mib};
+    check(exchanging.available() == 500 * mib && exchanging.deficit(384 * mib) == 0,
+          "an exchange's granules count as free");
     check(ExpertBudget{0}.remaining() == 0 && ExpertBudget{1, 1}.remaining(2) == 0,
           "a full cache cannot wrap around");
     std::cout << "PASS expert cache budget\n";

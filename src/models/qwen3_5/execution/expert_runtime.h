@@ -81,6 +81,7 @@ public:
     // core/workspace_expert_loan.h).
     [[nodiscard]] bool elastic() const noexcept { return elastic_; }
     std::uint64_t grow_cache();
+    [[nodiscard]] std::uint64_t growable_bytes() const;
     std::uint64_t give_way(std::uint64_t bytes);
     void set_keep_free_bytes(std::uint64_t bytes);
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else empty.
