@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 from math import prod
 from pathlib import Path
+import re
 import struct
 from types import SimpleNamespace
 
@@ -139,6 +140,161 @@ class ExpertRows:
         return tuple((first, last) for first, last in out)
 
 
+class StqFolder:
+    """Matrices of any model under the names the artifact gives them: every ``*.safetensors`` of a
+    folder, which holds ``NAME.codes_nR`` (output-major STQ tiles of R bits per 16 weights,
+    ``[N / 16, bytes]``) and ``NAME.norms`` (a BF16 norm a row) for each of its matrices. The routed
+    experts of a layer are the banks ``NAME.BANK_codes_nR``, ``NAME.BANK_norms`` and the lists
+    ``NAME.experts_nR`` of ``expert_rows``, ``NAME/BANK`` the artifact's bank. The metadata of every
+    file names the one rotation of all inputs."""
+
+    FIXED = {"format": "orbitquant-stq", "rotation": "rpbh", "tile_order": "output_major",
+             "activation": "absmax_int8"}
+    BASIS = ("rotation_seed", "block_size", "rotation_rounds")
+    BANK = re.compile(r"(\w+)_(?:codes_n\d+|norms)|experts_n\d+")
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.metadata: dict[str, str] = {}
+        self._stores: list[SafetensorsSource] = []
+        self._banks: dict[tuple[str, str], SafetensorsSource] = {}
+        self._matrices: dict[str, SafetensorsSource] = {}
+        for file in sorted(self.path.glob("*.safetensors")):
+            metadata = safetensors_metadata(file)
+            for key, value in self.FIXED.items():
+                if metadata.get(key) != value:
+                    raise ValueError(f"{file}: {key} is {metadata.get(key)!r}, not {value!r}")
+            basis = {key: metadata.get(key) for key in self.BASIS}
+            if None in basis.values() or self.metadata not in ({}, basis):
+                raise ValueError(f"{file}: rotates its inputs by {basis}, other files by "
+                                 f"{self.metadata}")
+            self.metadata = basis
+            store = SafetensorsSource(file)
+            self._stores.append(store)
+            for name in store.weight_map:
+                key, _, role = name.rpartition(".")
+                if role == "norms":
+                    if key in self._matrices:
+                        raise ValueError(f"{file}: {key} repeats another file's")
+                    self._matrices[key] = store
+                elif bank := self.BANK.fullmatch(role):
+                    if bank[1] and self._banks.setdefault((key, bank[1]), store) is not store:
+                        raise ValueError(f"{file}: {key} repeats another file's experts")
+                elif not role.startswith("codes_n"):
+                    raise ValueError(f"{file}: {name} has no form here")
+        if not self._matrices:
+            raise ValueError(f"{self.path}: no STQ matrices")
+        self._left = set(self._matrices) | {f"{key}.{bank}" for key, bank in self._banks}
+
+    def __enter__(self) -> StqFolder:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def close(self) -> None:
+        for store in self._stores:
+            store.close()
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._matrices
+
+    def left(self) -> list[str]:
+        """The matrices and banks that no ``source`` or ``bank`` call has taken."""
+        return sorted(self._left)
+
+    def matrices(self) -> list[str]:
+        return sorted(self._matrices)
+
+    def skip(self, key: str) -> None:
+        """Leaves out a matrix or a layer's bank (``NAME.BANK``) of a component not converted."""
+        self._left.discard(key)
+
+    def expert_layers(self) -> list[str]:
+        """The layers whose routed experts the folder holds."""
+        return sorted({key for key, _ in self._banks})
+
+    def banks(self, layer: str) -> list[str]:
+        """The banks of a layer of ``expert_layers``."""
+        return sorted(name for key, name in self._banks if key == layer)
+
+    def bank(self, layer: str, name: str, shape: tuple[int, int]) -> list[ExpertRows]:
+        """The rows of the ``shape`` bank ``name`` of ``layer``, an entry a width."""
+        out = expert_rows(self._banks[layer, name], layer + ".", name, shape)
+        self._left.discard(f"{layer}.{name}")
+        return out
+
+    def basis_config(self) -> SimpleNamespace:
+        """What tools.convert.orbitquant.input_basis draws the rotation from."""
+        return rotation_config(self.metadata)
+
+    def source(self, key: str, shape: tuple[int, int]) -> LogicalSource:
+        """Matrix ``key`` as it is stored, in whole tiles, for a parameter of ``shape``: a vocabulary
+        padded further than the stored tiles takes rows of zeros after them."""
+        store = self._matrices[key]
+        held = [item for item in TRELLIS_FORMATS.values() if store.has(f"{key}.codes_n{item.rate}")]
+        if len(held) != 1:
+            raise ValueError(f"{store.path}: {key} needs codes of one known width, it has {len(held)}")
+        codes, row_bytes = f"{key}.codes_n{held[0].rate}", held[0].row_bytes(shape[1])
+        rows, count = shape[0], prod(store.describe(key + ".norms").shape)
+        if (count % TRELLIS_TILE_ROWS or rows % TRELLIS_TILE_ROWS or not 0 <= rows - count < 256
+                or prod(store.describe(codes).shape) != count * row_bytes):
+            raise ValueError(f"{store.path}: {key} does not hold the {rows} x {shape[1]} weights of the "
+                             f"model in tiles of {TRELLIS_TILE_ROWS} rows")
+        self._left.discard(key)
+        stored = stq_rows(store, key, codes, key + ".norms", (count, shape[1]), held[0].name)
+        if rows == count:
+            return stored
+
+        def encoded(begin: int, end: int) -> EncodedRows:
+            own = max(begin, min(end, count))
+            pad = end - own
+            parts = [stored.read_encoded(begin, own)] if own > begin else []
+            tiles = [part.codes for part in parts]
+            norms = [part.scales for part in parts]
+            if pad:
+                tiles.append(torch.zeros((pad, row_bytes), dtype=torch.uint8))
+                norms.append(torch.zeros(pad, dtype=torch.bfloat16))
+            return EncodedRows(held[0].name, torch.cat(tiles), torch.cat(norms))
+
+        return LogicalSource((rows, shape[1]), f"{stored.label} padded to {rows} rows",
+                             stored.read_values, encoded)
+
+
+RATES = {item.rate: item for item in TRELLIS_FORMATS.values()}
+
+
+def expert_rows(store: SafetensorsSource, root: str, name: str,
+                shape: tuple[int, int]) -> list[ExpertRows]:
+    """The rows of the ``shape`` bank ``name`` of the layer ``root``, an entry a width: the experts
+    with R bits per 16 weights are numbered in ``experts_nR`` and have their tiles, in that order,
+    in ``NAME_codes_nR``; ``NAME_norms`` ``[E, rows]`` are every expert's in turn."""
+    n, k = shape
+    norms = f"{root}{name}_norms"
+    stored = store.describe(norms).shape
+    experts, rows = stored[0], n // stored[0]
+    if tuple(stored) != (experts, rows) or experts * rows != n:
+        raise ValueError(f"{store.path}:{norms}: {stored} are not the norms of {n} rows")
+    out = []
+    for rate, item in RATES.items():
+        if not store.has(f"{root}experts_n{rate}"):
+            continue
+        held = store.read_flat(f"{root}experts_n{rate}").to(torch.int64)
+        tiles = f"{root}{name}_codes_n{rate}"
+        size = prod(store.describe(tiles).shape)
+        if size != len(held) * rows * item.row_bytes(k):
+            raise ValueError(f"{store.path}:{tiles}: {size} bytes are not {len(held)} experts of "
+                             f"{rows}x{k} weights of {rate} bits per 16")
+        if len(held):
+            order = (held[:, None] * rows + torch.arange(rows)).reshape(-1)
+            out.append(ExpertRows(item.name, stq_rows(store, tiles, tiles, norms,
+                                                       (len(held) * rows, k), item.name, order),
+                                  tuple(held.tolist())))
+    if sorted(expert for part in out for expert in part.experts) != list(range(experts)):
+        raise ValueError(f"{store.path}: its lists of experts do not hold each of the {experts} once")
+    return out
+
+
 class ExpertPack:
     """The routed experts of a MoE model as OrbitQuant's calibration writes them: a folder with a
     file a layer, ``experts-layer-NN.safetensors``. Its tensors ``layers.N.gate_up_codes`` ``[E,
@@ -155,7 +311,6 @@ class ExpertPack:
     FIXED = {"format": "orbitquant-stq", "rotation": "rpbh", "tile_order": "output_major",
              "activation_bits": "8", "activation": "absmax_int8"}
     BANKS = ("gate_up", "down")
-    RATES = {item.rate: item for item in TRELLIS_FORMATS.values()}
     BASIS = ("rotation_seed", "block_size", "rotation_rounds", "rounds", "hadamard_block",
              "permutation_sha256", "signs_sha256")
 
@@ -197,7 +352,7 @@ class ExpertPack:
         if store is None:
             raise ValueError(f"{self.path}: no experts of layer {layer}")
         root = f"layers.{layer}."
-        rates = [rate for rate in self.RATES if store.has(f"{root}experts_n{rate}")]
+        rates = [rate for rate in RATES if store.has(f"{root}experts_n{rate}")]
         known = {f"{root}{bank}_norms" for bank in self.BANKS}
         known |= {f"{root}{part}_n{rate}" for rate in rates
                   for part in ("experts", *(f"{bank}_codes" for bank in self.BANKS))}
@@ -205,38 +360,21 @@ class ExpertPack:
             known |= {f"{root}{bank}_codes" for bank in self.BANKS}
         if other := sorted(set(store.weight_map) - known):
             raise ValueError(f"{store.path}: {', '.join(other)} have no form here")
+        if rates:
+            return expert_rows(store, root, name, shape)
         n, k = shape
         prefix, norms = root + name, f"{root}{name}_norms"
         stored = store.describe(norms).shape
         experts, rows = stored[0], n // stored[0]
         if tuple(stored) != (experts, rows) or experts * rows != n:
             raise ValueError(f"{store.path}:{norms}: {stored} are not the norms of {n} rows")
-        if not rates:
-            size = prod(store.describe(prefix + "_codes").shape)
-            for item in self.RATES.values():
-                if size == n * item.row_bytes(k):
-                    return [ExpertRows(item.name, stq_rows(store, prefix, prefix + "_codes", norms,
-                                                            shape, item.name), tuple(range(experts)))]
-            raise ValueError(f"{store.path}:{prefix}_codes: {size} bytes are not {n}x{k} weights of "
-                             "one STQ width")
-        out = []
-        for rate in rates:
-            item = self.RATES[rate]
-            held = store.read_flat(f"{root}experts_n{rate}").to(torch.int64)
-            tiles = f"{prefix}_codes_n{rate}"
-            size = prod(store.describe(tiles).shape)
-            if size != len(held) * rows * item.row_bytes(k):
-                raise ValueError(f"{store.path}:{tiles}: {size} bytes are not {len(held)} experts of "
-                                 f"{rows}x{k} weights of {rate} bits per 16")
-            if len(held):
-                order = (held[:, None] * rows + torch.arange(rows)).reshape(-1)
-                out.append(ExpertRows(item.name, stq_rows(store, tiles, tiles, norms,
-                                                           (len(held) * rows, k), item.name, order),
-                                      tuple(held.tolist())))
-        if sorted(expert for part in out for expert in part.experts) != list(range(experts)):
-            raise ValueError(f"{store.path}: its lists of experts do not hold each of the {experts} "
-                             "once")
-        return out
+        size = prod(store.describe(prefix + "_codes").shape)
+        for item in RATES.values():
+            if size == n * item.row_bytes(k):
+                return [ExpertRows(item.name, stq_rows(store, prefix, prefix + "_codes", norms,
+                                                        shape, item.name), tuple(range(experts)))]
+        raise ValueError(f"{store.path}:{prefix}_codes: {size} bytes are not {n}x{k} weights of "
+                         "one STQ width")
 
     def matrix(self, layer: int, name: str, shape: tuple[int, int]) -> LogicalSource:
         """The bank as a logical matrix, whose rows a recipe takes from ``bank``."""
