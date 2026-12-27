@@ -61,7 +61,10 @@ struct SmemTile {
         if constexpr (STRIDE >= 32) {
             return ((row & 3) << 3) | (row & 4);
         } else {
-            return ((row >> 1) & 3) << 2;
+            // STRIDE == 16 floats = 16 banks/row, so odd rows already shift by +16 banks.
+            // XORing by 8 on rows 2,3 (mod 4) separates {0..7, 16..23, 8..15, 24..31} across
+            // all 32 banks (0 conflicts for STS.64, LDS.64, STS.128, and MM2 LDS.32).
+            return (row & 2) << 2;
         }
     }
 

@@ -40,8 +40,7 @@ cudaError_t launch_prepare_wy_wu(const prepare_wy_wu_config& cfg) {
     NINFER_GATED_DELTA_NET_PROPAGATE(v.check_grid(NT, cfg.H_v));
 
     const dim3 grid(static_cast<unsigned>(NT), static_cast<unsigned>(cfg.H_v), 1);
-    if (cfg.H_v == 32) { return launch_fixed<32, 16, 4>(cfg, grid, qk_map); }
-    return launch_fixed<64, 32, 8>(cfg, grid, qk_map);
+    return launch_fixed<64, 32, 4>(cfg, grid, qk_map);
 }
 
 } // namespace ninfer::ops::detail::gated_delta_net::chunked
