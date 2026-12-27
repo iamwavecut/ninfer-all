@@ -196,6 +196,7 @@ The base artifact keeps its drafter and vision tower, and without `--loop-adapte
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
+| [OrbitQuant STQ, 2.4 bits](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all) | 46.26 | STQ with INT8 inputs in every matrix: experts of 1.5 to 3 bits, 2.38 on average, the others in 5 bits; 2.70 bits a weight over the text model | — | DFly2.1 | An OrbitQuant [calibration of the whole model](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-from-orbitquant-alone) with the release's [draft model](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#drafts-by-the-dfly2-draft-model). One 24 GB card or two with 41.2 GiB of experts in host memory; requires the Engram table of the same repository and release `2026-12-27.1` or newer |
 | [OrbitQuant STQ, 2 bits](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) | 42.24 | STQ experts of 1.5 to 3 bits with INT8 inputs, 2 on average; GGUF blocks elsewhere | — | — | An OrbitQuant [calibration of the experts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts); the other matrices are those of Xylolabs' IQ2_M GGUF byte for byte. One 24 GB card with the experts in host memory or on disk, or two that divide them; drafts by context lookup; requires the Engram table of the same repository and release `2026-12-26.7` or newer |
 
 ## Inkling 2 Mini
@@ -285,6 +286,7 @@ names.
 
 | Table | Size, GiB | Rows | Hot-row profile | Named by |
 |---|---:|---|:-:|---|
+| [Hy4.1-flash Engram, OrbitQuant](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all) | 23.26 | [Rows of unequal length](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#311-engram-rows-of-unequal-length), 3.15 bits a weight | — | OrbitQuant STQ, 2.4 bits |
 | [Hy4.1-flash Engram](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) | 33.19 | IQ4_NL blocks: the table of Xylolabs' IQ2_M GGUF byte for byte | — | OrbitQuant STQ, 2 bits |
 
 See [Bonsai conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#ternary-bonsai-2-and-25-27b) and

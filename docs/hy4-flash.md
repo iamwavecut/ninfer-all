@@ -405,11 +405,13 @@ a longer prompt the placements [may answer differently](#serving-and-placements)
 
 ### Hy4.1-flash from OrbitQuant alone
 
-A [conversion without a GGUF](#a-whole-model-from-orbitquant) that is not published: experts of 1.5 to 3
-bits, 2.38 on average (44.2 GB), the other matrices and the token table in 5 bits (4.2 GB), and an Engram table
-in rows of unequal length. Its model takes 49.1 GB and its table 25.0 GB, against 45.4 and 35.6 GB of the
-published artifact. Measured on RTX 4090 cards (450 W, PCIe 4.0 x16, driver 595.99.02, CUDA 13.4) with two
-EPYC 7532 and 503 GB of RAM, December 26, 2026.
+A [conversion without a GGUF](#a-whole-model-from-orbitquant),
+[published](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all) with its draft model:
+experts of 1.5 to 3 bits, 2.38 on average (44.2 GB), the other matrices and the token table in 5 bits
+(4.2 GB), and an Engram table in rows of unequal length. Its model takes 49.1 GB, 49.7 with the draft
+model, and its table 25.0 GB, against 45.4 and 35.6 GB of the older artifact with a GGUF's other matrices.
+Measured on RTX 4090 cards (450 W, PCIe 4.0 x16, driver 595.99.02, CUDA 13.4) with two EPYC 7532 and 503 GB
+of RAM, December 26, 2026.
 
 The loss over 95 answers that the original model wrote (130,077 tokens), in nats a token, and how often the
 most likely token is the original's:
